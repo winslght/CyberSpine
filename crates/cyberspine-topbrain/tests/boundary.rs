@@ -429,3 +429,72 @@ fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
     );
     assert_eq!(state.summary(), None);
 }
+
+#[test]
+fn blocked_fields_never_reach_transport() {
+    use cyberspine_cognition::{Error as ModelError, TopBrain};
+    use cyberspine_disclosure::TaintSet;
+    for (question, kind, model) in [
+        ("Check sk-testfixture?", "power", "test"),
+        ("Check power?", "Power", "test"),
+        ("Check power?", "power", "Bearer fixture"),
+        ("Check violet?", "power", "test"),
+        ("Check power?", "violet.load", "test"),
+        ("Check power?", "power", "violet"),
+    ] {
+        let mut provider = adapter(vec![]);
+        provider.model = model.into();
+        let f = Fact {
+            kind: kind.into(),
+            ..fact()
+        };
+        let e = Escalation {
+            question: question.into(),
+            ..escalation()
+        };
+        let result = TaintSet::new(vec!["violet".into()]).during_plan(|| {
+            TopBrain::plan(
+                &mut provider,
+                TopBrainRequest {
+                    requested_at_ms: 100,
+                    escalation: &e,
+                    evidence: vec![&f],
+                    limits: Limits::default(),
+                },
+            )
+        });
+        assert_eq!(result, Err(ModelError::Privacy));
+        assert!(provider.transport.budgets.is_empty());
+    }
+}
+
+#[test]
+fn plain_state_questions_reach_transport_unchanged() {
+    for question in ["Is the battery charging?", "电脑现在使用电池供电吗？"] {
+        let (f, e) = (
+            fact(),
+            Escalation {
+                question: question.into(),
+                ..escalation()
+            },
+        );
+        let input = project(&f, &e).unwrap();
+        let mut provider = adapter(vec![success()]);
+        assert!(provider.plan(&input).is_ok());
+        assert_eq!(provider.transport.budgets, [50]);
+        let body = shape_request(Api::Responses, "test", &input, 100).unwrap();
+        assert!(body["input"].as_str().unwrap().contains(question));
+    }
+}
+
+#[test]
+fn projection_cannot_outlive_its_disclosure_scope_for_sending() {
+    let (f, e) = (fact(), escalation());
+    let set = cyberspine_disclosure::TaintSet::new(vec!["violet".into()]);
+    let input = set.during_plan(|| project(&f, &e).unwrap());
+    assert_eq!(
+        shape_request(Api::Responses, "violet", &input, 100),
+        Err(Error::DisclosureBlocked)
+    );
+    set.during_plan(|| assert!(shape_request(Api::Responses, "test", &input, 100).is_ok()));
+}

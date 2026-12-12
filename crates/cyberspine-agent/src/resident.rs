@@ -71,6 +71,10 @@ impl<A: AuditSink> ResidentController<A> {
         })
     }
 
+    pub fn set_sensitive(&mut self, values: Vec<String>) -> Result<(), Error> {
+        self.agent.set_sensitive(values)
+    }
+
     pub fn policy(&self) -> &Resident {
         &self.policy
     }

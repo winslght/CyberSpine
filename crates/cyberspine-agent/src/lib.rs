@@ -2,6 +2,7 @@
 use cyberspine_cognition::{CognitionLoop, Limits, LocalMind, Step, TopBrain};
 use cyberspine_context::{GateConfig, SensoryGate};
 use cyberspine_core::{Availability, ContextSnapshot, Fact, PrivacyLevel, TimestampMs};
+use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_mcp::{Provider, SensorStatus};
 use cyberspine_sensing::{Sensor, SensorDescriptor, SensorRegistry};
 use cyberspine_store::{Retention, Store, StoreError};
@@ -66,6 +67,7 @@ impl Registration {
 }
 
 struct State {
+    sensitive: TaintSet,
     store: Store,
     registrations: BTreeMap<String, Registration>,
 }
@@ -148,6 +150,7 @@ impl Agent {
             registry: SensorRegistry::new(),
             state: Arc::new(Mutex::new(State {
                 store,
+                sensitive: TaintSet::default(),
                 registrations: BTreeMap::new(),
             })),
             cognition: CognitionLoop::new(Limits::default(), cooldown),
@@ -172,6 +175,13 @@ impl Agent {
 
     fn state(&self) -> Result<MutexGuard<'_, State>, Error> {
         self.state.lock().map_err(|_| Error::Unavailable)
+    }
+
+    /// Replace the known session set, including for existing read handles.
+    /// An empty entry blocks all fields. Never load these values from the ledger.
+    pub fn set_sensitive(&mut self, values: Vec<String>) -> Result<(), Error> {
+        self.state()?.sensitive = TaintSet::new(values);
+        Ok(())
     }
 
     pub fn provider(&self) -> AgentProvider {
@@ -270,13 +280,63 @@ impl Agent {
         brain: &mut dyn TopBrain,
     ) -> Result<Step, Error> {
         let snapshot = self.state()?.snapshot(now)?;
+        let mut guarded = GuardedBrain {
+            state: &self.state,
+            brain,
+        };
         self.cognition
-            .step(now, &snapshot, mind, brain)
+            .step(now, &snapshot, mind, &mut guarded)
             .map_err(Error::Cognition)
     }
 
     pub fn verify_audit(&self) -> Result<usize, Error> {
         Ok(self.state()?.store.verify_audit_chain()?)
+    }
+}
+
+struct GuardedBrain<'a> {
+    state: &'a Mutex<State>,
+    brain: &'a mut dyn TopBrain,
+}
+
+impl TopBrain for GuardedBrain<'_> {
+    fn plan(
+        &mut self,
+        request: cyberspine_cognition::TopBrainRequest<'_>,
+    ) -> Result<cyberspine_cognition::TopBrainResponse, cyberspine_cognition::Error> {
+        use cyberspine_cognition::Error as ModelError;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ModelError::ProviderUnavailable)?;
+        let sensitive = state.sensitive.clone();
+        let allowed = sensitive.with_gate(|gate| {
+            gate.check_text(&request.escalation.question) == Verdict::Allow
+                && request
+                    .evidence
+                    .iter()
+                    .all(|f| gate.check_kind(&f.kind) == Verdict::Allow)
+        });
+        let action = if allowed {
+            "disclosure_attempt"
+        } else {
+            "disclosure_blocked"
+        };
+        state
+            .store
+            .append_audit(
+                request.requested_at_ms,
+                "agent",
+                action,
+                "top_brain",
+                Value::Null,
+            )
+            .map_err(|_| ModelError::ProviderUnavailable)?;
+        drop(state);
+        if !allowed {
+            return Err(ModelError::Privacy);
+        }
+        sensitive.during_plan(|| self.brain.plan(request))
     }
 }
 
@@ -287,7 +347,7 @@ impl AgentProvider {
     fn read<T>(
         &self,
         subject: &str,
-        project: fn(&State, TimestampMs) -> Result<T, Error>,
+        project: fn(&mut State, TimestampMs) -> Result<T, Error>,
     ) -> Option<T> {
         let owner = self.0.upgrade()?;
         let mut state = owner.lock().ok()?;
@@ -297,17 +357,32 @@ impl AgentProvider {
             .store
             .append_audit(now, "mcp", "context_read", subject, Value::Null)
             .ok()?;
-        project(&state, now).ok()
+        project(&mut state, now).ok()
     }
 }
 
 impl Provider for AgentProvider {
     fn snapshot(&self) -> Option<ContextSnapshot> {
-        self.read("context_snapshot", State::snapshot)
+        self.read("context_snapshot", |state, now| {
+            let mut view = state.snapshot(now)?;
+            let dropped = state
+                .sensitive
+                .with_gate(|gate| cyberspine_mcp::filter_kinds(&mut view, gate));
+            if dropped != 0 {
+                state.store.append_audit(
+                    now,
+                    "mcp",
+                    "disclosure_blocked",
+                    "fact_kind",
+                    Value::Null,
+                )?;
+            }
+            Ok(view)
+        })
     }
 
     fn sensors(&self) -> Option<Vec<SensorStatus>> {
-        self.read("sensor_status", State::sensors)
+        self.read("sensor_status", |state, now| state.sensors(now))
     }
 }
 

@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cyberspine-disclosure = { path = "../cyberspine-disclosure" }
 cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-context = { path = "../cyberspine-context" }
 cyberspine-core = { path = "../cyberspine-core" }

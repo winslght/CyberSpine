@@ -206,5 +206,79 @@ impl DisclosureGate<'_> {
     }
 }
 
+/// Session-owned values. Cloning shares storage without copying the strings.
+#[derive(Clone, Default)]
+pub struct TaintSet(std::sync::Arc<[String]>);
+
+thread_local! {
+    // TopBrain::plan is synchronous and its request has no policy slot.
+    static SCOPES: std::cell::RefCell<Vec<TaintSet>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl TaintSet {
+    pub fn new(values: Vec<String>) -> Self {
+        Self(values.into())
+    }
+
+    pub fn with_gate<R>(&self, check: impl FnOnce(&DisclosureGate<'_>) -> R) -> R {
+        let values: Vec<_> = self.0.iter().map(String::as_str).collect();
+        check(&DisclosureGate::new(&values))
+    }
+
+    /// Bind additional checks for the synchronous provider call, including
+    /// adapter-owned fields. Nested calls cannot replace an outer scope.
+    pub fn during_plan<R>(&self, plan: impl FnOnce() -> R) -> R {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPES.with_borrow_mut(|stack| {
+                    stack.pop();
+                });
+            }
+        }
+        SCOPES.with_borrow_mut(|stack| stack.push(self.clone()));
+        let _restore = Restore;
+        plan()
+    }
+
+    pub fn allows_plan(check: impl Fn(&DisclosureGate<'_>) -> bool) -> bool {
+        SCOPES.with_borrow(|stack| {
+            if stack.is_empty() {
+                check(&DisclosureGate::new(&[]))
+            } else {
+                stack.iter().all(|scope| scope.with_gate(&check))
+            }
+        })
+    }
+}
+
+/// Bind a projection to the policy under which it was built, without
+/// extending the lifetime of any sensitive values.
+pub struct PlanScope(Vec<std::sync::Weak<[String]>>);
+
+impl PlanScope {
+    pub fn current() -> Self {
+        SCOPES.with_borrow(|stack| {
+            Self(
+                stack
+                    .iter()
+                    .map(|set| std::sync::Arc::downgrade(&set.0))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        SCOPES.with_borrow(|stack| {
+            self.0.len() == stack.len()
+                && self
+                    .0
+                    .iter()
+                    .zip(stack)
+                    .all(|(saved, set)| saved.ptr_eq(&std::sync::Arc::downgrade(&set.0)))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;
