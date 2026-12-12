@@ -74,7 +74,8 @@ impl BackupReceipt {
         if integrity != "ok" || connection.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(StoreError::InvalidBackup);
         }
-        let markers: i64 = match schema_version(&connection)?.as_str() {
+        let version = schema_version(&connection)?;
+        let markers: i64 = match version.as_str() {
             "2" if !connection
                 .prepare(
                     "SELECT 1 FROM events WHERE privacy NOT IN ('public','internal')
@@ -84,7 +85,7 @@ impl BackupReceipt {
             {
                 0
             }
-            "3" => {
+            "3" | "4" => {
                 Store::check_retention_metadata(&connection)?;
                 connection.query_row("SELECT count(*) FROM private_markers", [], |r| r.get(0))?
             }
@@ -97,6 +98,9 @@ impl BackupReceipt {
             connection,
             limits: Default::default(),
         };
+        if version == "4" {
+            image.pending_revocation_count()?;
+        }
         if image.counts()? != (self.events, self.current, self.audit) {
             return Err(StoreError::InvalidBackup);
         }
