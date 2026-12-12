@@ -305,11 +305,6 @@ impl<A: AuditSink> ResidentController<A> {
     }
 }
 
-fn write_audit(store: &mut Store, time: i64, action: &str, subject: &str) -> Result<(), Error> {
-    store.append_audit(time, "agent", action, subject, serde_json::Value::Null)?;
-    Ok(())
-}
-
 #[derive(Default)]
 pub(super) struct Pending {
     fallback: std::collections::VecDeque<(i64, RevocationOutcome)>,

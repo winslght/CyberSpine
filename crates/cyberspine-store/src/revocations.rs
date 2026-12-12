@@ -182,6 +182,9 @@ impl Store {
         gap: Option<i64>,
         sources: &BTreeSet<String>,
     ) -> Result<(), StoreError> {
+        // A revocation admitted to either queue invalidates prior reviews,
+        // matching enqueue_with_purges.
+        self.invalidate_reviews();
         let tx = self.connection.transaction()?;
         guard::queue_sources(&tx, sources)?;
         let rows = snapshot(&tx, true)?;
@@ -239,6 +242,7 @@ impl Store {
         Self::verify_chain(&self.connection)?;
         let records = snapshot(&self.connection, false)?;
         let suffix = snapshot(&self.connection, true)?;
+        let suffix_len = suffix.len();
         let mut count = records.len() + suffix.len();
         for head in records {
             let tx = self
@@ -307,6 +311,14 @@ impl Store {
             count += 1;
         }
         self.flush_suffix(remaining)?;
+        if suffix_len > 0 {
+            // Fallback suffix audit entries are first written at replay,
+            // so the revision advances then: a proof issued before the
+            // replay must not authorize a grant against the new audit
+            // state. Primary queue replay only cleans up receipts for
+            // entries whose admission already invalidated reviews.
+            self.invalidate_reviews();
+        }
         Ok(count)
     }
 
