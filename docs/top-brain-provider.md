@@ -38,9 +38,9 @@ current facts matching the escalation citations exactly. The remote body contain
 - current time and expiry ceiling in milliseconds, proposal limit, model ID,
   fixed instructions, JSON format selection and `store: false`.
 
-Keep the reference mapping local for the life of the plan. No payloads, source
-names, persistent fact IDs, deduplication keys, previous summary or history
-are serialized as fields. A remote operator would also see network and
+The adapter resolves references to local fact IDs when decoding claims
+and recommendations. Serialization skips payloads, source names, persistent
+fact IDs, deduplication keys, previous summary and history. A remote operator would also see network and
 authentication metadata. Verify retention independently of request flags.
 
 ## Validation and failure
@@ -58,10 +58,20 @@ is discarded. Only defined fields can survive into a plan.
 - Only `review_evidence` and `ask_user` are recommendations. There is no
   free-text instruction field or parameter channel. Shell, credential access,
   sensitive collection and all other action values fail validation.
-- Expiry must be in the future and within five minutes of projection creation
-  and the earliest fact expiry. Recheck before use. The resident owns policy,
+- Every send and retry requires unexpired facts. The wire `valid_until_ms`
+  is the advisory ceiling, five minutes after the requesting tick. A reply
+  may arrive after fact expiry. It cites historical availability and must
+  still be unexpired at receipt. Recheck plan expiry before use and collect
+  fresh evidence for any current-state decision. The resident owns policy,
   exact proposal binding, confirmation, cancellation, execution and audit.
   No recommendation grants permission or sends a message.
+
+`Adapter` implements cognition's `TopBrain` directly. `Plan` aliases
+`TopBrainResponse`. A fixed local summary accompanies typed claims and
+recommendations. Wire advice produces no limb tasks. The fake-clock loop
+test sends at 100 ms with fact validity ending at 107 ms. At 110 ms it
+accepts advice expiring at 300 ms with restored local citations and rejects
+advice expiring at 110 ms with `ExpiredPlan`.
 
 A single monotonic budget (1–60,000 ms) covers all attempts. Only explicit
 transient failures allow up to two retries. Use zero retries when delivery is
@@ -90,8 +100,5 @@ rotation and delete on disconnect. Test same-user exposure and recovery.
    proxy behavior, redaction and cancellation during connect and body reads.
 3. Replay synthetic fixtures first. Measure disclosed bytes, latency, cost,
    rate limits, outages and retry duplication. Check offline local ticks.
-4. For M4 preserve citations and expiry through cognition. Its current
-   `TopBrainResponse` lacks these fields, so this spike uses a separate
-   `Provider` and does not convert plans to that lossy format. Exercise one
-   policy-scoped limb proposal, denial, cancellation, progress and audited
-   result write-back before enabling real use.
+4. Exercise one policy-scoped limb proposal, denial, cancellation, progress
+   and audited result write-back before enabling real use.

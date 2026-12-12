@@ -2,7 +2,7 @@
 mod cognition_loop;
 pub use cognition_loop::{CognitionLoop, Outcome, Step};
 
-use cyberspine_core::{ContextSnapshot, Fact, Hypothesis, PrivacyLevel, TimestampMs};
+use cyberspine_core::{Availability, ContextSnapshot, Fact, Hypothesis, PrivacyLevel, TimestampMs};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ pub enum Error {
     InvalidTask,
     DirectExecution,
     ProviderUnavailable,
+    Backoff,
+    ExpiredPlan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +79,11 @@ pub trait LocalMind {
     fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, Error>;
 }
 
+pub const PLAN_WINDOW_MS: TimestampMs = 300_000;
+
+#[derive(Clone)]
 pub struct TopBrainRequest<'a> {
+    pub requested_at_ms: TimestampMs,
     pub escalation: &'a Escalation,
     pub evidence: Vec<&'a Fact>,
     pub limits: Limits,
@@ -88,7 +94,28 @@ pub trait TopBrain {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub availability: Availability,
+    pub evidence_fact_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advice {
+    ReviewEvidence,
+    AskUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recommendation {
+    pub action: Advice,
+    pub evidence_fact_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopBrainResponse {
+    pub expires_at_ms: TimestampMs,
+    pub claims: Vec<Claim>,
+    pub recommendations: Vec<Recommendation>,
     pub plan: String,
     pub proposals: Vec<LimbTask>,
     pub intent: Intent,
@@ -151,12 +178,41 @@ impl LimbTask {
 }
 
 impl TopBrainResponse {
-    pub fn validate(&self, limits: Limits) -> Result<(), Error> {
+    pub fn validate(&self, request: &TopBrainRequest<'_>, now: TimestampMs) -> Result<(), Error> {
+        if now < request.requested_at_ms
+            || now >= self.expires_at_ms
+            || self.expires_at_ms > request.requested_at_ms.saturating_add(PLAN_WINDOW_MS)
+        {
+            return Err(Error::ExpiredPlan);
+        }
+        let check = |ids: &[String], availability: Option<Availability>| {
+            let mut seen = BTreeSet::new();
+            if ids.is_empty()
+                || ids.iter().any(|id| {
+                    !seen.insert(id)
+                        || !request.evidence.iter().any(|f| {
+                            &f.id == id && availability.is_none_or(|a| a == f.availability)
+                        })
+                })
+            {
+                return Err(Error::InvalidEvidence);
+            }
+            Ok(())
+        };
+        if !(1..=4).contains(&self.claims.len()) {
+            return Err(Error::InvalidEvidence);
+        }
+        for claim in &self.claims {
+            check(&claim.evidence_fact_ids, Some(claim.availability))?;
+        }
+        for item in &self.recommendations {
+            check(&item.evidence_fact_ids, None)?;
+        }
         self.intent.validate()?;
         if self.plan.trim().is_empty() {
             return Err(Error::InvalidOutput);
         }
-        if self.proposals.len() > limits.max_tasks {
+        if self.proposals.len() + self.recommendations.len() > request.limits.max_tasks {
             return Err(Error::LimitExceeded);
         }
         let mut ids = BTreeSet::new();

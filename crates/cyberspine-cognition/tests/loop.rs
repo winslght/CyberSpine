@@ -50,6 +50,12 @@ fn output() -> LocalMindOutput {
 
 fn response() -> TopBrainResponse {
     TopBrainResponse {
+        expires_at_ms: 300_000,
+        claims: vec![Claim {
+            availability: Availability::Observed,
+            evidence_fact_ids: vec!["load".into()],
+        }],
+        recommendations: vec![],
         plan: "Review build configuration".into(),
         proposals: vec![LimbTask {
             objective: "Identify parallel build settings".into(),
@@ -183,28 +189,40 @@ fn provider_failures_leave_summary_and_escalation_state_retryable() {
     state
         .step(0, &snapshot("high"), &mut mind, &mut brain)
         .unwrap();
-    let saved = state.clone();
-    let next = snapshot("peak");
+    let mut next = snapshot("peak");
+    next.valid_until_ms = 5000;
     mind.reply = Err(Error::ProviderUnavailable);
     assert_eq!(
         state.step(10, &next, &mut mind, &mut brain),
         Err(Error::ProviderUnavailable)
     );
-    assert_eq!(state, saved);
+    assert_eq!(state.summary(), Some("Load changed"));
     mind.reply = Ok(LocalMindOutput {
         summary: "Peak".into(),
         ..output()
     });
     brain.reply = Err(Error::ProviderUnavailable);
     assert_eq!(
-        state.step(10, &next, &mut mind, &mut brain),
+        state.step(1009, &next, &mut mind, &mut brain),
+        Err(Error::Backoff)
+    );
+    assert_eq!(
+        state.step(1010, &next, &mut mind, &mut brain),
         Err(Error::ProviderUnavailable)
     );
-    assert_eq!(state, saved);
+    assert_eq!(state.summary(), Some("Load changed"));
     brain.reply = Ok(response());
     assert_eq!(
         state
-            .step(10, &next, &mut mind, &mut brain)
+            .step(2009, &next, &mut mind, &mut brain)
+            .unwrap()
+            .outcome,
+        Outcome::Suppressed
+    );
+    assert_eq!(brain.calls, 2);
+    assert_eq!(
+        state
+            .step(2010, &next, &mut mind, &mut brain)
             .unwrap()
             .outcome,
         Outcome::Escalated(response())
@@ -246,7 +264,9 @@ fn forged_snapshots_are_rejected_before_perception() {
 #[test]
 fn every_citation_is_required_and_local_limits_are_enforced() {
     let (mut state, mut mind, mut brain) = setup();
+    let saved = state.clone();
     let mut reject = |reply, error| {
+        state = saved.clone();
         mind.reply = Ok(reply);
         assert_eq!(
             state.step(0, &snapshot("high"), &mut mind, &mut brain),
@@ -287,12 +307,13 @@ fn rejects_execution_and_invalid_limb_bounds_before_committing_a_plan() {
     let (mut state, mut mind, mut brain) = setup();
     let saved = state.clone();
     let mut reject = |reply, error| {
+        state = saved.clone();
         brain.reply = Ok(reply);
         assert_eq!(
             state.step(0, &snapshot("high"), &mut mind, &mut brain),
             Err(error)
         );
-        assert_eq!(state, saved);
+        assert_eq!(state.summary(), saved.summary());
     };
     reject(
         TopBrainResponse {
@@ -340,5 +361,156 @@ fn quiet_with_the_same_cited_value_does_not_rearm_an_episode() {
             .outcome,
         Outcome::Quiet
     );
+    assert_eq!(brain.calls, 1);
+}
+
+#[test]
+fn local_failures_double_to_one_minute_then_reset_on_valid_output() {
+    let (mut state, mut mind, mut brain) = setup();
+    let mut input = snapshot("high");
+    input.valid_until_ms = 500_000;
+    let mut now = 0;
+    for (i, seconds) in [1, 2, 4, 8, 16, 32, 60, 60, 1].into_iter().enumerate() {
+        if i == 8 {
+            mind.reply = Ok(LocalMindOutput {
+                escalation: None,
+                ..output()
+            });
+            state.step(now, &input, &mut mind, &mut brain).unwrap();
+            now += 1;
+        }
+        let error = match i {
+            0 => {
+                mind.reply = Ok(LocalMindOutput {
+                    summary: String::new(),
+                    ..output()
+                });
+                Error::InvalidOutput
+            }
+            1 => {
+                let mut bad = output();
+                bad.escalation.as_mut().unwrap().evidence_fact_ids = vec!["other-id".into()];
+                mind.reply = Ok(bad);
+                Error::InvalidEvidence
+            }
+            _ => {
+                mind.reply = Err(Error::ProviderUnavailable);
+                Error::ProviderUnavailable
+            }
+        };
+        assert_eq!(state.step(now, &input, &mut mind, &mut brain), Err(error));
+        let calls = mind.priors.len();
+        for offset in [1, seconds * 1000 - 1] {
+            assert_eq!(
+                state.step(now + offset, &input, &mut mind, &mut brain),
+                Err(Error::Backoff)
+            );
+        }
+        assert_eq!(mind.priors.len(), calls);
+        now += seconds * 1000;
+    }
+    mind.reply = Ok(output());
+    state.step(now, &input, &mut mind, &mut brain).unwrap();
+    assert_eq!(brain.calls, 1);
+}
+
+#[test]
+fn brain_validation_backoff_survives_local_success_and_resets_after_a_plan() {
+    let (mut state, mut mind, mut brain) = setup();
+    let mut input = snapshot("high");
+    input.valid_until_ms = 6000;
+    let mut invalid = response();
+    invalid.claims[0].evidence_fact_ids = vec!["other".into()];
+    brain.reply = Ok(invalid);
+    assert_eq!(
+        state.step(0, &input, &mut mind, &mut brain),
+        Err(Error::InvalidEvidence)
+    );
+    brain.reply = Ok(TopBrainResponse {
+        expires_at_ms: 1000,
+        ..response()
+    });
+    assert_eq!(
+        state.step(1000, &input, &mut mind, &mut brain),
+        Err(Error::ExpiredPlan)
+    );
+    brain.reply = Ok(response());
+    for now in [1001, 2000, 2999] {
+        assert_eq!(
+            state
+                .step(now, &input, &mut mind, &mut brain)
+                .unwrap()
+                .outcome,
+            Outcome::Suppressed
+        );
+    }
+    assert_eq!(brain.calls, 2);
+    assert_eq!(mind.priors.len(), 5);
+    state.step(3000, &input, &mut mind, &mut brain).unwrap();
+    input.facts[0].payload = "peak".into();
+    brain.reply = Err(Error::ProviderUnavailable);
+    assert_eq!(
+        state.step(3010, &input, &mut mind, &mut brain),
+        Err(Error::ProviderUnavailable)
+    );
+    brain.reply = Ok(response());
+    assert!(matches!(
+        state
+            .step(4010, &input, &mut mind, &mut brain)
+            .unwrap()
+            .outcome,
+        Outcome::Escalated(_)
+    ));
+    assert_eq!(brain.calls, 5);
+}
+
+#[test]
+fn jitter_and_replayed_quiet_samples_do_not_end_a_metric_episode() {
+    let (mut state, mut mind, mut brain) = setup();
+    for (now, observed, cpu, ask, due) in [
+        (0, 0, 81, true, true),
+        (10, 10, 79, false, false),
+        (20, 20, 81, true, false),
+        (30, 30, 82, true, false),
+        (40, 40, 78, false, false),
+        (50, 40, 78, false, false),
+        (60, 60, 83, true, false),
+        (70, 70, 20, false, false),
+        (80, 80, 21, false, false),
+        (90, 90, 81, true, true),
+    ] {
+        let mut input = snapshot("load");
+        input.generated_at_ms = now;
+        input.facts[0].observed_at_ms = observed;
+        input.facts[0].kind = "cpu_percent".into();
+        input.facts[0].payload = [(String::from("cpu_percent"), cpu)].into_iter().collect();
+        let mut reply = output();
+        if !ask {
+            reply.escalation = None;
+        }
+        mind.reply = Ok(reply);
+        let outcome = state
+            .step(now, &input, &mut mind, &mut brain)
+            .unwrap()
+            .outcome;
+        assert_eq!(matches!(outcome, Outcome::Escalated(_)), due, "tick {now}");
+    }
+    assert_eq!(brain.calls, 2);
+}
+
+#[test]
+fn admission_refusals_do_not_delay_the_next_eligible_tick() {
+    let (mut state, mut mind, mut brain) = setup();
+    mind.reply = Err(Error::LimitExceeded);
+    for now in [0, 1] {
+        assert_eq!(
+            state.step(now, &snapshot("high"), &mut mind, &mut brain),
+            Err(Error::LimitExceeded)
+        );
+    }
+    mind.reply = Ok(output());
+    state
+        .step(2, &snapshot("high"), &mut mind, &mut brain)
+        .unwrap();
     assert_eq!(brain.calls, 1);
 }

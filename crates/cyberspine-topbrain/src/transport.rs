@@ -73,14 +73,18 @@ impl<T: Transport, C: Clock> Provider for Adapter<T, C> {
                 .filter(|n| *n > 0)
                 .ok_or(Error::Timeout)?;
             let now = self.clock.now_ms();
-            input.check_time(now)?;
+            if now < input.created_ms || now >= input.valid_until_ms {
+                return Err(Error::Expired);
+            }
             Ok((now, remaining.min(input.valid_until_ms.abs_diff(now))))
         };
         let body = shape_request(self.api, &self.model, input, check()?.0)?;
         for _ in 0..=self.retries.0 {
+            let (now, remaining) = check()?;
+            input.check_send(now)?;
             let result = self
                 .transport
-                .send(self.api, &body, check()?.1, &self.cancel);
+                .send(self.api, &body, remaining, &self.cancel);
             let (now, _) = check()?;
             match result {
                 Ok(bytes) => {
@@ -97,5 +101,24 @@ impl<T: Transport, C: Clock> Provider for Adapter<T, C> {
             }
         }
         Err(Error::RetryExhausted)
+    }
+}
+
+impl<T: Transport, C: Clock> cyberspine_cognition::TopBrain for Adapter<T, C> {
+    fn plan(&mut self, request: TopBrainRequest<'_>) -> Result<Plan, cyberspine_cognition::Error> {
+        use cyberspine_cognition::Error as CognitionError;
+        Projection::new(request, self.clock.now_ms())
+            .and_then(|input| Provider::plan(self, &input))
+            .map_err(|error| match error {
+                Error::Expired => CognitionError::ExpiredPlan,
+                Error::InvalidEvidence | Error::StaleEvidence => CognitionError::InvalidEvidence,
+                Error::Privacy => CognitionError::Privacy,
+                Error::ForbiddenAction => CognitionError::DirectExecution,
+                Error::InvalidEnvelope
+                | Error::InvalidPlan
+                | Error::TooLarge
+                | Error::InvalidInput => CognitionError::InvalidOutput,
+                _ => CognitionError::ProviderUnavailable,
+            })
     }
 }

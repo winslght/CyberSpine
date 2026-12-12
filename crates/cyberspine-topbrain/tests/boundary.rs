@@ -27,6 +27,7 @@ fn escalation() -> Escalation {
 fn project<'a>(f: &'a Fact, e: &'a Escalation) -> Result<Projection<'a>, Error> {
     Projection::new(
         TopBrainRequest {
+            requested_at_ms: 100,
             escalation: e,
             evidence: vec![f],
             limits: Limits::default(),
@@ -72,6 +73,7 @@ fn reject_before_shaping_even_uncited_private_facts() {
         assert!(matches!(
             Projection::new(
                 TopBrainRequest {
+                    requested_at_ms: 100,
                     escalation: &e,
                     evidence: vec![&f, &hidden],
                     limits: Limits::default()
@@ -131,14 +133,14 @@ fn both_shapes_disclose_only_projection_and_accept_new_metadata() {
         };
         assert_eq!(
             serde_json::from_str::<Value>(data.as_str().unwrap()).unwrap(),
-            json!({"question":"Should we ask?","confidence_milli":700,"max_proposals":3,"now_ms":100,"valid_until_ms":500,
+            json!({"question":"Should we ask?","confidence_milli":700,"max_proposals":3,"now_ms":100,"valid_until_ms":300100,
             "readings":[{"reference":0,"kind":"load","availability":"temporarily_unavailable"}]})
         );
         let bytes = envelope(api, draft()).to_string();
         let plan = parse_response(api, bytes.as_bytes(), &input, 100).unwrap();
-        assert_eq!(plan.authority, NoExecutionAuthority);
-        assert_eq!(plan.proposals[0].action, Advice::AskUser);
-        assert_eq!(plan.claims[0].evidence, [0]);
+        assert_eq!(plan.intent, cyberspine_cognition::Intent::NoActionAuthority);
+        assert_eq!(plan.recommendations[0].action, Advice::AskUser);
+        assert_eq!(plan.claims[0].evidence_fact_ids, ["local-id"]);
         assert_eq!(
             parse_response(api, bytes.as_bytes(), &input, 300),
             Err(Error::Expired)
@@ -157,7 +159,7 @@ fn reject_invalid_plans_and_unsubstantiated_claims() {
         ("claims", json!([])),
         ("claims", json!(vec![draft()["claims"][0].clone(); 5])),
         ("proposals", json!(vec![draft()["proposals"][0].clone(); 4])),
-        ("expires_at_ms", json!(501)),
+        ("expires_at_ms", json!(300101)),
         ("expires_at_ms", json!("300")),
     ] {
         let mut d = draft();
@@ -337,15 +339,16 @@ fn instruction_fields_cannot_hide_in_otherwise_valid_objects() {
 }
 
 #[test]
-fn fact_lifetime_caps_transport_and_proposal_count_respects_caller() {
+fn fact_lifetime_caps_retries_and_proposal_count_respects_caller() {
     let (mut f, e) = (fact(), escalation());
     f.valid_until_ms = Some(107);
     let input = project(&f, &e).unwrap();
-    let mut a = adapter(vec![success()]);
+    let mut a = adapter(vec![Err(TransportError::Transient)]);
     assert_eq!(a.plan(&input), Err(Error::StaleEvidence));
-    assert_eq!(a.transport.budgets, [7]);
+    assert_eq!(a.transport.budgets, [50]);
     let input = Projection::new(
         TopBrainRequest {
+            requested_at_ms: 100,
             escalation: &e,
             evidence: vec![&f],
             limits: Limits {
@@ -369,4 +372,60 @@ fn fact_lifetime_caps_transport_and_proposal_count_respects_caller() {
     assert_eq!(decode(d.clone()), Err(Error::InvalidPlan));
     d["proposals"] = json!([]);
     assert!(decode(d).is_ok());
+}
+
+#[test]
+fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
+    use cyberspine_cognition::{
+        CognitionLoop, Error as LoopError, Intent, LocalMind, LocalMindInput, LocalMindOutput,
+        Outcome,
+    };
+    use cyberspine_core::ContextSnapshot;
+    use std::time::Duration;
+
+    struct Mind;
+    impl LocalMind for Mind {
+        fn perceive(&mut self, _: LocalMindInput<'_>) -> Result<LocalMindOutput, LoopError> {
+            Ok(LocalMindOutput {
+                summary: "Review availability".into(),
+                hypotheses: vec![],
+                escalation: Some(escalation()),
+                intent: Intent::NoActionAuthority,
+            })
+        }
+    }
+
+    let input = ContextSnapshot {
+        generated_at_ms: 100,
+        valid_until_ms: 107,
+        facts: vec![Fact {
+            valid_until_ms: Some(107),
+            ..fact()
+        }],
+        hypotheses: vec![],
+        suppressed_fact_count: 0,
+    };
+    let mut state = CognitionLoop::new(Limits::default(), Duration::ZERO);
+    let mut brain = adapter(vec![success()]);
+    let step = state.step(100, &input, &mut Mind, &mut brain).unwrap();
+    assert_eq!(brain.clock.now_ms(), 110);
+    let Outcome::Escalated(plan) = step.outcome else {
+        panic!("expected historical advice")
+    };
+    assert_eq!(plan.expires_at_ms, 300);
+    assert_eq!(plan.claims[0].evidence_fact_ids, ["local-id"]);
+    assert_eq!(plan.recommendations[0].evidence_fact_ids, ["local-id"]);
+    assert!(plan.proposals.is_empty());
+
+    let mut late = draft();
+    late["expires_at_ms"] = json!(110);
+    let mut brain = adapter(vec![Ok(envelope(Api::Responses, late)
+        .to_string()
+        .into_bytes())]);
+    let mut state = CognitionLoop::new(Limits::default(), Duration::ZERO);
+    assert_eq!(
+        state.step(100, &input, &mut Mind, &mut brain),
+        Err(LoopError::ExpiredPlan)
+    );
+    assert_eq!(state.summary(), None);
 }

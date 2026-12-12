@@ -26,9 +26,11 @@ window. Keep fixtures synthetic and free of captured or free-form user data.
   the prior validated summary. It sees no labels. A fake top brain counts
   calls and returns a valid advisory plan with no proposals.
 - The validation case injects an empty summary, an unknown citation, a
-  Sensitive fact and a provider failure. Errors must leave loop state
-  unchanged. Each successful escalation must correspond to exactly one
-  brain call, with zero calls on all other ticks.
+  Sensitive fact and a provider failure. Failures leave the prior summary and
+  successful escalation intact. Faults are spaced at retry boundaries
+  (100, 1,100 and 3,100 ms), with a duplicate at 7,100 ms. Privacy is
+  checked during backoff at 1,200 ms. Each successful escalation must
+  correspond to exactly one brain call, with zero calls on all other ticks.
 
 ## Scoring
 
@@ -78,8 +80,10 @@ The harness binds any escalation to the sole fact with a fixed question and
 Defaults allow six attempts and one escalation request per rolling minute,
 muted from 22:00 through 06:59 UTC. Duplicate or regressing event times,
 quiet hours and exhausted inference budget return LimitExceeded before wake.
-Failed attempts count. Exhausted noise budget yields quiet before loop
-deduplication. Replay disables quiet hours and sets both budgets to ten
+Failed attempts count. Admission refusals do not increase backoff.
+The harness maps provider-side size errors to InvalidOutput after admission.
+Exhausted noise budget yields quiet before loop deduplication.
+Replay disables quiet hours and sets both budgets to ten
 per minute per timeline to accommodate relative timestamps and bursts.
 
 The caller waits up to two seconds by default (five-second ceiling).
@@ -119,9 +123,10 @@ and zero mismatches.
 
 The [episode rule](cognition.md) keeps the last successful timestamp across
 quiet intervals. It assumes source and kind identify a comparable stream.
-A valid quiet observation of a different value can rearm the same peak
-even after one sample. Gaps alone cannot. This heuristic and the sample
-labels need further evaluation on more varied synthetic sequences.
+The recurrence fixture now supplies two fresh quiet low readings before
+each return to peak. This exercises sustained recovery while preserving the
+999/1,000 ms cooldown boundary and the checked aggregate scores. Separate
+loop tests cover numeric oscillation, repeated samples and retry caps.
 
 ## Adapter choice
 

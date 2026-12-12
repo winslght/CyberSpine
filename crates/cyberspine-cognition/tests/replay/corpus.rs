@@ -48,10 +48,12 @@ pub const CASES: &[(&str, &[Tick])] = &[
         &[
             (0, "peak", Due),
             (100, "low", Quiet),
+            (200, "low", Quiet),
             (999, "peak", Blocked),
             (1000, "peak", Due),
             (2000, "peak", Duplicate),
             (3000, "low", Quiet),
+            (4000, "low", Quiet),
             (5000, "peak", Due),
         ],
     ),
@@ -79,10 +81,10 @@ pub const CASES: &[(&str, &[Tick])] = &[
         &[
             (0, "peak", Due),
             (100, "bad-summary", Reject(InvalidOutput)),
-            (200, "bad-id", Reject(InvalidEvidence)),
-            (300, "private", Reject(Privacy)),
-            (400, "offline", Reject(ProviderUnavailable)),
-            (1000, "peak", Duplicate),
+            (1100, "bad-id", Reject(InvalidEvidence)),
+            (1200, "private", Reject(Privacy)),
+            (3100, "offline", Reject(ProviderUnavailable)),
+            (7100, "peak", Duplicate),
         ],
     ),
 ];

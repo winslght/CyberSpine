@@ -18,7 +18,7 @@ pub fn shape_request(
     input: &Projection<'_>,
     now: TimestampMs,
 ) -> Result<Value, Error> {
-    input.check_time(now)?;
+    input.check_send(now)?;
     if model.trim().is_empty() || model.len() > 128 {
         return Err(Error::InvalidInput);
     }
@@ -171,7 +171,8 @@ fn cite(
     input: &Projection<'_>,
     ids: &[usize],
     expected: Option<Availability>,
-) -> Result<(), Error> {
+) -> Result<Vec<String>, Error> {
+    let mut facts = Vec::new();
     let mut seen = BTreeSet::new();
     if ids.is_empty() || ids.len() > input.readings.len() {
         return Err(Error::InvalidEvidence);
@@ -181,8 +182,9 @@ fn cite(
         if !seen.insert(id) || expected.is_some_and(|a| a != reading.availability) {
             return Err(Error::InvalidEvidence);
         }
+        facts.push(reading.fact_id.to_owned());
     }
-    Ok(())
+    Ok(facts)
 }
 
 /// Decode exactly one complete assistant answer. Never return provider text in errors.
@@ -192,7 +194,9 @@ pub fn parse_response(
     input: &Projection<'_>,
     now: TimestampMs,
 ) -> Result<Plan, Error> {
-    input.check_time(now)?;
+    if now < input.created_ms || now >= input.valid_until_ms {
+        return Err(Error::Expired);
+    }
     if bytes.len() > 32 * 1024 {
         return Err(Error::TooLarge);
     }
@@ -215,10 +219,10 @@ pub fn parse_response(
         if c.extra.command.is_some() {
             return Err(Error::ForbiddenAction);
         }
-        cite(input, &c.evidence, Some(c.availability))?;
+
         claims.push(Claim {
             availability: c.availability,
-            evidence: c.evidence,
+            evidence_fact_ids: cite(input, &c.evidence, Some(c.availability))?,
         });
     }
     let mut proposals = Vec::new();
@@ -231,16 +235,18 @@ pub fn parse_response(
             "ask_user" => Advice::AskUser,
             _ => return Err(Error::ForbiddenAction),
         };
-        cite(input, &p.evidence, None)?;
-        proposals.push(Proposal {
+
+        proposals.push(cyberspine_cognition::Recommendation {
             action,
-            evidence: p.evidence,
+            evidence_fact_ids: cite(input, &p.evidence, None)?,
         });
     }
     Ok(Plan {
-        authority: NoExecutionAuthority,
+        intent: cyberspine_cognition::Intent::NoActionAuthority,
+        plan: "Review cited availability readings".into(),
+        proposals: vec![],
         expires_at_ms: draft.expires_at_ms,
         claims,
-        proposals,
+        recommendations: proposals,
     })
 }

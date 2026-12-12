@@ -250,7 +250,10 @@ impl LocalMind for Harness {
         let request = Request::try_from(&input)?;
         let now = input.snapshot.generated_at_ms;
         self.admit(now)?;
-        let response = self.run(request)?;
+        let response = self.run(request).map_err(|error| match error {
+            Error::LimitExceeded => Error::InvalidOutput,
+            other => other,
+        })?;
         let summary = serde_json::to_value(response.assessment)
             .map_err(|_| Error::InvalidOutput)?
             .as_str()

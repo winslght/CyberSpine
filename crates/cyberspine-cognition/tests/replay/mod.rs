@@ -85,9 +85,15 @@ struct Brain {
 }
 
 impl TopBrain for Brain {
-    fn plan(&mut self, _: TopBrainRequest<'_>) -> Result<TopBrainResponse, Error> {
+    fn plan(&mut self, request: TopBrainRequest<'_>) -> Result<TopBrainResponse, Error> {
         self.calls += 1;
         Ok(TopBrainResponse {
+            expires_at_ms: request.requested_at_ms + 1000,
+            claims: vec![Claim {
+                availability: request.evidence[0].availability,
+                evidence_fact_ids: request.escalation.evidence_fact_ids.clone(),
+            }],
+            recommendations: vec![],
             plan: "Review trend".into(),
             proposals: vec![],
             intent: Intent::NoActionAuthority,
@@ -153,7 +159,7 @@ pub fn replay(mind: &mut dyn LocalMind, ticks: &[corpus::Tick], metrics: &mut Me
             .step(now, &snapshot(now, token), mind, &mut brain)
             .map(|step| step.outcome);
         if result.is_err() {
-            assert!(state == before);
+            assert_eq!(state.summary(), before.summary());
         }
         assert_eq!(
             brain.calls - calls,

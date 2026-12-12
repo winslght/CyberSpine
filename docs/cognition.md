@@ -14,25 +14,48 @@ providers outside the resident.
    allow 1,024 summary bytes, four hypotheses and three proposed tasks.
    Validate every citation against this snapshot, including on quiet ticks.
    Confidence uses thousandths. Only `NoActionAuthority` passes validation.
-3. The local mind can ask one question per tick. No question or the same
-   evidence values as the active escalation yields quiet. Comparison uses
-   in-memory hashes of source, kind, availability and payload, ignoring
-   sample ID, ordering and time. Hashes never prove identity or authorize
-   anything. A validated tick with no question ends duplicate suppression
-   when an observed value replaces a cited value for the same source and
-   kind. Unchanged, missing, unrelated or unavailable readings alone do
-   not establish recovery.
-4. The caller-selected global cooldown suppresses changed or recurring
-   requests. Quiet and suppressed ticks update the summary. A later tick
-   may raise the change again at expiry. Nothing is queued.
-5. Only the question with its confidence, citations, cited facts and limits
-   goes to the top brain. A valid plan can propose scoped read-only work.
-   Each task needs a distinct cancellation ID within the plan and a positive
-   timeout of at most five minutes. These initial bounds are experiment
-   settings. Cancellation, progress and results are data contracts only.
-6. A provider error or validation failure leaves summary, last escalation
-   and cooldown unchanged. This cannot undo a provider call. No state is
-   persisted and no action, approval, tool invocation or audit write occurs.
+3. A question matching the active episode yields quiet. Compare sets of
+   source, kind, availability and payload using in-memory hashes. Ignore IDs,
+   order and time. For observed numeric scalars or single numeric fields
+   (such as `cpu_percent` or `idle_ms`), compare the stream and field name
+   without the magnitude. This suppresses jitter even on consecutive questions.
+   It also folds large numeric changes into the same episode until recovery.
+   Other payloads retain exact comparison. Hashes never authorize anything.
+4. Rearm after **two consecutive validated ticks without a question**.
+   Both must contain a single observed reading on the same cited stream,
+   with a value different from its escalated value. Observation times must
+   increase after the successful escalation. Gaps, unavailable or ambiguous
+   readings break that stream's streak. Errors and questions reset all streaks.
+   The global cooldown still runs from the last successful escalation.
+   Quiet and suppressed ticks update the summary. Nothing is queued.
+5. Only the question, confidence, cited evidence, tick time and limits go
+   to the top brain. Each response needs one to four availability claims
+   citing distinct local IDs per claim from that evidence. Advisory
+   recommendations also require citations and share the task count limit
+   with scoped read-only limb proposals. Each limb task needs a distinct
+   cancellation ID and a positive timeout of at most five minutes.
+   Cancellation, progress and results are data contracts only.
+6. Provider and output validation failures preserve the summary, active
+   episode and last successful escalation. Each provider has a separate
+   in-memory retry delay of 1, 2, 4, 8, 16, 32 then 60 seconds, capped at 60.
+   Deadlines use the caller's tick timestamp. Only a validated result from
+   that provider resets its delay. Local backoff returns `Error::Backoff`
+   before perception. Brain backoff suppresses eligible questions while
+   local perception continues. Snapshot rejection precedes both gates.
+   A local provider returning `LimitExceeded` signals pre-inference admission
+   refusal and leaves retry state alone. Oversized provider replies must be
+   reported as invalid output. Loop validation failures include size limits.
+
+## Historical evidence
+
+Fact validity limits admission and disclosure, including each retry. A plan
+describes the cited readings **as observed**. Its exclusive expiry must be
+after receipt and at most five minutes after the requesting tick. The loop
+checks against injected tick time. Synchronous providers that consume time
+must also check actual arrival before returning, as the [adapter](top-brain-provider.md)
+does. Consumers must check expiry again and obtain fresh gated evidence
+before relying on current conditions. Advice never extends a fact's lifetime.
+No action, approval, tool invocation, persistence or audit write occurs here.
 
 All prose is untrusted data. There is no command interpreter. Future adapters
 must reject unknown instruction fields and direct tool calls before converting

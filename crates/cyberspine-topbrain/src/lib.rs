@@ -4,7 +4,8 @@ mod wire;
 pub use transport::*;
 pub use wire::{Api, parse_response, shape_request};
 
-use cyberspine_cognition::{Limits, TopBrainRequest};
+pub use cyberspine_cognition::{Advice, Claim, TopBrainResponse as Plan};
+use cyberspine_cognition::{Limits, PLAN_WINDOW_MS, TopBrainRequest};
 use cyberspine_core::{Availability, PrivacyLevel, TimestampMs};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -33,6 +34,8 @@ pub trait Provider {
 
 #[derive(Serialize)]
 struct Reading<'a> {
+    #[serde(skip)]
+    fact_id: &'a str,
     reference: usize,
     kind: &'a str,
     availability: Availability,
@@ -44,6 +47,7 @@ pub struct Projection<'a> {
     question: &'a str,
     confidence_milli: u16,
     readings: Vec<Reading<'a>>,
+    send_until_ms: TimestampMs,
     valid_until_ms: TimestampMs,
     created_ms: TimestampMs,
     max_proposals: usize,
@@ -76,7 +80,11 @@ impl<'a> Projection<'a> {
         {
             return Err(Error::InvalidEvidence);
         }
-        let mut until = now.saturating_add(300_000);
+        let deadline = request.requested_at_ms.saturating_add(PLAN_WINDOW_MS);
+        if now < request.requested_at_ms || now >= deadline {
+            return Err(Error::Expired);
+        }
+        let mut until = deadline;
         for f in &facts {
             if f.validate().is_err() || f.kind.len() > 128 {
                 return Err(Error::InvalidInput);
@@ -92,6 +100,7 @@ impl<'a> Projection<'a> {
             .into_iter()
             .enumerate()
             .map(|(reference, f)| Reading {
+                fact_id: &f.id,
                 reference,
                 kind: &f.kind,
                 availability: f.availability,
@@ -101,42 +110,18 @@ impl<'a> Projection<'a> {
             question: &e.question,
             confidence_milli: e.confidence_milli,
             readings,
-            valid_until_ms: until,
+            send_until_ms: until,
+            valid_until_ms: deadline,
             created_ms: now,
             max_proposals: caps.max_tasks.min(request.limits.max_tasks),
         })
     }
 
-    fn check_time(&self, now: TimestampMs) -> Result<(), Error> {
-        if now < self.created_ms || now >= self.valid_until_ms {
+    fn check_send(&self, now: TimestampMs) -> Result<(), Error> {
+        if now < self.created_ms || now >= self.send_until_ms {
             Err(Error::StaleEvidence)
         } else {
             Ok(())
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Plan {
-    pub authority: NoExecutionAuthority,
-    pub expires_at_ms: TimestampMs,
-    pub claims: Vec<Claim>,
-    pub proposals: Vec<Proposal>,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub struct NoExecutionAuthority;
-#[derive(Debug, PartialEq, Eq)]
-pub struct Claim {
-    pub availability: Availability,
-    pub evidence: Vec<usize>,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub enum Advice {
-    ReviewEvidence,
-    AskUser,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub struct Proposal {
-    pub action: Advice,
-    pub evidence: Vec<usize>,
 }
