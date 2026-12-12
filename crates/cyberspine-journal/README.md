@@ -55,8 +55,62 @@ Neither exposes partial history. At an exact frame boundary an older valid
 prefix is indistinguishable from the original without independent evidence.
 Retain checkpoint() or head() separately in rollback-resistant storage and
 supply it on every reopen. Replay requires that exact sequence and digest in
-the chain. An older anchor cannot detect loss of a later suffix. No external
-head store is implemented. SHA-256 chaining alone cannot authenticate a rewrite.
+the chain. An older anchor cannot detect loss of a later suffix. SHA-256
+chaining alone cannot authenticate a rewrite.
+
+## Independent head boundary
+
+Use Linux `AnchoredWriter` with a dedicated `HeadStore` slot throughout a
+journal's lifetime. The original `Writer` and `replay` remain low-level APIs
+and do not consult this store. Keep the existing frame format. A `StoredHead`
+adds the epoch effective at the named sequence to the existing sequence and
+chain digest. The digest commits to the genesis nonce. Treat all three fields
+as sensitive, including when a check fails. Errors contain only fixed codes.
+
+* Provision once with a new journal and a missing slot. The explicit empty
+  journal head is the synced genesis frame at sequence 1. Never initialize
+  on open, recover or replay. Interrupted provisioning before first publication
+  needs independent intervention.
+* On open or recovery the writer locks the journal, reads the slot, checks
+  any caller expectation, then verifies the entire chain and the epoch at
+  the anchored frame before changing the marker or appending. An older
+  expectation yields `StaleHead`, a newer one yields `Rollback`, and different
+  fields at the same sequence yield `HeadConflict`. Omitting the expectation
+  still requires the slot. A missing anchored frame or mismatched binding
+  fails closed. `replay_with_store` performs the same checks on a stable
+  caller-supplied snapshot without publishing anything.
+* Write the batch, sync log and directory, publish the tip, then acknowledge.
+  Only the writer can construct a `Publication`. The backend checks the previous
+  head under its update lock, rejects regressions and forks, and accepts an
+  identical tip idempotently. It must persist the update before success.
+* After journal sync but before publication, the validated journal extension
+  is authoritative. Preserve it. Clean open syncs again before catching up.
+  Dirty recovery first appends and syncs a higher epoch. An old anchor cannot
+  prove that an unpublished suffix survived. After submission any uncertain
+  write, publication failure or lost acknowledgement returns
+  `AmbiguousNoRefund` and fences the handle, even if both copies agree.
+  Recovery cannot supply permission to repeat an external effect.
+
+## Test stores and trust limits
+
+`MemoryHeadStore` loses its slot on drop. The Linux `FileHeadStore` fake
+uses a stable private file separate from all journal files. Like the existing
+journal it uses big-endian integers and domain-separated SHA-256. A fixed
+80-byte slot suffices for epoch and sequence (8 bytes each), digest (32)
+and checksum (32, over ASCII `cyberspine.journal.head.v1` then the first
+48 bytes). This bounds reads and avoids a parser or second log. Cooperating
+accessors lock the same inode. Updates overwrite in place and sync the file
+and parent. A torn write can destroy availability. Invalid size, checksum
+or sequence fails closed. There is no automatic repair.
+
+A same-user attacker who rewrites or restores both files can defeat rollback
+detection. Neither fake provides independent protection. A real backend needs
+an independently protected freshness guarantee. Evaluate user-scoped DPAPI
+for sealed data or Credential Manager for key custody, assuming processes
+running as the same user may still have access. An older valid sealed blob
+can be replayed. Evaluate a TPM-backed monotonic counter bound to the head
+for freshness, including interrupted updates, reset, wear and recovery.
+All Windows and TPM options are unimplemented and unverified here.
 
 ## Platform evidence
 

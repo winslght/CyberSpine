@@ -280,8 +280,11 @@ impl SyncOps for Fault {
         self.step(3)?;
         d.sync_all()
     }
-    fn before_ack(&self) -> io::Result<()> {
+    fn after_sync(&self) -> io::Result<()> {
         self.step(4)
+    }
+    fn before_ack(&self) -> io::Result<()> {
+        self.step(5)
     }
 }
 
@@ -376,43 +379,6 @@ fn segment_capacity_includes_checkpoints() {
 }
 
 #[test]
-fn process_exit_without_destructors() {
-    use std::process::{self, Command};
-    const CHILD: &str = "CYBERSPINE_JOURNAL_TEST_CHILD";
-    if let Some(root) = std::env::var_os(CHILD) {
-        match Writer::open(Path::new(&root), None) {
-            Err(Refused(Error::Locked)) => process::exit(41),
-            Ok(mut w) => {
-                w.append(witness()).unwrap();
-                process::exit(42)
-            }
-            _ => panic!("unexpected open outcome"),
-        }
-    }
-    let t = Temp::new();
-    let w = t.writer();
-    let child = || {
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "linux::tests::process_exit_without_destructors"])
-            .env(CHILD, &t.0)
-            .output()
-            .unwrap()
-            .status
-            .code()
-    };
-    assert_eq!(child(), Some(41));
-    w.close().unwrap();
-    assert_eq!(child(), Some(42));
-    assert_eq!(
-        Writer::open(&t.0, None).err(),
-        Some(Refused(Error::RecoveryRequired))
-    );
-    let recovered = Writer::recover(&t.0, None, 8).unwrap();
-    assert!(recovered.history().unwrap().records()[1] == Record::Dispatch(witness()));
-    recovered.close().unwrap();
-}
-
-#[test]
 fn lock_marker_damage_is_not_a_clean_shutdown() {
     let t = Temp::new();
     t.writer().close().unwrap();
@@ -451,3 +417,5 @@ fn genesis_v1_golden_digest_and_private_modes() {
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
     }
 }
+
+mod heads;

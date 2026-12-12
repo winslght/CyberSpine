@@ -1,4 +1,6 @@
+mod anchored;
 use super::*;
+pub use anchored::{AnchoredWriter, FileHeadStore};
 use std::{
     fs::{DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
@@ -34,6 +36,9 @@ trait SyncOps {
     }
     fn sync_dir(&self, d: &File) -> io::Result<()> {
         d.sync_all()
+    }
+    fn after_sync(&self) -> io::Result<()> {
+        Ok(())
     }
     fn before_ack(&self) -> io::Result<()> {
         Ok(())
@@ -99,22 +104,26 @@ impl Writer {
     }
 
     pub fn open(root: &Path, anchor: Option<Head>) -> Result<Self, Failure> {
-        Self::resume(root, anchor, None)
+        Self::resume(root, None, |bytes| replay(bytes, anchor))
     }
 
     /// Only for an unclean shutdown. Never bypasses a held kernel lock.
     pub fn recover(root: &Path, anchor: Option<Head>, epoch: u64) -> Result<Self, Failure> {
-        Self::resume(root, anchor, Some(epoch))
+        Self::resume(root, Some(epoch), |bytes| replay(bytes, anchor))
     }
 
-    fn resume(root: &Path, anchor: Option<Head>, epoch: Option<u64>) -> Result<Self, Failure> {
+    fn resume(
+        root: &Path,
+        epoch: Option<u64>,
+        validate: impl FnOnce(&[u8]) -> Result<History, Error>,
+    ) -> Result<Self, Failure> {
         let mut w = Self::acquire(root, false)?;
         let mut bytes = Vec::new();
         (&w.log)
             .take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
-        w.history = replay(&bytes, anchor)?;
+        w.history = validate(&bytes)?;
         let mut marker = [0; 2];
         if w.lock.read_at(&mut marker, 0).map_err(io_error)? != 1 {
             return Err(Error::Unknown.into());
@@ -155,7 +164,7 @@ impl Writer {
             .write_all(&bytes)
             .and_then(|_| sync.sync_file(&self.log))
             .and_then(|_| sync.sync_dir(&self.dir))
-            .and_then(|_| sync.before_ack())
+            .and_then(|_| sync.after_sync())
             .map_err(|_| Failure::AmbiguousNoRefund)?;
         if let Some((cp, head)) = checkpoint {
             self.history.apply(cp, head)

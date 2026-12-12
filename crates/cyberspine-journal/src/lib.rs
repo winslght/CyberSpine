@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::Writer;
+pub use linux::{AnchoredWriter, FileHeadStore, Writer};
+
+mod heads;
+pub use heads::*;
 
 pub const MAX_RECORDS: usize = 4096;
 pub const MAX_BODY: usize = 256;
@@ -26,6 +29,10 @@ pub enum Error {
     Integrity,
     Invalid,
     Rollback,
+    MissingHead,
+    CorruptHead,
+    StaleHead,
+    HeadConflict,
     Oversized,
     Full,
     Io,
