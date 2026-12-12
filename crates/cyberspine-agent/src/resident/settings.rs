@@ -8,6 +8,7 @@ pub use cyberspine_policy::settings::{Consent, Settings};
 use cyberspine_policy::settings::{QuietBasis, Sensor as Source};
 use cyberspine_resident::SettingsWindow;
 use cyberspine_resident::governor::ModelCaps;
+use cyberspine_store::{REVOCATION_CAPACITY, RevocationOutcome, Store};
 use cyberspine_ui::settings_confirmation::{ConfirmationWitness, SettingsReview, WitnessError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,7 +117,7 @@ impl<A: AuditSink> ResidentController<A> {
     }
 
     pub fn audit_degraded(&self) -> bool {
-        !self.pending.records.is_empty() || !self.pending.purges.is_empty()
+        self.pending.degraded
     }
 
     /// May also be called after shutdown. Only committed entries leave the FIFO.
@@ -158,21 +159,17 @@ impl<A: AuditSink> ResidentController<A> {
             )?;
             return Err(Error::Rejected);
         }
-        let record = Record {
-            time: clock.unix_ms,
-            action: "settings_applied",
-            subject: if widening {
-                "confirmed"
-            } else {
-                "non_widening"
-            },
-        };
         if widening {
             // Mixed snapshots are atomic and require the widening gate.
             let shared = self.agent.state.clone();
             let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
             self.pending.flush(&mut state.store)?;
-            if let Err(error) = record.write(&mut state.store) {
+            if let Err(error) = write_audit(
+                &mut state.store,
+                clock.unix_ms,
+                "settings_applied",
+                "confirmed",
+            ) {
                 let _ = state.store.append_audit(
                     clock.unix_ms,
                     "agent",
@@ -186,27 +183,27 @@ impl<A: AuditSink> ResidentController<A> {
             // A mixed snapshot can also revoke sources.
             let _ = self.pending.flush(&mut state.store);
         } else {
-            self.narrow(clock, next, record);
+            self.narrow(clock, next, RevocationOutcome::NonWidening);
         }
         Ok(())
     }
 
     pub(super) fn revoke_all(&mut self, clock: Clock) {
-        let record = Record {
-            time: clock.unix_ms,
-            action: "emergency_stop",
-            subject: "resident",
-        };
-        self.narrow(clock, self.settings.revoked(), record);
+        self.narrow(
+            clock,
+            self.settings.revoked(),
+            RevocationOutcome::EmergencyStop,
+        );
     }
 
-    fn narrow(&mut self, clock: Clock, next: Settings, record: Record) {
+    fn narrow(&mut self, clock: Clock, next: Settings, outcome: RevocationOutcome) {
         // Even a poisoned read lock must not prevent closing access. Leave
         // the poison set so subsequent reads and widening still fail closed.
         let shared = self.agent.state.clone();
         let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
         self.publish(&mut state, clock, next);
-        self.pending.push(record);
+        self.pending
+            .enqueue(&mut state.store, clock.unix_ms, outcome);
         let _ = self.pending.flush(&mut state.store);
     }
 
@@ -243,44 +240,39 @@ impl<A: AuditSink> ResidentController<A> {
     }
 }
 
-const CAPACITY: usize = 64;
-
-struct Record {
-    time: i64,
-    action: &'static str,
-    subject: &'static str,
-}
-
-impl Record {
-    fn write(&self, store: &mut super::Store) -> Result<(), Error> {
-        store.append_audit(
-            self.time,
-            "agent",
-            self.action,
-            self.subject,
-            serde_json::Value::Null,
-        )?;
-        Ok(())
-    }
+fn write_audit(store: &mut Store, time: i64, action: &str, subject: &str) -> Result<(), Error> {
+    store.append_audit(time, "agent", action, subject, serde_json::Value::Null)?;
+    Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct Pending {
-    records: std::collections::VecDeque<Record>,
-    overflow: Option<i64>,
+    fallback: std::collections::VecDeque<(i64, RevocationOutcome)>,
+    gap: Option<i64>,
     purges: std::collections::BTreeSet<String>,
+    degraded: bool,
 }
 
 impl Pending {
-    fn push(&mut self, record: Record) {
-        if self.records.len() == CAPACITY {
-            let lost = self.records.pop_front().unwrap();
-            self.overflow.get_or_insert(lost.time);
+    fn enqueue(&mut self, store: &mut Store, time: i64, outcome: RevocationOutcome) {
+        // The durable queue is always the prefix. Once an enqueue fails,
+        // later records must not overtake the volatile suffix on recovery.
+        if self.fallback.is_empty() {
+            if store.enqueue_revocation(time, outcome).is_ok() {
+                return;
+            }
+            // Report the start of a durability gap even if audit recovers
+            // before the volatile ring overflows.
+            self.gap = Some(time);
+        } else if self.fallback.len() == REVOCATION_CAPACITY {
+            let (lost, _) = self.fallback.pop_front().unwrap();
+            self.gap.get_or_insert(lost);
         }
-        self.records.push_back(record);
+        self.fallback.push_back((time, outcome));
     }
 
-    fn flush(&mut self, store: &mut super::Store) -> Result<(), Error> {
+    fn flush(&mut self, store: &mut Store) -> Result<(), Error> {
+        self.degraded = true;
         // A fault on one source must not defer erasure of the others.
         let mut failure = None;
         self.purges
@@ -294,19 +286,21 @@ impl Pending {
         if let Some(error) = failure {
             return Err(error.into());
         }
-        if let Some(time) = self.overflow {
-            Record {
-                time,
-                action: "revocation_overflow",
-                subject: "resident",
-            }
-            .write(store)?;
-            self.overflow = None;
+        store.flush_revocations()?;
+        if let Some(time) = self.gap {
+            write_audit(store, time, "revocation_overflow", "resident")?;
+            self.gap = None;
         }
-        while let Some(record) = self.records.front() {
-            record.write(store)?;
-            self.records.pop_front();
+        while let Some(&(time, outcome)) = self.fallback.front() {
+            let (action, subject) = match outcome {
+                RevocationOutcome::NonWidening => ("settings_applied", "non_widening"),
+                RevocationOutcome::EmergencyStop => ("emergency_stop", "resident"),
+                RevocationOutcome::Confirmed => ("settings_applied", "confirmed"),
+            };
+            write_audit(store, time, action, subject)?;
+            self.fallback.pop_front();
         }
+        self.degraded = false;
         Ok(())
     }
 }

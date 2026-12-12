@@ -34,6 +34,7 @@ macro_rules! synthetic_meter {
 synthetic_meter!(Mind);
 mod history;
 mod memory_adapter;
+mod revocations;
 
 use super::*;
 use crate::resident::DropAudit;

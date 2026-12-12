@@ -531,6 +531,15 @@ fn silently_refused_erasure_blocks_reactivation_until_retry() {
     host.apply_settings(at(2), disabled, None).unwrap();
     assert!(!host.policy().may_collect(Power));
     assert!(host.audited_snapshot(at(2)).unwrap().facts.is_empty());
+    assert_eq!(
+        host.test_agent()
+            .state()
+            .unwrap()
+            .store
+            .pending_revocation_count()
+            .unwrap(),
+        1
+    );
     let proof = host.simulate_review(at(3), &enabled);
     assert!(host.apply_settings(at(3), enabled.clone(), proof).is_err());
     assert!(host.audit_degraded());

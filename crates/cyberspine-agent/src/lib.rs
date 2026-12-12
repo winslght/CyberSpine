@@ -157,7 +157,10 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(store: Store, cooldown: Duration) -> Result<Self, Error> {
-        Self::new_at(store, cooldown, now_ms()?)
+        let agent = Self::new_at(store, cooldown, now_ms()?)?;
+        // Standalone read hosts have no controller to retry before admission.
+        agent.state()?.store.flush_revocations()?;
+        Ok(agent)
     }
 
     fn new_at(mut store: Store, cooldown: Duration, now: TimestampMs) -> Result<Self, Error> {
