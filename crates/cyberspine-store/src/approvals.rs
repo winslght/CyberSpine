@@ -38,6 +38,9 @@ pub enum Transition {
     Rejected {
         until_ms: i64,
     },
+    Dismissed {
+        until_ms: i64,
+    },
     Consumed,
     Expired,
 }
@@ -46,7 +49,7 @@ impl Transition {
     fn actor(&self) -> &'static str {
         match self {
             Self::Proposed { source, .. } => source.tag(),
-            Self::Approved | Self::Rejected { .. } => "native_user",
+            Self::Approved | Self::Rejected { .. } | Self::Dismissed { .. } => "native_user",
             _ => "agent",
         }
     }

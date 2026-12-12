@@ -6,13 +6,13 @@ fn pair(workspace: &str, opener: &str) -> OpenWorkspace {
 }
 
 fn setup() -> (ApprovalBook, Policy) {
-    let mut registry = Registry::default();
+    let mut registry = Registry::new(42);
     for target in [
         pair("demo", "edit"),
         pair("demo", "view"),
         pair("other", "edit"),
     ] {
-        registry.register(target).unwrap();
+        registry.register(target, DIGESTS).unwrap();
     }
     let policy = Policy {
         approved_workspaces: ["demo".into(), "other".into()].into(),
@@ -21,6 +21,10 @@ fn setup() -> (ApprovalBook, Policy) {
     (ApprovalBook::new(registry, 20).unwrap(), policy)
 }
 
+const DIGESTS: IdentityDigests = IdentityDigests {
+    target: [1; 32],
+    opener: [2; 32],
+};
 const ID: ProposalId = ProposalId(1);
 const NONCE: NonZeroU128 = NonZeroU128::new(7).unwrap();
 
@@ -44,7 +48,7 @@ fn consume_once_and_audit_only_metadata() {
     let (mut book, policy, challenge, candidate) = pending();
     assert_eq!(
         challenge.binding,
-        "5d79ad14e553a19e272aed592588b39bcbbd455945494632225debeca9f87995"
+        "5760154d682e506549c3c8e67b8875cf098272cae4c4432a41f009a091effef4"
     );
     let approval = book.approve(&challenge, 12).unwrap();
     book.consume(&approval, &candidate, &policy, 13).unwrap();
@@ -73,7 +77,7 @@ fn consume_once_and_audit_only_metadata() {
                 actor,
                 at_ms,
                 id: ID,
-                proposal_hash: "18c30b44c3a78583043de2904400510edee35fcc2d34fc08b401a53a8e5a9ef3"
+                proposal_hash: "dcdf186cc72ec93ca0fdd705e33f9537dd8fe78d1385d20db934559e7d87be10"
                     .into()
             }
         );
@@ -244,10 +248,10 @@ fn registry_rejects_invalid_ids_duplicates_and_unlisted_combinations() {
         assert_eq!(OpenWorkspace::new(bad, "edit"), Err(Error::InvalidId));
         assert_eq!(OpenWorkspace::new("demo", bad), Err(Error::InvalidId));
     }
-    let mut registry = Registry::default();
-    registry.register(pair("demo", "edit")).unwrap();
+    let mut registry = Registry::new(42);
+    registry.register(pair("demo", "edit"), DIGESTS).unwrap();
     assert_eq!(
-        registry.register(pair("demo", "edit")),
+        registry.register(pair("demo", "edit"), DIGESTS),
         Err(Error::DuplicatePair)
     );
     let (mut book, policy) = setup();
@@ -278,10 +282,12 @@ fn policy_required_at_admission_and_consumption() {
 
 #[test]
 fn invalid_times_and_overflow_fail_closed() {
-    assert!(matches!(
-        ApprovalBook::new(Registry::default(), 0),
-        Err(Error::InvalidTime)
-    ));
+    for cooldown in [-1, 0, 1] {
+        assert!(matches!(
+            ApprovalBook::new(Registry::new(42), cooldown),
+            Err(Error::InvalidTime)
+        ));
+    }
     let (mut book, policy) = setup();
     let max = TimestampMs::MAX;
     let action = pair("demo", "edit");
@@ -450,7 +456,7 @@ fn rejection_deadline_survives_changed_cooldown_and_source() {
         db.states(),
         [State::Proposed, State::Pending, State::Rejected]
     );
-    let mut book = ApprovalBook::open(db.path(), setup().0.registry, 1).unwrap();
+    let mut book = ApprovalBook::open(db.path(), setup().0.registry, 2).unwrap();
     assert_eq!(
         book.port(&policy, McpClient, ProposalId(2), 31, 100)
             .propose(candidate.action.clone()),
@@ -530,4 +536,218 @@ fn lost_consume_reply_after_process_exit_is_terminal() {
             State::Consumed
         ]
     );
+}
+
+#[test]
+fn reopened_registry_must_match_at_review_recovery_and_consumption() {
+    let db = Database::new();
+    let (challenge, snapshot, policy) = db.pending();
+    let swapped = IdentityDigests {
+        target: DIGESTS.opener,
+        opener: DIGESTS.target,
+    };
+    let mut changed = [
+        (43, DIGESTS),
+        (42, swapped),
+        (
+            42,
+            IdentityDigests {
+                target: [3; 32],
+                ..DIGESTS
+            },
+        ),
+        (
+            42,
+            IdentityDigests {
+                opener: [3; 32],
+                ..DIGESTS
+            },
+        ),
+    ]
+    .map(|(revision, identities)| {
+        let altered = ActionProposal {
+            registry_revision: revision,
+            identities,
+            ..snapshot.clone()
+        };
+        assert_ne!(altered.binding(NONCE), challenge.binding);
+        let mut registry = Registry::new(revision);
+        registry
+            .register(snapshot.action.clone(), identities)
+            .unwrap();
+        ApprovalBook::open(db.path(), registry, 20).unwrap()
+    });
+    for book in &mut changed {
+        assert_eq!(book.pending(&challenge), Err(Error::BindingMismatch));
+        assert!(matches!(
+            book.approve(&challenge, 12),
+            Err(Error::BindingMismatch)
+        ));
+        assert_eq!(book.reject(&challenge, 12), Err(Error::BindingMismatch));
+        assert_eq!(book.dismiss(&challenge, 12), Err(Error::BindingMismatch));
+    }
+    let grant = db.open().approve(&challenge, 12).unwrap();
+    for book in &mut changed {
+        assert!(matches!(
+            book.recover_approval(&snapshot, NONCE, 13),
+            Err(Error::BindingMismatch)
+        ));
+        assert_eq!(
+            book.consume(&grant, &snapshot, &policy, 13),
+            Err(Error::BindingMismatch)
+        );
+    }
+    assert_eq!(
+        db.states(),
+        [State::Proposed, State::Pending, State::Approved]
+    );
+}
+
+#[test]
+fn legacy_rows_replay_but_cannot_authorize_v2() {
+    // Frozen proposal and nonce binding from the v1 golden test.
+    let hash = "18c30b44c3a78583043de2904400510edee35fcc2d34fc08b401a53a8e5a9ef3";
+    let binding = "5d79ad14e553a19e272aed592588b39bcbbd455945494632225debeca9f87995";
+    let (_, policy, mut challenge, snapshot) = pending();
+    challenge.binding = binding.into();
+    let db = Database::new();
+    let mut ledger = Ledger::open(db.path()).unwrap();
+    let mut append = |now, step| {
+        ledger
+            .update(now, |_, _, rows| rows.push(record(ID, now, hash, step)))
+            .unwrap()
+    };
+    append(
+        10,
+        Transition::Proposed {
+            source: LocalMind,
+            scope_hash: scope(&snapshot.action),
+            expires_at_ms: 100,
+        },
+    );
+    assert!(matches!(
+        db.open().request_confirmation(ID, NONCE, 10),
+        Err(Error::BindingMismatch)
+    ));
+    append(
+        11,
+        Transition::Pending {
+            nonce_hash: nonce_hash(NONCE),
+            binding_hash: hex_digest(binding.as_bytes()),
+        },
+    );
+    assert!(matches!(
+        db.open().approve(&challenge, 11),
+        Err(Error::BindingMismatch)
+    ));
+    append(12, Transition::Approved);
+    assert!(matches!(
+        db.open().recover_approval(&snapshot, NONCE, 13),
+        Err(Error::BindingMismatch)
+    ));
+    assert_eq!(
+        db.open()
+            .consume(&Approval(challenge), &snapshot, &policy, 13),
+        Err(Error::BindingMismatch)
+    );
+    db.open().advance(100).unwrap();
+    assert_eq!(
+        db.states(),
+        [
+            State::Proposed,
+            State::Pending,
+            State::Approved,
+            State::Expired
+        ]
+    );
+}
+
+#[test]
+fn dismissal_is_terminal_with_a_shorter_durable_backoff() {
+    for (state, deadline) in [(State::Dismissed, 14), (State::Rejected, 32)] {
+        let db = Database::new();
+        let (challenge, snapshot, policy) = db.pending();
+        if state == State::Dismissed {
+            db.open().dismiss(&challenge, 12).unwrap();
+        } else {
+            db.open().reject(&challenge, 12).unwrap();
+        }
+        assert_eq!(db.states(), [State::Proposed, State::Pending, state]);
+        let mut book = ApprovalBook::open(db.path(), setup().0.registry, 60_000).unwrap();
+        assert_eq!(book.dismiss(&challenge, 12), Err(Error::InvalidTransition));
+        assert_eq!(book.reject(&challenge, 12), Err(Error::InvalidTransition));
+        assert!(matches!(
+            book.approve(&challenge, 12),
+            Err(Error::InvalidTransition)
+        ));
+        assert_eq!(
+            book.port(&policy, TopBrain, ProposalId(2), deadline - 1, 100)
+                .propose(snapshot.action.clone()),
+            Err(Error::CoolingDown)
+        );
+        book.port(&policy, McpClient, ProposalId(2), deadline, 100)
+            .propose(snapshot.action)
+            .unwrap();
+        assert!(matches!(
+            book.request_confirmation(ProposalId(2), NONCE, deadline),
+            Err(Error::ReusedNonce)
+        ));
+    }
+}
+
+#[test]
+fn rolling_source_limit_survives_reopen_and_refusal_reserves_nothing() {
+    let db = Database::new();
+    let policy = setup().1;
+    for i in 0..4 {
+        let now = 10 + i;
+        db.open()
+            .port(&policy, LocalMind, ProposalId(i as u128), now, now + 1)
+            .propose(pair("demo", "edit"))
+            .unwrap();
+    }
+    db.open().advance(14).unwrap();
+    let before = db.states();
+    let mut book = db.open();
+    let retry = ProposalId(5);
+    for now in [14, 60_009] {
+        assert_eq!(
+            book.port(&policy, LocalMind, retry, now, 70_000)
+                .propose(pair("demo", "edit")),
+            Err(Error::RateLimited)
+        );
+    }
+    assert!(book.drain_events().is_empty());
+    assert_eq!(db.states(), before);
+    db.open()
+        .port(&policy, McpClient, ProposalId(6), 60_009, 70_000)
+        .propose(pair("demo", "view"))
+        .unwrap();
+    book.port(&policy, LocalMind, retry, 60_010, 70_000)
+        .propose(pair("demo", "edit"))
+        .unwrap();
+    assert_eq!(
+        db.open()
+            .port(&policy, LocalMind, ProposalId(7), 60_010, 70_000)
+            .propose(pair("other", "edit")),
+        Err(Error::RateLimited)
+    );
+}
+
+#[test]
+fn dismissal_backoff_has_a_positive_floor_and_five_second_cap() {
+    for (cooldown, expected) in [(2, 1), (60_000, 5_000)] {
+        let db = Database::new();
+        let (challenge, _, _) = db.pending();
+        let mut book = ApprovalBook::open(db.path(), setup().0.registry, cooldown).unwrap();
+        book.dismiss(&challenge, 12).unwrap();
+        let events = book.drain_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, Actor::NativeUser);
+        assert_eq!(events[0].state, State::Dismissed);
+        assert!(matches!(
+            book.ledger.records().unwrap().last().unwrap().metadata.transition,
+            Transition::Dismissed { until_ms } if until_ms == 12 + expected
+        ));
+    }
 }
