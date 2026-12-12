@@ -1,6 +1,7 @@
 //! Synthetic event experiments only. Use through CognitionLoop::step.
 #[cfg(feature = "llama-http")]
 pub mod llama;
+pub mod offline;
 
 use cyberspine_cognition::{Error, Escalation, Intent, LocalMind, LocalMindInput, LocalMindOutput};
 use cyberspine_core::{Availability, PrivacyLevel, TimestampMs};
