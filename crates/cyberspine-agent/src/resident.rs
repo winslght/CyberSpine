@@ -134,6 +134,7 @@ impl<A: AuditSink> ResidentController<A> {
             bindings: BTreeMap::new(),
             audit,
         };
+        host.pending.started = clock.unix_ms;
         // A stalled audit must leave emergency stop and narrowing available.
         // Every widening retries the drain under the same state lock.
         let _ = host.flush_revocations();
@@ -298,7 +299,9 @@ impl<A: AuditSink> ResidentController<A> {
 
     #[cfg(test)]
     pub(crate) fn install_test_store(&mut self, store: Store) {
-        self.agent.state().unwrap().store = store;
+        let mut state = self.agent.state().unwrap();
+        self.pending.close(&mut state.store);
+        state.store = store;
     }
 
     pub fn verify_audit(&self) -> Result<usize, Error> {

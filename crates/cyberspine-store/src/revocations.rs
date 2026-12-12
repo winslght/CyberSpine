@@ -1,7 +1,9 @@
 //! Durable, metadata-only FIFO for the resident's narrowing audit records.
 use super::{Store, StoreError, TimestampMs};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
+use std::collections::BTreeSet;
+mod guard;
 
 pub const REVOCATION_CAPACITY: usize = 64;
 
@@ -38,11 +40,13 @@ fn invalid() -> StoreError {
 
 // Validate the entire bounded snapshot before reporting backlog or replaying
 // any prefix. Never copy untrusted text into the audit chain or diagnostics.
-fn snapshot(db: &Connection) -> Result<Vec<Pending>, StoreError> {
-    let mut stmt = db.prepare(
+fn snapshot(db: &Connection, fallback: bool) -> Result<Vec<Pending>, StoreError> {
+    let mut stmt = db.prepare(if fallback {
+        "SELECT id, created_at_ms, outcome, 1, '' FROM revocation_fallback ORDER BY id LIMIT ?1"
+    } else {
         "SELECT id, created_at_ms, outcome, detail_json IS NULL, receipt
-         FROM pending_revocations ORDER BY id LIMIT ?1",
-    )?;
+         FROM pending_revocations ORDER BY id LIMIT ?1"
+    })?;
     let mut rows = stmt.query([REVOCATION_CAPACITY as i64 + 2])?;
     let mut records = Vec::new();
     let mut retained = 0;
@@ -81,7 +85,7 @@ fn snapshot(db: &Connection) -> Result<Vec<Pending>, StoreError> {
             receipt: receipt.to_owned(),
         });
     }
-    if records.len() > retained && retained != REVOCATION_CAPACITY {
+    if !fallback && records.len() > retained && retained != REVOCATION_CAPACITY {
         return Err(invalid());
     }
     Ok(records)
@@ -95,10 +99,28 @@ impl Store {
         time: TimestampMs,
         outcome: RevocationOutcome,
     ) -> Result<(), StoreError> {
+        self.enqueue_with_purges(time, outcome, &BTreeSet::new())
+    }
+
+    pub fn enqueue_with_purges(
+        &mut self,
+        time: TimestampMs,
+        outcome: RevocationOutcome,
+        sources: &BTreeSet<String>,
+    ) -> Result<(), StoreError> {
         self.invalidate_reviews();
+        // Once there is a durable suffix no new row may overtake it.
+        if self
+            .connection
+            .prepare("SELECT 1 FROM revocation_fallback UNION ALL SELECT 1 FROM revocation_guard WHERE live=0")?
+            .exists([])?
+        {
+            return self.enqueue_fallback(time, outcome, None, sources);
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        guard::queue_sources(&tx, sources)?;
         let mut size: i64 = tx.query_row(
             "SELECT count(*) FROM pending_revocations WHERE id<>0",
             [],
@@ -108,7 +130,7 @@ impl Store {
         // merge a new loss into an already audited marker. Validation here
         // is opportunistic: a damaged queue must still admit a revocation.
         if size >= REVOCATION_CAPACITY as i64
-            && let Ok(records) = snapshot(&tx)
+            && let Ok(records) = snapshot(&tx, false)
             && let Some(head) = records.first()
             && !head.receipt.is_empty()
             && Self::verify_chain(&tx).is_ok()
@@ -151,19 +173,73 @@ impl Store {
         Ok(())
     }
 
+    /// Keep the first failed enqueue time and newest bounded suffix in
+    /// one transaction, independently of primary inserts and audit health.
+    pub fn enqueue_fallback(
+        &mut self,
+        time: TimestampMs,
+        outcome: RevocationOutcome,
+        gap: Option<i64>,
+        sources: &BTreeSet<String>,
+    ) -> Result<(), StoreError> {
+        let tx = self.connection.transaction()?;
+        guard::queue_sources(&tx, sources)?;
+        let rows = snapshot(&tx, true)?;
+        let retained = rows.iter().filter(|r| r.id != 0).count();
+        if let Some(start) = gap.or_else(|| (retained == REVOCATION_CAPACITY).then(|| rows[0].time))
+            && rows.first().is_none_or(|r| r.id != 0)
+            && tx.execute(
+                "INSERT INTO revocation_fallback VALUES(0,'overflow',?1)",
+                [start],
+            )? != 1
+        {
+            return Err(invalid());
+        }
+        if retained == REVOCATION_CAPACITY
+            && tx.execute(
+                "DELETE FROM revocation_fallback
+                 WHERE id=(SELECT min(id) FROM revocation_fallback WHERE id>0)",
+                [],
+            )? != 1
+        {
+            return Err(invalid());
+        }
+        if tx.execute(
+            "INSERT INTO revocation_fallback(outcome,created_at_ms) VALUES(?1,?2)",
+            params![outcome.code(), time],
+        )? != 1
+        {
+            return Err(invalid());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn legacy_revocation_count(&self) -> Result<usize, StoreError> {
+        snapshot(&self.connection, false).map(|records| records.len())
+    }
+
     /// Includes a gap and any committed head awaiting deletion. Treat errors
     /// as degraded state. Require a successful flush before widening.
     pub fn pending_revocation_count(&self) -> Result<usize, StoreError> {
-        snapshot(&self.connection).map(|records| records.len())
+        Ok(self.legacy_revocation_count()?
+            + snapshot(&self.connection, true)?.len()
+            + self.connection.query_row(
+                "SELECT count(*) FROM revocation_guard WHERE live=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as usize)
     }
 
     /// Drain in insertion order. Returns the number removed, including any
     /// previously committed head. An error leaves the suffix retryable.
     pub fn flush_revocations(&mut self) -> Result<usize, StoreError> {
         // The resident Store holds an exclusive connection throughout.
+        self.purge_revoked_sources()?;
         Self::verify_chain(&self.connection)?;
-        let records = snapshot(&self.connection)?;
-        let count = records.len();
+        let records = snapshot(&self.connection, false)?;
+        let suffix = snapshot(&self.connection, true)?;
+        let mut count = records.len() + suffix.len();
         for head in records {
             let tx = self
                 .connection
@@ -199,7 +275,53 @@ impl Store {
                 return Err(invalid());
             }
         }
+        // A crash gap follows the old suffix but precedes any new
+        // narrowing accepted while recovery was stalled. Clocks can repeat.
+        let mut remaining = suffix.as_slice();
+        if let Some((time, after_id)) = self
+            .connection
+            .query_row(
+                "SELECT created_at_ms,after_id FROM revocation_guard WHERE live=0",
+                [],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            let (before, after) =
+                remaining.split_at(remaining.partition_point(|r| r.id <= after_id));
+            self.flush_suffix(before)?;
+            remaining = after;
+            let tx = self.connection.transaction()?;
+            Self::write_audit(
+                &tx,
+                time,
+                "agent",
+                "revocation_overflow",
+                "resident",
+                Value::Null,
+            )?;
+            if tx.execute("DELETE FROM revocation_guard WHERE live=0", [])? != 1 {
+                return Err(invalid());
+            }
+            tx.commit()?;
+            count += 1;
+        }
+        self.flush_suffix(remaining)?;
         Ok(count)
+    }
+
+    fn flush_suffix(&mut self, suffix: &[Pending]) -> Result<(), StoreError> {
+        // Unlike the receipt-based primary queue, suffix deletion and
+        // audit insertion commit together. A failed delete rolls both back.
+        for row in suffix {
+            let tx = self.connection.transaction()?;
+            Self::write_audit(&tx, row.time, "agent", row.action, row.subject, Value::Null)?;
+            if tx.execute("DELETE FROM revocation_fallback WHERE id=?1", [row.id])? != 1 {
+                return Err(invalid());
+            }
+            tx.commit()?;
+        }
+        Ok(())
     }
 }
 

@@ -141,7 +141,7 @@ fn v3_upgrade_preserves_chain_and_pending_survives_retention_and_backup() {
         .unwrap();
     drop(legacy);
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(schema_version(&store.connection).unwrap(), "5");
+    assert_eq!(schema_version(&store.connection).unwrap(), "6");
     assert_eq!(store.pending_revocation_count().unwrap(), 0);
     store.enqueue_revocation(2, EmergencyStop).unwrap();
     store.prune_events_before(i64::MAX).unwrap();
@@ -306,4 +306,137 @@ fn marker_failure_rolls_back_eviction() {
     let records = audit(&store);
     assert_eq!(records[0].0, 1);
     assert_eq!(records[63].0, 64);
+}
+
+#[test]
+fn abandoned_guard_without_any_enqueue_is_a_retryable_gap() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ledger");
+    let mut store = Store::open(&path).unwrap();
+    store.arm_revocation_guard(10, &["test.power"]).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.pending_revocation_count().unwrap(), 1);
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE DELETE ON revocation_guard
+        BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(store.flush_revocations().is_err());
+    assert!(audit(&store).is_empty());
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.flush_revocations().unwrap(), 1);
+    assert_eq!(
+        audit(&store),
+        [(10, "revocation_overflow".into(), "resident".into())]
+    );
+}
+
+#[test]
+fn fallback_cleanup_failure_rolls_back_only_the_uncommitted_suffix() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ledger");
+    let mut store = Store::open(&path).unwrap();
+    store.enqueue_revocation(9, NonWidening).unwrap();
+    store
+        .enqueue_fallback(8, EmergencyStop, Some(8), &Default::default())
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    store.enqueue_revocation(7, NonWidening).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE DELETE ON revocation_fallback
+        WHEN OLD.created_at_ms=8 AND OLD.id>0 BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(store.flush_revocations().is_err());
+    assert_eq!(audit(&store).len(), 2);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.flush_revocations().unwrap(), 2);
+    assert_eq!(
+        audit(&store),
+        [
+            (9, "settings_applied".into(), "non_widening".into()),
+            (8, "revocation_overflow".into(), "resident".into()),
+            (8, "emergency_stop".into(), "resident".into()),
+            (7, "settings_applied".into(), "non_widening".into()),
+        ]
+    );
+}
+
+#[test]
+fn new_stop_cannot_overtake_crash_gap_after_old_suffix_drains() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ledger");
+    let mut store = Store::open(&path).unwrap();
+    store.arm_revocation_guard(1, &[]).unwrap();
+    store
+        .enqueue_fallback(2, NonWidening, Some(2), &Default::default())
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER stall BEFORE DELETE ON revocation_guard
+        BEGIN SELECT RAISE(ABORT,'offline'); END;",
+        )
+        .unwrap();
+    assert!(store.flush_revocations().is_err());
+    assert_eq!(audit(&store).len(), 2);
+    store.enqueue_revocation(2, EmergencyStop).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.flush_revocations().unwrap(), 2);
+    assert_eq!(
+        audit(&store),
+        [
+            (2, "revocation_overflow".into(), "resident".into()),
+            (2, "settings_applied".into(), "non_widening".into()),
+            (1, "revocation_overflow".into(), "resident".into()),
+            (2, "emergency_stop".into(), "resident".into()),
+        ]
+    );
+}
+
+#[test]
+fn v5_upgrade_keeps_pending_prefix_and_rolls_back_on_schema_conflict() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ledger");
+    let db = Connection::open(&path).unwrap();
+    for schema in [
+        include_str!("../v1.sql"),
+        include_str!("../v2.sql"),
+        include_str!("../v3.sql"),
+        include_str!("../v4.sql"),
+        include_str!("../v5.sql"),
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    crate::SettingsRevision::seed(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO pending_revocations(outcome,created_at_ms) VALUES('emergency_stop',7);
+        CREATE TABLE revocation_sources(conflict TEXT);",
+    )
+    .unwrap();
+    drop(db);
+    assert!(Store::open(&path).is_err());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(schema_version(&db).unwrap(), "5");
+    db.execute_batch("DROP TABLE revocation_sources").unwrap();
+    drop(db);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.flush_revocations().unwrap(), 1);
+    assert_eq!(
+        audit(&store),
+        [(7, "emergency_stop".into(), "resident".into())]
+    );
 }

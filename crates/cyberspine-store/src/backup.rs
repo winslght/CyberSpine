@@ -85,7 +85,7 @@ impl BackupReceipt {
             {
                 0
             }
-            "3" | "4" | "5" => {
+            "3" | "4" | "5" | "6" => {
                 Store::check_retention_metadata(&connection)?;
                 connection.query_row("SELECT count(*) FROM private_markers", [], |r| r.get(0))?
             }
@@ -99,10 +99,12 @@ impl BackupReceipt {
             connection,
             limits: Default::default(),
         };
-        if version == "5" {
+        if matches!(version.as_str(), "5" | "6") {
             super::SettingsRevision::read(&image.connection)?;
         }
         if matches!(version.as_str(), "4" | "5") {
+            image.legacy_revocation_count()?;
+        } else if version == "6" {
             image.pending_revocation_count()?;
         }
         if image.counts()? != (self.events, self.current, self.audit) {

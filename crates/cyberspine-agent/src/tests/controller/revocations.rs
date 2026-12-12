@@ -153,7 +153,7 @@ fn failed_enqueue_keeps_fifo_behind_durable_prefix_and_blocks_grants() {
     for t in 1..=3 {
         reduce_timeout(&mut host, t);
     }
-    assert_eq!(pending(&host), 1);
+    assert_eq!(pending(&host), 4);
     assert!(host.audit_degraded());
     host.install_test_store(Store::open_in_memory().unwrap());
     ledger.sql("DROP TRIGGER refuse;
@@ -166,7 +166,7 @@ fn failed_enqueue_keeps_fifo_behind_durable_prefix_and_blocks_grants() {
         host.apply_settings(at(4), wider.clone(), Some(proof)),
         Err(Error::Store(_))
     ));
-    assert_eq!(pending(&host), 0);
+    assert_eq!(pending(&host), 2);
     assert!(host.audit_degraded());
     assert_eq!(host.settings().local_model().timeout_ms, 1997);
     host.install_test_store(Store::open_in_memory().unwrap());
@@ -214,11 +214,14 @@ fn fallback_is_bounded_and_retries_after_shutdown() {
     host.stop(at(66));
     assert_eq!(host.policy().state(), Phase::Stopped);
     assert!(host.audit_degraded());
-    assert_eq!(pending(&host), 0);
-    host.install_test_store(Store::open_in_memory().unwrap());
+    assert_eq!(pending(&host), 65);
+    drop(host);
+    let host = ledger.launch();
+    assert!(host.audit_degraded());
+    assert_eq!(pending(&host), 65);
+    drop(host);
     ledger.sql("DROP TRIGGER refuse");
-    host.install_test_store(ledger.open());
-    host.flush_revocations().unwrap();
+    let host = ledger.launch();
     assert!(!host.audit_degraded());
     assert_eq!(host.verify_empty_audit_details().unwrap(), 65);
     drop(host);
@@ -247,4 +250,97 @@ fn healthy_audit_flushes_each_narrowing_and_stop_inline() {
             "2/emergency_stop/resident"
         ]
     );
+}
+
+#[test]
+fn crash_boundaries_keep_access_closed_and_retry_erasure_before_grant() {
+    let stages = [
+        ("before-enqueue", "CREATE TRIGGER block_primary BEFORE INSERT ON pending_revocations BEGIN SELECT RAISE(ABORT,'offline'); END;
+            CREATE TRIGGER block_suffix BEFORE INSERT ON revocation_fallback BEGIN SELECT RAISE(ABORT,'offline'); END;"),
+        ("before-purge", ""),
+        ("after-purge", "CREATE TRIGGER block_audit BEFORE INSERT ON audit WHEN NEW.subject='non_widening' BEGIN SELECT RAISE(ABORT,'offline'); END;"),
+        ("during-flush", "CREATE TRIGGER block_cleanup BEFORE DELETE ON pending_revocations BEGIN SELECT RAISE(IGNORE); END;"),
+    ];
+    for (stage, fault) in stages {
+        let ledger = Ledger::new(stage);
+        ledger.sql(fault);
+        if matches!(stage, "before-enqueue" | "before-purge") {
+            ledger.sql("CREATE TRIGGER block_delete BEFORE DELETE ON events BEGIN SELECT RAISE(IGNORE); END;");
+        }
+        let mut host = ledger.launch();
+        host.register(Power, Box::new(probe(Rc::default())))
+            .unwrap();
+        host.start(at(0));
+        fixture_settings(&mut host);
+        host.poll(at(1)).unwrap();
+        let enabled = host.settings().clone();
+        let disabled = enabled
+            .import(
+                &enabled.export().replace("power=true", "power=false"),
+                Consent::Absent,
+            )
+            .unwrap();
+        host.apply_settings(at(2), disabled, None).unwrap();
+        assert!(host.audit_degraded());
+        assert!(!host.policy().may_collect(Power));
+        let erased = matches!(stage, "after-purge" | "during-flush");
+        assert_eq!(
+            host.test_agent()
+                .state()
+                .unwrap()
+                .store
+                .recent_facts(1)
+                .unwrap()
+                .is_empty(),
+            erased
+        );
+        drop(host);
+
+        let mut host = ledger.launch();
+        host.register(Power, Box::new(probe(Rc::default())))
+            .unwrap();
+        host.start(at(0));
+        assert!(host.audit_degraded());
+        assert!(!host.policy().may_collect(Power));
+        let proof = host.simulate_review(at(3), &enabled);
+        assert!(matches!(
+            host.apply_settings(at(3), enabled, proof),
+            Err(Error::Store(_))
+        ));
+        assert!(!host.policy().may_collect(Power));
+        drop(host);
+
+        ledger.sql(
+            "DROP TRIGGER IF EXISTS block_primary; DROP TRIGGER IF EXISTS block_suffix;
+          DROP TRIGGER IF EXISTS block_delete; DROP TRIGGER IF EXISTS block_audit;
+          DROP TRIGGER IF EXISTS block_cleanup;",
+        );
+        let host = ledger.launch();
+        assert!(!host.audit_degraded());
+        assert_eq!(pending(&host), 0);
+        assert!(!host.policy().may_collect(Power));
+        assert!(
+            host.test_agent()
+                .state()
+                .unwrap()
+                .store
+                .recent_facts(1)
+                .unwrap()
+                .is_empty()
+        );
+        drop(host);
+        let expected = if stage == "before-enqueue" {
+            "0/revocation_overflow/resident"
+        } else {
+            "2/settings_applied/non_widening"
+        };
+        assert_eq!(
+            ledger
+                .audit()
+                .iter()
+                .filter(|r| r.ends_with("non_widening") || r.contains("overflow"))
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+    }
 }

@@ -143,7 +143,7 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     }
     for _ in 0..2 {
         let store = Store::open(&path).unwrap();
-        assert_eq!(schema_version(&store.connection).unwrap(), "5");
+        assert_eq!(schema_version(&store.connection).unwrap(), "6");
         assert_eq!(store.recent_facts(3).unwrap(), [fact("first", 10)]);
         assert_eq!(current(&store, 10).as_deref(), Some("first"));
         assert_eq!(
@@ -159,12 +159,12 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     }
     Connection::open(&path)
         .unwrap()
-        .execute("UPDATE schema_meta SET value='6'", [])
+        .execute("UPDATE schema_meta SET value='7'", [])
         .unwrap();
-    assert!(matches!(Store::open(&path), Err(StoreError::UnsupportedSchema(v)) if v == "6"));
+    assert!(matches!(Store::open(&path), Err(StoreError::UnsupportedSchema(v)) if v == "7"));
     assert_eq!(
         schema_version(&Connection::open(&path).unwrap()).unwrap(),
-        "6"
+        "7"
     );
 }
 

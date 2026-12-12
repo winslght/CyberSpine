@@ -164,6 +164,16 @@ impl<A: AuditSink> ResidentController<A> {
             let shared = self.agent.state.clone();
             let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
             self.pending.flush(&mut state.store)?;
+            // Watch enabled caches before a grant can publish. A crash in
+            // a mixed change must also cover the previously enabled set.
+            let sources: Vec<_> = SOURCES
+                .iter()
+                .filter(|(_, source)| next.collects(*source))
+                .map(|(id, _)| self.bindings[id].as_str())
+                .collect();
+            self.pending.degraded = true;
+            state.store.arm_revocation_guard(clock.unix_ms, &sources)?;
+            self.pending.degraded = false;
             if let Err(error) = write_audit(
                 &mut state.store,
                 clock.unix_ms,
@@ -251,18 +261,20 @@ pub(super) struct Pending {
     gap: Option<i64>,
     purges: std::collections::BTreeSet<String>,
     degraded: bool,
+    pub(super) started: i64,
 }
 
 impl Pending {
     fn enqueue(&mut self, store: &mut Store, time: i64, outcome: RevocationOutcome) {
-        // The durable queue is always the prefix. Once an enqueue fails,
-        // later records must not overtake the volatile suffix on recovery.
+        self.degraded = true;
         if self.fallback.is_empty() {
-            if store.enqueue_revocation(time, outcome).is_ok() {
+            if store
+                .enqueue_with_purges(time, outcome, &self.purges)
+                .is_ok()
+            {
+                self.purges.clear();
                 return;
             }
-            // Report the start of a durability gap even if audit recovers
-            // before the volatile ring overflows.
             self.gap = Some(time);
         } else if self.fallback.len() == REVOCATION_CAPACITY {
             let (lost, _) = self.fallback.pop_front().unwrap();
@@ -271,36 +283,53 @@ impl Pending {
         self.fallback.push_back((time, outcome));
     }
 
-    fn flush(&mut self, store: &mut Store) -> Result<(), Error> {
-        self.degraded = true;
-        // A fault on one source must not defer erasure of the others.
-        let mut failure = None;
-        self.purges
-            .retain(|name| match store.purge_cached_source(name) {
-                Ok(()) => false,
-                Err(error) => {
-                    failure = Some(error);
-                    true
-                }
-            });
-        if let Some(error) = failure {
-            return Err(error.into());
-        }
-        store.flush_revocations()?;
-        if let Some(time) = self.gap {
-            write_audit(store, time, "revocation_overflow", "resident")?;
-            self.gap = None;
-        }
+    fn persist(&mut self, store: &mut Store) -> Result<(), Error> {
+        // Only total write failure leaves a volatile tail. Retry before
+        // erasure or replay, including while the primary remains offline.
         while let Some(&(time, outcome)) = self.fallback.front() {
-            let (action, subject) = match outcome {
-                RevocationOutcome::NonWidening => ("settings_applied", "non_widening"),
-                RevocationOutcome::EmergencyStop => ("emergency_stop", "resident"),
-                RevocationOutcome::Confirmed => ("settings_applied", "confirmed"),
-            };
-            write_audit(store, time, action, subject)?;
+            store.enqueue_fallback(time, outcome, self.gap, &self.purges)?;
+            self.gap = None;
+            self.purges.clear();
             self.fallback.pop_front();
         }
+        if !self.purges.is_empty() {
+            // Mixed changes already have a confirmed audit entry.
+            store.queue_source_purges(&self.purges)?;
+            self.purges.clear();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, store: &mut Store) -> Result<(), Error> {
+        self.degraded = true;
+        if let Err(error) = self.persist(store) {
+            // Keep the pre-armed guard and retry metadata. Even a broken
+            // queue must not prevent best-effort erasure of every source.
+            for name in &self.purges {
+                let _ = store.purge_cached_source(name);
+            }
+            return Err(error);
+        }
+        // Guard renewal failure blocks grants but must not defer erasure
+        // or replay of already durable work.
+        let guard = store.arm_revocation_guard(self.started, &[]);
+        store.flush_revocations()?;
+        guard?;
         self.degraded = false;
         Ok(())
+    }
+
+    pub(super) fn close(&self, store: &mut Store) {
+        if !std::thread::panicking() && self.fallback.is_empty() && self.purges.is_empty() {
+            let _ = store.disarm_revocation_guard();
+        }
+    }
+}
+
+impl<A: AuditSink> Drop for ResidentController<A> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.agent.state() {
+            self.pending.close(&mut state.store);
+        }
     }
 }
