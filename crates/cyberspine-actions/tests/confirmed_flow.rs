@@ -253,3 +253,105 @@ fn expired_before_dispatch() {
 fn changed_identity_same_pair() {
     run(Scenario::ChangeIdentity);
 }
+
+/// No executor or filesystem. Feed only the agent's public snapshot to the UI.
+#[test]
+fn in_memory_confirmation_projection() {
+    use cyberspine_core::review::Outcome;
+    use ui::review::{ReviewModel, ReviewState};
+
+    let pair = OpenWorkspace::new("sensitive_canary", "restricted_canary").unwrap();
+    let policy = Policy {
+        approved_workspaces: [pair.workspace_id.as_str().to_owned()].into(),
+        ..Policy::default()
+    };
+    for (source, label, outcome) in [
+        (Source::McpClient, "mcp", Outcome::Rejected),
+        (Source::TopBrain, "top_brain", Outcome::Dismissed),
+        (Source::LocalMind, "local_mind", Outcome::Expired),
+        (Source::TopBrain, "top_brain", Outcome::Consumed),
+    ] {
+        let mut registry = Registry::new(7);
+        registry
+            .register(
+                pair.clone(),
+                IdentityDigests {
+                    target: [1; 32],
+                    opener: [2; 32],
+                },
+            )
+            .unwrap();
+        let mut book = ApprovalBook::new(registry, 1000).unwrap();
+        book.port(&policy, source, ID, 0, DEADLINE)
+            .propose(pair.clone())
+            .unwrap();
+        let challenge = book.request_confirmation(ID, NONCE, 100).unwrap();
+        let origin = Instant::now();
+        let mut model = ReviewModel::default();
+        let mut render = |book: &ApprovalBook, ms: i64| {
+            let review = book.workspace_review(&challenge, ms).unwrap();
+            let view = model
+                .project(review, origin + Duration::from_millis(ms as u64), true)
+                .unwrap();
+            assert_eq!(view.identity.proposal_id, ID.0);
+            assert_eq!(view.requester(), label);
+            assert_eq!(view.reviewer(), "ui");
+            let rendered = format!("{view:?}");
+            for canary in ["sensitive_canary", "restricted_canary"] {
+                assert!(!rendered.contains(canary));
+            }
+            view
+        };
+        let first = render(&book, 100);
+        let events = book.drain_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            first
+                .identity
+                .proposal_hash
+                .map(|b| format!("{b:02x}"))
+                .concat(),
+            events[1].proposal_hash
+        );
+        let ready = render(&book, 1100);
+        assert_eq!(first.identity, ready.identity);
+        let ReviewState::Pending(card) = ready.state else {
+            panic!()
+        };
+        assert!(card.approve_enabled);
+        assert_eq!(card.remaining, Duration::from_millis(1900));
+
+        match outcome {
+            Outcome::Rejected => book.reject(&challenge, 1100).unwrap(),
+            Outcome::Dismissed => book.dismiss(&challenge, 1100).unwrap(),
+            Outcome::Expired => book.advance(DEADLINE).unwrap(),
+            Outcome::Consumed => {
+                let candidate = book.pending(&challenge).unwrap().clone();
+                let grant = book.approve(&challenge, 1100).unwrap();
+                assert_eq!(
+                    render(&book, 1100).state,
+                    ReviewState::Closed(Outcome::Approved)
+                );
+                book.consume(&grant, &candidate, &policy, 1101).unwrap();
+                assert_eq!(
+                    book.consume(&grant, &candidate, &policy, 1102),
+                    Err(Error::InvalidTransition)
+                );
+            }
+            Outcome::Approved => unreachable!(),
+        }
+        let check_at = if outcome == Outcome::Expired {
+            DEADLINE
+        } else {
+            1102
+        };
+        let final_view = render(&book, check_at);
+        assert_eq!(final_view.identity, first.identity);
+        assert_eq!(final_view.state, ReviewState::Closed(outcome));
+        let fresh = book.workspace_review(&challenge, check_at).unwrap();
+        assert_eq!(
+            ReviewModel::default().project(fresh, origin, true),
+            Some(final_view)
+        );
+    }
+}

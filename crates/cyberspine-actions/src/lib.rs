@@ -1,6 +1,8 @@
 //! Agent-owned, workspace approvals. No execution or transport.
 //! Only the trusted native confirmation path may call approve, dismiss or reject.
 
+mod review;
+
 use cyberspine_core::{Proposal, RiskLevel, TimestampMs};
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, Policy, PolicyDecision, hex_digest};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

@@ -22,6 +22,33 @@ duration and approval availability while presented. Round up when displaying
 whole seconds. Refresh on a timer and discard stale views. There is no
 background timer in the model.
 
+## Read-only registry projection
+
+The trusted controller keeps the challenge and calls
+`ApprovalBook::workspace_review(&challenge, now_ms)` on the in-memory book.
+Pass the resulting `cyberspine_core::review::WorkspaceReview` to
+`confirmation::review::ReviewModel::project` with a matching monotonic time
+and current focus. Use one model per review. Read a fresh snapshot at each
+refresh and focus change, including the first frame after reopening. Discard
+the card on any read error or identity mismatch. The projection has no
+subscription and cannot detect a decision made after the last read.
+
+Show the full proposal ID and canonical SHA-256 alongside the requester
+(`local_mind`, `mcp` or `top_brain`) and the designated reviewer (`ui`).
+The hash identifies the proposal. It conveys no approval authority. The
+registry checks the private challenge binding even for closed proposals.
+Only typed metadata crosses this boundary. Workspace and opener IDs have no
+disclosure classification, so both are omitted unconditionally.
+
+Only `ReviewState::Pending` carries controls. Its low-risk registered
+workspace summary uses the focus delay below. The countdown can shorten
+but never extend during a presentation. A deadline read can show expiry
+before the agent records it. Reads neither advance time in the ledger nor
+drain events. Approved, rejected (explicit denial), dismissed, expired and
+consumed reviews show an outcome without controls. A policy refusal before
+admission creates no review. Approval can later show consumption or expiry.
+Neither a stale pending refresh nor a replayed grant reopens a closed review.
+
 ## Input and outcomes
 
 The surface starts unfocused. Report focus gain and loss explicitly. Approval

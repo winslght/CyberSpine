@@ -751,3 +751,26 @@ fn dismissal_backoff_has_a_positive_floor_and_five_second_cap() {
         ));
     }
 }
+
+#[test]
+fn review_checks_nonce_and_time_without_advancing_the_book() {
+    use cyberspine_core::review::{Outcome, Status};
+    let (mut book, _, challenge, _) = pending();
+    let (mut other, _) = proposed();
+    other
+        .request_confirmation(ID, NonZeroU128::new(8).unwrap(), 11)
+        .unwrap();
+    assert_eq!(
+        other.workspace_review(&challenge, 11),
+        Err(Error::BindingMismatch)
+    );
+    assert_eq!(
+        book.workspace_review(&challenge, 10),
+        Err(Error::ClockRollback)
+    );
+    let expired = book.workspace_review(&challenge, 100).unwrap();
+    assert_eq!(expired.status, Status::Closed(Outcome::Expired));
+    assert!(book.pending(&challenge).is_ok());
+    book.advance(100).unwrap();
+    assert_eq!(book.workspace_review(&challenge, 101), Ok(expired));
+}

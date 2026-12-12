@@ -1,4 +1,7 @@
 //! Local confirmation intent only. No agent credentials or execution authority.
+#[path = "confirmation/review.rs"]
+pub mod review;
+
 use cyberspine_core::RiskLevel;
 use std::time::{Duration, Instant};
 
