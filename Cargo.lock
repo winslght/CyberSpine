@@ -118,6 +118,7 @@ dependencies = [
  "cyberspine-cognition",
  "cyberspine-context",
  "cyberspine-core",
+ "cyberspine-disclosure",
  "cyberspine-executor",
  "cyberspine-ipc",
  "cyberspine-mcp",

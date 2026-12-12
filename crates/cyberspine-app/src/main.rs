@@ -1,3 +1,4 @@
+mod ask;
 mod composition;
 mod synthetic;
 mod synthetic_stdio;
@@ -33,6 +34,16 @@ fn main() -> ExitCode {
             }
             Err(_) => {
                 eprintln!("Offline composition check failed");
+                ExitCode::FAILURE
+            }
+        },
+        Some("--ask-demo") => match ask_demo() {
+            Ok(status) => {
+                println!("{status}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("Offline ask check failed");
                 ExitCode::FAILURE
             }
         },
@@ -162,12 +173,40 @@ fn resident(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
+    let mut host = crate::synthetic::start()?;
+    host.poll(crate::synthetic::CLOCK)?;
+    let service = ask::AskService::new(ask::FakeAskProvider, vec!["private-canary".to_owned()]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let outcome = service.ask("how is the synthetic power level", true, deadline, || {
+        host.audited_snapshot(crate::synthetic::CLOCK)
+            .map_err(|_| ())
+    });
+    let verified = host.verify_audit()?;
+    match outcome {
+        ask::AskOutcome::Answered {
+            text,
+            context_used,
+            fields_dropped,
+        } => Ok(json!({
+            "mode": "ask_synthetic",
+            "answer": text,
+            "context_used": context_used,
+            "fields_dropped": fields_dropped,
+            "verified_audit_entries": verified,
+            "ask_audit_entries": service.audit().len(),
+        })),
+        _ => Err(cyberspine_agent::Error::Rejected),
+    }
+}
+
 fn print_help() {
     println!(
         "CyberSpine — local fact and permission layer for AI agents\n\n\
          Usage:\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
+         cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads (Unix)\n  \

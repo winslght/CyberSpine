@@ -13,6 +13,7 @@ cyberspine-ipc = { path = "../cyberspine-ipc" }
 cyberspine-mcp = { path = "../cyberspine-mcp" }
 cyberspine-context = { path = "../cyberspine-context" }
 cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-disclosure = { path = "../cyberspine-disclosure" }
 serde_json.workspace = true
 
 [[bin]]
