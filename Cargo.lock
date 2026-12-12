@@ -77,9 +77,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-agent"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-cognition",
+ "cyberspine-context",
+ "cyberspine-core",
+ "cyberspine-mcp",
+ "cyberspine-sensing",
+ "cyberspine-store",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "cyberspine-app"
 version = "0.1.0"
 dependencies = [
+ "cyberspine-agent",
  "cyberspine-context",
  "cyberspine-core",
  "cyberspine-mcp",

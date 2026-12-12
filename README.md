@@ -42,6 +42,7 @@ The first milestone is a narrow vertical slice:
 ```powershell
 cargo test --workspace
 cargo run -p cyberspine-app -- --diagnose
+cargo run -p cyberspine-app -- --agent
 cargo run -p cyberspine-app -- --context-demo
 ```
 

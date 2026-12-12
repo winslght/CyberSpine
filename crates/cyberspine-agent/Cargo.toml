@@ -1,0 +1,20 @@
+[package]
+name = "cyberspine-agent"
+description = "Resident sensing, ledger, cognition and audited read views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-cognition = { path = "../cyberspine-cognition" }
+cyberspine-context = { path = "../cyberspine-context" }
+cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-mcp = { path = "../cyberspine-mcp" }
+cyberspine-sensing = { path = "../cyberspine-sensing" }
+cyberspine-store = { path = "../cyberspine-store" }
+serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

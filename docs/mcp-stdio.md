@@ -39,3 +39,19 @@ This tests a raw client and the read-only subset. No external host, Windows
 session, cancellation or elicitation was tested. Reads require no prompting.
 Future proposals must use native confirmation if elicitation is unavailable
 and fail closed if confirmation cannot be obtained.
+
+## In-process provider
+
+`cyberspine-agent` implements `Provider` for an agent-owned read handle.
+`Agent::provider()` gives the caller access to both views within the trusted
+process. A read takes the ledger lock, projects current state and commits a
+payload-free `context_read` audit record with the tool name before returning
+the view. Losing the agent or failing to write audit yields unavailable.
+The record tracks provider access even if the bridge later rejects a view
+that expired in transit.
+
+`cyberspine --agent` polls an empty registry once, reads both views, verifies
+the in-memory audit chain, prints counts and exits. It collects no OS data.
+The separate stdio role stays disconnected until authenticated IPC can route
+requests to a single resident owner. A persistent loop also needs a session
+lifecycle, tray controls for consent and shutdown, and scheduled retention.

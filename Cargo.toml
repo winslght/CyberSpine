@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+  "crates/cyberspine-agent",
   "crates/cyberspine-core",
   "crates/cyberspine-policy",
   "crates/cyberspine-context",

@@ -5,7 +5,7 @@
 CyberSpine is one Windows binary with multiple roles:
 
 ```text
-cyberspine --agent       resident sensing, policy, execution, audit
+cyberspine --agent       in-memory smoke check, then exit
 cyberspine --ui          GPUI native interface
 cyberspine --mcp-stdio   MCP bridge for top-level agents
 cyberspine --diagnose    redacted local diagnostics
@@ -73,7 +73,7 @@ detail.
 | `cyberspine-topbrain` | [Offline provider projection, wire formats and plan validation](top-brain-provider.md) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
-| `cyberspine-agent` | resident process assembly, tray, lifecycle, scheduling (planned) |
+| `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider. Tray and scheduling planned |
 | `cyberspine-ui` | GPUI Kit interface and view models (planned) |
 | `cyberspine-app` | single-binary entry point and role dispatch |
 

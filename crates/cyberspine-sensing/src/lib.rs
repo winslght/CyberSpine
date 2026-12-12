@@ -29,6 +29,18 @@ pub struct SensorHealth {
     pub last_error: Option<String>,
 }
 
+/// Report the best available capability. Silence is no observation.
+pub fn batch_availability<'a>(facts: impl Iterator<Item = &'a Fact>) -> Availability {
+    facts
+        .map(|fact| fact.availability)
+        .min_by_key(|value| match value {
+            Availability::Observed => 0,
+            Availability::TemporarilyUnavailable => 1,
+            Availability::Unavailable => 2,
+        })
+        .unwrap_or(Availability::TemporarilyUnavailable)
+}
+
 pub trait Sensor {
     fn descriptor(&self) -> &SensorDescriptor;
     /// An empty batch means no observation. Report measured absence with
@@ -89,33 +101,35 @@ impl SensorRegistry {
     }
 
     pub fn collect_all(&mut self, now_ms: TimestampMs) -> Vec<Fact> {
-        let mut facts = Vec::new();
+        self.collect_batches(now_ms)
+            .into_iter()
+            .flat_map(|(_, facts)| facts)
+            .collect()
+    }
+
+    /// Keep the collector identity separate from the source claimed by a fact.
+    /// Failed and empty polls both yield an empty batch for that sensor.
+    pub fn collect_batches(&mut self, now_ms: TimestampMs) -> Vec<(String, Vec<Fact>)> {
+        let mut batches = Vec::new();
         for sensor in &mut self.sensors {
             let sensor_id = sensor.descriptor().id.clone();
             if !self.enabled.get(&sensor_id).copied().unwrap_or(false) {
                 continue;
             }
             match sensor.collect(now_ms) {
-                Ok(mut sensor_facts) => {
+                Ok(sensor_facts) => {
                     if let Some(health) = self.health.get_mut(&sensor_id) {
                         // Report the best available capability in a mixed batch.
-                        health.availability = sensor_facts
-                            .iter()
-                            .map(|fact| fact.availability)
-                            .min_by_key(|value| match value {
-                                Availability::Observed => 0,
-                                Availability::TemporarilyUnavailable => 1,
-                                Availability::Unavailable => 2,
-                            })
-                            .unwrap_or(Availability::TemporarilyUnavailable);
+                        health.availability = batch_availability(sensor_facts.iter());
                         if health.availability == Availability::Observed {
                             health.last_success_at_ms = Some(now_ms);
                         }
                         health.last_error = None;
                     }
-                    facts.append(&mut sensor_facts);
+                    batches.push((sensor_id, sensor_facts));
                 }
                 Err(error) => {
+                    batches.push((sensor_id.clone(), Vec::new()));
                     if let Some(health) = self.health.get_mut(&sensor_id) {
                         health.availability = Availability::TemporarilyUnavailable;
                         health.last_error = Some(error);
@@ -123,7 +137,7 @@ impl SensorRegistry {
                 }
             }
         }
-        facts
+        batches
     }
 
     pub fn health(&self) -> Vec<SensorHealth> {

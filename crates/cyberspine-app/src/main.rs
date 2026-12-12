@@ -36,7 +36,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(role @ ("--agent" | "--ui")) => {
+        Some("--agent") => match cyberspine_agent::smoke() {
+            Ok(count) => {
+                println!(
+                    "{}",
+                    json!({"mode":"in_memory_smoke", "resident":false, "verified_audit_entries":count})
+                );
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("Agent smoke check failed");
+                ExitCode::FAILURE
+            }
+        },
+        Some(role @ "--ui") => {
             eprintln!(
                 "cyberspine {role} is not implemented yet in the M0 foundation build; see docs/roadmap.md"
             );
@@ -56,7 +69,7 @@ fn print_help() {
          Usage:\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
-         cyberspine --agent          Resident agent (planned, M1-M3)\n  \
+         cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \
          cyberspine --mcp-stdio      Read-only MCP spike (agent unavailable)\n  \
          cyberspine --version        Print version"
@@ -71,7 +84,7 @@ fn diagnose() -> serde_json::Value {
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "roles": {
-            "agent": "planned",
+            "agent": "in_memory_smoke",
             "ui": "planned",
             "mcp_stdio": "spike_agent_unavailable",
             "diagnose": "available"
