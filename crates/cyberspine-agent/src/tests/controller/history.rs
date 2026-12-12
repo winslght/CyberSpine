@@ -1,3 +1,5 @@
+mod replay;
+
 use super::*;
 use crate::resident::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS, Session::*};
 use PrivacyLevel::*;
