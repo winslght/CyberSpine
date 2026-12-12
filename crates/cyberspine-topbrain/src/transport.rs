@@ -1,3 +1,5 @@
+pub mod recovery;
+
 use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -120,6 +122,19 @@ struct Approval {
 }
 
 impl Approval {
+    fn verify(&self, route: Route<'_>) -> Result<(), Error> {
+        let Route::Direct(provider, origin) = route else {
+            return Err(Error::ProviderMismatch);
+        };
+        if provider != self.provider || origin != &self.origin {
+            return Err(Error::ProviderMismatch);
+        }
+        if self.digest() != self.binding {
+            return Err(Error::InvalidDispatch);
+        }
+        Ok(())
+    }
+
     fn seal(
         provider: ProviderId,
         origin: &Origin,
@@ -198,15 +213,7 @@ pub struct ApprovedDispatch<'a> {
 impl ApprovedDispatch<'_> {
     fn validate(&self, route: Route<'_>) -> Result<u64, Error> {
         let approved = &self.approval;
-        let Route::Direct(provider, origin) = route else {
-            return Err(Error::ProviderMismatch);
-        };
-        if provider != approved.provider || origin != &approved.origin {
-            return Err(Error::ProviderMismatch);
-        }
-        if approved.digest() != approved.binding {
-            return Err(Error::InvalidDispatch);
-        }
+        approved.verify(route)?;
         if !self.scope.is_current() {
             return Err(Error::DisclosureBlocked);
         }
