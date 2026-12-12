@@ -163,7 +163,9 @@ fn paired_replay() {
     );
     assert_eq!((baseline.false_flags, baseline.misses), (0, 3));
     assert_eq!((gated.false_flags, gated.misses), (3, 1));
-    assert!(include_str!("../../../../../../docs/history-replay.md").contains(&table));
+    // Windows checkouts may carry CRLF; the generated table is LF.
+    let doc = include_str!("../../../../../../docs/history-replay.md").replace("\r\n", "\n");
+    assert!(doc.contains(&table));
 }
 
 enum Attack {
