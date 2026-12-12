@@ -12,6 +12,7 @@ use std::{
 };
 
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_GENERATED_TOKENS: u32 = 64;
 pub const MAX_OUTPUT: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,29 +120,70 @@ impl Response {
     }
 }
 
+/// Keep reported tokens even when decoding the model content fails.
+#[derive(Debug)]
+pub struct Inference {
+    pub response: Result<Response, Error>,
+    pub prompt_tokens: u32,
+    pub generated_tokens: u32,
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct Usage {
+    pub attempts: u64,
+    pub admission_denied: u64,
+    pub noise_suppressed: u64,
+    pub latency_ms: u64,
+    pub max_latency_ms: u64,
+    pub prompt_tokens: u64,
+    pub generated_tokens: u64,
+    pub missing_usage: u64,
+    pub latency_exceeded: u64,
+    pub tokens_exceeded: u64,
+    pub budget_exceeded: bool,
+}
+
 /// Transport implementations bound reads and decode with Response::decode.
 pub trait Provider: Send + Sync + 'static {
-    fn infer(&self, request: Request, deadline: Instant) -> Result<Response, Error>;
+    fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error>;
+
+    /// Only synthetic fixtures substitute a deterministic cost for wall time.
+    fn fixture_latency_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Memoryless peak detector, independent of the sustained-load rule.
 pub struct Fake;
 
 impl Provider for Fake {
-    fn infer(&self, request: Request, _: Instant) -> Result<Response, Error> {
-        Ok(Response {
+    fn infer(&self, request: Request, _: Instant) -> Result<Inference, Error> {
+        let response = Response {
             assessment: request.current,
             decision: if request.current == Situation::Peak {
                 Decision::Escalate
             } else {
                 Decision::Quiet
             },
+        };
+        let bytes = serde_json::to_vec(&response).map_err(|_| Error::InvalidOutput)?;
+        Ok(Inference {
+            response: Response::decode(&bytes),
+            prompt_tokens: 96,
+            generated_tokens: 12,
         })
+    }
+
+    fn fixture_latency_ms(&self) -> Option<u64> {
+        Some(10)
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Config {
     pub timeout: Duration,
+    pub max_prompt_tokens: u32,
+    pub max_generated_tokens: u32,
     pub window_ms: u32,
     pub max_inferences: u16,
     /// Count requests before loop deduplication and cooldown.
@@ -154,6 +196,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(2),
+            max_prompt_tokens: 256,
+            max_generated_tokens: MAX_GENERATED_TOKENS,
             window_ms: 60_000,
             max_inferences: 6,
             noise_budget: 1,
@@ -167,16 +211,20 @@ pub struct Harness {
     config: Config,
     calls: VecDeque<TimestampMs>,
     noise: VecDeque<TimestampMs>,
-    stalled: Option<mpsc::Receiver<Result<Response, Error>>>,
+    usage: Usage,
+    fixture_latency_ms: Option<u64>,
+    stalled: Option<mpsc::Receiver<Result<Inference, Error>>>,
 }
 
 impl Harness {
     pub fn new(provider: impl Provider, config: Config) -> Self {
         Self {
+            fixture_latency_ms: provider.fixture_latency_ms(),
             provider: Arc::new(provider),
             config,
             calls: VecDeque::new(),
             noise: VecDeque::new(),
+            usage: Usage::default(),
             stalled: None,
         }
     }
@@ -209,13 +257,55 @@ impl Harness {
             }
         }
         if self.calls.len() >= usize::from(cfg.max_inferences) {
+            self.usage.budget_exceeded = true;
             return Err(Error::LimitExceeded);
         }
         self.calls.push_back(now);
         Ok(())
     }
 
+    pub fn usage(&self) -> &Usage {
+        &self.usage
+    }
+
     fn run(&mut self, request: Request) -> Result<Response, Error> {
+        let start = Instant::now();
+        let timeout = self.config.timeout.min(MAX_TIMEOUT);
+        let result = self.dispatch(request, start + timeout);
+        let elapsed = start.elapsed();
+        let latency = self
+            .fixture_latency_ms
+            .unwrap_or_else(|| elapsed.as_nanos().div_ceil(1_000_000) as u64);
+        let usage = &mut self.usage;
+        usage.attempts += 1;
+        usage.latency_ms += latency;
+        usage.max_latency_ms = usage.max_latency_ms.max(latency);
+        let late = elapsed >= timeout
+            || self
+                .fixture_latency_ms
+                .is_some_and(|ms| Duration::from_millis(ms) > timeout);
+        if late {
+            usage.latency_exceeded += 1;
+            usage.budget_exceeded = true;
+        }
+        let inference = result.inspect_err(|_| usage.missing_usage += 1)?;
+        usage.prompt_tokens += u64::from(inference.prompt_tokens);
+        usage.generated_tokens += u64::from(inference.generated_tokens);
+        if inference.prompt_tokens > self.config.max_prompt_tokens
+            || inference.generated_tokens
+                > self.config.max_generated_tokens.min(MAX_GENERATED_TOKENS)
+        {
+            usage.tokens_exceeded += 1;
+            usage.budget_exceeded = true;
+            return Err(Error::InvalidOutput);
+        }
+        if late {
+            return Err(Error::ProviderUnavailable);
+        }
+        inference.response
+    }
+
+    fn dispatch(&mut self, request: Request, deadline: Instant) -> Result<Inference, Error> {
         // Never queue another worker behind a timed-out, uncooperative provider.
         if self
             .stalled
@@ -225,7 +315,6 @@ impl Harness {
             return Err(Error::ProviderUnavailable);
         }
         self.stalled = None;
-        let deadline = Instant::now() + self.config.timeout.min(MAX_TIMEOUT);
         let provider = Arc::clone(&self.provider);
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -249,7 +338,9 @@ impl LocalMind for Harness {
     fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, Error> {
         let request = Request::try_from(&input)?;
         let now = input.snapshot.generated_at_ms;
-        self.admit(now)?;
+        self.admit(now).inspect_err(|_| {
+            self.usage.admission_denied += 1;
+        })?;
         let response = self.run(request).map_err(|error| match error {
             Error::LimitExceeded => Error::InvalidOutput,
             other => other,
@@ -269,6 +360,10 @@ impl LocalMind for Harness {
                 confidence_milli: 800,
             })
         } else {
+            if response.decision == Decision::Escalate {
+                self.usage.noise_suppressed += 1;
+                self.usage.budget_exceeded = true;
+            }
             None
         };
         Ok(LocalMindOutput {
