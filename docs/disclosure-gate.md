@@ -78,7 +78,7 @@ disclosure refusal yields `DisclosureBlocked` and maps to `Privacy`. The
 agent audit records admission to the provider, so a later model ID refusal
 still leaves an attempt. Only the gated bridge can issue a
 [single-use dispatch](top-brain-provider.md#single-use-dispatch) after a
-separate host decision on the recipient, exact bytes, API and expiry.
+separate host decision on the recipient, origin, exact bytes, API and expiry.
 Every later attempt requires fresh checks and approval.
 
 The cognition trait carries no policy argument. `TaintSet::during_plan`
