@@ -17,7 +17,11 @@ packages below are already in Cargo.lock. No new protocol runtime.
 - Reuse the sensing adapter's windows-sys 0.61.2 (MIT OR Apache-2.0,
   Microsoft-maintained bindings, see windows-sensing.md) for nonblocking
   local pipes instead of hand-declared FFI. Signatures checked against
-  cached Win32 System/Pipes and Storage/FileSystem modules.
+  cached Win32 System/Pipes and Storage/FileSystem modules. For session
+  admission add only Win32_System_RemoteDesktop for ProcessIdToSessionId.
+  Both client ID queries are already in System/Pipes. Checked the locked
+  bindings offline. A PID lookup alone would miss disagreement with the
+  session reported by the pipe.
 - IPC now uses the existing workspace cyberspine-store (MIT, maintained in
   this repository) for hash-chained transport events. The agent owns an
   exclusive application database and its read provider has no transport
@@ -136,7 +140,13 @@ at startup. It writes `ipc_accepted` before dispatch, `ipc_rejected` for
 `deadline`, `authentication` or `invalid_request`, and `ipc_interrupted`
 for response write failure. Audit failure stops service. The actor is the
 endpoint role (`ui` or `mcp`). On rejection this identifies the targeted
-channel only, since a peer may be unauthenticated. Details are JSON null.
+channel only, since a peer may be unauthenticated. Older details remain
+JSON null. New details contain only `pid`, `session_id` (PID lookup),
+`pipe_session_id`, `integrity_level` and `image_path_hash`. Each null field
+means unknown. The Unix adapter has no existing peer PID lookup, so all
+fields there are null and the Unix role token rules remain unchanged.
+The last two fields are reserved for a numeric ID and a 32-byte digest.
+Neither adapter collects paths, command lines or integrity levels.
 No tokens, request bytes, untrusted methods or error strings are recorded.
 Only successful MCP authorization can reach the separate application
 ledger's existing `context_read` path. The client drops a failed response
@@ -146,7 +156,7 @@ usage of the transport ledger, which has no automatic rotation.
 
 ## Windows named pipes (unverified)
 
-The Windows adapter has no Windows build or runtime verification here.
+**Windows compile and runtime UNVERIFIED** in this Linux environment.
 The CLI remains disabled on Windows. The trusted launcher must supply
 the interactive user's SID from a trusted process token, a private transport
 Store and two independent, persistent 32-byte OS-random tokens. Provision
@@ -173,11 +183,25 @@ identity. A name or PID alone cannot establish that identity.
 
 Each role retains one first-instance handle across exchanges, rejects
 remote clients and uses a protected DACL granting the supplied SID full
-access. First-instance creation fails if the name is occupied. Both
-DACLs admit the same user across sessions. Other processes under that
-SID may connect, obstruct service or obtain tokens accessible to the user.
-Role separation relies on keeping tokens separate. Strong isolation
-requires separate security principals and corresponding token and pipe ACLs.
+access. First-instance creation fails if the name is occupied. The
+DACL permits that SID to connect across sessions. At bind the server
+requires its own process session. For each accepted handle it samples
+GetNamedPipeClientProcessId and GetNamedPipeClientSessionId, then looks
+up the client's session with ProcessIdToSessionId. Both roles require a
+nonzero PID, matching pipe, process and server sessions, and the correct
+endpoint token. Missing or inconsistent evidence fails closed. A valid
+frame failing admission gets the same authentication rejection as a bad
+token. The sample also accompanies malformed frames and interrupted replies.
+
+**Same-user limit** — This checks the opening session. A process may
+exit and its PID may be reused between queries. A pipe handle can also be
+duplicated or a request relayed. Looking up an executable by PID and
+hashing its path would race process exit, PID reuse and file replacement.
+No executable or integrity identity is asserted. A same-user, same-session
+process can still connect, obstruct service, and use any accessible role
+token to read as MCP or probe as UI. Neither role proves human consent.
+Keep role secrets separate. Strong isolation requires separate security
+principals and corresponding token and pipe ACLs.
 
 Both ends use byte mode and PIPE_NOWAIT. The listener checks both roles
 every 10 ms when idle. Empty reads and full-buffer writes sleep up to
@@ -189,9 +213,20 @@ FlushFileBuffers. Clients must close promptly after one exchange.
 Close does not prove delivery. Scheduling, provider work, verification
 and OS calls themselves have no hard wall-clock guarantee.
 
-On an isolated Windows test account set CYBERSPINE_TEST_USER_SID to
-its numeric SID and run the ignored smoke test with an external timeout
-(`cargo test -p cyberspine-ipc first_instance_and_both_roles -- --ignored`).
-Before enabling, validate two accounts, server substitution, remote
+On an isolated Windows test account with cached dependencies, run from
+the repository root in PowerShell with an external timeout.
+
+```powershell
+$env:CYBERSPINE_TEST_USER_SID = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+cargo test --offline -p cyberspine-ipc -- --ignored --test-threads=1
+```
+
+The synthetic tests check the child process PID and both session IDs in
+the acceptance row, first-instance ownership, both roles, a bad token
+and refusal on a real pipe with the expected server session deliberately
+changed in the test. That last case simulates a session mismatch. Before
+enabling, repeat with the same test user in two actual Windows sessions
+and a valid synthetic token. Require authentication rejection and no
+provider read. Also validate two accounts, server substitution, remote
 rejection, ACL tampering, restart, early disconnects, trickle reads,
 stalled readers, large replies, idle CPU and the MCP audit/privacy cases.

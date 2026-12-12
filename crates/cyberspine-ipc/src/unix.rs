@@ -210,6 +210,14 @@ impl FrameStream for UnixStream {
 
 impl Listener for SocketListener {
     type Stream = UnixStream;
+
+    fn identity(&self, _: &Self::Stream) -> PeerIdentity {
+        PeerIdentity {
+            boundary: admission::Boundary::UnixSocket,
+            ..PeerIdentity::default()
+        }
+    }
+
     fn accept(&self) -> io::Result<(Role, UnixStream)> {
         let Some(ui) = &self.ui else {
             return Ok((Role::Mcp, bounded(self.mcp.socket.accept()?.0)?));

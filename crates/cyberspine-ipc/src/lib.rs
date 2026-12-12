@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod admission;
+pub use admission::PeerIdentity;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -149,6 +151,10 @@ impl Role {
 pub trait Listener {
     type Stream: FrameStream;
     fn accept(&self) -> io::Result<(Role, Self::Stream)>;
+
+    fn identity(&self, _stream: &Self::Stream) -> PeerIdentity {
+        PeerIdentity::default()
+    }
 }
 
 pub struct ReadServer<L> {
@@ -175,6 +181,7 @@ impl<L: Listener> ReadServer<L> {
         &self,
         stream: &mut L::Stream,
         role: Role,
+        peer: &PeerIdentity,
         now: impl Fn() -> Instant,
     ) -> io::Result<Method> {
         let bytes = read_frame(stream, MAX_REQUEST, self.timeout, now)?;
@@ -187,7 +194,8 @@ impl<L: Listener> ReadServer<L> {
                 .as_ref()
                 .ok_or(io::ErrorKind::PermissionDenied)?,
         };
-        if !authenticated(expected, &request.token) || request.version != VERSION {
+        let verified = authenticated(expected, &request.token).then_some(role);
+        if !peer.admits(role, verified) || request.version != VERSION {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         match (role, request.method.as_str()) {
@@ -198,7 +206,13 @@ impl<L: Listener> ReadServer<L> {
         }
     }
 
-    fn record(&self, role: Role, action: &'static str, subject: &'static str) -> io::Result<()> {
+    fn record(
+        &self,
+        role: Role,
+        peer: &PeerIdentity,
+        action: &'static str,
+        subject: &'static str,
+    ) -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
@@ -210,7 +224,8 @@ impl<L: Listener> ReadServer<L> {
                 role.actor(),
                 action,
                 subject,
-                serde_json::Value::Null,
+                serde_json::to_value(&peer.facts)
+                    .map_err(|_| io::Error::other("Invalid IPC identity"))?,
             )
             .map_err(|_| io::Error::other("IPC audit failed"))?;
         Ok(())
@@ -226,7 +241,8 @@ impl<L: Listener> ReadServer<L> {
         now: impl Fn() -> Instant,
     ) -> io::Result<()> {
         let (role, mut stream) = self.listener.accept()?;
-        let method = match self.authorize(&mut stream, role, now) {
+        let peer = self.listener.identity(&stream);
+        let method = match self.authorize(&mut stream, role, &peer, now) {
             Ok(method) => method,
             Err(err) => {
                 drop(stream);
@@ -235,10 +251,10 @@ impl<L: Listener> ReadServer<L> {
                     io::ErrorKind::PermissionDenied => "authentication",
                     _ => "invalid_request",
                 };
-                return self.record(role, "ipc_rejected", reason);
+                return self.record(role, &peer, "ipc_rejected", reason);
             }
         };
-        self.record(role, "ipc_accepted", "request")?;
+        self.record(role, &peer, "ipc_accepted", "request")?;
         let result = match method {
             Method::Snapshot => agent
                 .snapshot()
@@ -252,7 +268,7 @@ impl<L: Listener> ReadServer<L> {
             result: result.unwrap_or(View::Unavailable),
         };
         if write_frame(&mut stream, &reply, MAX_RESPONSE).is_err() {
-            self.record(role, "ipc_interrupted", "response")?;
+            self.record(role, &peer, "ipc_interrupted", "response")?;
         }
         Ok(())
     }

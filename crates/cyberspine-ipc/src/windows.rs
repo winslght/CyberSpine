@@ -26,15 +26,27 @@ use windows_sys::Win32::{
         SECURITY_SQOS_PRESENT,
     },
     System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT,
-        PIPE_REJECT_REMOTE_CLIENTS, SetNamedPipeHandleState,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        GetNamedPipeClientSessionId, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
+        SetNamedPipeHandleState,
     },
+    System::RemoteDesktop::ProcessIdToSessionId,
 };
 
 pub type Server = ReadServer<PipeListener>;
 pub type Client = ReadClient<PipePath>;
 
-pub struct PipeListener(Mutex<[(Role, Arc<File>); 2]>);
+pub struct PipeListener {
+    endpoints: Mutex<[(Role, Arc<File>); 2]>,
+    server_session: u32,
+}
+
+fn session(pid: u32) -> Option<u32> {
+    let mut id = 0;
+    // SAFETY: the output is a live writable DWORD for this synchronous call.
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut id) };
+    (ok != 0 && id != u32::MAX).then_some(id)
+}
 
 impl Server {
     /// Supply a trusted user SID and two independent 32-byte random tokens
@@ -46,13 +58,17 @@ impl Server {
         audit
             .verify_audit_chain()
             .map_err(|_| io::Error::other("Invalid IPC audit"))?;
+        let server_session = session(std::process::id()).ok_or(io::ErrorKind::PermissionDenied)?;
         let acl = pipe::user_acl(sid)?;
         let endpoints = [
             (Role::Ui, create(&acl, Role::Ui, &ui)?),
             (Role::Mcp, create(&acl, Role::Mcp, &mcp)?),
         ];
         Ok(Self {
-            listener: PipeListener(Mutex::new(endpoints)),
+            listener: PipeListener {
+                endpoints: Mutex::new(endpoints),
+                server_session,
+            },
             token: mcp,
             ui_token: Some(ui),
             audit: Mutex::new(audit),
@@ -82,6 +98,7 @@ fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
+        // SAFETY: path is terminated and attrs borrows the live descriptor.
         let handle = CreateNamedPipeW(
             path.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -93,19 +110,47 @@ fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
             &attrs,
         );
         let error = io::Error::last_os_error();
+        // SAFETY: release the converted descriptor once, even on create failure.
         LocalFree(descriptor);
         if handle == INVALID_HANDLE_VALUE {
             return Err(error);
         }
+        // SAFETY: transfer sole ownership of the valid pipe handle to File.
         Ok(Arc::new(File::from_raw_handle(handle)))
     }
 }
 
 impl Listener for PipeListener {
     type Stream = Connection;
+
+    fn identity(&self, stream: &Connection) -> PeerIdentity {
+        // The stream holds the instance until disconnect. PID lookup alone
+        // could refer to a recycled PID, so require the pipe session too.
+        let handle = stream.file.as_raw_handle();
+        let mut pid = 0;
+        // SAFETY: live server handle and writable DWORD, borrowed synchronously.
+        let ok = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
+        let pid = (ok != 0 && pid != 0).then_some(pid);
+        let mut id = 0;
+        // SAFETY: same connected handle and a separate live DWORD output.
+        let ok = unsafe { GetNamedPipeClientSessionId(handle, &mut id) };
+        let pipe_session_id = (ok != 0 && id != u32::MAX).then_some(id);
+        PeerIdentity {
+            boundary: admission::Boundary::NamedPipe {
+                server_session: self.server_session,
+            },
+            facts: admission::Facts {
+                pid,
+                session_id: pid.and_then(session),
+                pipe_session_id,
+                ..admission::Facts::default()
+            },
+        }
+    }
+
     fn accept(&self) -> io::Result<(Role, Connection)> {
         let endpoints = self
-            .0
+            .endpoints
             .lock()
             .map_err(|_| io::Error::other("IPC listener unavailable"))?;
         loop {
@@ -332,6 +377,39 @@ mod tests {
         assert!(!wrong_token.probe());
         assert!(!mcp_client.probe());
         assert!(mcp_client.sensors().is_some());
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Windows test account with CYBERSPINE_TEST_USER_SID"]
+    fn real_pipe_refuses_mismatched_expected_session() {
+        let sid = std::env::var("CYBERSPINE_TEST_USER_SID").unwrap();
+        let mut mcp = [0; 32];
+        let mut ui = [0; 32];
+        getrandom::fill(&mut mcp).unwrap();
+        getrandom::fill(&mut ui).unwrap();
+        let mut server =
+            Server::bind_pipe(&sid, mcp, ui, Store::open_in_memory().unwrap()).unwrap();
+        let actual = server.listener.server_session;
+        // Only the expected value is synthetic. Keep the client, handle,
+        // token, identity lookups and admission path real.
+        server.listener.server_session ^= 1;
+        let client = Client::open_pipe(Role::Ui, ui, same_process);
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (role, mut stream) = server.listener.accept().unwrap();
+            let peer = server.listener.identity(&stream);
+            assert_eq!(peer.facts.pid, Some(std::process::id()));
+            assert_eq!(peer.facts.session_id, Some(actual));
+            assert_eq!(peer.facts.pipe_session_id, Some(actual));
+            assert!(
+                matches!(server.authorize(&mut stream, role, &peer, Instant::now),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied)
+            );
+            done.send(()).unwrap();
+        });
+        assert!(!client.probe());
         finished.recv_timeout(Duration::from_secs(10)).unwrap();
         worker.join().unwrap();
     }
