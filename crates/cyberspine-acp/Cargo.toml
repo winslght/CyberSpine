@@ -1,0 +1,15 @@
+[package]
+name = "cyberspine-acp"
+description = "Isolated ACP v1 client spike for a single specialist turn."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json = "=1.0.157"
+
+[[test]]
+name = "stdio"
+harness = false
