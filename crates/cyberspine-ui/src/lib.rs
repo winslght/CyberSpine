@@ -1,6 +1,8 @@
 //! Presentation only. No telemetry payloads, policy, approval tokens or IPC.
 use cyberspine_core::{Availability, RiskLevel, TimestampMs};
 
+pub mod confirmation;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
