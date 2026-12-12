@@ -101,12 +101,17 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     {
         let mut legacy = Store {
             connection: Connection::open(&path).unwrap(),
+            limits: Default::default(),
         };
         legacy
             .connection
             .execute_batch(include_str!("v1.sql"))
             .unwrap();
-        legacy.append_fact(&fact("first", 10)).unwrap();
+        legacy.connection.execute(
+            "INSERT INTO events VALUES (1,'first','peripheral.window.foreground','foreground_app',
+                10,10010,'internal','observed','Code.exe',?1)",
+            [fact("first", 10).payload.to_string()],
+        ).unwrap();
         legacy.connection.execute_batch("INSERT INTO current_state
             SELECT source,kind,fact_id,observed_at_ms,valid_until_ms,privacy,availability,payload_json FROM events;
             INSERT INTO current_state VALUES ('orphan','kind','missing',1,NULL,'internal','observed','{}');").unwrap();
@@ -114,7 +119,7 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     }
     for _ in 0..2 {
         let store = Store::open(&path).unwrap();
-        assert_eq!(schema_version(&store.connection).unwrap(), "2");
+        assert_eq!(schema_version(&store.connection).unwrap(), "3");
         assert_eq!(store.recent_facts(3).unwrap(), [fact("first", 10)]);
         assert_eq!(current(&store, 10).as_deref(), Some("first"));
         assert_eq!(
@@ -130,12 +135,12 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     }
     Connection::open(&path)
         .unwrap()
-        .execute("UPDATE schema_meta SET value='3'", [])
+        .execute("UPDATE schema_meta SET value='4'", [])
         .unwrap();
-    assert!(matches!(Store::open(&path), Err(StoreError::UnsupportedSchema(v)) if v == "3"));
+    assert!(matches!(Store::open(&path), Err(StoreError::UnsupportedSchema(v)) if v == "4"));
     assert_eq!(
         schema_version(&Connection::open(&path).unwrap()).unwrap(),
-        "3"
+        "4"
     );
 }
 
@@ -188,14 +193,14 @@ fn retention_enforces_age_and_each_cap_and_preserves_audit() {
             .into_iter()
             .map(|f| f.id)
             .collect::<Vec<_>>(),
-        ["2b", "1b", "0b", "0a"]
+        ["1b", "0b", "0a"]
     );
     assert_eq!(current(&store, 20), None);
     assert_eq!(
         store.search_fact_ids("keyed", 20).unwrap(),
         ["1b", "0b", "0a"]
     );
-    assert_eq!(store.verify_audit_chain().unwrap(), 1);
+    assert_eq!(store.verify_audit_chain().unwrap(), 5);
 }
 
 #[test]
@@ -330,4 +335,249 @@ fn failed_upgrade_rolls_back_schema_and_state() {
     db.execute("DROP TABLE event_search", []).unwrap();
     drop(db);
     assert!(Store::open(&path).is_ok());
+}
+
+fn marker_count(store: &Store) -> i64 {
+    store
+        .connection
+        .query_row("SELECT count(*) FROM private_markers", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn private_defaults_omit_envelope_from_database_wal_backup_and_audit() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ledger");
+    let mut store = Store::open(&path).unwrap();
+    store.append_fact(&fact("head", 9)).unwrap();
+    let mut f = fact("hiddenID", 10);
+    f.payload = json!("hiddenBody");
+    f.dedupe_key = Some("hiddenKey".into());
+    f.privacy = PrivacyLevel::Sensitive;
+    store.append_audited_fact(&f, 11).unwrap();
+    assert_eq!(current(&store, 11), None);
+    store.append_fact(&f).unwrap();
+    f.privacy = PrivacyLevel::Restricted;
+    f.source = "hiddenSource".into();
+    f.kind = "hiddenKind".into();
+    store
+        .append_fact_with_storage(&f, Some(12), SensitiveStorage::AllowPlaintext)
+        .unwrap();
+    assert_eq!(marker_count(&store), 3);
+    assert_eq!(store.recent_facts(10).unwrap(), [fact("head", 9)]);
+    assert!(store.current_facts(11).unwrap().is_empty());
+    let image = dir.0.join("image");
+    let receipt = store.backup(&image).unwrap();
+    assert_eq!((receipt.events, receipt.current, receipt.audit), (1, 0, 2));
+    for file in [&path, &dir.0.join("ledger-wal"), &image] {
+        assert!(
+            !std::fs::read(file)
+                .unwrap()
+                .windows(6)
+                .any(|w| w == b"hidden")
+        );
+    }
+    drop(store);
+    assert_eq!(marker_count(&Store::open(path).unwrap()), 3);
+}
+
+#[test]
+fn class_ttl_is_strict_and_shared_cap_counts_opted_in_sensitive_events() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut f = fact("explicit", 9);
+    f.privacy = PrivacyLevel::Sensitive;
+    store
+        .append_fact_with_storage(&f, None, SensitiveStorage::AllowPlaintext)
+        .unwrap();
+    assert_eq!(store.recent_facts(1).unwrap(), [f.clone()]);
+    assert!(store.search_fact_ids("foreground", 1).unwrap().is_empty());
+    f.observed_at_ms = 10;
+    store.append_fact(&f).unwrap();
+    let ttls = Ttls {
+        sensitive: 10,
+        ..Default::default()
+    };
+    let policy = Retention::default();
+    assert_eq!(store.sweep_batch(19, policy, ttls, 2).unwrap(), 0);
+    let capped = Retention {
+        sensitive: 1,
+        ..policy
+    };
+    assert_eq!(store.sweep_batch(19, capped, ttls, 2).unwrap(), 1);
+    assert!(store.recent_facts(1).unwrap().is_empty());
+    assert_eq!(store.sweep_batch(20, policy, ttls, 2).unwrap(), 0);
+    assert_eq!(store.sweep_batch(21, policy, ttls, 2).unwrap(), 1);
+    assert_eq!(store.sweep_batch(21, policy, ttls, 2).unwrap(), 0);
+    assert_eq!(store.verify_audit_chain().unwrap(), 2);
+    let detail:String = store.connection.query_row(
+        "SELECT detail_json FROM audit WHERE action='retention_sweep' AND subject='sensitive' ORDER BY id DESC LIMIT 1",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&detail).unwrap(),
+        json!({"count":1,"cutoff_ms":11})
+    );
+}
+
+#[test]
+fn batch_budget_spans_classes_and_failed_audit_rolls_back_all_deletes() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut f = fact("marker", 1);
+    f.privacy = PrivacyLevel::Restricted;
+    store.append_fact(&f).unwrap();
+    for n in 0..257 {
+        store.append_fact(&fact(&n.to_string(), 1)).unwrap();
+    }
+    let policy = Retention {
+        max_age_ms: 0,
+        ..Default::default()
+    };
+    let sweep = |s: &mut Store, limit| s.sweep_batch(2, policy, Ttls::default(), limit);
+    assert!(sweep(&mut store, 0).is_err());
+    assert!(sweep(&mut store, 257).is_err());
+    assert!(
+        store
+            .append_audit(2, "store", retention::ACTION, "internal", Value::Null)
+            .is_err()
+    );
+    store
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER reject BEFORE INSERT ON audit
+        WHEN NEW.subject='internal' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(sweep(&mut store, 256).is_err());
+    assert_eq!(marker_count(&store), 1);
+    assert_eq!(store.search_fact_ids("keyed", 300).unwrap().len(), 257);
+    assert_eq!(store.verify_audit_chain().unwrap(), 0);
+    store
+        .connection
+        .execute_batch("DROP TRIGGER reject")
+        .unwrap();
+    assert_eq!(sweep(&mut store, 256).unwrap(), 256);
+    assert_eq!(marker_count(&store), 0);
+    assert_eq!(store.recent_facts(300).unwrap().len(), 2);
+    assert_eq!(sweep(&mut store, 256).unwrap(), 2);
+    assert_eq!(sweep(&mut store, 256).unwrap(), 0);
+    assert_eq!(store.verify_audit_chain().unwrap(), 3);
+}
+
+#[test]
+fn legacy_private_or_unknown_rows_refuse_upgrade_without_data_loss() {
+    for privacy in ["sensitive", "restricted", "unknown"] {
+        let dir = TempDir::new();
+        let path = dir.0.join("legacy");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("v1.sql")).unwrap();
+        db.execute_batch(include_str!("v2.sql")).unwrap();
+        db.execute(
+            "INSERT INTO events VALUES (1,'id','s','k',1,NULL,?1,'observed',NULL,'{}')",
+            [privacy],
+        )
+        .unwrap();
+        drop(db);
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(path).unwrap();
+        assert_eq!(schema_version(&db).unwrap(), "2");
+        assert_eq!(
+            db.query_row("SELECT privacy FROM events", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            privacy
+        );
+    }
+}
+
+#[test]
+fn corrupt_metadata_blocks_open_and_sweep_without_partial_success() {
+    for damage in [
+        "UPDATE events SET privacy='sensitive'",
+        "UPDATE events SET privacy='unknown'",
+        "UPDATE private_markers SET observed_at_ms='bad'",
+        "UPDATE private_markers SET length_bucket=-1",
+    ] {
+        let dir = TempDir::new();
+        let path = dir.0.join("ledger");
+        let mut store = Store::open(&path).unwrap();
+        store.append_fact(&fact("one", 1)).unwrap();
+        let mut f = fact("two", 2);
+        f.kind = "other".into();
+        f.privacy = PrivacyLevel::Restricted;
+        store.append_fact(&f).unwrap();
+        store
+            .connection
+            .execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        store.connection.execute(damage, []).unwrap();
+        if damage.starts_with("UPDATE events") {
+            assert!(store.recent_facts(1).unwrap().is_empty());
+            assert!(store.current_facts(2).unwrap().is_empty());
+            assert_eq!(current(&store, 2), None);
+            assert!(store.search_fact_ids("keyed", 1).unwrap().is_empty());
+        }
+        assert!(store.prune_events_before(10).is_err());
+        assert_eq!(marker_count(&store), 1);
+        assert_eq!(store.verify_audit_chain().unwrap(), 0);
+        drop(store);
+        assert!(Store::open(path).is_err());
+    }
+}
+
+#[test]
+fn admission_limits_include_markers_and_allow_audited_cleanup() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut f = fact("marker", 1);
+    f.privacy = PrivacyLevel::Sensitive;
+    store.append_fact(&f).unwrap();
+    store.set_write_limits(WriteLimits {
+        max_rows: Some(1),
+        max_bytes: None,
+    });
+    assert!(matches!(
+        store.append_audited_fact(&f, 2),
+        Err(StoreError::CircuitOpen(Limit::Rows))
+    ));
+    store.set_write_limits(WriteLimits {
+        max_rows: None,
+        max_bytes: Some(1),
+    });
+    assert!(matches!(
+        store.append_fact(&f),
+        Err(StoreError::CircuitOpen(Limit::Bytes))
+    ));
+    assert_eq!(store.prune_events_before(2).unwrap(), 1);
+    assert_eq!(store.verify_audit_chain().unwrap(), 1);
+}
+
+#[test]
+fn unreadable_fact_does_not_echo_stored_values_or_return_partial_history() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.append_fact(&fact("old", 1)).unwrap();
+    store.append_fact(&fact("new", 2)).unwrap();
+    for column in ["availability", "payload_json"] {
+        store
+            .connection
+            .execute(
+                &format!("UPDATE events SET {column}='privateValue' WHERE fact_id='old'"),
+                [],
+            )
+            .unwrap();
+        let error = store.recent_facts(2).unwrap_err();
+        assert!(!format!("{error:?}").contains("privateValue"));
+        store
+            .connection
+            .execute("UPDATE events SET availability='observed'", [])
+            .unwrap();
+    }
+}
+
+#[test]
+fn ignored_marker_insert_rolls_back_head_invalidation() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.append_fact(&fact("head", 1)).unwrap();
+    store.connection.execute_batch("CREATE TRIGGER reject BEFORE INSERT ON private_markers BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let mut f = fact("new", 2);
+    f.privacy = PrivacyLevel::Sensitive;
+    assert!(store.append_audited_fact(&f, 2).is_err());
+    assert_eq!(current(&store, 2).as_deref(), Some("head"));
+    assert_eq!(store.verify_audit_chain().unwrap(), 0);
 }
