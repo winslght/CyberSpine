@@ -66,7 +66,7 @@ fn digest_epoch_expiry_and_unbound_source_fail_before_any_live_change() {
     let (mut host, calls) = running(None);
     let old = host.settings().clone();
     let next = change(&host, "limbs=false", "limbs=true");
-    let proof = host.confirm_settings(at(0), &next, Consent::Explicit);
+    let proof = host.simulate_review(at(0), &next);
     let swapped = next
         .import(
             &next.export().replace("timeout_ms=2000", "timeout_ms=1999"),
@@ -74,13 +74,13 @@ fn digest_epoch_expiry_and_unbound_source_fail_before_any_live_change() {
         )
         .unwrap();
     assert!(host.apply_settings(at(1), swapped, proof).is_err());
-    let proof = host.confirm_settings(at(0), &next, Consent::Explicit);
+    let proof = host.simulate_review(at(0), &next);
     assert!(
         host.apply_settings(at(60_000), next.clone(), proof)
             .is_err()
     );
     let (other, _) = running(None);
-    let proof = other.confirm_settings(at(0), &next, Consent::Explicit);
+    let proof = other.simulate_review(at(0), &next);
     assert!(host.apply_settings(at(1), next.clone(), proof).is_err());
     let partial = old
         .import(
@@ -90,14 +90,14 @@ fn digest_epoch_expiry_and_unbound_source_fail_before_any_live_change() {
             Consent::Explicit,
         )
         .unwrap();
-    let proof = host.confirm_settings(at(0), &partial, Consent::Explicit);
+    let proof = host.simulate_review(at(0), &partial);
     assert!(host.apply_settings(at(1), partial, proof).is_err());
     assert_eq!(host.settings(), &old);
     assert_eq!(host.policy().high_water_ms(), Some(0));
     assert_eq!(host.poll(at(1)).unwrap(), 1);
     assert_eq!(calls.get(), 1);
-    let stale = host.confirm_settings(at(1), &next, Consent::Explicit);
-    let proof = host.confirm_settings(at(1), &next, Consent::Explicit);
+    let stale = host.simulate_review(at(1), &next);
+    let proof = host.simulate_review(at(1), &next);
     host.apply_settings(at(1), next.clone(), proof).unwrap();
     assert_eq!(
         host.dispatch_limb(at(1), Unlocked, &task(), |_| Ok(7))
@@ -248,7 +248,7 @@ fn failed_audit_blocks_widening_but_revokes_and_flushes_in_order() {
     host.install_test_store(Store::open(&path).unwrap());
     let next = change(&host, "limbs=false", "limbs=true");
     assert!(host.apply_settings(at(1), next.clone(), None).is_err());
-    let proof = host.confirm_settings(at(1), &next, Consent::Explicit);
+    let proof = host.simulate_review(at(1), &next);
     host.apply_settings(at(1), next.clone(), proof).unwrap();
     // Release the resident's exclusive SQLite lock for inspection and fault injection.
     host.install_test_store(Store::open_in_memory().unwrap());
@@ -266,7 +266,7 @@ fn failed_audit_blocks_widening_but_revokes_and_flushes_in_order() {
     drop(db);
     host.install_test_store(Store::open(&path).unwrap());
     let wider = change(&host, "timeout_ms=2000", "timeout_ms=2001");
-    let proof = host.confirm_settings(at(2), &wider, Consent::Explicit);
+    let proof = host.simulate_review(at(2), &wider);
     assert!(matches!(
         host.apply_settings(at(2), wider, proof),
         Err(Error::Store(_))
@@ -304,7 +304,7 @@ fn failed_audit_blocks_widening_but_revokes_and_flushes_in_order() {
     db.execute_batch("DROP TRIGGER refuse; CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.created_at_ms=4 BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
     drop(db);
     host.install_test_store(Store::open(&path).unwrap());
-    let proof = host.confirm_settings(at(5), &next, Consent::Explicit);
+    let proof = host.simulate_review(at(5), &next);
     assert!(host.apply_settings(at(5), next.clone(), proof).is_err());
     assert!(host.audit_degraded());
     assert!(!host.policy().may_collect(Power));
@@ -315,7 +315,7 @@ fn failed_audit_blocks_widening_but_revokes_and_flushes_in_order() {
     db.execute_batch("DROP TRIGGER refuse").unwrap();
     drop(db);
     host.install_test_store(Store::open(&path).unwrap());
-    let proof = host.confirm_settings(at(6), &next, Consent::Explicit);
+    let proof = host.simulate_review(at(6), &next);
     host.apply_settings(at(6), next, proof).unwrap();
     assert!(!host.audit_degraded());
     assert_eq!(host.verify_empty_audit_details().unwrap(), 7);
@@ -341,9 +341,15 @@ fn changing_only_the_basis_requires_bound_consent_even_at_zero_offset() {
     let local = host.settings().clone();
     let legacy = change(&host, "schema_version=2", "schema_version=1");
     assert!(host.apply_settings(at(0), legacy.clone(), None).is_err());
-    let proof = host.confirm_settings(at(0), &legacy, Consent::Explicit);
-    assert!(host.apply_settings(at(0), local.clone(), proof).is_err());
-    let proof = host.confirm_settings(at(0), &legacy, Consent::Explicit);
+    let proof = host.simulate_review(at(0), &legacy);
+    // A mismatched witness cannot veto an unchanged snapshot.
+    host.apply_settings(at(0), local.clone(), proof).unwrap();
+    let wrong_basis = host.simulate_review(at(0), &local);
+    assert!(
+        host.apply_settings(at(0), legacy.clone(), wrong_basis)
+            .is_err()
+    );
+    let proof = host.simulate_review(at(0), &legacy);
     host.apply_settings(at(0), legacy, proof).unwrap();
 
     // 22:00 UTC is midnight locally, outside this fixture's 22:00–23:59.
@@ -351,7 +357,7 @@ fn changing_only_the_basis_requires_bound_consent_even_at_zero_offset() {
     host.poll(now).unwrap();
     assert!(host.policy().quiet());
     assert!(host.apply_settings(now, local.clone(), None).is_err());
-    let proof = host.confirm_settings(now, &local, Consent::Explicit);
+    let proof = host.simulate_review(now, &local);
     host.apply_settings(now, local, proof).unwrap();
     assert!(!host.policy().quiet());
 }
@@ -362,10 +368,9 @@ fn missing_offset_blocks_work_and_settings_until_a_fresh_sample() {
     let (mut host, _) = running(None);
     configure(&mut host, 0, |s| s.replace("limbs=false", "limbs=true"));
     let unknown = Clock::sample(1, &WindowsOffsetStub);
-    assert!(
-        host.confirm_settings(unknown, host.settings(), Consent::Explicit)
-            .is_none()
-    );
+    let next = change(&host, "timeout_ms=2000", "timeout_ms=2001");
+    let witness = host.simulate_review(at(0), &next);
+    assert!(host.apply_settings(unknown, next, witness).is_err());
     assert!(
         host.apply_settings(unknown, host.settings().clone(), None)
             .is_err()
@@ -526,7 +531,7 @@ fn silently_refused_erasure_blocks_reactivation_until_retry() {
     host.apply_settings(at(2), disabled, None).unwrap();
     assert!(!host.policy().may_collect(Power));
     assert!(host.audited_snapshot(at(2)).unwrap().facts.is_empty());
-    let proof = host.confirm_settings(at(3), &enabled, Consent::Explicit);
+    let proof = host.simulate_review(at(3), &enabled);
     assert!(host.apply_settings(at(3), enabled.clone(), proof).is_err());
     assert!(host.audit_degraded());
     host.install_test_store(Store::open_in_memory().unwrap());
@@ -534,7 +539,7 @@ fn silently_refused_erasure_blocks_reactivation_until_retry() {
     db.execute_batch("DROP TRIGGER refuse").unwrap();
     drop(db);
     host.install_test_store(Store::open(&path).unwrap());
-    let proof = host.confirm_settings(at(4), &enabled, Consent::Explicit);
+    let proof = host.simulate_review(at(4), &enabled);
     host.apply_settings(at(4), enabled, proof).unwrap();
     assert!(!host.audit_degraded());
     assert!(host.audited_snapshot(at(4)).unwrap().facts.is_empty());
@@ -555,4 +560,106 @@ fn stale_model_work_cannot_disclose_or_return_a_plan() {
         assert!(matches!(result, Err(Error::Cognition(ModelError::Privacy))));
         assert_eq!(brain.0.len(), usize::from(!stale_before_dispatch));
     }
+}
+
+#[test]
+fn restart_rejects_the_previous_controllers_witness_at_the_same_time() {
+    let mut host = Controller::new(at(0), None, Duration::ZERO, vec![]).unwrap();
+    host.start(at(0));
+    let next = change(&host, "limbs=false", "limbs=true");
+    let old = host.simulate_review(at(0), &next);
+    let saved = host.policy().lifecycle_snapshot().unwrap();
+    drop(host);
+    let mut restarted = Controller::restart(
+        at(0),
+        None,
+        Duration::ZERO,
+        vec![],
+        saved,
+        RestartPolicy::ResumeRunning,
+    )
+    .unwrap();
+    assert!(matches!(
+        restarted.apply_settings(at(0), next.clone(), old),
+        Err(Error::Rejected)
+    ));
+    assert_eq!(restarted.settings(), &Settings::default());
+    let fresh = restarted.simulate_review(at(0), &next);
+    restarted.apply_settings(at(0), next, fresh).unwrap();
+}
+
+#[test]
+fn simulated_foreign_reviews_cannot_grant_access_or_veto_revocation() {
+    use cyberspine_ui::settings_confirmation::{SettingsReview, SyntheticReviewer};
+    let (mut host, calls) = running(None);
+    let next = change(&host, "limbs=false", "limbs=true");
+    let foreign = SyntheticReviewer::default();
+    assert!(foreign.simulate(host.review_settings(&next), 0).is_none());
+    let forged = || foreign.simulate(SettingsReview::new(&next, foreign.revision()), 0);
+    assert!(matches!(
+        host.apply_settings(at(0), next.clone(), forged()),
+        Err(Error::Rejected)
+    ));
+    let disabled = change(&host, "power=true", "power=false");
+    host.apply_settings(at(60_000), disabled.clone(), forged())
+        .unwrap();
+    assert_eq!(host.settings(), &disabled);
+    assert_eq!(host.poll(at(60_000)).unwrap(), 0);
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn witness_failures_have_only_fixed_audit_codes_and_no_runtime_effect() {
+    use cyberspine_ui::settings_confirmation::SyntheticReviewer;
+    let (mut host, _) = running(None);
+    let path = std::env::temp_dir().join(format!("witness-{}.db", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    host.install_test_store(Store::open(&path).unwrap());
+    let old = host.settings().clone();
+    let next = change(&host, "limbs=false", "limbs=true");
+    let mut spent = host.simulate_review(at(0), &next).unwrap();
+    assert!(
+        spent
+            .consume(&next, &SyntheticReviewer::default().revision(), 0)
+            .is_err()
+    );
+    let (other, _) = running(None);
+    for (time, witness) in [
+        (0, Some(spent)),
+        (0, other.simulate_review(at(0), &next)),
+        (0, host.simulate_review(at(0), &old)),
+        (0, host.simulate_review(at(1), &next)),
+        (60_000, host.simulate_review(at(0), &next)),
+    ] {
+        assert!(matches!(
+            host.apply_settings(at(time), next.clone(), witness),
+            Err(Error::Rejected)
+        ));
+        assert_eq!(host.settings(), &old);
+    }
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 5);
+    host.install_test_store(Store::open_in_memory().unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let reasons: Vec<String> = db
+        .prepare(
+            "SELECT subject FROM audit
+                  WHERE action='settings_rejected' AND detail_json='null' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        reasons,
+        [
+            "witness_replay",
+            "witness_revision",
+            "witness_digest",
+            "witness_rollback",
+            "witness_expired"
+        ]
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

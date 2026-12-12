@@ -8,7 +8,7 @@ pub use cyberspine_policy::settings::{Consent, Settings};
 use cyberspine_policy::settings::{QuietBasis, Sensor as Source};
 use cyberspine_resident::SettingsWindow;
 use cyberspine_resident::governor::ModelCaps;
-use sha2::{Digest, Sha256};
+use cyberspine_ui::settings_confirmation::{ConfirmationWitness, SettingsReview, WitnessError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,18 +20,6 @@ const SOURCES: [(SourceId, Source); 6] = [
     (SourceId::CpuLoad, Source::CpuLoad),
     (SourceId::MemoryLoad, Source::MemoryLoad),
 ];
-
-/// Process-local, single-transition proof. A new controller or successful
-/// apply allocates a fresh identity, including for an ABA transition.
-pub struct SettingsConsent {
-    epoch: Arc<()>,
-    digest: [u8; 32],
-    issued: i64,
-}
-
-fn digest(settings: &Settings) -> [u8; 32] {
-    Sha256::digest(settings.export().as_bytes()).into()
-}
 
 fn widens(old: &Settings, next: &Settings) -> bool {
     let a = old.local_model();
@@ -67,33 +55,29 @@ impl<A: AuditSink> ResidentController<A> {
         &self.settings
     }
 
-    /// Trusted host only, immediately after explicit confirmation of next.
-    /// Import consent alone never grants runtime access. Confirmation is
-    /// valid for 60 seconds from the trusted host's confirmation clock.
-    pub fn confirm_settings(
+    /// The active identity never leaves the resident except inside opaque
+    /// reviews and witnesses. These retain the allocation across controller
+    /// replacement and ABA. No identity or witness is persisted or decoded.
+    pub fn review_settings(&self, next: &Settings) -> SettingsReview {
+        SettingsReview::new(next, self.generations.revision.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_review(
         &self,
         clock: Clock,
         next: &Settings,
-        consent: Consent,
-    ) -> Option<SettingsConsent> {
-        if consent != Consent::Explicit
-            || clock.unix_ms < self.policy.high_water_ms()?
-            || !clock.valid_offset()
-        {
-            return None;
-        }
-        Some(SettingsConsent {
-            epoch: self.generations.revision.clone(),
-            digest: digest(next),
-            issued: clock.unix_ms,
-        })
+    ) -> Option<ConfirmationWitness> {
+        self.generations
+            .reviewer
+            .simulate(self.review_settings(next), clock.unix_ms)
     }
 
     fn rejection(
         &self,
         clock: Clock,
         next: &Settings,
-        proof: Option<&SettingsConsent>,
+        witness: Option<ConfirmationWitness>,
         widening: bool,
     ) -> Option<&'static str> {
         if !matches!(self.policy.state(), State::Running | State::Paused(_))
@@ -105,20 +89,18 @@ impl<A: AuditSink> ResidentController<A> {
         {
             return Some("invalid_state");
         }
-        if let Some(proof) = proof {
-            if !Arc::ptr_eq(&self.generations.revision, &proof.epoch)
-                || clock.unix_ms < proof.issued
-                || clock.unix_ms.abs_diff(proof.issued) >= 60_000
-            {
-                return Some("stale_consent");
-            }
-            if digest(next) != proof.digest {
-                return Some("snapshot_mismatch");
-            }
-        }
         if widening {
-            if proof.is_none() {
+            let Some(mut witness) = witness else {
                 return Some("consent_required");
+            };
+            if let Err(error) = witness.consume(next, &self.generations.revision, clock.unix_ms) {
+                return Some(match error {
+                    WitnessError::Replay => "witness_replay",
+                    WitnessError::RevisionMismatch => "witness_revision",
+                    WitnessError::DigestMismatch => "witness_digest",
+                    WitnessError::Expired => "witness_expired",
+                    WitnessError::ClockRollback => "witness_rollback",
+                });
             }
             if self.policy.recovery().is_some() {
                 return Some("recovery");
@@ -143,14 +125,30 @@ impl<A: AuditSink> ResidentController<A> {
         self.pending.flush(&mut state.store)
     }
 
+    /// The resident supplies its authoritative clock sample here. A widening
+    /// consumes the witness in this call, with no transferable runtime grant.
+    /// A non-widening drops any supplied witness without inspecting it.
+    ///
+    /// ```compile_fail
+    /// use cyberspine_agent::resident::{Clock, Consent, DropAudit, ResidentController, Settings};
+    /// fn bypass(host: &mut ResidentController<Vec<DropAudit>>, now: Clock, next: Settings) {
+    ///     let _ = host.confirm_settings(now, &next, Consent::Explicit);
+    /// }
+    /// ```
+    /// ```compile_fail
+    /// use cyberspine_agent::resident::{Clock, Consent, DropAudit, ResidentController, Settings};
+    /// fn bypass(host: &mut ResidentController<Vec<DropAudit>>, now: Clock, next: Settings) {
+    ///     let _ = host.apply_settings(now, next, Some(Consent::Explicit));
+    /// }
+    /// ```
     pub fn apply_settings(
         &mut self,
         clock: Clock,
         next: Settings,
-        proof: Option<SettingsConsent>,
+        witness: Option<ConfirmationWitness>,
     ) -> Result<(), Error> {
         let widening = widens(&self.settings, &next);
-        if let Some(reason) = self.rejection(clock, &next, proof.as_ref(), widening) {
+        if let Some(reason) = self.rejection(clock, &next, witness, widening) {
             self.agent.state()?.store.append_audit(
                 clock.unix_ms,
                 "agent",
@@ -163,7 +161,7 @@ impl<A: AuditSink> ResidentController<A> {
         let record = Record {
             time: clock.unix_ms,
             action: "settings_applied",
-            subject: if proof.is_some() {
+            subject: if widening {
                 "confirmed"
             } else {
                 "non_widening"
@@ -241,7 +239,7 @@ impl<A: AuditSink> ResidentController<A> {
                 cyberspine_cognition::CognitionLoop::new(Default::default(), self.agent.cooldown);
         }
         self.settings = next;
-        self.generations.revision = Arc::new(());
+        self.generations.rotate();
     }
 }
 

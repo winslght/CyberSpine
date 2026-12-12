@@ -6,7 +6,7 @@ fn configure(host: &mut Controller, time: i64, edit: impl FnOnce(String) -> Stri
         .settings()
         .import(&edit(host.settings().export()), Consent::Explicit)
         .unwrap();
-    let proof = host.confirm_settings(at(time), &next, Consent::Explicit);
+    let proof = host.simulate_review(at(time), &next);
     host.apply_settings(at(time), next, proof).unwrap();
 }
 

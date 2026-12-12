@@ -37,7 +37,7 @@ fn host(hours: Option<QuietHours>) -> Host {
             crate::resident::Consent::Absent,
         )
         .unwrap();
-    let proof = host.confirm_settings(at(0), &next, crate::resident::Consent::Explicit);
+    let proof = host.simulate_review(at(0), &next);
     host.apply_settings(at(0), next, proof).unwrap();
     host
 }

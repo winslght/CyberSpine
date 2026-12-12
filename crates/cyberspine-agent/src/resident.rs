@@ -6,7 +6,8 @@ mod mind;
 mod projection;
 mod settings;
 pub use mind::Metered;
-pub use settings::{Consent, Settings, SettingsConsent};
+pub use settings::{Consent, Settings};
+pub mod synthetic;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
 pub use cyberspine_resident::Session;
@@ -89,7 +90,7 @@ impl<A: AuditSink> ResidentController<A> {
         settings::configure(&mut policy, &settings, clock);
         Ok(Self {
             settings,
-            generations: Default::default(),
+            generations: generation::Generations::new(),
             pending: Default::default(),
             agent: Agent::new_at(Store::open_in_memory()?, cooldown, clock.unix_ms)?,
             policy,

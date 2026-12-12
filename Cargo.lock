@@ -103,6 +103,7 @@ dependencies = [
  "cyberspine-scheduler",
  "cyberspine-sensing",
  "cyberspine-store",
+ "cyberspine-ui",
  "rusqlite",
  "serde_json",
  "sha2",

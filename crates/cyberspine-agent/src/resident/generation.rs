@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Default)]
 pub(super) struct Generations {
     pub revision: Arc<()>,
+    #[cfg(test)]
+    pub reviewer: cyberspine_ui::settings_confirmation::SyntheticReviewer,
     pub sources: BTreeMap<SourceId, Arc<()>>,
     stale: u64,
 }
@@ -16,6 +18,24 @@ pub(super) struct Stamp {
 }
 
 impl Generations {
+    pub fn new() -> Self {
+        let mut generations = Self::default();
+        generations.rotate();
+        generations
+    }
+
+    pub fn rotate(&mut self) {
+        #[cfg(not(test))]
+        {
+            self.revision = Arc::new(());
+        }
+        #[cfg(test)]
+        {
+            self.reviewer = Default::default();
+            self.revision = self.reviewer.revision();
+        }
+    }
+
     pub fn capture(&self) -> Stamp {
         Stamp {
             settings_revision: self.revision.clone(),
