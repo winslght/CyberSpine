@@ -1,4 +1,6 @@
 //! Single-use ACP v1 adapter. External process launches go through Workspace.
+#[cfg(any(windows, test))]
+mod limits;
 mod process;
 mod stdio;
 pub use stdio::Workspace;

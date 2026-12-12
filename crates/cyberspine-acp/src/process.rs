@@ -37,8 +37,15 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let (group, child) = Group::spawn(command)?;
+    pub fn spawn(
+        command: &mut Command,
+        #[cfg(windows)] limits: &crate::limits::JobLimits,
+    ) -> io::Result<Self> {
+        let (group, child) = Group::spawn(
+            command,
+            #[cfg(windows)]
+            limits,
+        )?;
         Ok(Self {
             group,
             child,
