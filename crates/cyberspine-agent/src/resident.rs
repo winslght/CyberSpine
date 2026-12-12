@@ -10,7 +10,7 @@ pub use settings::{ConfirmationWitness, Consent, Settings, SettingsReview};
 pub mod synthetic;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
-use cyberspine_mcp::{ResidentState, ResidentStatus};
+use cyberspine_mcp::ResidentStatus;
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
 use cyberspine_resident::{
@@ -270,22 +270,14 @@ impl<A: AuditSink> ResidentController<A> {
             .read(
                 "resident_status",
                 || Ok(clock.unix_ms),
-                |agent, _| {
-                    if session != Session::Unlocked || self.policy.recovery().is_some() {
+                |_, _| {
+                    if session != Session::Unlocked
+                        || self.policy.recovery().is_some()
+                        || !matches!(self.policy.state(), State::Running | State::Paused(_))
+                    {
                         return Err(Error::Rejected);
                     }
-                    let state = match self.policy.state() {
-                        State::Running => ResidentState::Running,
-                        State::Paused(_) => ResidentState::Paused,
-                        _ => return Err(Error::Rejected),
-                    };
-                    Ok(ResidentStatus {
-                        state,
-                        audit_degraded: self.audit_degraded(),
-                        pending_revocations: agent.store.pending_revocation_count()?,
-                        settings_revision_present: agent.store.settings_revision().is_ok(),
-                        quiet_hours_active: self.policy.quiet(),
-                    })
+                    Ok(ResidentStatus::Available)
                 },
             )
             .ok_or(Error::Unavailable)

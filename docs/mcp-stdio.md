@@ -43,6 +43,33 @@ eligible reading exists for that source. An explicit live `unavailable`
 reading stays unavailable. No older observation replaces an expired head.
 
 
+## Resident availability
+
+`resident_status` is callable by name with empty arguments and never appears
+in `tools/list`, even with an opted-in provider. Opt-in is local to the host.
+The stdio example in `cyberspine-agent` uses a synthetic unlocked session.
+Neither the stored-state nor the IPC bridge supplies a trusted session.
+
+An opted-in host supplies a fresh session observation for each call. The
+agent audits the attempt before projection, including denied reads. Only
+an unlocked, running or paused resident outside recovery can return
+`{"availability":"available"}` with `isError: false`. Quiet hours do not
+change this result. No counters, revisions, timestamps, session identifiers
+or other health fields are returned.
+
+Locked or unknown sessions, recovery, other ineligible states, absent
+opt-in and failed audit writes all return the same tool result with
+`isError: true` and only `{"availability":"unavailable"}` in both text and
+structured content. No opt-in means no provider read. Nonempty arguments
+are rejected before checking opt-in.
+
+**Residual disclosure.** A limb can poll the availability bit and use its
+own clock to infer possible lock or unlock times. A refusal never identifies
+the cause. Equal result bytes do not guarantee equal latency. An opted-in
+read can incur ledger I/O that an opted-out call skips. Local audit records
+also reflect attempts. This contract covers MCP responses, not constant-time
+execution or protection against direct access to the ledger.
+
 ## Dependency decision
 
 - Pin [official rmcp 3.13.0](https://docs.rs/crate/rmcp/3.13.0) for server

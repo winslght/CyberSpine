@@ -330,16 +330,17 @@ fn status_audits_denials_and_reports_only_known_unlocked_states() {
     for session in [Locked, Unknown] {
         assert!(host.audited_status(at(0), session).is_err());
     }
-    assert!(
-        host.audited_status(at(0), Unlocked)
-            .unwrap()
-            .quiet_hours_active
+    assert!(host.policy().quiet());
+    let available = json!({"availability":"available"});
+    assert_eq!(
+        json!(host.audited_status(at(0), Unlocked).unwrap()),
+        available
     );
     for mode in [Pause::Sensing, Pause::Full] {
         host.pause(at(1), mode);
         assert!(host.audited_status(at(1), Locked).is_err());
         let status = host.audited_status(at(1), Unlocked).unwrap();
-        assert_eq!(json!(status.state), "paused");
+        assert_eq!(json!(status), available);
         assert_eq!(host.policy().state(), Phase::Paused(mode));
         host.resume(at(1));
     }
@@ -374,13 +375,7 @@ fn status_excludes_settings_sources_and_audit_payloads() {
         .audited_status(at(60_000), crate::resident::Session::Unlocked)
         .unwrap();
     let wire = json!(status);
-    assert_eq!(
-        wire,
-        json!({
-            "state":"running", "audit_degraded":false, "pending_revocations":0,
-            "settings_revision_present":true, "quiet_hours_active":false
-        })
-    );
+    assert_eq!(wire, json!({"availability":"available"}));
     for marker in [
         "1739",
         "timeout_ms",

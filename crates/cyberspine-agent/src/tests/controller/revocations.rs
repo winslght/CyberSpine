@@ -356,7 +356,7 @@ fn crash_boundaries_keep_access_closed_and_retry_erasure_before_grant() {
 }
 
 #[test]
-fn status_observes_backlog_without_draining_and_requires_its_own_audit() {
+fn status_hides_backlog_without_draining_and_requires_its_own_audit() {
     use crate::resident::Session::Unlocked;
     let ledger = Ledger::new("status");
     // The resident owns an exclusive connection. Install both faults before launch.
@@ -373,14 +373,15 @@ fn status_observes_backlog_without_draining_and_requires_its_own_audit() {
     reduce_timeout(&mut host, 1);
     for _ in 0..2 {
         let status = host.audited_status(at(1), Unlocked).unwrap();
-        assert!(status.audit_degraded);
-        assert_eq!(status.pending_revocations, 1);
+        assert!(host.audit_degraded());
+        assert_eq!(json!(status), json!({"availability":"available"}));
         assert_eq!(pending(&host), 1);
     }
     host.flush_revocations().unwrap();
     let status = host.audited_status(at(2), Unlocked).unwrap();
-    assert!(!status.audit_degraded);
-    assert_eq!(status.pending_revocations, 0);
+    assert!(!host.audit_degraded());
+    assert_eq!(pending(&host), 0);
+    assert_eq!(json!(status), json!({"availability":"available"}));
     assert_eq!(host.verify_empty_audit_details().unwrap(), 4);
 
     assert!(matches!(
@@ -388,4 +389,44 @@ fn status_observes_backlog_without_draining_and_requires_its_own_audit() {
         Err(Error::Unavailable)
     ));
     assert_eq!(host.verify_audit().unwrap(), 4);
+}
+
+#[test]
+fn status_refusals_are_byte_identical_to_no_opt_in() {
+    use crate::resident::Session::{Locked, Unknown, Unlocked};
+    use cyberspine_mcp::resident_status_result;
+
+    let ledger = Ledger::new("status-refusals");
+    ledger.sql(
+        "CREATE TRIGGER deny_status BEFORE INSERT ON audit
+         WHEN NEW.subject='resident_status' AND NEW.created_at_ms=3
+         BEGIN SELECT RAISE(ABORT,'audit-canary'); END;",
+    );
+    let mut host = ledger.launch();
+    host.start(at(0));
+    let encode = |status| serde_json::to_vec(&resident_status_result(status)).unwrap();
+    let unavailable = encode(None);
+    for session in [Locked, Unknown] {
+        assert_eq!(
+            encode(host.audited_status(at(1), session).ok()),
+            unavailable
+        );
+    }
+    assert_ne!(
+        encode(host.audited_status(at(2), Unlocked).ok()),
+        unavailable
+    );
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 3);
+    assert_eq!(
+        encode(host.audited_status(at(3), Unlocked).ok()),
+        unavailable
+    );
+    assert_eq!(host.verify_audit().unwrap(), 3);
+    // Roll back the clock to enter recovery with a writable audit log.
+    assert_eq!(
+        encode(host.audited_status(at(1), Unlocked).ok()),
+        unavailable
+    );
+    assert!(host.policy().recovery().is_some());
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 4);
 }

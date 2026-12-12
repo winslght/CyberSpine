@@ -26,24 +26,11 @@ pub struct SensorStatus {
     pub availability: Availability,
 }
 
-/// Locked and unknown sessions have no serializable status. Returning the
-/// usual unavailable error keeps even the reason for refusal private.
+/// A successful audited read conveys only availability.
 #[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResidentState {
-    Running,
-    Paused,
-}
-
-/// Closed projection with no free-form fields or transferable revision.
-#[derive(serde::Serialize)]
-pub struct ResidentStatus {
-    pub state: ResidentState,
-    pub audit_degraded: bool,
-    /// Durable backlog only. Volatile failures can still set audit_degraded.
-    pub pending_revocations: usize,
-    pub settings_revision_present: bool,
-    pub quiet_hours_active: bool,
+#[serde(tag = "availability", rename_all = "snake_case")]
+pub enum ResidentStatus {
+    Available,
 }
 
 /// Projected admissions only. Raw memory never crosses this boundary.
@@ -106,10 +93,6 @@ fn tools(provider: &impl Provider) -> Vec<Tool> {
         HISTORY,
         "Read audited historical admissions, separate from live facts.",
     )))
-    .chain(provider.has_resident_status().then_some((
-        RESIDENT_STATUS,
-        "Read audited resident health and durable pending revocation count.",
-    )))
     .map(|(name, description)| {
         let schema = json!({"type":"object","properties":{},"additionalProperties":false});
         Tool::new(name, description, schema.as_object().unwrap().clone())
@@ -153,6 +136,18 @@ pub fn filter_kinds(view: &mut ContextSnapshot, gate: &DisclosureGate<'_>) -> us
     dropped
 }
 
+fn tool_result(value: Option<serde_json::Value>) -> CallToolResult {
+    match value {
+        Some(value) => CallToolResult::structured(value),
+        None => CallToolResult::structured_error(json!({"availability":"unavailable"})),
+    }
+}
+
+/// Encode the same refusal for every missing projection, including audit failure.
+pub fn resident_status_result(status: Option<ResidentStatus>) -> CallToolResult {
+    tool_result(status.map(|status| json!(status)))
+}
+
 struct Bridge<P>(P);
 
 impl<P: Provider> Bridge<P> {
@@ -186,8 +181,14 @@ impl<P: Provider> Bridge<P> {
                     })
                     .then(|| json!({"history":history}))
             }),
-            RESIDENT_STATUS if self.0.has_resident_status() => {
-                self.0.resident_status().map(|status| json!(status))
+            // Direct calls only. Neither discovery nor refusal reveals opt-in.
+            RESIDENT_STATUS => {
+                let status = if self.0.has_resident_status() {
+                    self.0.resident_status()
+                } else {
+                    None
+                };
+                return Ok(resident_status_result(status));
             }
             STATUS => self.0.sensors().map(|sensors| {
                 let sensors: Vec<_> = sensors.into_iter().map(|s| json!({
@@ -197,10 +198,7 @@ impl<P: Provider> Bridge<P> {
             }),
             _ => return Err(ErrorData::invalid_params("Unknown tool", None)),
         };
-        Ok(match result {
-            Some(value) => CallToolResult::structured(value),
-            None => CallToolResult::structured_error(json!({"availability":"unavailable"})),
-        })
+        Ok(tool_result(result))
     }
 }
 
@@ -291,21 +289,19 @@ mod tests {
         }
     }
 
-    struct StatusFixture(bool);
+    struct StatusFixture {
+        opted_in: bool,
+        available: bool,
+    }
 
     impl Provider for StatusFixture {
         fn has_resident_status(&self) -> bool {
-            true
+            self.opted_in
         }
 
         fn resident_status(&self) -> Option<ResidentStatus> {
-            self.0.then_some(ResidentStatus {
-                state: ResidentState::Paused,
-                audit_degraded: true,
-                pending_revocations: 2,
-                settings_revision_present: false,
-                quiet_hours_active: true,
-            })
+            assert!(self.opted_in, "disabled provider must never be queried");
+            self.available.then_some(ResidentStatus::Available)
         }
 
         fn snapshot(&self) -> Option<ContextSnapshot> {
@@ -318,36 +314,61 @@ mod tests {
     }
 
     #[test]
-    fn resident_status_requires_opt_in_and_rejects_client_session() {
+    fn resident_status_discovery_is_independent_of_opt_in() {
+        let list = |opted_in| {
+            let provider = StatusFixture {
+                opted_in,
+                available: true,
+            };
+            let result = ListToolsResult::with_all_items(tools(&provider));
+            assert!(Bridge(provider).get_tool(RESIDENT_STATUS).is_none());
+            serde_json::to_vec(&result).unwrap()
+        };
+        assert_eq!(list(true), list(false));
+    }
+
+    #[test]
+    fn resident_status_has_one_refusal_and_one_success() {
         let request = || CallToolRequestParams::new(RESIDENT_STATUS);
-        assert!(Bridge(Disconnected).get_tool(RESIDENT_STATUS).is_none());
-        assert!(Bridge(Disconnected).read(request()).is_err());
-        let bridge = Bridge(StatusFixture(true));
-        let tool = json!(bridge.get_tool(RESIDENT_STATUS).unwrap());
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
-        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        let mut forged = request();
-        forged.arguments = Some(
-            json!({"session":"unlocked","role":"ui"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
-        assert!(bridge.read(forged).is_err());
-        let expected = json!({
-            "state":"paused","audit_degraded":true,"pending_revocations":2,
-            "settings_revision_present":false,"quiet_hours_active":true
-        });
-        for (allowed, data) in [
-            (true, expected),
-            (false, json!({"availability":"unavailable"})),
-        ] {
-            let wire = json!(Bridge(StatusFixture(allowed)).read(request()).unwrap());
-            assert_eq!(wire["isError"], !allowed);
-            assert_eq!(wire["structuredContent"], data);
+        let generic = Bridge(Disconnected)
+            .read(CallToolRequestParams::new(STATUS))
+            .unwrap();
+        let unavailable = serde_json::to_vec(&generic).unwrap();
+        for opted_in in [false, true] {
+            let bridge = Bridge(StatusFixture {
+                opted_in,
+                available: !opted_in,
+            });
             assert_eq!(
-                wire["content"],
-                json!([{"type":"text","text":data.to_string()}])
+                serde_json::to_vec(&bridge.read(request()).unwrap()).unwrap(),
+                unavailable
+            );
+            let mut forged = request();
+            forged.arguments = Some(
+                json!({"session":"unlocked","role":"ui"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            assert!(bridge.read(forged).is_err());
+        }
+        let bridge = Bridge(StatusFixture {
+            opted_in: true,
+            available: true,
+        });
+        for (result, allowed, availability) in [
+            (bridge.read(request()).unwrap(), true, "available"),
+            (generic, false, "unavailable"),
+        ] {
+            let data = json!({"availability":availability});
+            assert_eq!(
+                json!(result),
+                json!({
+                    "resultType": "complete",
+                    "isError": !allowed,
+                    "structuredContent": data,
+                    "content":[{"type":"text","text":data.to_string()}]
+                })
             );
         }
     }
