@@ -2,10 +2,11 @@
 
 ## One sentence
 
-CyberSpine is the local fact and permission layer on a Windows PC: it observes
-only user-authorized machine facts, gates them into small traceable context for
-top-level AI agents, and requires explicit confirmation before bounded local
-actions.
+CyberSpine is a local-first AI nervous system for a Windows PC: a small local
+model continuously perceives and thinks over user-authorized machine facts, a
+stronger top-level brain provides high-level judgment through an account login
+or API, and specialist agents such as Codex and Antigravity act as bounded
+hands and feet.
 
 ## Why it exists
 
@@ -18,6 +19,11 @@ privacy-invasive, and hard to audit. CyberSpine is the missing spinal layer:
 - sensory gating that deduplicates, aggregates, suppresses, cools down, and
   explains why something was or was not surfaced;
 - context projection that separates facts from hypotheses;
+- a continuously running local mind that notices change, maintains situation
+  awareness, and decides what deserves escalation;
+- a pluggable top-level brain for planning, conversation, and judgment;
+- specialist external agents as limbs for coding, research, browsing, and
+  other bounded work;
 - a permission boundary for local actions;
 - an audit ledger for context reads, proposals, approvals, rejections, and
   execution results.
@@ -32,8 +38,9 @@ status view, and answers four questions without drama:
 3. What action is waiting for my decision?
 4. What happened historically, and how do I export or delete it?
 
-It should not behave like a cockpit of gauges, a chat companion competing with
-the top-level agent, or a notification machine.
+It should not behave like a cockpit of gauges or a notification machine. The
+local mind is mostly quiet: it thinks continuously so the user and the
+top-level brain do not have to.
 
 ## First vertical slice
 
@@ -41,9 +48,10 @@ the top-level agent, or a notification machine.
 foreground app + idle/lock/power + system load
   -> SQLite state/event/audit ledger
   -> deterministic gating and context snapshot
-  -> MCP read-only context
-  -> proposal to open an approved workspace
-  -> native confirmation
+  -> local model situation awareness and escalation judgment
+  -> top-level brain planning when needed
+  -> Codex / Antigravity / other specialist limb task
+  -> native confirmation for consequential local action
   -> bounded execution
   -> audit write-back
 ```
@@ -53,11 +61,11 @@ external agent with permission, cancellation, streaming updates, and audit.
 
 ## Non-goals for phase one
 
-- general agent harness or coding-agent replacement;
+- replacing mature coding agents instead of orchestrating them as limbs;
 - autonomous desktop control or GUI click automation;
 - plugin marketplace or third-party plugin runtime;
-- local model management, model downloads, or hot swapping;
-- vector database, long-term persona memory, avatar, or voice companion;
+- training or hosting large foundation models locally;
+- avatar or voice companion as the primary product surface;
 - screen recording, OCR, audio monitoring, notification-body reading, or
   keystroke-content recording;
 - privileged Windows service, deep hardware telemetry, or ETW firehose;

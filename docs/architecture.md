@@ -19,12 +19,43 @@ all belong to the interactive session.
 sensing adapters
   -> admission and normalization
   -> SQLite state/event/audit ledger
-  -> gating and context projection
-  -> MCP server / ACP client / native UI
+  -> deterministic gating and context projection
+  -> local mind: continuous perception, situation awareness, escalation
+  -> top-level brain: planning, judgment, conversation
+  -> specialist limbs: Codex / Antigravity / DeepSeek Harness / tools
   -> proposal and approval state machine
   -> bounded executor
   -> audit result
 ```
+
+## Three cognition layers
+
+1. **Local mind.** A small local model runs continuously or event-driven on the
+   PC. It consumes only gated, privacy-labeled facts; maintains a compact
+   situation model; forms hypotheses with evidence; suppresses noise; and
+   escalates only meaningful change. It never directly executes consequential
+   actions. Deterministic policy remains outside and above the model.
+2. **Top-level brain.** A stronger model provides planning and judgment. It is
+   pluggable: OpenAI account-backed access where legitimately available, other
+   vendor APIs, or a local/remote OpenAI-compatible endpoint. It receives
+   projections, not raw telemetry, and returns plans or proposals.
+3. **Limbs.** Codex, Antigravity, DeepSeek Harness, browsers, shells, and
+   future specialist agents perform bounded tasks. CyberSpine assigns work,
+   scopes permissions, observes progress, cancels runaway work, and records
+   results. A limb's own permission prompt is never the enforcement boundary.
+
+## Runtime patterns borrowed from Muse
+
+CyberSpine's runtime design may learn from Meta Muse's operating shape without
+copying its implementation: a persistent main agent, delegated subagents,
+scheduled and proactive work, durable memory, context compaction, handoffs,
+approval gates, skills/tools, and milestone reporting. The decisive difference
+is locality. Muse is primarily cloud-resident and reaches the user's world
+through connectors and paired devices; CyberSpine is resident on the PC,
+perceives authorized local state directly, keeps its ledger and local mind on
+the machine, and continues basic awareness when the network or top-level brain
+is unavailable. Local presence is a core advantage, not an implementation
+detail.
 
 ## Crate boundaries
 
@@ -38,6 +69,7 @@ sensing adapters
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
 | `cyberspine-mcp` | [Read-only rmcp stdio spike](mcp-stdio.md), disconnected until agent IPC |
+| `cyberspine-cognition` | local-mind loop, top-brain provider boundary, limb task contracts (planned) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
 | `cyberspine-agent` | resident process assembly, tray, lifecycle, scheduling (planned) |
@@ -47,7 +79,7 @@ sensing adapters
 Dependency direction:
 
 ```text
-app -> agent/ui/mcp/acp -> context/actions/sensing/store/policy -> core
+app -> agent/ui/mcp/acp/cognition -> context/actions/sensing/store/policy -> core
 sensing-win -> sensing -> core
 ui -> ipc/core view models
 ```
