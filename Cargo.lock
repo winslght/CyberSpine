@@ -77,6 +77,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-actions"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-core",
+ "cyberspine-policy",
+ "serde_json",
+]
+
+[[package]]
 name = "cyberspine-agent"
 version = "0.1.0"
 dependencies = [
