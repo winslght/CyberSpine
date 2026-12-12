@@ -16,11 +16,13 @@ mod backup;
 mod export;
 mod guard;
 mod retention;
+mod revisions;
 mod revocations;
 pub use backup::BackupReceipt;
 pub use export::{SummaryCategory, SummaryRow};
 pub use guard::{Limit, SensitiveStorage, WriteLimits};
 pub use retention::Ttls;
+pub use revisions::SettingsRevision;
 pub use revocations::{REVOCATION_CAPACITY, RevocationOutcome};
 
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +51,7 @@ const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000
 pub struct Store {
     connection: Connection,
     limits: WriteLimits,
+    revision: Option<SettingsRevision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,19 +81,16 @@ impl Store {
         if mode != "wal" {
             return Err(StoreError::Invalid("WAL unavailable".into()));
         }
-        if exclusive {
-            connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
-        } else {
-            connection.execute_batch("PRAGMA synchronous = FULL;")?;
-        }
-        Self::initialize(connection)
+        // A revision must survive power loss before it can be exposed.
+        connection.execute_batch("PRAGMA synchronous = FULL;")?;
+        Self::initialize(connection, exclusive)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::initialize(Connection::open_in_memory()?)
+        Self::initialize(Connection::open_in_memory()?, true)
     }
 
-    fn initialize(mut connection: Connection) -> Result<Self, StoreError> {
+    fn initialize(mut connection: Connection, resident: bool) -> Result<Self, StoreError> {
         connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let empty: bool =
@@ -103,18 +103,29 @@ impl Store {
         let version = schema_version(&tx)?;
         match version.as_str() {
             "1" => tx.execute_batch(include_str!("v2.sql"))?,
-            "2" | "3" | "4" => (),
+            "2" | "3" | "4" | "5" => (),
             version => return Err(StoreError::UnsupportedSchema(version.into())),
         }
         if matches!(version.as_str(), "1" | "2") {
             tx.execute_batch(include_str!("v3.sql"))?;
         }
-        if version != "4" {
+        if matches!(version.as_str(), "1" | "2" | "3") {
             tx.execute_batch(include_str!("v4.sql"))?;
+        }
+        if version != "5" {
+            tx.execute_batch(include_str!("v5.sql"))?;
+            SettingsRevision::seed(&tx)?;
         }
         Self::check_retention_metadata(&tx)?;
         tx.commit()?;
+        // Revision damage must not prevent opening the revocation ledger.
+        let revision = if resident {
+            SettingsRevision::boot(&mut connection).ok()
+        } else {
+            None
+        };
         Ok(Self {
+            revision,
             connection,
             limits: WriteLimits::default(),
         })
@@ -315,6 +326,18 @@ impl Store {
             approvals::ACTION | retention::ACTION | retention::PURGE
         ) {
             return Err(StoreError::Invalid("reserved audit action".into()));
+        }
+        match (actor, action, subject) {
+            // Existing resident calls this after its process-local witness check.
+            ("agent", "settings_applied", "confirmed") => {
+                if !detail.is_null() {
+                    return Err(StoreError::Invalid("unexpected settings detail".into()));
+                }
+                return self.commit_settings_widening(created_at_ms, self.settings_revision()?);
+            }
+            ("agent", "settings_applied", "non_widening")
+            | ("agent", "emergency_stop", "resident") => self.invalidate_reviews(),
+            _ => {}
         }
         let transaction = self.connection.transaction()?;
         let entry = Self::write_audit(&transaction, created_at_ms, actor, action, subject, detail)?;
@@ -535,7 +558,7 @@ impl std::fmt::Display for StoreError {
             Self::InvalidBackup => write!(formatter, "backup verification failed"),
             Self::UnsupportedSchema(version) => write!(
                 formatter,
-                "unsupported ledger schema {version}, expected v1 through v4, downgrade refused"
+                "unsupported ledger schema {version}, expected v1 through v5, downgrade refused"
             ),
             Self::Sqlite(error) => write!(formatter, "sqlite error: {error}"),
             Self::Json(error) => write!(formatter, "json error: {error}"),
