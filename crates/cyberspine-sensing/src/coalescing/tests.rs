@@ -175,3 +175,55 @@ fn transient_change_returning_to_last_output_is_silent() {
     assert_eq!(c.pop(), None);
     assert_eq!(c.counts().suppressed, 2);
 }
+
+#[test]
+fn measured_session_reconciles_all_reasons_without_exporting_fact_content() {
+    use crate::measurement::MeasurementLedger;
+    let mut ledger = MeasurementLedger::default();
+    ledger.set_enabled(1, true).unwrap();
+    let mut c = Coalescer::new(10, 2, 1).unwrap();
+    let mut fact = sample("source-canary", 1);
+    fact.payload = json!({"title": "payload-canary", "label": "label-canary"});
+    c.push(0, &fact).unwrap();
+    assert_eq!(c.event_counts().seen(), 0); // pending
+    c.push(1, &fact).unwrap(); // replaces first
+    c.push(10, &fact).unwrap(); // queues first window
+    c.advance(20).unwrap(); // unchanged
+    for kind in ["a", "b", "c"] {
+        fact.kind = kind.into();
+        c.push(20, &fact).unwrap();
+    }
+    // Evicted one idle key and one pending key. The FIFO is still full.
+    c.advance(30).unwrap();
+    assert_eq!(c.push(29, &fact), Err(CoalesceError::ClockRegressed));
+    assert_eq!(c.pop().unwrap().fact.payload, fact.payload);
+    assert_eq!(c.pop(), None);
+    let row = ledger.source_mut(1).unwrap();
+    row.events = c.event_counts();
+    let summary = ledger.summary();
+    let events = summary[1].events;
+    assert_eq!(
+        events,
+        EventCounts {
+            emitted: 1,
+            replaced: 1,
+            unchanged: 1,
+            pending_evicted: 1,
+            queue_full: 2,
+        }
+    );
+    assert_eq!(events.seen(), 6);
+    assert_eq!(
+        events.seen(),
+        events.emitted + events.coalesced() + events.dropped()
+    );
+    assert_eq!(events.coalesced(), c.counts().suppressed);
+    assert_eq!(
+        events.dropped(),
+        c.counts().pending_dropped + c.counts().queue_dropped
+    );
+    assert_eq!(c.counts().evictions, 2);
+    assert_eq!(summary[0].events.seen(), 0);
+    assert!(!serde_json::to_string(&summary).unwrap().contains("canary"));
+    assert!(!format!("{summary:?}").contains("canary"));
+}

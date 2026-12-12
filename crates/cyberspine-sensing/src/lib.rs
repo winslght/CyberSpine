@@ -5,6 +5,7 @@
 //! aggregation that must remain testable without Windows.
 
 pub mod coalescing;
+pub mod measurement;
 
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 use serde::{Deserialize, Serialize};
