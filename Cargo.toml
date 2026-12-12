@@ -6,6 +6,7 @@ members = [
   "crates/cyberspine-context",
   "crates/cyberspine-store",
   "crates/cyberspine-sensing",
+  "crates/cyberspine-mcp",
   "crates/cyberspine-app",
 ]
 default-members = ["crates/cyberspine-app"]

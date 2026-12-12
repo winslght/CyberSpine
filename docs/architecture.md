@@ -37,7 +37,7 @@ sensing adapters
 | `cyberspine-sensing-win` | windows-rs implementations (planned) |
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
-| `cyberspine-mcp` | rmcp adapter, tool/resource schemas, protocol compatibility (planned) |
+| `cyberspine-mcp` | [Read-only rmcp stdio spike](mcp-stdio.md), disconnected until agent IPC |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
 | `cyberspine-agent` | resident process assembly, tray, lifecycle, scheduling (planned) |

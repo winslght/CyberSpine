@@ -1,0 +1,247 @@
+//! Read-only stdio boundary. The resident agent owns authorization, projection
+//! and auditing. No sensor registry, policy engine or ledger lives here.
+use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
+use rmcp::{
+    RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
+    },
+    service::RequestContext,
+};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Only stable identifiers and state. Raw collector errors stay local.
+pub struct SensorStatus {
+    pub sensor_id: String,
+    pub enabled: bool,
+    pub availability: Availability,
+}
+
+/// Supply already authorized, redacted views. None means no view is available.
+pub trait Provider: Send + Sync + 'static {
+    fn snapshot(&self) -> Option<ContextSnapshot>;
+    fn sensors(&self) -> Option<Vec<SensorStatus>>;
+}
+
+pub struct Disconnected;
+
+impl Provider for Disconnected {
+    fn snapshot(&self) -> Option<ContextSnapshot> {
+        None
+    }
+    fn sensors(&self) -> Option<Vec<SensorStatus>> {
+        None
+    }
+}
+
+const SNAPSHOT: &str = "context_snapshot";
+const STATUS: &str = "sensor_status";
+
+fn tools() -> Vec<Tool> {
+    [
+        (SNAPSHOT, "Read the agent's gated context snapshot."),
+        (
+            STATUS,
+            "Read sensor enablement and availability from the agent.",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, description)| {
+        let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+        Tool::new(name, description, schema.as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
+    })
+    .collect()
+}
+
+// Refuse the entire view before rmcp generates either representation. Partial
+// removal could leave derived statements or references to hidden evidence.
+fn shareable(view: &ContextSnapshot, now: i64) -> bool {
+    let mut ids = BTreeSet::new();
+    view.generated_at_ms <= now
+        && now < view.valid_until_ms
+        && view.facts.iter().all(|fact| {
+            fact.privacy.may_enter_context(PrivacyLevel::Internal)
+                && fact.validate().is_ok()
+                && fact.observed_at_ms <= view.generated_at_ms
+                && !fact.is_expired_at(now)
+                && ids.insert(&fact.id)
+        })
+        && view.hypotheses.iter().all(|h| {
+            h.validate().is_ok()
+                && h.created_at_ms <= view.generated_at_ms
+                && h.valid_until_ms.is_none_or(|end| now < end)
+                && h.evidence_fact_ids.iter().all(|id| ids.contains(id))
+        })
+}
+
+struct Bridge<P>(P);
+
+impl<P: Provider> Bridge<P> {
+    fn read(&self, request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
+        if request.arguments.is_some_and(|args| !args.is_empty()) {
+            return Err(ErrorData::invalid_params("No arguments accepted", None));
+        }
+        let result = match request.name.as_ref() {
+            SNAPSHOT => self.0.snapshot().and_then(|snapshot| {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_millis()
+                    .try_into()
+                    .ok()?;
+                shareable(&snapshot, now).then(|| json!({"snapshot":snapshot}))
+            }),
+            STATUS => self.0.sensors().map(|sensors| {
+                let sensors: Vec<_> = sensors.into_iter().map(|s| json!({
+                    "sensor_id":s.sensor_id, "enabled":s.enabled, "availability":s.availability
+                })).collect();
+                json!({"sensors": sensors})
+            }),
+            _ => return Err(ErrorData::invalid_params("Unknown tool", None)),
+        };
+        Ok(match result {
+            Some(value) => CallToolResult::structured(value),
+            None => CallToolResult::structured_error(json!({"availability":"unavailable"})),
+        })
+    }
+}
+
+impl<P: Provider> ServerHandler for Bridge<P> {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("cyberspine", env!("CARGO_PKG_VERSION")))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        tools().into_iter().find(|tool| tool.name == name)
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.read(request).map(Into::into)
+    }
+}
+
+/// Blocking CLI entry point. Stdout belongs exclusively to the SDK.
+pub fn serve_stdio(provider: impl Provider) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let server = Bridge(provider).serve(rmcp::transport::stdio()).await?;
+            server.waiting().await?;
+            Ok(())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cyberspine_core::{Fact, Hypothesis};
+
+    struct Fixture(ContextSnapshot);
+
+    impl Provider for Fixture {
+        fn snapshot(&self) -> Option<ContextSnapshot> {
+            Some(self.0.clone())
+        }
+        fn sensors(&self) -> Option<Vec<SensorStatus>> {
+            Some(vec![SensorStatus {
+                sensor_id: "test".into(),
+                enabled: true,
+                availability: Availability::TemporarilyUnavailable,
+            }])
+        }
+    }
+
+    fn view() -> ContextSnapshot {
+        ContextSnapshot {
+            generated_at_ms: 10,
+            valid_until_ms: i64::MAX,
+            facts: vec![Fact {
+                id: "visible".into(),
+                source: "test".into(),
+                kind: "load".into(),
+                observed_at_ms: 10,
+                valid_until_ms: None,
+                privacy: PrivacyLevel::Internal,
+                availability: Availability::Observed,
+                dedupe_key: None,
+                payload: json!({"level":"low"}),
+            }],
+            hypotheses: vec![Hypothesis {
+                id: "h".into(),
+                statement: "Possibly idle".into(),
+                evidence_fact_ids: vec!["visible".into()],
+                confidence_milli: 100,
+                uncertainty: "Load alone".into(),
+                created_at_ms: 10,
+                valid_until_ms: None,
+            }],
+            suppressed_fact_count: 0,
+        }
+    }
+
+    #[test]
+    fn reads_injected_views() {
+        let bridge = Bridge(Fixture(view()));
+        for (name, expected) in [
+            (SNAPSHOT, json!({"snapshot":view()})),
+            (
+                STATUS,
+                json!({"sensors":[{"sensor_id":"test","enabled":true,"availability":"temporarily_unavailable"}]}),
+            ),
+        ] {
+            let result = bridge.read(CallToolRequestParams::new(name)).unwrap();
+            assert_eq!(result.is_error, Some(false));
+            assert_eq!(result.structured_content, Some(expected));
+        }
+    }
+
+    #[test]
+    fn unsafe_views_fail_closed_in_text_and_structured_content() {
+        let mut missing = view();
+        missing.hypotheses[0]
+            .evidence_fact_ids
+            .push("private-marker".into());
+        let mut expired = view();
+        expired.facts[0].valid_until_ms = Some(11);
+        let mut mixed = view();
+        let mut hidden = mixed.facts[0].clone();
+        hidden.id = "private-marker".into();
+        hidden.privacy = PrivacyLevel::Restricted;
+        hidden.payload = json!({"secret":"private-marker"});
+        mixed.facts.push(hidden);
+        for snapshot in [mixed, missing, expired] {
+            let result = Bridge(Fixture(snapshot))
+                .read(CallToolRequestParams::new(SNAPSHOT))
+                .unwrap();
+            assert_eq!(result.is_error, Some(true));
+            let wire = json!(result);
+            assert_eq!(
+                wire["structuredContent"],
+                json!({"availability":"unavailable"})
+            );
+            assert!(!wire.to_string().contains("private-marker"));
+            assert!(!wire.to_string().contains("visible"));
+        }
+    }
+}

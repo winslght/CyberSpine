@@ -1,0 +1,14 @@
+[package]
+name = "cyberspine-mcp"
+description = "Read-only MCP stdio bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-core = { path = "../cyberspine-core" }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt"] }
