@@ -70,6 +70,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-acp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "cyberspine-app"
 version = "0.1.0"
 dependencies = [
