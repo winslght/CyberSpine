@@ -24,12 +24,15 @@ pub struct SensorHealth {
     pub sensor_id: String,
     pub enabled: bool,
     pub availability: Availability,
+    /// Last collection containing at least one observed fact.
     pub last_success_at_ms: Option<TimestampMs>,
     pub last_error: Option<String>,
 }
 
 pub trait Sensor {
     fn descriptor(&self) -> &SensorDescriptor;
+    /// An empty batch means no observation. Report measured absence with
+    /// an explicit Observed fact using the capability's absence value.
     fn collect(&mut self, now_ms: TimestampMs) -> Result<Vec<Fact>, String>;
 }
 
@@ -95,8 +98,19 @@ impl SensorRegistry {
             match sensor.collect(now_ms) {
                 Ok(mut sensor_facts) => {
                     if let Some(health) = self.health.get_mut(&sensor_id) {
-                        health.availability = Availability::Observed;
-                        health.last_success_at_ms = Some(now_ms);
+                        // Report the best available capability in a mixed batch.
+                        health.availability = sensor_facts
+                            .iter()
+                            .map(|fact| fact.availability)
+                            .min_by_key(|value| match value {
+                                Availability::Observed => 0,
+                                Availability::TemporarilyUnavailable => 1,
+                                Availability::Unavailable => 2,
+                            })
+                            .unwrap_or(Availability::TemporarilyUnavailable);
+                        if health.availability == Availability::Observed {
+                            health.last_success_at_ms = Some(now_ms);
+                        }
                         health.last_error = None;
                     }
                     facts.append(&mut sensor_facts);
@@ -245,6 +259,60 @@ mod tests {
             privacy: PrivacyLevel::Internal,
             event_driven: true,
         }
+    }
+
+    #[test]
+    fn empty_polls_do_not_imply_measured_absence_or_refresh_success() {
+        struct Polls(SensorDescriptor);
+        impl Sensor for Polls {
+            fn descriptor(&self) -> &SensorDescriptor {
+                &self.0
+            }
+
+            fn collect(&mut self, now_ms: TimestampMs) -> Result<Vec<Fact>, String> {
+                let availability = match now_ms {
+                    2 => Availability::Observed,
+                    4 => Availability::Unavailable,
+                    _ => return Ok(vec![]),
+                };
+                Ok(vec![Fact {
+                    id: format!("absence-{now_ms}"),
+                    source: self.0.id.clone(),
+                    kind: "foreground_app".into(),
+                    observed_at_ms: now_ms,
+                    valid_until_ms: None,
+                    privacy: PrivacyLevel::Internal,
+                    availability,
+                    dedupe_key: None,
+                    payload: json!({"app": null}),
+                }])
+            }
+        }
+        let mut registry = SensorRegistry::new();
+        registry.register(Box::new(Polls(descriptor("foreground"))), true);
+        assert!(registry.collect_all(1).is_empty());
+        assert_eq!(
+            registry.health()[0].availability,
+            Availability::TemporarilyUnavailable
+        );
+        assert_eq!(registry.health()[0].last_success_at_ms, None);
+
+        let absence = registry.collect_all(2);
+        assert_eq!(absence[0].payload, json!({"app": null}));
+        assert_eq!(registry.health()[0].availability, Availability::Observed);
+
+        assert!(registry.collect_all(3).is_empty());
+        let health = &registry.health()[0];
+        assert_eq!(health.availability, Availability::TemporarilyUnavailable);
+        assert_eq!(health.last_success_at_ms, Some(2));
+        assert_eq!(health.last_error, None);
+
+        assert_eq!(
+            registry.collect_all(4)[0].availability,
+            Availability::Unavailable
+        );
+        assert_eq!(registry.health()[0].availability, Availability::Unavailable);
+        assert_eq!(registry.health()[0].last_success_at_ms, Some(2));
     }
 
     #[test]
