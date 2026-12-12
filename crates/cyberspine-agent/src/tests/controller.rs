@@ -320,3 +320,75 @@ fn quiet_exit_does_not_override_a_saved_pause() {
     assert_eq!(restored.policy().state(), Phase::Paused(Pause::Sensing));
     assert_eq!((mind.0, brain.0.len()), (0, 0));
 }
+
+#[test]
+fn status_audits_denials_and_reports_only_known_unlocked_states() {
+    use crate::resident::Session::{Locked, Unknown, Unlocked};
+    let mut host = Controller::new(at(0), None, Duration::ZERO, vec![]).unwrap();
+    assert!(host.audited_status(at(0), Unlocked).is_err());
+    host.start(at(0));
+    for session in [Locked, Unknown] {
+        assert!(host.audited_status(at(0), session).is_err());
+    }
+    assert!(
+        host.audited_status(at(0), Unlocked)
+            .unwrap()
+            .quiet_hours_active
+    );
+    for mode in [Pause::Sensing, Pause::Full] {
+        host.pause(at(1), mode);
+        assert!(host.audited_status(at(1), Locked).is_err());
+        let status = host.audited_status(at(1), Unlocked).unwrap();
+        assert_eq!(json!(status.state), "paused");
+        assert_eq!(host.policy().state(), Phase::Paused(mode));
+        host.resume(at(1));
+    }
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 8);
+    // Clock rollback forces recovery, which must not look like an ordinary pause.
+    assert!(host.audited_status(at(0), Unlocked).is_err());
+    host.stop(at(2));
+    assert!(host.audited_status(at(2), Unlocked).is_err());
+}
+
+#[test]
+fn status_excludes_settings_sources_and_audit_payloads() {
+    let (mut host, calls) = running(None);
+    // Settings accept only fixed scalars. Use a distinctive valid decimal canary.
+    configure(&mut host, 1, |s| {
+        s.replace("timeout_ms=2000", "timeout_ms=1739")
+    });
+    assert!(host.settings().export().contains("timeout_ms=1739"));
+    host.test_agent()
+        .state()
+        .unwrap()
+        .store
+        .append_audit(
+            1,
+            "test",
+            "fixture",
+            "subject-canary",
+            json!({"value":"audit-canary"}),
+        )
+        .unwrap();
+    let status = host
+        .audited_status(at(60_000), crate::resident::Session::Unlocked)
+        .unwrap();
+    let wire = json!(status);
+    assert_eq!(
+        wire,
+        json!({
+            "state":"running", "audit_degraded":false, "pending_revocations":0,
+            "settings_revision_present":true, "quiet_hours_active":false
+        })
+    );
+    for marker in [
+        "1739",
+        "timeout_ms",
+        "test.power",
+        "subject-canary",
+        "audit-canary",
+    ] {
+        assert!(!wire.to_string().contains(marker));
+    }
+    assert_eq!(calls.get(), 0);
+}

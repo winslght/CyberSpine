@@ -354,3 +354,38 @@ fn crash_boundaries_keep_access_closed_and_retry_erasure_before_grant() {
         );
     }
 }
+
+#[test]
+fn status_observes_backlog_without_draining_and_requires_its_own_audit() {
+    use crate::resident::Session::Unlocked;
+    let ledger = Ledger::new("status");
+    // The resident owns an exclusive connection. Install both faults before launch.
+    ledger.sql(
+        "CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.subject='non_widening'
+            AND (SELECT count(*) FROM audit WHERE subject='resident_status') < 2
+            BEGIN SELECT RAISE(ABORT,'offline'); END;
+         CREATE TRIGGER deny_read BEFORE INSERT ON audit WHEN NEW.actor='mcp'
+            AND NEW.action='context_read' AND NEW.subject='resident_status' AND NEW.created_at_ms=3
+            BEGIN SELECT RAISE(ABORT,'audit-canary'); END;",
+    );
+    let mut host = ledger.launch();
+    host.start(at(0));
+    reduce_timeout(&mut host, 1);
+    for _ in 0..2 {
+        let status = host.audited_status(at(1), Unlocked).unwrap();
+        assert!(status.audit_degraded);
+        assert_eq!(status.pending_revocations, 1);
+        assert_eq!(pending(&host), 1);
+    }
+    host.flush_revocations().unwrap();
+    let status = host.audited_status(at(2), Unlocked).unwrap();
+    assert!(!status.audit_degraded);
+    assert_eq!(status.pending_revocations, 0);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 4);
+
+    assert!(matches!(
+        host.audited_status(at(3), Unlocked),
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(host.verify_audit().unwrap(), 4);
+}

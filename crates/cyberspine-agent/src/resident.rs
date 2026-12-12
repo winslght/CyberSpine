@@ -10,6 +10,7 @@ pub use settings::{ConfirmationWitness, Consent, Settings, SettingsReview};
 pub mod synthetic;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
+use cyberspine_mcp::{ResidentState, ResidentStatus};
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
 use cyberspine_resident::{
@@ -253,6 +254,41 @@ impl<A: AuditSink> ResidentController<A> {
             }
         }
         Ok(inserted)
+    }
+
+    /// The trusted host supplies a fresh session, never a tool argument.
+    /// Audit even denied attempts. An unlocked pause or quiet interval permits
+    /// health inspection only, without polling, resuming or draining anything.
+    pub fn audited_status(
+        &mut self,
+        clock: Clock,
+        session: Session,
+    ) -> Result<ResidentStatus, Error> {
+        self.apply(clock, Command::Tick);
+        self.agent
+            .provider()
+            .read(
+                "resident_status",
+                || Ok(clock.unix_ms),
+                |agent, _| {
+                    if session != Session::Unlocked || self.policy.recovery().is_some() {
+                        return Err(Error::Rejected);
+                    }
+                    let state = match self.policy.state() {
+                        State::Running => ResidentState::Running,
+                        State::Paused(_) => ResidentState::Paused,
+                        _ => return Err(Error::Rejected),
+                    };
+                    Ok(ResidentStatus {
+                        state,
+                        audit_degraded: self.audit_degraded(),
+                        pending_revocations: agent.store.pending_revocation_count()?,
+                        settings_revision_present: agent.store.settings_revision().is_ok(),
+                        quiet_hours_active: self.policy.quiet(),
+                    })
+                },
+            )
+            .ok_or(Error::Unavailable)
     }
 
     /// Keep the provider inside the host so a read cannot outlive admission.

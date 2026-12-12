@@ -26,6 +26,26 @@ pub struct SensorStatus {
     pub availability: Availability,
 }
 
+/// Locked and unknown sessions have no serializable status. Returning the
+/// usual unavailable error keeps even the reason for refusal private.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentState {
+    Running,
+    Paused,
+}
+
+/// Closed projection with no free-form fields or transferable revision.
+#[derive(serde::Serialize)]
+pub struct ResidentStatus {
+    pub state: ResidentState,
+    pub audit_degraded: bool,
+    /// Durable backlog only. Volatile failures can still set audit_degraded.
+    pub pending_revocations: usize,
+    pub settings_revision_present: bool,
+    pub quiet_hours_active: bool,
+}
+
 /// Projected admissions only. Raw memory never crosses this boundary.
 #[derive(serde::Serialize)]
 pub struct HistoryItem {
@@ -35,6 +55,15 @@ pub struct HistoryItem {
 
 /// Supply already authorized, redacted views. None means no view is available.
 pub trait Provider: Send + Sync + 'static {
+    /// Only a resident with trusted session observations may opt in.
+    fn has_resident_status(&self) -> bool {
+        false
+    }
+
+    fn resident_status(&self) -> Option<ResidentStatus> {
+        None
+    }
+
     /// Only opt in when the resident can audit and gate each history read.
     fn has_history(&self) -> bool {
         false
@@ -61,6 +90,7 @@ impl Provider for Disconnected {
 
 const SNAPSHOT: &str = "context_snapshot";
 const STATUS: &str = "sensor_status";
+const RESIDENT_STATUS: &str = "resident_status";
 const HISTORY: &str = "context_history";
 
 fn tools(provider: &impl Provider) -> Vec<Tool> {
@@ -75,6 +105,10 @@ fn tools(provider: &impl Provider) -> Vec<Tool> {
     .chain(provider.has_history().then_some((
         HISTORY,
         "Read audited historical admissions, separate from live facts.",
+    )))
+    .chain(provider.has_resident_status().then_some((
+        RESIDENT_STATUS,
+        "Read audited resident health and durable pending revocation count.",
     )))
     .map(|(name, description)| {
         let schema = json!({"type":"object","properties":{},"additionalProperties":false});
@@ -152,6 +186,9 @@ impl<P: Provider> Bridge<P> {
                     })
                     .then(|| json!({"history":history}))
             }),
+            RESIDENT_STATUS if self.0.has_resident_status() => {
+                self.0.resident_status().map(|status| json!(status))
+            }
             STATUS => self.0.sensors().map(|sensors| {
                 let sensors: Vec<_> = sensors.into_iter().map(|s| json!({
                     "sensor_id":s.sensor_id, "enabled":s.enabled, "availability":s.availability
@@ -251,6 +288,67 @@ mod tests {
                 valid_until_ms: None,
             }],
             suppressed_fact_count: 0,
+        }
+    }
+
+    struct StatusFixture(bool);
+
+    impl Provider for StatusFixture {
+        fn has_resident_status(&self) -> bool {
+            true
+        }
+
+        fn resident_status(&self) -> Option<ResidentStatus> {
+            self.0.then_some(ResidentStatus {
+                state: ResidentState::Paused,
+                audit_degraded: true,
+                pending_revocations: 2,
+                settings_revision_present: false,
+                quiet_hours_active: true,
+            })
+        }
+
+        fn snapshot(&self) -> Option<ContextSnapshot> {
+            panic!("status must not read context")
+        }
+
+        fn sensors(&self) -> Option<Vec<SensorStatus>> {
+            panic!("status must not read sensors")
+        }
+    }
+
+    #[test]
+    fn resident_status_requires_opt_in_and_rejects_client_session() {
+        let request = || CallToolRequestParams::new(RESIDENT_STATUS);
+        assert!(Bridge(Disconnected).get_tool(RESIDENT_STATUS).is_none());
+        assert!(Bridge(Disconnected).read(request()).is_err());
+        let bridge = Bridge(StatusFixture(true));
+        let tool = json!(bridge.get_tool(RESIDENT_STATUS).unwrap());
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        let mut forged = request();
+        forged.arguments = Some(
+            json!({"session":"unlocked","role":"ui"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert!(bridge.read(forged).is_err());
+        let expected = json!({
+            "state":"paused","audit_degraded":true,"pending_revocations":2,
+            "settings_revision_present":false,"quiet_hours_active":true
+        });
+        for (allowed, data) in [
+            (true, expected),
+            (false, json!({"availability":"unavailable"})),
+        ] {
+            let wire = json!(Bridge(StatusFixture(allowed)).read(request()).unwrap());
+            assert_eq!(wire["isError"], !allowed);
+            assert_eq!(wire["structuredContent"], data);
+            assert_eq!(
+                wire["content"],
+                json!([{"type":"text","text":data.to_string()}])
+            );
         }
     }
 

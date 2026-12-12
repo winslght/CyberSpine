@@ -391,7 +391,7 @@ impl AgentProvider {
         &self,
         subject: &str,
         clock: impl FnOnce() -> Result<TimestampMs, Error>,
-        project: fn(&mut State, TimestampMs) -> Result<T, Error>,
+        project: impl FnOnce(&mut State, TimestampMs) -> Result<T, Error>,
     ) -> Option<T> {
         let owner = self.0.upgrade()?;
         let mut state = owner.lock().ok()?;
