@@ -7,6 +7,7 @@ members = [
   "crates/cyberspine-cognition",
   "crates/cyberspine-store",
   "crates/cyberspine-sensing",
+  "crates/cyberspine-sensing-win",
   "crates/cyberspine-mcp",
   "crates/cyberspine-acp",
   "crates/cyberspine-app",
