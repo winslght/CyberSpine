@@ -6,8 +6,12 @@ use std::{cell::Cell, rc::Rc};
 
 #[cfg(any(windows, test))]
 mod normalize;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod windows;
+
+// Check the adapter and its bindings without calling or linking Win32 on Linux.
+#[cfg(test)]
+const _: fn(Kind, &Session, TimestampMs) -> Option<Value> = windows::sample;
 
 const NEVER: &[&str] = &[
     "window_title",

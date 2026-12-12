@@ -9,6 +9,13 @@ Windows adapter needs them. The higher-level `windows` projection would
 provide more wrappers but requires additional packages unavailable offline.
 Keep the small unsafe boundary private and check signatures on upgrades.
 
+Non-Windows unit tests reuse the same pinned bindings as a development
+dependency. This checks the adapter against the generated types on every
+test build without hand-maintained mock signatures. Keep the two feature
+lists in sync. The anonymous constant checks the sampler signature without
+invoking it. The [Windows checklist](windows-compile.md) covers the separate
+native build and link steps.
+
 ## Contract
 
 The intended caller is the resident agent in an interactive Windows 10/11
