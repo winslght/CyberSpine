@@ -3,6 +3,8 @@
 //! value shapes before calling [`validate`]. No wire format is assumed.
 #![forbid(unsafe_code)]
 
+pub mod containment;
+
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
