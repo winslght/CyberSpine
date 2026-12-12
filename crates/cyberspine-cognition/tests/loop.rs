@@ -317,3 +317,28 @@ fn rejects_execution_and_invalid_limb_bounds_before_committing_a_plan() {
         reject(plan, Error::InvalidTask);
     }
 }
+
+#[test]
+fn quiet_with_the_same_cited_value_does_not_rearm_an_episode() {
+    let (mut state, mut mind, mut brain) = setup();
+    let peak = snapshot("peak");
+    state.step(0, &peak, &mut mind, &mut brain).unwrap();
+
+    let mut changed = peak.clone();
+    changed.facts[1].payload = "idle".into();
+    mind.reply = Ok(LocalMindOutput {
+        escalation: None,
+        ..output()
+    });
+    state.step(5, &changed, &mut mind, &mut brain).unwrap();
+
+    mind.reply = Ok(output());
+    assert_eq!(
+        state
+            .step(10, &peak, &mut mind, &mut brain)
+            .unwrap()
+            .outcome,
+        Outcome::Quiet
+    );
+    assert_eq!(brain.calls, 1);
+}

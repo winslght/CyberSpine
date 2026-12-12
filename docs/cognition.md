@@ -14,12 +14,15 @@ gated snapshot and two providers. Only tests supply implementations today.
    Validate every citation against this snapshot, including on quiet ticks.
    Confidence uses thousandths. Only `NoActionAuthority` passes validation.
 3. The local mind can ask one question per tick. No question or the same
-   evidence values as the last successful escalation yields quiet. Comparison
-   uses in-memory hashes of source, kind, availability and payload, ignoring
-   sample ID, ordering and time. This heuristic can miss recurrences with
-   identical values. Hashes never prove identity or authorize anything.
-4. Changed evidence during the caller-selected global cooldown suppresses
-   the request. Quiet and suppressed ticks update the summary. A later tick
+   evidence values as the active escalation yields quiet. Comparison uses
+   in-memory hashes of source, kind, availability and payload, ignoring
+   sample ID, ordering and time. Hashes never prove identity or authorize
+   anything. A validated tick with no question ends duplicate suppression
+   when an observed value replaces a cited value for the same source and
+   kind. Unchanged, missing, unrelated or unavailable readings alone do
+   not establish recovery.
+4. The caller-selected global cooldown suppresses changed or recurring
+   requests. Quiet and suppressed ticks update the summary. A later tick
    may raise the change again at expiry. Nothing is queued.
 5. Only the question with its confidence, citations, cited facts and limits
    goes to the top brain. A valid plan can propose scoped read-only work.
@@ -39,10 +42,9 @@ checks, confirmation, execution bounds and audit belong outside the models.
 
 ## Next measurements
 
-Start with a labeled synthetic replay set covering unchanged resampling,
-meaningful transitions, recurrence, unavailable readings, noisy bursts and
-offline recovery. Freeze the expected escalation windows and compare against
-a deterministic baseline. Record aggregate metrics without prompts or payloads.
+Use the [offline replay corpus and deterministic baseline](local-mind-replay.md)
+to compare providers on fixed escalation ticks. Record aggregate metrics
+without prompts or payloads.
 
 - **Local mind.** On the same Windows PC, compare Ollama, llama.cpp server
   and a loopback OpenAI-compatible endpoint with the same small model,
