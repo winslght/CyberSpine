@@ -12,6 +12,7 @@ members = [
   "crates/cyberspine-sensing-win",
   "crates/cyberspine-mcp",
   "crates/cyberspine-acp",
+  "crates/cyberspine-ui",
   "crates/cyberspine-app",
 ]
 default-members = ["crates/cyberspine-app"]

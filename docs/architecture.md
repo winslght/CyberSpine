@@ -74,7 +74,7 @@ detail.
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
 | `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider. Tray and scheduling planned |
-| `cyberspine-ui` | GPUI Kit interface and view models (planned) |
+| `cyberspine-ui` | [Portable view models and standalone Windows GPUI preview](gpui-spike.md) |
 | `cyberspine-app` | single-binary entry point and role dispatch |
 
 Dependency direction:
