@@ -185,3 +185,67 @@ fn maximum_gap_exhausts_without_wrapping() {
     assert!(s.poll(u64::MAX).is_empty());
     assert_eq!(s.next_due(), None);
 }
+
+#[test]
+fn resident_hold_has_no_wake_time_and_reserves_no_slot() {
+    let mut s = scheduler(1);
+    s.register(Job {
+        missed: MissedRun::Skip,
+        ..interval(1)
+    })
+    .unwrap();
+    s.register(Job {
+        first_due: 25,
+        ..interval(2)
+    })
+    .unwrap();
+    assert!(s.hold_due(9).is_empty());
+    assert_eq!(s.hold_due(10), [event(1, 10, SuppressedResident)]);
+    assert_eq!(s.next_due(), Some(25));
+    assert!(s.hold_due(21).is_empty());
+    assert!(s.poll(20).is_empty());
+    let events = s.poll(22);
+    assert_eq!(events, [event(1, 22, Coalesced)]);
+    assert!(s.finish(events[0].run().unwrap()));
+    assert_eq!(s.next_due(), Some(25));
+    assert_eq!(
+        s.hold_due(25),
+        [
+            event(1, 25, SuppressedResident),
+            event(2, 25, SuppressedResident)
+        ]
+    );
+    assert_eq!(s.next_due(), None);
+    assert!(s.hold_due(u64::MAX).is_empty());
+}
+
+#[test]
+fn held_one_shot_runs_only_once_even_on_same_second_unlock() {
+    let mut s = scheduler(1);
+    s.register(Job {
+        schedule: Schedule::Once,
+        ..interval(1)
+    })
+    .unwrap();
+    assert_eq!(s.hold_due(10), [event(1, 10, SuppressedResident)]);
+    assert!(s.hold_due(10).is_empty());
+    let events = s.poll(10);
+    assert_eq!(events, [event(1, 10, Fired)]);
+    assert!(s.finish(events[0].run().unwrap()));
+    assert!(s.hold_due(11).is_empty());
+    assert!(s.poll(12).is_empty());
+}
+
+#[test]
+fn hold_does_not_resurrect_an_already_missed_skip_job() {
+    let mut s = scheduler(1);
+    s.register(Job {
+        schedule: Schedule::Once,
+        missed: MissedRun::Skip,
+        ..interval(1)
+    })
+    .unwrap();
+    assert_eq!(s.hold_due(11), [event(1, 11, SkippedMissed)]);
+    assert!(s.hold_due(11).is_empty());
+    assert!(s.poll(12).is_empty());
+}
