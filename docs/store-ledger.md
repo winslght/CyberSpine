@@ -119,8 +119,8 @@ Chinese word segmentation or substring matching.
    runs parameterized `VACUUM INTO` on the open writer and verifies the
    compact image. This synchronous operation occupies the writer.
 2. Save the returned serializable `BackupReceipt` separately in trusted
-   storage. It contains SHA-256 of the file and event, state and audit counts.
-   Markers are covered by the file digest and excluded from event counts.
+   storage. It contains SHA-256 of the file and event, state, private marker
+   and audit counts. Older receipts cover markers through the digest alone.
    Use `receipt.verify(path)` before recovery. Verification checks the digest
    before read-only SQLite open, then integrity, foreign keys, compatible v2
    or v3 metadata, counts and the entire audit chain. Protect both files from replacement.
@@ -128,8 +128,32 @@ Chinese word segmentation or substring matching.
    the destination, refuses overwrite, syncs the copy and verifies again.
    Only after success use `Store::open(fresh_path)` and run retention with
    the current time. Keep the original image unchanged. Opening a restored
-   copy for writes can change its digest. Discard partial outputs on error.
+   copy for writes can change its digest.
    Never use ordinary open to validate a backup, since empty files bootstrap.
+
+Both operations sync and verify a temporary file in the destination directory,
+then publish by hard link without replacing an existing name. Use a private
+local filesystem supporting hard links. A crash can leave a private temporary
+file. Treat leftovers as full backups. File sync does not guarantee directory
+entry durability on power loss. Both images and fresh destinations must be
+free of SQLite sidecars. A full image includes any explicitly admitted
+Sensitive plaintext. Never share an image as an export.
+
+## Summary and scoped deletion drill
+
+Call `export_summary()` on the recovered store. Each nonempty group exposes
+only a typed category, privacy label (absent for audit), count and inclusive
+first/last timestamps. Current references overlap events. Even this summary
+reveals timing and frequency. Compare with the source at the same revision.
+
+After caller authorization, use `purge_batch(now_ms, label, start..end, limit)`
+for one privacy level and observation times from start inclusive to end
+exclusive. Each transaction removes at most `limit` observations (1–256) in retention
+order, verifies the existing chain before deletion and appends one
+`observation_purge` marker with class, interval and count if anything changed.
+The row bound excludes chain verification and index maintenance. Recheck
+`verify_audit_chain()` and export again. No prior audit entries are removed.
+This logical purge leaves earlier backups and possible disk remnants intact.
 
 ## Agent integration
 
