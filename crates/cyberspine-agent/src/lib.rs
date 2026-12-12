@@ -1,0 +1,286 @@
+//! Single-owner sensing and cognition with serialized, audited MCP reads.
+use cyberspine_cognition::{CognitionLoop, Limits, LocalMind, Step, TopBrain};
+use cyberspine_context::{GateConfig, SensoryGate};
+use cyberspine_core::{Availability, ContextSnapshot, Fact, PrivacyLevel, TimestampMs};
+use cyberspine_mcp::{Provider, SensorStatus};
+use cyberspine_sensing::{Sensor, SensorDescriptor, SensorRegistry};
+use cyberspine_store::{Retention, Store, StoreError};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug)]
+pub enum Error {
+    Unavailable,
+    Rejected,
+    Store(StoreError),
+    Cognition(cyberspine_cognition::Error),
+}
+
+impl From<StoreError> for Error {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+fn now_ms() -> Result<TimestampMs, Error> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| time.as_millis().try_into().ok())
+        .ok_or(Error::Unavailable)
+}
+
+struct Registration {
+    descriptor: SensorDescriptor,
+    enabled: bool,
+}
+
+impl Registration {
+    fn accepts(&self, fact: &Fact) -> bool {
+        let d = &self.descriptor;
+        self.enabled
+            && fact.source == d.id
+            && d.capabilities.contains(&fact.kind)
+            && fact.privacy >= d.privacy
+            && fact.privacy != PrivacyLevel::Restricted
+            && fact.valid_until_ms.is_some()
+            && fact.validate().is_ok()
+            && fact.payload.as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| {
+                    !value.is_array()
+                        && !value.is_object()
+                        && d.collected_fields.contains(key)
+                        && !d.never_collected_fields.contains(key)
+                })
+            })
+    }
+}
+
+struct State {
+    store: Store,
+    registrations: BTreeMap<String, Registration>,
+}
+
+impl State {
+    fn accepts(&self, fact: &Fact) -> bool {
+        self.registrations
+            .get(&fact.source)
+            .is_some_and(|r| r.accepts(fact))
+    }
+
+    fn admit(&mut self, fact: &Fact, now: TimestampMs) -> Result<bool, Error> {
+        if !self.accepts(fact) || fact.observed_at_ms > now || fact.is_expired_at(now) {
+            return Err(Error::Rejected);
+        }
+        Ok(self.store.append_audited_fact(fact, now)?)
+    }
+
+    fn live(&self, now: TimestampMs) -> Result<Vec<Fact>, Error> {
+        let mut facts = self.store.current_facts(now)?;
+        facts.retain(|fact| {
+            self.accepts(fact) && fact.privacy.may_enter_context(PrivacyLevel::Internal)
+        });
+        Ok(facts)
+    }
+
+    fn snapshot(&self, now: TimestampMs) -> Result<ContextSnapshot, Error> {
+        // Point-in-time reads must not consume each other's deduplication window.
+        let mut snapshot = SensoryGate::new(GateConfig::default())
+            .project(self.live(now)?, vec![], now)
+            .snapshot;
+        for fact in &mut snapshot.facts {
+            fact.dedupe_key = None;
+            if let Some(end) = fact.valid_until_ms {
+                snapshot.valid_until_ms = snapshot.valid_until_ms.min(end);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn sensors(&self, now: TimestampMs) -> Result<Vec<SensorStatus>, Error> {
+        let facts = self.live(now)?;
+        Ok(self
+            .registrations
+            .iter()
+            .map(|(id, registration)| {
+                let availability = if !registration.enabled {
+                    Availability::Unavailable
+                } else {
+                    cyberspine_sensing::batch_availability(
+                        facts.iter().filter(|fact| fact.source == *id),
+                    )
+                };
+                SensorStatus {
+                    sensor_id: id.clone(),
+                    enabled: registration.enabled,
+                    availability,
+                }
+            })
+            .collect())
+    }
+}
+
+pub struct Agent {
+    registry: SensorRegistry,
+    state: Arc<Mutex<State>>,
+    cognition: CognitionLoop,
+    cooldown: Duration,
+}
+
+impl Agent {
+    pub fn new(mut store: Store, cooldown: Duration) -> Result<Self, Error> {
+        store.verify_audit_chain()?;
+        store.retain(now_ms()?, Retention::default())?;
+        Ok(Self {
+            registry: SensorRegistry::new(),
+            state: Arc::new(Mutex::new(State {
+                store,
+                registrations: BTreeMap::new(),
+            })),
+            cognition: CognitionLoop::new(Limits::default(), cooldown),
+            cooldown,
+        })
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, State>, Error> {
+        self.state.lock().map_err(|_| Error::Unavailable)
+    }
+
+    pub fn provider(&self) -> AgentProvider {
+        AgentProvider(Arc::downgrade(&self.state))
+    }
+
+    /// The owner supplies the current local consent configuration on each start.
+    pub fn register(&mut self, sensor: Box<dyn Sensor>, enabled: bool) -> Result<(), Error> {
+        let descriptor = sensor.descriptor().clone();
+        let mut state = self.state()?;
+        let id = &descriptor.id;
+        if id.trim().is_empty()
+            || state.registrations.contains_key(id)
+            || descriptor.privacy == PrivacyLevel::Restricted
+        {
+            return Err(Error::Rejected);
+        }
+        if !enabled {
+            state.store.clear_current_source(id)?;
+        }
+        state.registrations.insert(
+            id.clone(),
+            Registration {
+                descriptor,
+                enabled,
+            },
+        );
+        drop(state);
+        self.registry.register(sensor, enabled);
+        Ok(())
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), Error> {
+        if !self.registry.set_enabled(id, enabled) {
+            return Err(Error::Rejected);
+        }
+        if !enabled {
+            self.cognition = CognitionLoop::new(Limits::default(), self.cooldown);
+        }
+        let mut state = self.state()?;
+        state
+            .registrations
+            .get_mut(id)
+            .ok_or(Error::Rejected)?
+            .enabled = enabled;
+        if !enabled {
+            state.store.clear_current_source(id)?;
+        }
+        Ok(())
+    }
+
+    /// Push one normalized reading from a trusted adapter. False means replay.
+    pub fn admit(&mut self, fact: &Fact) -> Result<bool, Error> {
+        self.state()?.admit(fact, now_ms()?)
+    }
+
+    pub fn poll(&mut self) -> Result<usize, Error> {
+        let batches = self.registry.collect_batches(now_ms()?);
+        let mut state = self.state()?;
+        let now = now_ms()?;
+        let mut inserted = 0;
+        for (id, facts) in batches {
+            if facts.is_empty() {
+                state.store.clear_current_source(&id)?;
+            }
+            for fact in facts {
+                if fact.source != id {
+                    return Err(Error::Rejected);
+                }
+                inserted += usize::from(state.admit(&fact, now)?);
+            }
+        }
+        Ok(inserted)
+    }
+
+    /// Only local, authorized providers belong here. No execution or dispatch.
+    pub fn tick(
+        &mut self,
+        mind: &mut dyn LocalMind,
+        brain: &mut dyn TopBrain,
+    ) -> Result<Step, Error> {
+        let now = now_ms()?;
+        let snapshot = self.state()?.snapshot(now)?;
+        self.cognition
+            .step(now, &snapshot, mind, brain)
+            .map_err(Error::Cognition)
+    }
+
+    pub fn verify_audit(&self) -> Result<usize, Error> {
+        Ok(self.state()?.store.verify_audit_chain()?)
+    }
+}
+
+#[derive(Clone)]
+pub struct AgentProvider(Weak<Mutex<State>>);
+
+impl AgentProvider {
+    fn read<T>(
+        &self,
+        subject: &str,
+        project: fn(&State, TimestampMs) -> Result<T, Error>,
+    ) -> Option<T> {
+        let owner = self.0.upgrade()?;
+        let mut state = owner.lock().ok()?;
+        let now = now_ms().ok()?;
+        let view = project(&state, now).ok()?;
+        state
+            .store
+            .append_audit(now, "mcp", "context_read", subject, Value::Null)
+            .ok()?;
+        Some(view)
+    }
+}
+
+impl Provider for AgentProvider {
+    fn snapshot(&self) -> Option<ContextSnapshot> {
+        self.read("context_snapshot", State::snapshot)
+    }
+
+    fn sensors(&self) -> Option<Vec<SensorStatus>> {
+        self.read("sensor_status", State::sensors)
+    }
+}
+
+/// Exercise both provider reads and verify the ephemeral ledger, then close it.
+pub fn smoke() -> Result<usize, Error> {
+    let mut agent = Agent::new(Store::open_in_memory()?, Duration::ZERO)?;
+    agent.poll()?;
+    let provider = agent.provider();
+    provider.snapshot().ok_or(Error::Unavailable)?;
+    provider.sensors().ok_or(Error::Unavailable)?;
+    agent.verify_audit()
+}
+
+#[cfg(test)]
+mod tests;

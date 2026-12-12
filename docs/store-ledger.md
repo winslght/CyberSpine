@@ -85,3 +85,11 @@ Chinese word segmentation or substring matching.
    the current time. Keep the original image unchanged. Opening a restored
    copy for writes can change its digest. Discard partial outputs on error.
    Never use ordinary open to validate a backup, since empty files bootstrap.
+
+## Agent integration
+
+`append_audited_fact` commits the event, trigger-maintained state and a
+`fact_admitted` audit entry in one transaction. Replays add no entry.
+`current_facts` joins the heads directly and excludes future and expired
+observations. `clear_current_source` forgets live references on disable or
+an empty or failed poll. Historical events still follow retention.

@@ -90,6 +90,23 @@ impl Store {
     }
 
     pub fn append_fact(&mut self, fact: &Fact) -> Result<bool, StoreError> {
+        self.insert_fact(fact, None)
+    }
+
+    /// Commit a new event, its head update and a payload-free audit record together.
+    pub fn append_audited_fact(
+        &mut self,
+        fact: &Fact,
+        now: TimestampMs,
+    ) -> Result<bool, StoreError> {
+        self.insert_fact(fact, Some(now))
+    }
+
+    fn insert_fact(
+        &mut self,
+        fact: &Fact,
+        audit_at: Option<TimestampMs>,
+    ) -> Result<bool, StoreError> {
         fact.validate()
             .map_err(|error| StoreError::Invalid(error.to_string()))?;
         let payload_json = serde_json::to_string(&fact.payload)?;
@@ -116,19 +133,51 @@ impl Store {
             ],
         )?;
 
+        if inserted > 0
+            && let Some(now) = audit_at
+        {
+            Self::write_audit(
+                &transaction,
+                now,
+                "agent",
+                "fact_admitted",
+                "sensor",
+                Value::Null,
+            )?;
+        }
         transaction.commit()?;
         Ok(inserted > 0)
     }
 
     pub fn recent_facts(&self, limit: usize) -> Result<Vec<Fact>, StoreError> {
-        let mut statement = self.connection.prepare(
+        self.read_facts(
             "SELECT fact_id, source, kind, observed_at_ms, valid_until_ms,
                     privacy, availability, dedupe_key, payload_json
-             FROM events
-             ORDER BY observed_at_ms DESC, id DESC
-             LIMIT ?1",
-        )?;
-        let rows = statement.query_map(params![limit as i64], |row| {
+             FROM events ORDER BY observed_at_ms DESC, id DESC LIMIT ?1",
+            limit as i64,
+        )
+    }
+
+    /// Read live heads only. Never fall back to an older event after expiry.
+    pub fn current_facts(&self, now: TimestampMs) -> Result<Vec<Fact>, StoreError> {
+        self.read_facts(
+            "SELECT e.fact_id, e.source, e.kind, e.observed_at_ms, e.valid_until_ms,
+                    e.privacy, e.availability, e.dedupe_key, e.payload_json
+             FROM current_state s JOIN events e ON e.id = s.event_id
+             WHERE e.observed_at_ms <= ?1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms > ?1)",
+            now,
+        )
+    }
+
+    pub fn clear_current_source(&mut self, source: &str) -> Result<(), StoreError> {
+        self.connection
+            .execute("DELETE FROM current_state WHERE source = ?1", [source])?;
+        Ok(())
+    }
+
+    fn read_facts(&self, sql: &str, parameter: i64) -> Result<Vec<Fact>, StoreError> {
+        let mut statement = self.connection.prepare(sql)?;
+        let rows = statement.query_map([parameter], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -179,6 +228,19 @@ impl Store {
         detail: Value,
     ) -> Result<AuditEntry, StoreError> {
         let transaction = self.connection.transaction()?;
+        let entry = Self::write_audit(&transaction, created_at_ms, actor, action, subject, detail)?;
+        transaction.commit()?;
+        Ok(entry)
+    }
+
+    fn write_audit(
+        transaction: &rusqlite::Transaction<'_>,
+        created_at_ms: TimestampMs,
+        actor: &str,
+        action: &str,
+        subject: &str,
+        detail: Value,
+    ) -> Result<AuditEntry, StoreError> {
         let previous_hash = transaction
             .query_row(
                 "SELECT hash FROM audit ORDER BY id DESC LIMIT 1",
@@ -212,8 +274,6 @@ impl Store {
             ],
         )?;
         let id = transaction.last_insert_rowid();
-        transaction.commit()?;
-
         Ok(AuditEntry {
             id,
             created_at_ms,
