@@ -70,6 +70,7 @@ detail.
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
 | `cyberspine-mcp` | [Read-only rmcp stdio spike](mcp-stdio.md), disconnected until agent IPC |
 | `cyberspine-cognition` | [In-memory local-mind loop, top-brain boundary and limb proposals](cognition.md) |
+| `cyberspine-topbrain` | [Offline provider projection, wire formats and plan validation](top-brain-provider.md) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
 | `cyberspine-agent` | resident process assembly, tray, lifecycle, scheduling (planned) |
