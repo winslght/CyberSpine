@@ -26,8 +26,9 @@ No app or resident service calls this crate.
 * [Initialize](https://agentclientprotocol.com/protocol/v1/initialization)
   with protocolVersion 1 and empty client capabilities. Reject other versions.
   [Create a session](https://agentclientprotocol.com/protocol/v1/session-setup)
-  with an absolute cwd and empty mcpServers. Send one text prompt. Forward
-  session/update payloads synchronously in order as untrusted transient data.
+  with an absolute cwd and empty mcpServers. Send one text prompt. Count
+  session/update frames and forward only agent_message_chunk to the display
+  callback as untrusted transient data.
   No authentication, resume, elicitation, filesystem or terminal service.
 * For [permission requests](https://agentclientprotocol.com/protocol/v1/tool-calls),
   default to reject_once. Only an injected handler may authorize the unique
@@ -36,7 +37,13 @@ No app or resident service calls this crate.
   outcome. Invalid session or envelope terminates the connection. A handler
   must independently validate the operation, parameters, expiry and user
   confirmation through resident policy. Never trust agent labels or treat a
-  prior answer as approval. [Permissions are advisory](https://agentclientprotocol.com/protocol/v1/security).
+  prior answer as approval. Handler::approve_once receives the RPC ID and
+  complete params. Only a grant minted by that request is accepted. Repeated
+  RPC or tool-call IDs fail closed. After a denial no further tool can be
+  forwarded in that turn. Handler::forward_tool receives only the original
+  authorized params after a successful reply write and interruption check.
+  Tool notifications never dispatch work. There is no real executor here.
+  [Permissions are advisory](https://agentclientprotocol.com/protocol/v1/security).
   A hostile agent can act under its own OS rights despite a denial.
 * An atomic flag or elapsed monotonic budget stops setup. During an active
   [prompt turn](https://agentclientprotocol.com/protocol/v1/prompt-turn),
@@ -44,11 +51,13 @@ No app or resident service calls this crate.
   cancelled and allow 250 ms for the original prompt response. Only a matching
   cancelled stop reason confirms cancellation. A late success cannot turn a
   local cancellation into success. Idle reads poll at most every 20 ms.
-  Blocking writes can defer flag handling until the deadline. A failed write
+  Blocking writes can prevent cooperative signalling. A failed write
   may require immediate teardown without a cancel notification. Handlers must
   return promptly since the adapter cannot preempt them.
 * The watchdog tears down the Unix process group and waits for the leader.
-  Check cleanup independently of turn outcome. Escaped descendants can hold
+  It polls the flag independently every 20 ms and shortens the cutoff to
+  at most 250 ms after observing cancellation. Keep the flag set through
+  return. Check cleanup independently of turn outcome. Escaped descendants can hold
   pipes open. The Windows Job Object draft still needs compilation and testing.
 * The [session report](acp-limb-session.md) records state transitions,
   byte counts, phase, stop or failure, update and permission decision counts,

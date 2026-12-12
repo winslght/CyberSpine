@@ -84,10 +84,10 @@ fn prune_removes_old_events_only() {
     assert_eq!(store.recent_facts(10).unwrap()[0].id, "fact-2");
 }
 
-struct TempDir(std::path::PathBuf);
+pub(super) struct TempDir(pub(super) std::path::PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -603,4 +603,196 @@ fn ignored_marker_insert_rolls_back_head_invalidation() {
     assert!(store.append_audited_fact(&f, 2).is_err());
     assert_eq!(current(&store, 2).as_deref(), Some("head"));
     assert_eq!(store.verify_audit_chain().unwrap(), 0);
+}
+
+#[test]
+fn sensitive_snapshot_round_trip_only_exports_typed_metadata() {
+    let dir = TempDir::new();
+    let live = dir.0.join("live");
+    let image = dir.0.join("snapshot");
+    let fresh = dir.0.join("fresh");
+    let mut store = Store::open(&live).unwrap();
+    let mut f = fact("canary-id", 11);
+    f.source = "canary-source".into();
+    f.kind = "canary-kind".into();
+    f.payload = json!("canary-body");
+    f.dedupe_key = Some("canary-key".into());
+    f.privacy = PrivacyLevel::Sensitive;
+    store
+        .append_fact_with_storage(&f, Some(12), SensitiveStorage::AllowPlaintext)
+        .unwrap();
+    f.privacy = PrivacyLevel::Restricted;
+    store.append_audited_fact(&f, 13).unwrap();
+    store
+        .append_audit(14, "canary", "canary", "canary", json!("canary-detail"))
+        .unwrap();
+    let receipt = store.backup(&image).unwrap();
+    assert_eq!(receipt.markers, Some(1));
+    let mut wrong = receipt.clone();
+    wrong.markers = Some(0);
+    assert!(matches!(
+        wrong.restore(&image, &fresh),
+        Err(StoreError::InvalidBackup)
+    ));
+    assert!(!fresh.exists());
+    assert!(receipt.restore(&image, &live).is_err());
+    assert!(store.backup(&image).is_err());
+    assert_eq!(store.verify_audit_chain().unwrap(), 3);
+    receipt.restore(&image, &fresh).unwrap();
+    let copy = Store::open(&fresh).unwrap();
+    assert_eq!(
+        copy.recent_facts(1).unwrap()[0].payload,
+        json!("canary-body")
+    );
+    let rows = copy.export_summary().unwrap();
+    assert_eq!(rows, store.export_summary().unwrap());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].label, Some(PrivacyLevel::Sensitive));
+    assert_eq!(rows[1].category, SummaryCategory::PrivateMarker);
+    assert_eq!(rows[1].label, Some(PrivacyLevel::Restricted));
+    assert_eq!(
+        rows[2],
+        SummaryRow {
+            category: SummaryCategory::Audit,
+            label: None,
+            count: 3,
+            first_ms: 12,
+            last_ms: 14
+        }
+    );
+    assert!(!serde_json::to_string(&rows).unwrap().contains("canary"));
+}
+
+#[test]
+fn failed_vacuum_does_not_publish_and_stale_sidecars_block_restore() {
+    let dir = TempDir::new();
+    let path = dir.0.join("image");
+    let store = Store::open_in_memory().unwrap();
+    // SQLite refuses VACUUM inside a transaction, after staging has started.
+    let tx = store.connection.unchecked_transaction().unwrap();
+    assert!(matches!(store.backup(&path), Err(StoreError::Sqlite(_))));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    tx.rollback().unwrap();
+    let receipt = store.backup(&path).unwrap();
+    let dest = dir.0.join("dest");
+    std::fs::write(dir.0.join("dest-wal"), b"stale").unwrap();
+    assert!(matches!(
+        receipt.restore(&path, &dest),
+        Err(StoreError::InvalidBackup)
+    ));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn purge_respects_label_half_open_range_and_shared_limit() {
+    let mut store = Store::open_in_memory().unwrap();
+    let label = PrivacyLevel::Sensitive;
+    let mut f = fact("private", 10);
+    f.privacy = label;
+    store
+        .append_fact_with_storage(&f, Some(20), SensitiveStorage::AllowPlaintext)
+        .unwrap();
+    for time in [9, 10, 11, 12] {
+        f.observed_at_ms = time;
+        store.append_fact(&f).unwrap();
+    }
+    f.privacy = PrivacyLevel::Restricted;
+    f.observed_at_ms = 11;
+    store.append_fact(&f).unwrap();
+    store.append_fact(&fact("keep", 11)).unwrap();
+    for limit in [0, 257] {
+        assert!(store.purge_batch(21, label, 10..12, limit).is_err());
+    }
+    assert!(store.purge_batch(21, label, 10..10, 1).is_err());
+    assert!(
+        store
+            .append_audit(21, "store", "observation_purge", "sensitive", json!({}))
+            .is_err()
+    );
+    assert_eq!(store.purge_batch(21, label, 10..12, 2).unwrap(), 2);
+    assert_eq!(marker_count(&store), 4);
+    assert_eq!(store.recent_facts(10).unwrap(), [fact("keep", 11)]);
+    assert_eq!(store.purge_batch(22, label, 10..12, 2).unwrap(), 1);
+    assert_eq!(store.purge_batch(23, label, 10..12, 2).unwrap(), 0);
+    assert_eq!(store.verify_audit_chain().unwrap(), 3);
+    let rows = store.export_summary().unwrap();
+    assert!(rows.contains(&SummaryRow {
+        category: SummaryCategory::PrivateMarker,
+        label: Some(label),
+        count: 2,
+        first_ms: 9,
+        last_ms: 12
+    }));
+    assert_eq!(marker_count(&store), 3);
+    let detail: String = store
+        .connection
+        .query_row(
+            "SELECT detail_json FROM audit WHERE action='observation_purge'
+             AND subject='sensitive' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&detail).unwrap(),
+        json!({"count":2,"start_ms":10,"end_exclusive_ms":12})
+    );
+}
+
+#[test]
+fn purge_is_atomic_with_head_search_and_audit() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.append_audited_fact(&fact("target", 5), 6).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .unwrap();
+    assert!(
+        store
+            .purge_batch(7, PrivacyLevel::Internal, 5..6, 1)
+            .is_err()
+    );
+    assert_eq!(current(&store, 7).as_deref(), Some("target"));
+    assert_eq!(store.search_fact_ids("keyed", 1).unwrap(), ["target"]);
+    assert_eq!(store.verify_audit_chain().unwrap(), 1);
+    store
+        .connection
+        .execute_batch("DROP TRIGGER refuse")
+        .unwrap();
+    assert_eq!(
+        store
+            .purge_batch(7, PrivacyLevel::Internal, 5..6, 1)
+            .unwrap(),
+        1
+    );
+    assert_eq!(current(&store, 7), None);
+    assert!(store.search_fact_ids("keyed", 1).unwrap().is_empty());
+    assert_eq!(store.verify_audit_chain().unwrap(), 2);
+}
+
+#[test]
+fn recomputed_digest_does_not_hide_broken_chain_or_malformed_database() {
+    let dir = TempDir::new();
+    let image = dir.0.join("image");
+    let target = dir.0.join("target");
+    let mut store = Store::open_in_memory().unwrap();
+    audit(&mut store);
+    let mut receipt = store.backup(&image).unwrap();
+    Connection::open(&image)
+        .unwrap()
+        .execute("UPDATE audit SET actor='modified'", [])
+        .unwrap();
+    for malformed in [false, true] {
+        if malformed {
+            std::fs::write(&image, b"invalid sqlite").unwrap();
+        }
+        receipt.sha256 = hex_digest(&Sha256::digest(std::fs::read(&image).unwrap()));
+        assert!(matches!(
+            receipt.restore(&image, &target),
+            Err(StoreError::InvalidBackup)
+        ));
+        assert!(!target.exists());
+    }
 }

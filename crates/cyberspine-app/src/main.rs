@@ -1,5 +1,6 @@
 mod composition;
 mod synthetic;
+mod synthetic_stdio;
 
 use cyberspine_context::{GateConfig, SensoryGate};
 use cyberspine_core::{Availability, Fact, PrivacyLevel};
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
                     };
                     cyberspine_mcp::serve_stdio(client)
                 }
+                [flag] if flag == "--synthetic" => synthetic_stdio::serve(),
                 [] => cyberspine_mcp::serve_stdio(cyberspine_mcp::Disconnected),
                 [store, path, sensors, file] if store == "--store" && sensors == "--sensors" => {
                     let Some(agent) = std::fs::read(file).ok().and_then(|allowlist| {
@@ -70,7 +72,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: cyberspine --mcp-stdio [--store DB --sensors JSON | --ipc DIR (Unix)]"
+                        "Usage: cyberspine --mcp-stdio [--synthetic | --store DB --sensors JSON | --ipc DIR (Unix)]"
                     );
                     return ExitCode::from(2);
                 }
@@ -173,6 +175,7 @@ fn print_help() {
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \
          cyberspine --mcp-stdio      Read-only MCP (disconnected by default)\n  \
+         cyberspine --mcp-stdio --synthetic   Serve an isolated synthetic resident with history\n  \
          cyberspine --mcp-stdio --store DB --sensors JSON   Serve audited agent reads\n  \
          cyberspine --version        Print version"
     );

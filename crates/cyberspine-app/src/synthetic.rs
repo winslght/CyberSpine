@@ -32,26 +32,42 @@ impl Sensor for SyntheticPower {
             dedupe_key: None,
             payload: json!({"value": value}),
         };
-        Ok(vec![
+        let mut facts = vec![
             reading("power", PrivacyLevel::Internal, "online"),
             reading("power_detail", PrivacyLevel::Sensitive, CANARY),
-        ])
+        ];
+        if self.0.capabilities.iter().any(|kind| kind == CANARY) {
+            facts.push(reading(CANARY, PrivacyLevel::Internal, "blocked-detail"));
+        }
+        Ok(facts)
     }
 }
 
 pub fn start() -> Result<ResidentController<Vec<DropAudit>>, Error> {
-    let mut host = ResidentController::new(CLOCK, None, Duration::ZERO, Vec::new())?;
-    host.start(CLOCK);
+    start_at(CLOCK, false)
+}
+
+pub fn start_at(
+    clock: Clock,
+    include_tainted_kind: bool,
+) -> Result<ResidentController<Vec<DropAudit>>, Error> {
+    let mut host = ResidentController::new(clock, None, Duration::ZERO, Vec::new())?;
+    host.start(clock);
+    let mut capabilities = vec!["power".into(), "power_detail".into()];
+    if include_tainted_kind {
+        capabilities.push(CANARY.into());
+        host.set_sensitive(vec![CANARY.into()])?;
+    }
     let sensor = SyntheticPower(SensorDescriptor {
         id: "demo.power".into(),
         display_name: "Synthetic power".into(),
-        capabilities: vec!["power".into(), "power_detail".into()],
+        capabilities,
         collected_fields: vec!["value".into()],
         never_collected_fields: vec![],
         privacy: PrivacyLevel::Internal,
         event_driven: false,
     });
     host.register(SourceId::Power, Box::new(sensor))?;
-    host.set_enabled(CLOCK, SourceId::Power, true)?;
+    host.set_enabled(clock, SourceId::Power, true)?;
     Ok(host)
 }

@@ -1,7 +1,8 @@
-use super::{Retention, Store, StoreError, TimestampMs};
+use super::{PrivacyLevel, Retention, Store, StoreError, TimestampMs, enum_name};
 use rusqlite::params;
 
 pub(super) const ACTION: &str = "retention_sweep";
+pub(super) const PURGE: &str = "observation_purge";
 const BATCH: u32 = 256;
 
 /// Milliseconds from observation. The global Retention age is an upper bound.
@@ -56,6 +57,55 @@ impl Store {
         self.delete_batch(now, Some((policy, ttls)), limit)
     }
 
+    /// Logically erase one privacy label in [start, end), oldest first.
+    /// The caller supplies the audit clock and authorizes each bounded batch.
+    pub fn purge_batch(
+        &mut self,
+        now: TimestampMs,
+        label: PrivacyLevel,
+        range: std::ops::Range<TimestampMs>,
+        limit: u32,
+    ) -> Result<usize, StoreError> {
+        check_limit(limit)?;
+        if range.is_empty() {
+            return Err(StoreError::Invalid("empty purge interval".into()));
+        }
+        let class = enum_name(&label)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_retention_metadata(&tx)?;
+        let candidates = tx
+            .prepare(
+                "SELECT marker,id FROM retained_records
+                 WHERE privacy=?1 AND observed_at_ms >= ?2 AND observed_at_ms < ?3
+                 ORDER BY observed_at_ms, marker, id LIMIT ?4",
+            )?
+            .query_map(params![class, range.start, range.end, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = candidates.len();
+        if count > 0 {
+            Self::verify_chain(&tx)?;
+            for (marker, id) in candidates {
+                remove(&tx, marker, id)?;
+            }
+            Self::write_audit(
+                &tx,
+                now,
+                "store",
+                PURGE,
+                &class,
+                serde_json::json!({
+                    "start_ms":range.start,"end_exclusive_ms":range.end,"count":count
+                }),
+            )?;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     pub fn prune_events_before(&mut self, cutoff: TimestampMs) -> Result<usize, StoreError> {
         self.drain_batches(cutoff, None)
     }
@@ -94,9 +144,7 @@ impl Store {
         policy: Option<(Retention, Ttls)>,
         limit: u32,
     ) -> Result<usize, StoreError> {
-        if limit == 0 || limit > BATCH {
-            return Err(StoreError::Invalid("batch size must be 1..=256".into()));
-        }
+        check_limit(limit)?;
         let (caps, ttl) = policy.unwrap_or_default();
         let tx = self
             .connection
@@ -142,14 +190,7 @@ impl Store {
                 if time >= cutoff && i64::from(count) >= overflow {
                     break;
                 }
-                let sql = if marker {
-                    "DELETE FROM private_markers WHERE rowid=?1"
-                } else {
-                    "DELETE FROM events WHERE id=?1"
-                };
-                if tx.prepare_cached(sql)?.execute([id])? != 1 {
-                    return Err(StoreError::Invalid("retention delete failed".into()));
-                }
+                remove(&tx, marker, id)?;
                 count += 1;
             }
             if count > 0 {
@@ -170,4 +211,23 @@ impl Store {
         tx.commit()?;
         Ok(removed as usize)
     }
+}
+
+fn check_limit(limit: u32) -> Result<(), StoreError> {
+    if limit == 0 || limit > BATCH {
+        return Err(StoreError::Invalid("batch size must be 1..=256".into()));
+    }
+    Ok(())
+}
+
+fn remove(tx: &rusqlite::Transaction, marker: bool, id: i64) -> Result<(), StoreError> {
+    let sql = if marker {
+        "DELETE FROM private_markers WHERE rowid=?1"
+    } else {
+        "DELETE FROM events WHERE id=?1"
+    };
+    if tx.prepare_cached(sql)?.execute([id])? != 1 {
+        return Err(StoreError::Invalid("retention delete failed".into()));
+    }
+    Ok(())
 }
