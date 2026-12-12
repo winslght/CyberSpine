@@ -1,6 +1,7 @@
 //! Bounded trailing-edge coalescing. Callers supply clock readings in milliseconds.
 //! See docs/sensing-coalescing.md for ordering, loss and retention semantics.
 
+use crate::measurement::{EventCounts, Outcome};
 use cyberspine_core::{Fact, TimestampMs};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -48,7 +49,8 @@ pub struct Coalescer {
     // Oldest touch first. Even equal-time touches have a total order.
     entries: VecDeque<Entry>,
     ready: VecDeque<Emission>,
-    counts: Counts,
+    events: EventCounts,
+    evictions: u64,
 }
 
 impl Coalescer {
@@ -63,7 +65,8 @@ impl Coalescer {
             now: None,
             entries: VecDeque::new(),
             ready: VecDeque::new(),
-            counts: Counts::default(),
+            events: EventCounts::default(),
+            evictions: 0,
         })
     }
 
@@ -80,20 +83,20 @@ impl Coalescer {
         let mut pending = Pending::default();
         if let Some(old) = index.and_then(|i| self.entries.remove(i)) {
             if let Some(mut active) = old.pending {
-                self.counts.suppressed = self.counts.suppressed.saturating_add(1);
+                self.events.record(Outcome::Replaced);
                 active.suppressed = active.suppressed.saturating_add(1);
                 pending = active;
             } else {
                 pending.previous = Some(old.latest);
             }
         } else if self.entries.len() == self.max_keys {
-            self.counts.evictions = self.counts.evictions.saturating_add(1);
+            self.evictions = self.evictions.saturating_add(1);
             if self
                 .entries
                 .pop_front()
                 .is_some_and(|e| e.pending.is_some())
             {
-                self.counts.pending_dropped = self.counts.pending_dropped.saturating_add(1);
+                self.events.record(Outcome::PendingEvicted);
             }
         }
         self.entries.push_back(Entry {
@@ -127,14 +130,15 @@ impl Coalescer {
                 .as_ref()
                 .is_some_and(|prev| same_state(prev, &entry.latest))
             {
-                self.counts.suppressed = self.counts.suppressed.saturating_add(1);
+                self.events.record(Outcome::Unchanged);
                 return true;
             }
             if self.ready.len() == self.max_queue {
-                self.counts.queue_dropped = self.counts.queue_dropped.saturating_add(1);
+                self.events.record(Outcome::QueueFull);
                 // Forget the undelivered state so a retry can reach the consumer.
                 return false;
             }
+            self.events.record(Outcome::Emitted);
             self.ready.push_back(Emission {
                 fact: entry.latest.clone(),
                 suppressed: pending.suppressed,
@@ -148,7 +152,18 @@ impl Coalescer {
     }
 
     pub fn counts(&self) -> Counts {
-        self.counts
+        Counts {
+            suppressed: self.events.coalesced(),
+            evictions: self.evictions,
+            pending_dropped: self.events.pending_evicted,
+            queue_dropped: self.events.queue_full,
+        }
+    }
+
+    /// Cumulative terminal outcomes across all keys in this instance.
+    /// Use a dedicated instance per collector for per-source snapshots.
+    pub fn event_counts(&self) -> EventCounts {
+        self.events
     }
 }
 
