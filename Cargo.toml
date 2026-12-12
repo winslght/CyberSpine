@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/cyberspine-core",
+  "crates/cyberspine-policy",
+  "crates/cyberspine-context",
+  "crates/cyberspine-store",
+  "crates/cyberspine-sensing",
+  "crates/cyberspine-app",
+]
+default-members = ["crates/cyberspine-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/winslght/CyberSpine"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha2 = "0.11.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

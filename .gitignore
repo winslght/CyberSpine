@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.db
+*.db-shm
+*.db-wal
+runtime/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

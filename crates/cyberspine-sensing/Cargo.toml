@@ -1,0 +1,13 @@
+[package]
+name = "cyberspine-sensing"
+description = "Sensor traits, registry, health, and time-window integration for CyberSpine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-core = { path = "../cyberspine-core" }
+serde.workspace = true
+serde_json.workspace = true

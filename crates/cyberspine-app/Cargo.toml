@@ -1,0 +1,17 @@
+[package]
+name = "cyberspine-app"
+description = "Single-binary entry point for the CyberSpine Windows application."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-context = { path = "../cyberspine-context" }
+cyberspine-core = { path = "../cyberspine-core" }
+serde_json.workspace = true
+
+[[bin]]
+name = "cyberspine"
+path = "src/main.rs"
