@@ -1,0 +1,240 @@
+#![cfg(unix)]
+
+use cyberspine_agent::Agent;
+use cyberspine_core::{Availability, Fact, PrivacyLevel};
+use cyberspine_ipc::{Client, Server};
+use cyberspine_mcp::Provider;
+use cyberspine_store::Store;
+use serde_json::json;
+use std::{
+    fs::{self, DirBuilder, Permissions},
+    io::{ErrorKind, Read, Write},
+    net::Shutdown,
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt, symlink},
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ipc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+    fn token(&self) -> Vec<u8> {
+        fs::read(self.0.join("agent.token")).unwrap()
+    }
+    fn socket(&self) -> PathBuf {
+        self.0.join("agent.sock")
+    }
+    fn exchange(&self, size: u32, body: &[u8]) -> Vec<u8> {
+        let mut stream = UnixStream::connect(self.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(&size.to_be_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut reply = vec![];
+        stream.read_to_end(&mut reply).unwrap();
+        reply
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn rejects_before_dispatch_and_survives_bad_frames() {
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0).unwrap();
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let token = dir.token();
+    let mut wrong = token.clone();
+    wrong[31] ^= 1;
+    let invalid = [
+        json!({"version":1,"method":"context_snapshot","token":wrong}).to_string(),
+        json!({"version":1,"method":"sensor_status"}).to_string(),
+        json!({"version":1,"method":"sensor_status","token":token,"extra":true}).to_string(),
+        json!({"version":2,"method":"sensor_status","token":token}).to_string(),
+        json!({"version":1,"method":"execute","token":token}).to_string(),
+        json!([1, token, "sensor_status"]).to_string(),
+        format!(
+            r#"{{"version":1,"version":1,"method":"sensor_status","token":{}}}"#,
+            json!(token)
+        ),
+        "{".to_owned(),
+    ];
+    let provider = agent.provider();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..invalid.len() + 3 {
+                server.serve_one(&provider).unwrap();
+            }
+        });
+        for body in &invalid {
+            assert!(dir.exchange(body.len() as u32, body.as_bytes()).is_empty());
+        }
+        for size in [0, u32::MAX, 10] {
+            assert!(dir.exchange(size, &[]).is_empty());
+        }
+    });
+    assert_eq!(agent.verify_audit().unwrap(), 0);
+    let client = Client::open(&dir.0).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| server.serve_one(&provider).unwrap());
+        assert!(client.sensors().unwrap().is_empty());
+    });
+    assert_eq!(agent.verify_audit().unwrap(), 1);
+}
+
+#[test]
+fn restricted_data_absent_from_raw_frame() {
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0).unwrap();
+    let db = dir.0.join("state.db");
+    let mut store = Store::open(&db).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (id, privacy) in [
+        ("visible", PrivacyLevel::Internal),
+        ("hidden", PrivacyLevel::Restricted),
+    ] {
+        store
+            .append_fact(&Fact {
+                id: id.into(),
+                source: "sensor".into(),
+                kind: id.into(),
+                privacy,
+                observed_at_ms: now,
+                valid_until_ms: Some(now + 60000),
+                availability: Availability::Observed,
+                dedupe_key: Some("dedupe-marker".into()),
+                payload: json!({"level":id}),
+            })
+            .unwrap();
+    }
+    drop(store);
+    let config = json!([{"id":"sensor","display_name":"Sensor","capabilities":["visible","hidden"],
+    "collected_fields":["level"],"never_collected_fields":["title"],"privacy":"internal","event_driven":false}]);
+    let agent = Agent::open_for_reads(&db, config.to_string().as_bytes()).unwrap();
+    let provider = agent.provider();
+    let body = json!({"version":1,"method":"context_snapshot","token":dir.token()}).to_string();
+    let reply = std::thread::scope(|s| {
+        s.spawn(|| server.serve_one(&provider).unwrap());
+        dir.exchange(body.len() as u32, body.as_bytes())
+    });
+    assert_eq!(reply[..4], ((reply.len() - 4) as u32).to_be_bytes());
+    let text = std::str::from_utf8(&reply[4..]).unwrap();
+    assert!(text.contains("visible"));
+    for marker in ["hidden", "restricted", "dedupe-marker"] {
+        assert!(!text.contains(marker));
+    }
+    assert_eq!(agent.verify_audit().unwrap(), 1);
+}
+
+#[test]
+fn exclusive_bind_recovers_stale_socket_only() {
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0).unwrap();
+    let token = dir.token();
+    assert_eq!(
+        Server::bind(&dir.0).err().unwrap().kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(server);
+    assert!(!dir.socket().exists());
+    let unrelated = UnixListener::bind(dir.socket()).unwrap();
+    assert_eq!(
+        Server::bind(&dir.0).err().unwrap().kind(),
+        ErrorKind::AddrInUse
+    );
+    drop(unrelated);
+    let restarted = Server::bind(&dir.0).unwrap();
+    assert!(dir.token() == token);
+    drop(restarted);
+    fs::write(dir.socket(), b"keep").unwrap();
+    assert!(Server::bind(&dir.0).is_err());
+    assert_eq!(fs::read(dir.socket()).unwrap(), b"keep");
+}
+
+#[test]
+fn insecure_paths_and_corrupt_tokens_fail_closed() {
+    let dir = Dir::new();
+    drop(Server::bind(&dir.0).unwrap());
+    let file = dir.0.join("agent.token");
+    assert_eq!(dir.token().len(), 32);
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let reject = || {
+        assert!(Client::open(&dir.0).is_err());
+        assert!(Server::bind(&dir.0).is_err());
+    };
+    fs::set_permissions(&dir.0, Permissions::from_mode(0o755)).unwrap();
+    reject();
+    fs::set_permissions(&dir.0, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+    reject();
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    let backup = dir.0.join("backup");
+    fs::rename(&file, &backup).unwrap();
+    symlink(&backup, &file).unwrap();
+    reject();
+    fs::remove_file(&file).unwrap();
+    fs::rename(backup, &file).unwrap();
+    fs::write(&file, b"short").unwrap();
+    reject();
+}
+
+#[test]
+fn client_rejects_redirected_socket_and_invalid_responses() {
+    let dir = Dir::new();
+    drop(Server::bind(&dir.0).unwrap());
+    let client = Client::open(&dir.0).unwrap();
+    let target = dir.0.join("other.sock");
+    let other = UnixListener::bind(&target).unwrap();
+    symlink(target, dir.socket()).unwrap();
+    assert!(client.sensors().is_none());
+    other.set_nonblocking(true).unwrap();
+    assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    fs::remove_file(dir.socket()).unwrap();
+    let listener = UnixListener::bind(dir.socket()).unwrap();
+    for body in [
+        r#"{"version":2,"result":{"sensor_status":[]}}"#,
+        r#"{"version":1,"result":{"sensor_status":[]},"extra":false}"#,
+        r#"{"version":1,"result":{"sensor_status":[{"sensor_id":"a","enabled":true,"availability":"observed","extra":1}]}}"#,
+        "",
+    ] {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut size = [0; 4];
+                stream.read_exact(&mut size).unwrap();
+                let mut request = vec![0; u32::from_be_bytes(size) as usize];
+                stream.read_exact(&mut request).unwrap();
+                let len = if body.is_empty() {
+                    u32::MAX
+                } else {
+                    body.len() as u32
+                };
+                stream.write_all(&len.to_be_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+            });
+            assert!(client.sensors().is_none());
+        });
+    }
+}

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/cyberspine-agent",
+  "crates/cyberspine-ipc",
   "crates/cyberspine-core",
   "crates/cyberspine-policy",
   "crates/cyberspine-context",

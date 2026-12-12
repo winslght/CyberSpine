@@ -31,6 +31,14 @@ fn main() -> ExitCode {
         }
         Some("--mcp-stdio") => {
             let result = match &args[1..] {
+                #[cfg(unix)]
+                [flag, dir] if flag == "--ipc" => {
+                    let Ok(client) = cyberspine_ipc::Client::open(dir.as_ref()) else {
+                        eprintln!("Cannot open private IPC directory or token");
+                        return ExitCode::FAILURE;
+                    };
+                    cyberspine_mcp::serve_stdio(client)
+                }
                 [] => cyberspine_mcp::serve_stdio(cyberspine_mcp::Disconnected),
                 [store, path, sensors, file] if store == "--store" && sensors == "--sensors" => {
                     let Some(agent) = std::fs::read(file).ok().and_then(|allowlist| {
@@ -43,7 +51,9 @@ fn main() -> ExitCode {
                     cyberspine_mcp::serve_stdio(agent.provider())
                 }
                 _ => {
-                    eprintln!("Usage: cyberspine --mcp-stdio [--store DB --sensors JSON]");
+                    eprintln!(
+                        "Usage: cyberspine --mcp-stdio [--store DB --sensors JSON | --ipc DIR (Unix)]"
+                    );
                     return ExitCode::from(2);
                 }
             };
@@ -54,6 +64,13 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        #[cfg(unix)]
+        Some("--agent") if args.len() > 1 => resident(&args[1..]),
+        #[cfg(not(unix))]
+        Some("--agent") if args.len() > 1 => {
+            eprintln!("Resident IPC is unavailable on this platform");
+            ExitCode::FAILURE
         }
         Some("--agent") => match cyberspine_agent::smoke() {
             Ok(count) => {
@@ -82,6 +99,41 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
+fn resident(args: &[String]) -> ExitCode {
+    let usage = "Usage: cyberspine --agent --ipc DIR --store DB --sensors JSON";
+    let [ipc, dir, store, path, sensors, file] = args else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    if ipc != "--ipc" || store != "--store" || sensors != "--sensors" {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    }
+    let server = match cyberspine_ipc::Server::bind(dir.as_ref()) {
+        Ok(server) => server,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::AddrInUse {
+                eprintln!("Local agent already running");
+            } else {
+                eprintln!("Cannot bind private IPC endpoint");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(agent) = std::fs::read(file).ok().and_then(|allowlist| {
+        cyberspine_agent::Agent::open_for_reads(path.as_ref(), &allowlist).ok()
+    }) else {
+        eprintln!("Cannot open agent ledger or sensor allowlist");
+        return ExitCode::FAILURE;
+    };
+    if server.serve(&agent.provider()).is_err() {
+        eprintln!("Agent IPC listener failed");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
 fn print_help() {
     println!(
         "CyberSpine — local fact and permission layer for AI agents\n\n\
@@ -89,6 +141,8 @@ fn print_help() {
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
+         cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads (Unix)\n  \
+         cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \
          cyberspine --mcp-stdio      Read-only MCP (disconnected by default)\n  \
          cyberspine --mcp-stdio --store DB --sensors JSON   Serve audited agent reads\n  \
