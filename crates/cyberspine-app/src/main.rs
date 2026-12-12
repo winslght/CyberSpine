@@ -29,13 +29,32 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Some("--mcp-stdio") => match cyberspine_mcp::serve_stdio(cyberspine_mcp::Disconnected) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => {
-                eprintln!("MCP stdio transport failed");
-                ExitCode::FAILURE
+        Some("--mcp-stdio") => {
+            let result = match &args[1..] {
+                [] => cyberspine_mcp::serve_stdio(cyberspine_mcp::Disconnected),
+                [store, path, sensors, file] if store == "--store" && sensors == "--sensors" => {
+                    let Some(agent) = std::fs::read(file).ok().and_then(|allowlist| {
+                        cyberspine_agent::Agent::open_for_reads(path.as_ref(), &allowlist).ok()
+                    }) else {
+                        eprintln!("Cannot open agent ledger or sensor allowlist");
+                        return ExitCode::FAILURE;
+                    };
+                    // The provider holds a weak reference. Keep the owner until EOF.
+                    cyberspine_mcp::serve_stdio(agent.provider())
+                }
+                _ => {
+                    eprintln!("Usage: cyberspine --mcp-stdio [--store DB --sensors JSON]");
+                    return ExitCode::from(2);
+                }
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!("MCP stdio transport failed");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Some("--agent") => match cyberspine_agent::smoke() {
             Ok(count) => {
                 println!(
@@ -71,7 +90,8 @@ fn print_help() {
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \
-         cyberspine --mcp-stdio      Read-only MCP spike (agent unavailable)\n  \
+         cyberspine --mcp-stdio      Read-only MCP (disconnected by default)\n  \
+         cyberspine --mcp-stdio --store DB --sensors JSON   Serve audited agent reads\n  \
          cyberspine --version        Print version"
     );
 }
@@ -86,7 +106,7 @@ fn diagnose() -> serde_json::Value {
         "roles": {
             "agent": "in_memory_smoke",
             "ui": "planned",
-            "mcp_stdio": "spike_agent_unavailable",
+            "mcp_stdio": "in_process_with_store_and_sensor_allowlist",
             "diagnose": "available"
         },
         "privacy_defaults": {

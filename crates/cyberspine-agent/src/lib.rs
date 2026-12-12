@@ -8,6 +8,7 @@ use cyberspine_store::{Retention, Store, StoreError};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -146,6 +147,21 @@ impl Agent {
         })
     }
 
+    /// Own an existing ledger for a stdio session. Only descriptors from the
+    /// local owner's allowlist participate in reads. No collectors are started.
+    pub fn open_for_reads(path: &Path, allowlist: &[u8]) -> Result<Self, Error> {
+        let descriptors: Vec<SensorDescriptor> =
+            serde_json::from_slice(allowlist).map_err(|_| Error::Rejected)?;
+        if !path.is_file() {
+            return Err(Error::Unavailable);
+        }
+        let agent = Self::new(Store::open(path)?, Duration::ZERO)?;
+        for descriptor in descriptors {
+            agent.register_descriptor(descriptor, true)?;
+        }
+        Ok(agent)
+    }
+
     fn state(&self) -> Result<MutexGuard<'_, State>, Error> {
         self.state.lock().map_err(|_| Error::Unavailable)
     }
@@ -156,7 +172,16 @@ impl Agent {
 
     /// The owner supplies the current local consent configuration on each start.
     pub fn register(&mut self, sensor: Box<dyn Sensor>, enabled: bool) -> Result<(), Error> {
-        let descriptor = sensor.descriptor().clone();
+        self.register_descriptor(sensor.descriptor().clone(), enabled)?;
+        self.registry.register(sensor, enabled);
+        Ok(())
+    }
+
+    fn register_descriptor(
+        &self,
+        descriptor: SensorDescriptor,
+        enabled: bool,
+    ) -> Result<(), Error> {
         let mut state = self.state()?;
         let id = &descriptor.id;
         if id.trim().is_empty()
@@ -175,8 +200,6 @@ impl Agent {
                 enabled,
             },
         );
-        drop(state);
-        self.registry.register(sensor, enabled);
         Ok(())
     }
 
@@ -253,12 +276,12 @@ impl AgentProvider {
         let owner = self.0.upgrade()?;
         let mut state = owner.lock().ok()?;
         let now = now_ms().ok()?;
-        let view = project(&state, now).ok()?;
+        // Record the attempt even if a malformed head prevents projection.
         state
             .store
             .append_audit(now, "mcp", "context_read", subject, Value::Null)
             .ok()?;
-        Some(view)
+        project(&state, now).ok()
     }
 }
 

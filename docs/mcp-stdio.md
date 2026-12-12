@@ -1,4 +1,41 @@
-# M0 read-only stdio spike
+# Read-only MCP over stdio
+
+## Serve stored agent state
+
+```sh
+cyberspine --mcp-stdio --store state.db --sensors sensors.json
+```
+
+Use an existing CyberSpine ledger and an owner-controlled JSON array of
+enabled `SensorDescriptor` values. For example, a power descriptor could be
+
+```json
+[{
+  "id": "power",
+  "display_name": "Power",
+  "capabilities": ["power"],
+  "collected_fields": ["online"],
+  "never_collected_fields": ["title"],
+  "privacy": "internal",
+  "event_driven": false
+}]
+```
+
+List only sources authorized for this session. Omit disabled sources.
+Unknown fields (including an extra `enabled` flag), duplicate IDs and
+restricted descriptors cause startup to fail. The MCP caller cannot supply
+or change this configuration through tool arguments. Use a trusted launcher
+and client. There is no caller authentication in this mode.
+
+One agent owns the database exclusively until stdin closes. Opening it
+runs normal migrations, audit verification and retention. The tools only
+read context, but the ledger must be writable for audit. No collector runs.
+Here `enabled` means authorized for stored reads. Each call checks live
+heads against the descriptors and privacy ceiling. Expired or hidden heads
+contribute no facts and yield `temporarily_unavailable` when no other
+eligible reading exists for that source. An explicit live `unavailable`
+reading stays unavailable. No older observation replaces an expired head.
+
 
 ## Dependency decision
 
@@ -13,10 +50,15 @@
   A future app-owned runtime could drive the adapter instead.
 - Reuse workspace serde_json for wire values and contract tests.
 
+- The app tests reuse the workspace store and its existing MIT rusqlite
+  0.44.0 for inspecting audit rows and simulating failed writes. The cached
+  package documents CI and bundled SQLite 3.55.0. Upstream activity was
+  not checked offline. This avoids adding test hooks to the production store.
+
 ## Reproduction and findings
 
 Run `cargo test -p cyberspine-app --test stdio` to launch the real
-`cyberspine --mcp-stdio` process once per revision. The test client sends
+`cyberspine --mcp-stdio` process for both revisions. The test client sends
 newline-delimited JSON-RPC over pipes with empty client capabilities.
 
 | Revision | Observed on Linux x86-64 with rmcp 3.13.0 |
@@ -28,7 +70,12 @@ Both listed exactly `context_snapshot` and `sensor_status` with read-only
 hints and closed, empty object input schemas. Both rejected unknown tools
 and additional arguments and exited on stdin EOF. With no agent connected,
 both calls return `isError: true` and `{"availability":"unavailable"}`.
-The CLI holds no machine state and never falls back to `--context-demo`.
+The bare command never falls back to `--context-demo`.
+
+The same tests run both revisions with a seeded temporary ledger and
+allowlist, check the entire wire response for hidden data, and verify the
+two audit entries after EOF. Failure tests cover invalid configuration,
+malformed ledger content and rejected audit writes.
 
 Run `cargo test -p cyberspine-mcp` for injected successful reads and
 rejection of unsafe snapshots before creating text and structured content.
@@ -44,14 +91,15 @@ and fail closed if confirmation cannot be obtained.
 
 `cyberspine-agent` implements `Provider` for an agent-owned read handle.
 `Agent::provider()` gives the caller access to both views within the trusted
-process. A read takes the ledger lock, projects current state and commits a
-payload-free `context_read` audit record with the tool name before returning
-the view. Losing the agent or failing to write audit yields unavailable.
+process. A read takes the ledger lock, commits a payload-free
+`context_read` audit record with the tool name, then projects current state.
+Projection failures are audited too. Losing the agent or failing to write
+audit yields unavailable.
 The record tracks provider access even if the bridge later rejects a view
 that expired in transit.
 
 `cyberspine --agent` polls an empty registry once, reads both views, verifies
 the in-memory audit chain, prints counts and exits. It collects no OS data.
-The separate stdio role stays disconnected until authenticated IPC can route
-requests to a single resident owner. A persistent loop also needs a session
+A separate bridge connecting to an already running agent still needs
+authenticated IPC. A persistent loop also needs a session
 lifecycle, tray controls for consent and shutdown, and scheduled retention.
