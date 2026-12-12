@@ -1,0 +1,97 @@
+# Top-brain provider spike
+
+This M0 experiment runs entirely in memory. Run `cargo test -p cyberspine-topbrain`.
+It uses existing workspace serde dependencies and synthetic fixtures. No HTTP
+client, login, credential storage, resident wiring or limb dispatch is included.
+The two wire formats are deliberately narrow test profiles. Live compatibility,
+cost, performance and account eligibility remain unverified.
+
+## Access decision
+
+| Route | When to evaluate | What must be verified |
+| --- | --- | --- |
+| Vendor API | First remote baseline for an explicitly authorized API project | Supported model and schema, billing, quota, region, retention and deletion controls |
+| OpenAI-compatible endpoint | Loopback for offline operation or a user-approved remote service | Actual payload support, endpoint identity, authentication, logging, forwarding and whether local mode stays offline |
+| Account-backed | Only through a documented vendor integration that permits this application and use | Client registration, consent, entitlement, token scope, revocation and plan limits. Skip if unavailable |
+
+Start with identical synthetic fixtures and compare the routes using the
+[cognition measurements](cognition.md#next-measurements). A consumer login
+alone establishes no API entitlement. Never extract session cookies, reuse
+another client's tokens, automate private login endpoints or bypass terms.
+Changing endpoints requires a new disclosure decision.
+
+## What would leave the PC
+
+Nothing leaves in this spike. The resident must gate a fresh context snapshot,
+authorize the recipient and separately review derived text and fact kinds for
+disclosure before constructing a projection. The adapter cannot detect a
+secret copied into a question or a mislabeled fact. The cognition request
+does not carry snapshot expiry, so the resident must enforce that separately.
+
+`Projection::new` rechecks **every** supplied fact against the Internal
+ceiling before shaping, including unexpected extras. It requires 1–16 unique,
+current facts matching the escalation citations exactly. The remote body contains
+
+- the escalation question (at most 1,024 UTF-8 bytes), confidence in thousandths,
+  fact kinds (128 bytes each), availability and zero-based references in
+  request evidence order
+- current time and expiry ceiling in milliseconds, proposal limit, model ID,
+  fixed instructions, JSON format selection and `store: false`.
+
+Keep the reference mapping local for the life of the plan. No payloads, source
+names, persistent fact IDs, deduplication keys, previous summary or history
+are serialized as fields. A remote operator would also see network and
+authentication metadata. Verify retention independently of request flags.
+
+## Validation and failure
+
+Chat Completions requires one stopped assistant text choice. Responses requires
+one completed assistant message with one output text part. Refusals, tool
+calls, extra outputs (including reasoning items) and incomplete replies fail
+closed. Both decode the inner JSON into the same contract. Unknown metadata
+is discarded. Only defined fields can survive into a plan.
+
+- Require explicit `no_execution_authority`, one to four availability claims
+  and zero to three ordered proposals. Lower caller limits apply. Every claim
+  and proposal cites distinct, in-range references. A claim must match each
+  cited availability, preserving temporary failures.
+- Only `review_evidence` and `ask_user` are recommendations. There is no
+  free-text instruction field or parameter channel. Shell, credential access,
+  sensitive collection and all other action values fail validation.
+- Expiry must be in the future and within five minutes of projection creation
+  and the earliest fact expiry. Recheck before use. The resident owns policy,
+  exact proposal binding, confirmation, cancellation, execution and audit.
+  No recommendation grants permission or sends a message.
+
+A single monotonic budget (1–60,000 ms) covers all attempts. Only explicit
+transient failures allow up to two retries. Use zero retries when delivery is
+uncertain. A transport must honor cancellation and the remaining deadline,
+and stop reading at 32 KiB. The synchronous adapter can reject late results
+but cannot interrupt a blocked implementation. Typed failures contain no
+provider payload. Offline, cancelled, expired or invalid results produce no
+plan. Keep local sensing, gating and local-mind ticks running independently.
+Do not queue old evidence or silently fall back to a cloud service.
+
+## Windows credential design only
+
+Follow the [local research](research-2026-12-12.md). Use per-user Windows
+Credential Manager entries scoped to provider, origin and account. If needed,
+evaluate a user-scoped DPAPI-protected blob under restricted local app data.
+Only the resident's authenticated transport should resolve an opaque reference
+just before use. Never put keys or tokens in the repository, config, command
+line, prompts, logs, audit or fixtures. Minimize plaintext lifetime, support
+rotation and delete on disconnect. Test same-user exposure and recovery.
+
+## Next real integration
+
+1. Verify current provider documentation, terms, account rights and model
+   support. Record HTTP dependency purpose, license, maintenance and alternative.
+2. Bind consent and credentials to a validated destination. Test TLS, redirects,
+   proxy behavior, redaction and cancellation during connect and body reads.
+3. Replay synthetic fixtures first. Measure disclosed bytes, latency, cost,
+   rate limits, outages and retry duplication. Check offline local ticks.
+4. For M4 preserve citations and expiry through cognition. Its current
+   `TopBrainResponse` lacks these fields, so this spike uses a separate
+   `Provider` and does not convert plans to that lossy format. Exercise one
+   policy-scoped limb proposal, denial, cancellation, progress and audited
+   result write-back before enabling real use.

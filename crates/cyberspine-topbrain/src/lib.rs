@@ -1,0 +1,142 @@
+//! Advisory only. No credentials, execution, or network implementation.
+mod transport;
+mod wire;
+pub use transport::*;
+pub use wire::{Api, parse_response, shape_request};
+
+use cyberspine_cognition::{Limits, TopBrainRequest};
+use cyberspine_core::{Availability, PrivacyLevel, TimestampMs};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Privacy,
+    InvalidInput,
+    InvalidEvidence,
+    StaleEvidence,
+    TooLarge,
+    InvalidEnvelope,
+    InvalidPlan,
+    ForbiddenAction,
+    Expired,
+    InvalidBudget,
+    Cancelled,
+    Timeout,
+    Offline,
+    RetryExhausted,
+}
+
+pub trait Provider {
+    fn plan(&mut self, input: &Projection<'_>) -> Result<Plan, Error>;
+}
+
+#[derive(Serialize)]
+struct Reading<'a> {
+    reference: usize,
+    kind: &'a str,
+    availability: Availability,
+}
+
+/// References index the original request's evidence in order. Keep local IDs
+/// out of the wire representation. The resident must approve question and kinds.
+pub struct Projection<'a> {
+    question: &'a str,
+    confidence_milli: u16,
+    readings: Vec<Reading<'a>>,
+    valid_until_ms: TimestampMs,
+    created_ms: TimestampMs,
+    max_proposals: usize,
+}
+
+impl<'a> Projection<'a> {
+    pub fn new(request: TopBrainRequest<'a>, now: TimestampMs) -> Result<Self, Error> {
+        let facts = request.evidence;
+        if facts
+            .iter()
+            .any(|f| !f.privacy.may_enter_context(PrivacyLevel::Internal))
+        {
+            return Err(Error::Privacy);
+        }
+        let e = request.escalation;
+        let caps = Limits::default();
+        if e.question.trim().is_empty()
+            || e.question.len() > caps.summary_bytes.min(request.limits.summary_bytes)
+            || e.confidence_milli > 1000
+            || facts.is_empty()
+            || facts.len() > 16
+        {
+            return Err(Error::InvalidInput);
+        }
+        let ids = &e.evidence_fact_ids;
+        let unique: BTreeSet<_> = facts.iter().map(|f| &f.id).collect();
+        if unique.len() != facts.len()
+            || ids.len() != facts.len()
+            || ids.iter().collect::<BTreeSet<_>>() != unique
+        {
+            return Err(Error::InvalidEvidence);
+        }
+        let mut until = now.saturating_add(300_000);
+        for f in &facts {
+            if f.validate().is_err() || f.kind.len() > 128 {
+                return Err(Error::InvalidInput);
+            }
+            if f.observed_at_ms > now || f.is_expired_at(now) {
+                return Err(Error::StaleEvidence);
+            }
+            if let Some(end) = f.valid_until_ms {
+                until = until.min(end)
+            }
+        }
+        let readings = facts
+            .into_iter()
+            .enumerate()
+            .map(|(reference, f)| Reading {
+                reference,
+                kind: &f.kind,
+                availability: f.availability,
+            })
+            .collect();
+        Ok(Self {
+            question: &e.question,
+            confidence_milli: e.confidence_milli,
+            readings,
+            valid_until_ms: until,
+            created_ms: now,
+            max_proposals: caps.max_tasks.min(request.limits.max_tasks),
+        })
+    }
+
+    fn check_time(&self, now: TimestampMs) -> Result<(), Error> {
+        if now < self.created_ms || now >= self.valid_until_ms {
+            Err(Error::StaleEvidence)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub authority: NoExecutionAuthority,
+    pub expires_at_ms: TimestampMs,
+    pub claims: Vec<Claim>,
+    pub proposals: Vec<Proposal>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoExecutionAuthority;
+#[derive(Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub availability: Availability,
+    pub evidence: Vec<usize>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Advice {
+    ReviewEvidence,
+    AskUser,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub action: Advice,
+    pub evidence: Vec<usize>,
+}

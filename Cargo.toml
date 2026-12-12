@@ -5,6 +5,7 @@ members = [
   "crates/cyberspine-policy",
   "crates/cyberspine-context",
   "crates/cyberspine-cognition",
+  "crates/cyberspine-topbrain",
   "crates/cyberspine-store",
   "crates/cyberspine-sensing",
   "crates/cyberspine-sensing-win",
