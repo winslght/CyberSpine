@@ -1,0 +1,8 @@
+[package]
+name = "cyberspine-manifest"
+description = "Pure extension manifest validation and sensor ingress labels."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true

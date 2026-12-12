@@ -16,6 +16,7 @@ members = [
   "crates/cyberspine-cognition",
   "crates/cyberspine-localmodel",
   "crates/cyberspine-memory",
+  "crates/cyberspine-manifest",
   "crates/cyberspine-topbrain",
   "crates/cyberspine-store",
   "crates/cyberspine-sensing",
