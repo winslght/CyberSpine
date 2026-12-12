@@ -142,6 +142,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-disclosure"
+version = "0.1.0"
+
+[[package]]
 name = "cyberspine-ipc"
 version = "0.1.0"
 dependencies = [
