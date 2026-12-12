@@ -23,27 +23,34 @@ The NativeUser audit label records the trusted caller's assertion. This crate
 cannot authenticate a human.
 
 The registry stores exact (workspace_id, opener_id) pairs. Both IDs match
-`[a-z][a-z0-9_-]{0,63}` and have distinct Rust types. Duplicate pairs fail.
-An ID is an opaque lookup key even if its spelling resembles a program name.
-The registry is immutable once moved into the book. Policy must also admit
-the low-risk workspace at proposal and consumption. Changing the registry
-requires invalidating outstanding approvals.
+`[a-z][a-z0-9_-]{0,63}` and have distinct Rust types. Duplicate pairs fail. An
+ID is an opaque lookup key even if its spelling resembles a program name. The
+trusted agent builds `Registry::new(registry_revision)` and supplies
+`IdentityDigests { target, opener }` to `register` for each pair. Neither the
+revision nor the opaque digests come from the proposal port. Omit a pair if
+resolution fails. The registry is immutable once moved into the book. Policy
+must also admit the low-risk workspace at proposal and consumption. Retire old
+book handles when replacing the registry. A stale handle cannot detect an
+external mapping change. Never reuse a revision for a different registry.
 
 Path resolution introduces a time-of-check/time-of-use risk. A mapping,
-junction, symlink or opener binary could change after display. Before adding
-execution, bind the trusted registry revision and resolved identities to
-confirmation, verify them immediately before use and prevent substitution
-between verification and launch. Fail closed if identity cannot be preserved.
-Never interpolate an ID into a shell command.
+junction, symlink or opener binary could change after display. The portable
+book binds caller-supplied values. A future executor must verify them
+immediately before use and prevent substitution between verification and
+launch. Fail closed if identity cannot be preserved. Never interpolate an ID
+into a shell command.
 
 ## State and time
 
-```text
-proposed -> pending -> approved -> consumed
-               |
-               +-----> rejected
-proposed, pending, approved -> expired
-```
+| State | Permitted next states | Effect |
+|---|---|---|
+| Proposed | Pending, expired | Reserves ID and pair |
+| Pending | Approved, dismissed, rejected, expired | Reserves nonce for one review |
+| Approved | Consumed, expired | One matching grant |
+| Dismissed | None | Short pair backoff |
+| Rejected | None | Long pair cooldown |
+| Expired | None | Releases pair without a decision |
+| Consumed | None | Burns grant without execution |
 
 The agent supplies nondecreasing milliseconds. Each mutating command first
 advances time, expiring all live entries at or after their deadline in ID
@@ -53,27 +60,51 @@ transition. A mismatched candidate or denied policy cannot consume a grant.
 The original approval remains subject to its deadline and current policy.
 
 Only one proposal per pair can be live. Rejection blocks that pair across all
-sources until rejection time plus the configured positive cooldown, saturating
-at the timestamp maximum. Terminal entries leave the active map. Proposal IDs
-and challenge nonces remain reserved for the ledger lifetime, including after expiry.
-The agent must supply fresh unpredictable nonzero 128-bit nonces and enforce
-a short lifetime. Deterministic test values are unsuitable for production.
+sources for the configured cooldown (minimum 2 ms). Dismissal blocks it for
+one tenth of that duration rounded down, clamped to 1–5,000 ms. Both deadlines
+saturate at the timestamp maximum. The pair becomes eligible at the deadline.
+Terminal entries leave the active map. Proposal IDs and challenge nonces
+remain reserved for the ledger lifetime, including after expiry. The agent
+must supply fresh unpredictable nonzero 128-bit nonces and enforce a short
+lifetime. Deterministic test values are unsuitable for production.
+
+## Proposal rate limit
+
+Each trusted source may admit four proposals in the rolling interval
+`(now - 60_000 ms, now]` across all pairs. Admission uses the injected clock
+and the last four proposed rows per source under the ledger writer lock.
+Terminal decisions, reopening and switching connections do not refill the
+limit. A proposal exactly 60 seconds old drops out. Excess requests return
+`Error::RateLimited` without reserving an ID, emitting a proposal event or
+writing a row for the request. Normal expiry of older entries still runs.
+Refused requests consume no quota. This bounds admitted prompts and rows.
+Repeated requests still incur ledger replay costs.
 
 ## Binding and audit
 
 Canonical bytes in order are
 
-1. ASCII `cyberspine/open_workspace/low/v1` followed by one zero byte.
+1. ASCII `cyberspine/open_workspace/low/v2` followed by one zero byte.
 2. Big-endian proposal ID (u128), creation and exclusive expiry (each i64).
 3. Source tag (`local_mind`, `top_brain` or `mcp_client`), workspace ID and
    opener ID, each prefixed by its byte length as u8.
+4. Big-endian `registry_revision` (u64).
+5. Raw target identity digest (32 bytes), then raw opener identity digest
+   (32 bytes).
 
-The audit hash is SHA-256 of those bytes. The challenge and approval bind
-SHA-256 of those bytes followed by the 16-byte big-endian nonce. The existing
-policy parameter digest omits timing and ID, so it cannot serve as this
-binding. Hashes detect changes. Authority comes from private handles and
-agent-owned state. Consumption checks the binding, exact snapshot, live
-approved state and policy before removing the entry.
+The audit hash is SHA-256 of those bytes. The challenge and approval use
+SHA-256 over the concatenation of those bytes and the 16-byte big-endian
+nonce. The existing policy parameter digest omits timing and ID, so it cannot
+serve as this binding. Hashes detect changes. Authority comes from private
+handles and agent-owned state. Consumption checks the binding, exact snapshot,
+live approved state and policy before removing the entry.
+
+Confirmation recomputes the v2 proposal hash. Review, decisions, recovery
+and consumption check the snapshot against the book's registry and ledger.
+A changed revision or digest returns payload-free `Error::BindingMismatch`,
+as does a v1 proposal hash or challenge binding. There is no v1 retry.
+Old live rows keep their scope until expiry. Their IDs and nonces stay
+reserved and existing rejection deadlines still apply.
 
 ## Durability and recovery
 
@@ -86,25 +117,29 @@ normal locking and FULL synchronization so independent connections to the
 same file can serialize writes.
 
 The existing v2 audit chain is the source of truth. No schema migration is
-needed. The reserved action `workspace_approval_v1` uses a decimal u128
-proposal ID as subject. Each row carries the injected time, actor, state
-and canonical proposal hash. Additional metadata depends on the transition.
+needed. The transition encoding adds the `dismissed` tag without changing
+existing tags or fields. The action name versions the ledger independently of
+the canonical bytes. The reserved action `workspace_approval_v1` uses a
+decimal u128 proposal ID as subject. Each row carries the injected time,
+actor, state and canonical proposal hash. Additional metadata depends on the
+transition.
 
 | Transition | Additional metadata |
 |---|---|
 | Proposed | Source kind, exclusive expiry and SHA-256 of the workspace/opener pair |
 | Pending | SHA-256 of the nonce bytes and SHA-256 of the binding hex string |
-| Rejected | Absolute cooldown deadline fixed at rejection |
+| Dismissed, rejected | Absolute backoff or cooldown deadline fixed at decision |
 | Approved, consumed, expired | None |
 
 The scope input is ASCII `workspace/v1`, a zero byte, workspace ID, a zero
 byte and opener ID. Scope hashes link sources and may be guessable. Keep the
-ledger private. No raw nonce, target ID, path, prompt or decision text enters
-these rows. The existing schema_meta key space holds `approval_checkpoint_v1`
-with the last injected time and latest approval audit hash. This preserves
-clock rollback checks even after a command with no transition and detects a
-missing approval tail. Fact retention leaves approval history intact.
-`drain_events` returns local notifications of committed changes only.
+ledger private. No raw nonce, identity digest, target ID, path, prompt or
+decision text enters these rows. The existing schema_meta key space holds
+`approval_checkpoint_v1` with the last injected time and latest approval audit
+hash. This preserves clock rollback checks even after a command with no
+transition and detects a missing approval tail. Fact retention leaves approval
+history intact. `drain_events` returns local notifications of committed
+changes only.
 
 Each mutation takes BEGIN IMMEDIATE before verifying the chain and replaying
 history in audit ID order. Expirations, any successful transition and the
@@ -138,11 +173,12 @@ Power-loss behavior on physical storage remains unverified. The chain and
 checkpoint assume trusted local storage. Replacing the whole database with
 an older backup can rewind both. Never resume grants from a rolled-back
 image. Full replay costs time and memory proportional to history. Address
-bounded retention without losing replay protection, rate limits, trusted
-clock and nonce provisioning, registry revisions and backup rollback before
-deployment. Native confirmation, Windows path and opener identity resolution,
-a bounded executor and ActionResult write-back remain unverified and
-disconnected.
+bounded retention without losing replay protection or rate limits, trusted
+clock and nonce provisioning, registry revision management and backup rollback
+before deployment. Windows validation remains outstanding for native review,
+target resolution across reparse points, Explorer identity and substitution
+checks, and Explorer-only CreateProcessW confinement. No launcher, executor
+or ActionResult write-back is connected.
 
 ## Dependency review (offline)
 

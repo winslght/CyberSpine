@@ -1,9 +1,9 @@
 //! Agent-owned, workspace approvals. No execution or transport.
-//! Only the trusted native confirmation path may call approve or reject.
+//! Only the trusted native confirmation path may call approve, dismiss or reject.
 
 use cyberspine_core::{Proposal, RiskLevel, TimestampMs};
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, Policy, PolicyDecision, hex_digest};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub enum Error {
     DuplicateProposal,
     ScopeBusy,
     CoolingDown,
+    RateLimited,
     InvalidTransition,
     ReusedNonce,
     BindingMismatch,
@@ -67,15 +68,40 @@ impl OpenWorkspace {
     }
 }
 
-#[derive(Default)]
-pub struct Registry(BTreeSet<OpenWorkspace>);
+/// Opaque inputs supplied by the trusted resolver, never by a proposal source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityDigests {
+    pub target: [u8; 32],
+    pub opener: [u8; 32],
+}
+
+pub struct Registry {
+    revision: u64,
+    pairs: BTreeMap<OpenWorkspace, IdentityDigests>,
+}
 
 impl Registry {
-    pub fn register(&mut self, pair: OpenWorkspace) -> Result<(), Error> {
-        if !self.0.insert(pair) {
-            return Err(Error::DuplicatePair);
+    pub fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            pairs: BTreeMap::new(),
         }
+    }
+
+    pub fn register(
+        &mut self,
+        pair: OpenWorkspace,
+        identities: IdentityDigests,
+    ) -> Result<(), Error> {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.pairs.entry(pair) else {
+            return Err(Error::DuplicatePair);
+        };
+        slot.insert(identities);
         Ok(())
+    }
+
+    fn identities(&self, action: &OpenWorkspace) -> Result<IdentityDigests, Error> {
+        self.pairs.get(action).copied().ok_or(Error::Unregistered)
     }
 }
 
@@ -91,6 +117,8 @@ pub struct ActionProposal {
     pub id: ProposalId,
     pub source: Source,
     pub action: OpenWorkspace,
+    pub registry_revision: u64,
+    pub identities: IdentityDigests,
     pub created_at_ms: TimestampMs,
     pub expires_at_ms: TimestampMs,
 }
@@ -116,7 +144,7 @@ impl ActionProposal {
     }
 
     fn canonical(&self) -> Vec<u8> {
-        let mut bytes = b"cyberspine/open_workspace/low/v1\0".to_vec();
+        let mut bytes = b"cyberspine/open_workspace/low/v2\0".to_vec();
         bytes.extend(self.id.0.to_be_bytes());
         bytes.extend(self.created_at_ms.to_be_bytes());
         bytes.extend(self.expires_at_ms.to_be_bytes());
@@ -128,6 +156,9 @@ impl ActionProposal {
             bytes.push(field.len() as u8); // fixed tags and validated IDs fit in one byte
             bytes.extend(field.as_bytes());
         }
+        bytes.extend(self.registry_revision.to_be_bytes());
+        bytes.extend(self.identities.target);
+        bytes.extend(self.identities.opener);
         bytes
     }
 
@@ -150,6 +181,7 @@ pub enum State {
     Pending,
     Approved,
     Rejected,
+    Dismissed,
     Expired,
     Consumed,
 }
@@ -199,8 +231,12 @@ struct History {
     active: BTreeMap<ProposalId, Entry>,
     ids: BTreeSet<ProposalId>,
     nonces: BTreeSet<String>,
+    admissions: BTreeMap<&'static str, VecDeque<TimestampMs>>,
     cooldowns: BTreeMap<String, TimestampMs>,
 }
+
+const SOURCE_LIMIT: usize = 4;
+const WINDOW_MS: i64 = 60_000;
 
 impl History {
     fn replay(records: &[Record]) -> Result<Self, Error> {
@@ -218,6 +254,12 @@ impl History {
                 if !history.ids.insert(id) || *expires_at_ms <= record.at_ms {
                     return Err(Error::Storage);
                 }
+                // Only the last SOURCE_LIMIT admissions can affect the next decision.
+                let admissions = history.admissions.entry(source.tag()).or_default();
+                if admissions.len() == SOURCE_LIMIT {
+                    admissions.pop_front();
+                }
+                admissions.push_back(record.at_ms);
                 history.active.insert(
                     id,
                     Entry {
@@ -248,8 +290,10 @@ impl History {
                 Transition::Approved if entry.binding_hash.is_some() && !entry.approved => {
                     entry.approved = true
                 }
-                Transition::Rejected { until_ms }
-                    if entry.binding_hash.is_some() && !entry.approved =>
+                Transition::Rejected { until_ms } | Transition::Dismissed { until_ms }
+                    if entry.binding_hash.is_some()
+                        && !entry.approved
+                        && *until_ms > record.at_ms =>
                 {
                     history.cooldowns.insert(entry.scope.clone(), *until_ms);
                     history.active.remove(&id);
@@ -266,7 +310,12 @@ impl History {
         Ok(history)
     }
 
-    fn check(&self, challenge: &Challenge, approved: bool) -> Result<&Entry, Error> {
+    fn check(
+        &self,
+        registry: &Registry,
+        challenge: &Challenge,
+        approved: bool,
+    ) -> Result<&Entry, Error> {
         let entry = self
             .active
             .get(&challenge.snapshot.id)
@@ -274,7 +323,10 @@ impl History {
         if entry.approved != approved || entry.binding_hash.is_none() {
             return Err(Error::InvalidTransition);
         }
-        if entry.binding_hash.as_ref() != Some(&hex_digest(challenge.binding.as_bytes()))
+        let snapshot = &challenge.snapshot;
+        if registry.identities(&snapshot.action)? != snapshot.identities
+            || registry.revision != snapshot.registry_revision
+            || entry.binding_hash.as_ref() != Some(&hex_digest(challenge.binding.as_bytes()))
             || entry.hash != hex_digest(&challenge.snapshot.canonical())
         {
             return Err(Error::BindingMismatch);
@@ -309,17 +361,62 @@ pub struct ProposalPort<'a> {
 
 impl ProposalPort<'_> {
     pub fn propose(self, action: OpenWorkspace) -> Result<(), Error> {
-        let proposal = ActionProposal {
-            id: self.id,
-            source: self.source,
-            action,
-            created_at_ms: self.now,
-            expires_at_ms: self.expires_at_ms,
-        };
-        self.book.propose(proposal, self.policy, self.now)
+        let now = self.now;
+        self.book.command(now, |history, registry, changes| {
+            if self.expires_at_ms <= now {
+                return Err(Error::InvalidTime);
+            }
+            if history
+                .admissions
+                .get(self.source.tag())
+                .is_some_and(|times| {
+                    times.len() == SOURCE_LIMIT && now.saturating_sub(times[0]) < WINDOW_MS
+                })
+            {
+                return Err(Error::RateLimited);
+            }
+            let proposal = ActionProposal {
+                id: self.id,
+                source: self.source,
+                registry_revision: registry.revision,
+                identities: registry.identities(&action)?,
+                action,
+                created_at_ms: now,
+                expires_at_ms: self.expires_at_ms,
+            };
+            proposal.check_policy(self.policy, now)?;
+            if history.ids.contains(&proposal.id) {
+                return Err(Error::DuplicateProposal);
+            }
+            let scope_hash = scope(&proposal.action);
+            if history
+                .cooldowns
+                .get(&scope_hash)
+                .is_some_and(|until| now < *until)
+            {
+                return Err(Error::CoolingDown);
+            }
+            if history
+                .active
+                .values()
+                .any(|entry| entry.scope == scope_hash)
+            {
+                return Err(Error::ScopeBusy);
+            }
+            changes.push(record(
+                proposal.id,
+                now,
+                &hex_digest(&proposal.canonical()),
+                Transition::Proposed {
+                    scope_hash,
+                    source: proposal.source,
+                    expires_at_ms: proposal.expires_at_ms,
+                },
+            ));
+            Ok(())
+        })
     }
 }
-
 impl ApprovalBook {
     pub fn port<'a>(
         &'a mut self,
@@ -340,7 +437,7 @@ impl ApprovalBook {
     }
 
     pub fn new(registry: Registry, cooldown_ms: TimestampMs) -> Result<Self, Error> {
-        if cooldown_ms <= 0 {
+        if cooldown_ms < 2 {
             return Err(Error::InvalidTime);
         }
         Ok(Self {
@@ -356,7 +453,7 @@ impl ApprovalBook {
         registry: Registry,
         cooldown_ms: TimestampMs,
     ) -> Result<Self, Error> {
-        if cooldown_ms <= 0 {
+        if cooldown_ms < 2 {
             return Err(Error::InvalidTime);
         }
         let ledger = Ledger::open(path).map_err(|_| Error::Storage)?;
@@ -406,52 +503,6 @@ impl ApprovalBook {
         self.command(now, |_, _, _| Ok(()))
     }
 
-    fn propose(
-        &mut self,
-        proposal: ActionProposal,
-        policy: &Policy,
-        now: i64,
-    ) -> Result<(), Error> {
-        self.command(now, |history, registry, changes| {
-            if proposal.created_at_ms != now || proposal.expires_at_ms <= now {
-                return Err(Error::InvalidTime);
-            }
-            if !registry.0.contains(&proposal.action) {
-                return Err(Error::Unregistered);
-            }
-            proposal.check_policy(policy, now)?;
-            if history.ids.contains(&proposal.id) {
-                return Err(Error::DuplicateProposal);
-            }
-            let scope_hash = scope(&proposal.action);
-            if history
-                .cooldowns
-                .get(&scope_hash)
-                .is_some_and(|until| now < *until)
-            {
-                return Err(Error::CoolingDown);
-            }
-            if history
-                .active
-                .values()
-                .any(|entry| entry.scope == scope_hash)
-            {
-                return Err(Error::ScopeBusy);
-            }
-            changes.push(record(
-                proposal.id,
-                now,
-                &hex_digest(&proposal.canonical()),
-                Transition::Proposed {
-                    scope_hash,
-                    source: proposal.source,
-                    expires_at_ms: proposal.expires_at_ms,
-                },
-            ));
-            Ok(())
-        })
-    }
-
     pub fn request_confirmation(
         &mut self,
         id: ProposalId,
@@ -468,13 +519,15 @@ impl ApprovalBook {
                 return Err(Error::ReusedNonce);
             }
             let action = registry
-                .0
-                .iter()
+                .pairs
+                .keys()
                 .find(|a| scope(a) == entry.scope)
                 .ok_or(Error::Unregistered)?
                 .clone();
             let snapshot = ActionProposal {
                 id,
+                registry_revision: registry.revision,
+                identities: registry.identities(&action)?,
                 action,
                 source: entry.source,
                 created_at_ms: entry.created,
@@ -499,19 +552,13 @@ impl ApprovalBook {
 
     pub fn pending<'a>(&self, challenge: &'a Challenge) -> Result<&'a ActionProposal, Error> {
         let history = History::replay(&self.ledger.records().map_err(|_| Error::Storage)?)?;
-        history.check(challenge, false)?;
-        if !self.registry.0.contains(&challenge.snapshot.action) {
-            return Err(Error::Unregistered);
-        }
+        history.check(&self.registry, challenge, false)?;
         Ok(&challenge.snapshot)
     }
 
     pub fn approve(&mut self, challenge: &Challenge, now: TimestampMs) -> Result<Approval, Error> {
         self.command(now, |history, registry, changes| {
-            let entry = history.check(challenge, false)?;
-            if !registry.0.contains(&challenge.snapshot.action) {
-                return Err(Error::Unregistered);
-            }
+            let entry = history.check(registry, challenge, false)?;
             changes.push(record(
                 challenge.snapshot.id,
                 now,
@@ -527,14 +574,24 @@ impl ApprovalBook {
 
     pub fn reject(&mut self, challenge: &Challenge, now: TimestampMs) -> Result<(), Error> {
         let until_ms = now.saturating_add(self.cooldown_ms);
-        self.command(now, |history, _, changes| {
-            let entry = history.check(challenge, false)?;
-            changes.push(record(
-                challenge.snapshot.id,
-                now,
-                &entry.hash,
-                Transition::Rejected { until_ms },
-            ));
+        self.decline(challenge, now, Transition::Rejected { until_ms })
+    }
+
+    pub fn dismiss(&mut self, challenge: &Challenge, now: TimestampMs) -> Result<(), Error> {
+        let backoff = (self.cooldown_ms / 10).clamp(1, 5_000);
+        let until_ms = now.saturating_add(backoff);
+        self.decline(challenge, now, Transition::Dismissed { until_ms })
+    }
+
+    fn decline(
+        &mut self,
+        challenge: &Challenge,
+        now: TimestampMs,
+        transition: Transition,
+    ) -> Result<(), Error> {
+        self.command(now, |history, registry, changes| {
+            let entry = history.check(registry, challenge, false)?;
+            changes.push(record(challenge.snapshot.id, now, &entry.hash, transition));
             Ok(())
         })
     }
@@ -551,10 +608,7 @@ impl ApprovalBook {
                 snapshot: snapshot.clone(),
                 binding: snapshot.binding(nonce),
             };
-            history.check(&challenge, true)?;
-            if !registry.0.contains(&snapshot.action) {
-                return Err(Error::Unregistered);
-            }
+            history.check(registry, &challenge, true)?;
             Ok(Approval(challenge))
         })
     }
@@ -568,12 +622,9 @@ impl ApprovalBook {
         now: TimestampMs,
     ) -> Result<(), Error> {
         self.command(now, |history, registry, changes| {
-            let entry = history.check(&approval.0, true)?;
+            let entry = history.check(registry, &approval.0, true)?;
             if candidate != &approval.0.snapshot {
                 return Err(Error::BindingMismatch);
-            }
-            if !registry.0.contains(&candidate.action) {
-                return Err(Error::Unregistered);
             }
             candidate.check_policy(policy, now)?;
             changes.push(record(candidate.id, now, &entry.hash, Transition::Consumed));
@@ -598,6 +649,7 @@ fn event(record: &Record) -> Event {
         Transition::Proposed { source, .. } => (State::Proposed, Actor::Source(source)),
         Transition::Pending { .. } => (State::Pending, Actor::Agent),
         Transition::Approved => (State::Approved, Actor::NativeUser),
+        Transition::Dismissed { .. } => (State::Dismissed, Actor::NativeUser),
         Transition::Rejected { .. } => (State::Rejected, Actor::NativeUser),
         Transition::Expired => (State::Expired, Actor::Agent),
         Transition::Consumed => (State::Consumed, Actor::Agent),
