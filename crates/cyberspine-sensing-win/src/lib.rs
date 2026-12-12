@@ -1,0 +1,209 @@
+//! Poll-only sensors for the resident agent. No collection until enabled.
+use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
+use cyberspine_sensing::{Sensor, SensorDescriptor, SensorHealth, SensorRegistry};
+use serde_json::Value;
+use std::{cell::Cell, rc::Rc};
+
+#[cfg(any(windows, test))]
+mod normalize;
+#[cfg(windows)]
+mod windows;
+
+const NEVER: &[&str] = &[
+    "window_title",
+    "typed_content",
+    "keystrokes",
+    "clipboard_contents",
+    "mouse_coordinates",
+    "screen_pixels",
+    "notification_bodies",
+    "credentials",
+    "raw_private_communications",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Lock,
+    Foreground,
+    Idle,
+    Power,
+    Cpu,
+    Memory,
+}
+
+impl Kind {
+    fn descriptor(self) -> SensorDescriptor {
+        let (kind, name, fields): (_, _, &[&str]) = match self {
+            Self::Lock => ("session_lock", "Session lock", &["locked"]),
+            Self::Foreground => ("foreground_app", "Foreground application", &["app"]),
+            Self::Idle => ("idle_time", "Session idle time", &["idle_ms"]),
+            Self::Power => (
+                "power",
+                "Power supply",
+                &["ac_online", "battery_present", "battery_percent"],
+            ),
+            Self::Cpu => ("cpu_load", "CPU load", &["cpu_percent"]),
+            Self::Memory => ("memory_load", "Physical memory load", &["memory_percent"]),
+        };
+        SensorDescriptor {
+            id: format!("win.{kind}"),
+            display_name: name.into(),
+            capabilities: vec![kind.into()],
+            collected_fields: fields.iter().map(|s| s.to_string()).collect(),
+            never_collected_fields: NEVER.iter().map(|s| s.to_string()).collect(),
+            privacy: if self == Self::Foreground {
+                PrivacyLevel::Sensitive
+            } else {
+                PrivacyLevel::Internal
+            },
+            event_driven: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    unlocked: Cell<bool>,
+    // Poll time and cumulative idle, kernel and user times.
+    baseline: Cell<Option<(TimestampMs, [u64; 3])>>,
+}
+
+impl Session {
+    fn admit(&self, kind: Kind, sample: impl FnOnce() -> Option<Value>) -> Option<Value> {
+        if kind == Kind::Lock {
+            let result = sample();
+            self.unlocked
+                .set(result.as_ref().and_then(|v| v["locked"].as_bool()) == Some(false));
+            result
+        } else if self.unlocked.get() {
+            sample()
+        } else {
+            None
+        }
+    }
+}
+
+/// Own the registry so a disabled or failed lock poll can never reuse an old unlock.
+pub struct WindowsSensors {
+    registry: SensorRegistry,
+    session: Rc<Session>,
+    descriptors: Vec<SensorDescriptor>,
+}
+
+impl Default for WindowsSensors {
+    fn default() -> Self {
+        let mut registry = SensorRegistry::new();
+        let session = Rc::new(Session::default());
+        let mut descriptors = Vec::new();
+        // SensorRegistry polls in registration order.
+        for kind in [
+            Kind::Lock,
+            Kind::Foreground,
+            Kind::Idle,
+            Kind::Power,
+            Kind::Cpu,
+            Kind::Memory,
+        ] {
+            let descriptor = kind.descriptor();
+            descriptors.push(descriptor.clone());
+            registry.register(
+                Box::new(Poll {
+                    kind,
+                    descriptor,
+                    session: session.clone(),
+                }),
+                false,
+            );
+        }
+        Self {
+            registry,
+            session,
+            descriptors,
+        }
+    }
+}
+
+impl WindowsSensors {
+    pub fn descriptors(&self) -> &[SensorDescriptor] {
+        &self.descriptors
+    }
+
+    pub fn health(&self) -> Vec<SensorHealth> {
+        self.registry.health()
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if !enabled && matches!(id, "win.cpu_load" | "win.session_lock") {
+            self.reset();
+        }
+        self.registry.set_enabled(id, enabled)
+    }
+
+    /// Call on suspend/resume to discard counters across the gap.
+    pub fn reset(&mut self) {
+        self.session.unlocked.set(false);
+        self.session.baseline.set(None);
+    }
+
+    /// Supply a distinct timestamp per batch.
+    pub fn collect_all(&mut self, now_ms: TimestampMs) -> Vec<Fact> {
+        self.session.unlocked.set(false);
+        let facts = self.registry.collect_all(now_ms);
+        if !self.session.unlocked.get() {
+            self.session.baseline.set(None);
+        }
+        facts
+    }
+}
+
+struct Poll {
+    kind: Kind,
+    descriptor: SensorDescriptor,
+    session: Rc<Session>,
+}
+
+impl Sensor for Poll {
+    fn descriptor(&self) -> &SensorDescriptor {
+        &self.descriptor
+    }
+
+    fn collect(&mut self, now_ms: TimestampMs) -> Result<Vec<Fact>, String> {
+        let payload = self.session.admit(self.kind, || {
+            #[cfg(windows)]
+            {
+                windows::sample(self.kind, &self.session, now_ms)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
+        Ok(vec![self.fact(now_ms, payload)])
+    }
+}
+
+impl Poll {
+    fn fact(&self, now_ms: TimestampMs, payload: Option<Value>) -> Fact {
+        let d = &self.descriptor;
+        Fact {
+            id: format!("{}-{now_ms}", d.id),
+            source: d.id.clone(),
+            kind: d.capabilities[0].clone(),
+            observed_at_ms: now_ms,
+            valid_until_ms: now_ms.checked_add(5_000),
+            privacy: d.privacy,
+            availability: if payload.is_some() {
+                Availability::Observed
+            } else if cfg!(windows) {
+                Availability::TemporarilyUnavailable
+            } else {
+                Availability::Unavailable
+            },
+            dedupe_key: None,
+            payload: payload.unwrap_or_else(|| serde_json::json!({})),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

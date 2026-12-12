@@ -140,6 +140,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-sensing-win"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-core",
+ "cyberspine-sensing",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "cyberspine-store"
 version = "0.1.0"
 dependencies = [

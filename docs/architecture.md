@@ -65,7 +65,7 @@ detail.
 | `cyberspine-policy` | permission policy, approval binding, expiry, scoped suppression and cooldown |
 | `cyberspine-store` | rusqlite migrations, state/event/audit ledger, hash chain, retention/export/delete |
 | `cyberspine-sensing` | sensor traits, registry, health, time-window integration |
-| `cyberspine-sensing-win` | windows-rs implementations (planned) |
+| `cyberspine-sensing-win` | [Win32 polling spike](windows-sensing.md) |
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
 | `cyberspine-mcp` | [Read-only rmcp stdio spike](mcp-stdio.md), disconnected until agent IPC |
