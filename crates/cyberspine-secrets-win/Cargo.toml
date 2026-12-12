@@ -1,0 +1,24 @@
+[package]
+name = "cyberspine-secrets-win"
+description = "Windows Credential Manager adapter for CyberSpine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-secrets = { path = "../cyberspine-secrets" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+] }
+
+# Mirror the target features for host-only binding checks.
+[target.'cfg(not(windows))'.dev-dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+] }
