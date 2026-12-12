@@ -152,6 +152,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-diagnostics"
+version = "0.1.0"
+
+[[package]]
 name = "cyberspine-disclosure"
 version = "0.1.0"
 
