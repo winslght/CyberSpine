@@ -13,9 +13,11 @@ use std::path::Path;
 
 pub mod approvals;
 mod backup;
+mod export;
 mod guard;
 mod retention;
 pub use backup::BackupReceipt;
+pub use export::{SummaryCategory, SummaryRow};
 pub use guard::{Limit, SensitiveStorage, WriteLimits};
 pub use retention::Ttls;
 
@@ -282,7 +284,10 @@ impl Store {
         subject: &str,
         detail: Value,
     ) -> Result<AuditEntry, StoreError> {
-        if action == approvals::ACTION || action == retention::ACTION {
+        if matches!(
+            action,
+            approvals::ACTION | retention::ACTION | retention::PURGE
+        ) {
             return Err(StoreError::Invalid("reserved audit action".into()));
         }
         let transaction = self.connection.transaction()?;
