@@ -1,3 +1,5 @@
+mod composition;
+
 use cyberspine_context::{GateConfig, SensoryGate};
 use cyberspine_core::{Availability, Fact, PrivacyLevel};
 use serde_json::json;
@@ -22,6 +24,16 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some("--composition-demo") => match composition::run() {
+            Ok(status) => {
+                println!("{status}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("Offline composition check failed");
+                ExitCode::FAILURE
+            }
+        },
         Some("--context-demo") => {
             println!(
                 "{}",
@@ -152,6 +164,7 @@ fn print_help() {
         "CyberSpine — local fact and permission layer for AI agents\n\n\
          Usage:\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
+         cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads (Unix)\n  \

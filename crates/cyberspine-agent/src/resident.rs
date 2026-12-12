@@ -1,9 +1,10 @@
 //! Synchronous host. No collector or provider can run between commands.
-use super::{Agent, Error, Fact, LocalMind, Sensor, Step, Store, TopBrain};
+use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
+pub use cyberspine_resident::{Clock, Pause, SourceId};
 use cyberspine_resident::{
-    Clock, Command, LifecycleSnapshot, Pause, QuietHours, Resident, RestartPolicy, SourceId,
-    Startup, State,
+    Command, LifecycleSnapshot, QuietHours, Resident, RestartPolicy, Startup, State,
 };
+pub use cyberspine_sensing::{Sensor, SensorDescriptor};
 use std::{collections::BTreeMap, time::Duration};
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
@@ -186,6 +187,22 @@ impl<A: AuditSink> ResidentController<A> {
             }
         }
         Ok(inserted)
+    }
+
+    /// Keep the provider inside the host so a read cannot outlive admission.
+    pub fn audited_snapshot(&mut self, clock: Clock) -> Result<ContextSnapshot, Error> {
+        self.apply(clock, Command::Tick);
+        if self.policy.state() != State::Running {
+            return Err(Error::Rejected);
+        }
+        self.agent
+            .provider()
+            .snapshot_with_clock(|| Ok(clock.unix_ms))
+            .ok_or(Error::Unavailable)
+    }
+
+    pub fn verify_audit(&self) -> Result<usize, Error> {
+        self.agent.verify_audit()
     }
 
     pub fn tick(

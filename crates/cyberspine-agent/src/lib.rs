@@ -347,11 +347,12 @@ impl AgentProvider {
     fn read<T>(
         &self,
         subject: &str,
+        clock: impl FnOnce() -> Result<TimestampMs, Error>,
         project: fn(&mut State, TimestampMs) -> Result<T, Error>,
     ) -> Option<T> {
         let owner = self.0.upgrade()?;
         let mut state = owner.lock().ok()?;
-        let now = now_ms().ok()?;
+        let now = clock().ok()?;
         // Record the attempt even if a malformed head prevents projection.
         state
             .store
@@ -359,11 +360,12 @@ impl AgentProvider {
             .ok()?;
         project(&mut state, now).ok()
     }
-}
 
-impl Provider for AgentProvider {
-    fn snapshot(&self) -> Option<ContextSnapshot> {
-        self.read("context_snapshot", |state, now| {
+    fn snapshot_with_clock(
+        &self,
+        clock: impl FnOnce() -> Result<TimestampMs, Error>,
+    ) -> Option<ContextSnapshot> {
+        self.read("context_snapshot", clock, |state, now| {
             let mut view = state.snapshot(now)?;
             let dropped = state
                 .sensitive
@@ -380,9 +382,15 @@ impl Provider for AgentProvider {
             Ok(view)
         })
     }
+}
+
+impl Provider for AgentProvider {
+    fn snapshot(&self) -> Option<ContextSnapshot> {
+        self.snapshot_with_clock(now_ms)
+    }
 
     fn sensors(&self) -> Option<Vec<SensorStatus>> {
-        self.read("sensor_status", |state, now| state.sensors(now))
+        self.read("sensor_status", now_ms, |state, now| state.sensors(now))
     }
 }
 
