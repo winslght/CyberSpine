@@ -92,19 +92,28 @@ impl State {
         Ok(fresh)
     }
 
-    fn live(&self, now: TimestampMs) -> Result<Vec<Fact>, Error> {
+    fn live(&self, now: TimestampMs, ceiling: PrivacyLevel) -> Result<Vec<Fact>, Error> {
         let mut facts = self.store.current_facts(now)?;
-        facts.retain(|fact| {
-            self.accepts(fact) && fact.privacy.may_enter_context(PrivacyLevel::Internal)
-        });
+        facts.retain(|fact| self.accepts(fact) && fact.privacy.may_enter_context(ceiling));
         Ok(facts)
     }
 
     fn snapshot(&self, now: TimestampMs) -> Result<ContextSnapshot, Error> {
+        self.snapshot_for(now, PrivacyLevel::Internal)
+    }
+
+    fn snapshot_for(
+        &self,
+        now: TimestampMs,
+        privacy_ceiling: PrivacyLevel,
+    ) -> Result<ContextSnapshot, Error> {
         // Point-in-time reads must not consume each other's deduplication window.
-        let mut snapshot = SensoryGate::new(GateConfig::default())
-            .project(self.live(now)?, vec![], now)
-            .snapshot;
+        let mut snapshot = SensoryGate::new(GateConfig {
+            privacy_ceiling,
+            ..GateConfig::default()
+        })
+        .project(self.live(now, privacy_ceiling)?, vec![], now)
+        .snapshot;
         for fact in &mut snapshot.facts {
             fact.dedupe_key = None;
             if let Some(end) = fact.valid_until_ms {
@@ -115,7 +124,7 @@ impl State {
     }
 
     fn sensors(&self, now: TimestampMs) -> Result<Vec<SensorStatus>, Error> {
-        let facts = self.live(now)?;
+        let facts = self.live(now, PrivacyLevel::Internal)?;
         Ok(self
             .registrations
             .iter()

@@ -1,5 +1,6 @@
 //! Synchronous host. No collector or provider can run between commands.
 mod jobs;
+mod projection;
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
@@ -10,6 +11,7 @@ use cyberspine_scheduler::Scheduler;
 pub use cyberspine_scheduler::{Job, JobId, JobKind, MissedRun, Schedule};
 pub use cyberspine_sensing::{Sensor, SensorDescriptor};
 pub use jobs::JobOutcome;
+pub use projection::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS};
 use std::{collections::BTreeMap, time::Duration};
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
@@ -233,6 +235,11 @@ impl<A: AuditSink> ResidentController<A> {
             serde_json::Value::Null,
         )?;
         Ok(state.memory.view(now, clearance, limit))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_store(&mut self, store: Store) {
+        self.agent.state().unwrap().store = store;
     }
 
     pub fn verify_audit(&self) -> Result<usize, Error> {

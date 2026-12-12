@@ -1,4 +1,6 @@
 //! Advisory cognition only. There is no dispatch, permission grant or executor.
+mod history;
+pub use history::{HistoricalEvidence, HistoricalMind, reflect};
 mod cognition_loop;
 pub use cognition_loop::{CognitionLoop, Outcome, Step};
 
