@@ -125,6 +125,47 @@ Only the eight natural timelines contribute to each model's `usage`.
   10 ms, 96 prompt tokens and 12 generated tokens. These constants test
   accounting only. The fake passes through the same strict JSON decoder.
 
+## Bounded loopback experiment (schema version 2)
+
+The no-argument score command retains version 1. With `llama-http`,
+`--fixture peak` and `--llama` use the same bounded runner and emit version 2.
+Test it without a model or a separately running server.
+
+```sh
+cargo test --offline --locked -p cyberspine-localmodel --features llama-http
+cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --fixture peak
+```
+
+The fixture binds an ephemeral IPv4 loopback port and answers the actual
+native completion request using the peak-only rule. Its latency is measured
+locally. Its token counts are canned. Replace `peak` with `absent`, `slow`,
+`malformed`, `empty`, `oversized` or `over-tokens` for failure injection.
+Slow mode delays the reply by three seconds and allows interrupted shutdown.
+An aborted experiment prints partial JSON and exits 1. Invalid arguments exit 2.
+A completed run exits 0 even when it records a regression.
+
+Each natural tick is one case, identified by timeline and relative offset.
+At most 35 cases run serially with two seconds per tick and 60 seconds for
+the entire replay, excluding server setup, teardown and report formatting.
+The earlier deadline bounds the worker wait and socket operations.
+Scheduling and cleanup can add overhead. The first error or budget breach
+ends replay. Zero retries keep one observation per input and avoid extra
+work after a timeout. The separate rule-only validation group is null if
+unreached. No requests contain fault labels.
+
+- `events` records expected labels, actual outcomes or closed error names,
+  matches, wall latency rounded up in milliseconds, budget status and
+  reported counts (null when unavailable). `usage` measures the harness
+  portion only. Check `abort_reason` as well as `budget_pass` since a
+  failed connection can still be within budget.
+- `comparison` version 1 subtracts checked natural mismatch counts from
+  this run's count on the same corpus. Positive means lower accuracy.
+  Incomplete comparisons are null. The checked file has no timing data.
+  The latency flag uses the declared case and total limits.
+- `operator_observed` starts with null values. Only a human operator should
+  fill in fan noise and measured watts in a saved copy. Leave unobserved
+  fields null. Do not include private content or raw server logs.
+
 ## Future Qwen 0.5B comparison
 
 Use an isolated Windows machine with cached Cargo dependencies, a trusted
@@ -149,16 +190,18 @@ git rev-parse HEAD
 cargo test --offline --locked -p cyberspine-localmodel --example score
 if ($LASTEXITCODE) { throw 'Baseline check failed' }
 $json = cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --llama
-if ($LASTEXITCODE) { throw 'Scorer failed' }
+$status = $LASTEXITCODE
+if (!$json) { throw 'No evidence emitted' }
 $report = $json | ConvertFrom-Json
 $json | Out-File -Encoding utf8 -NoClobber qwen-run.json
-$report.llama.usage
-$report.llama.cases
+$report.usage
+$report.comparison
+if ($status) { throw $report.abort_reason }
 ```
 
-Stop the server with Ctrl+C. Expect `llama.usage.source` to be `measured`,
+Stop the server with Ctrl+C. Expect `source` to be `llama_loopback`,
 35 attempts and zero denied, missing, offline or rejected natural events.
-Check `budget_exceeded` even if the process exited successfully. Investigate
+Check `budget_pass` even if the process exited successfully. Investigate
 incomplete runs before comparing misses, false alarms, repeats and
 mismatches with `rule.cases` and `fake.cases`. The intentional outage in
 `fault_injection` belongs to the rule fixture.

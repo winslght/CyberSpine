@@ -7,6 +7,22 @@ use std::net::{Ipv4Addr, TcpStream};
 
 pub struct Llama;
 
+/// Test endpoint restricted to an ephemeral IPv4 loopback listener.
+pub struct FixtureEndpoint(u16);
+
+impl FixtureEndpoint {
+    pub fn bind() -> std::io::Result<(Self, std::net::TcpListener)> {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        Ok((Self(listener.local_addr()?.port()), listener))
+    }
+}
+
+impl Provider for FixtureEndpoint {
+    fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error> {
+        complete(self.0, request, deadline)
+    }
+}
+
 impl Provider for Llama {
     fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error> {
         complete(8080, request, deadline)
