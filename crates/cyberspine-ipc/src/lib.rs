@@ -15,6 +15,8 @@ use std::{
 mod unix;
 #[cfg(unix)]
 pub use unix::{Client, Server};
+#[cfg(any(windows, test))]
+mod pipe;
 #[cfg(windows)]
 pub mod windows;
 
