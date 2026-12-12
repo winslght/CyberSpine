@@ -1,8 +1,6 @@
-//! Portable settings confirmation boundary. Only a future trusted GPUI
-//! confirmation handler should call `confirm` for a resident review, on an explicit
-//! gesture for the still-visible review. There is no live handler today.
-//! A witness records local intent only. The resident must independently
-//! supply the active revision, candidate and trusted clock at redemption.
+//! Portable settings confirmation boundary. A handler reports local intent only.
+//! No live handler is installed. The resident must independently supply the
+//! active revision, candidate and trusted clock at redemption.
 
 use cyberspine_core::TimestampMs;
 use cyberspine_policy::settings::{Settings, SettingsSummary};
@@ -53,11 +51,15 @@ impl SettingsReview {
 
     // Consume the displayed review. Never accept replacement settings here.
     fn confirm(self, issued_ms: TimestampMs) -> ConfirmationWitness {
-        ConfirmationWitness(Some(Binding {
+        ConfirmationWitness(Some(self.bind(issued_ms)))
+    }
+
+    fn bind(self, issued_ms: TimestampMs) -> Binding {
+        Binding {
             revision: self.revision,
             digest: self.summary.digest(),
             issued_ms,
-        }))
+        }
     }
 }
 
@@ -104,19 +106,122 @@ impl ConfirmationWitness {
         now_ms: TimestampMs,
     ) -> Result<(), WitnessError> {
         let binding = self.0.take().ok_or(WitnessError::Replay)?;
-        if now_ms < binding.issued_ms {
+        binding.check(candidate, revision, now_ms)
+    }
+}
+
+impl Binding {
+    fn check(
+        self,
+        candidate: &Settings,
+        revision: &Arc<()>,
+        now_ms: TimestampMs,
+    ) -> Result<(), WitnessError> {
+        if now_ms < self.issued_ms {
             return Err(WitnessError::ClockRollback);
         }
-        if now_ms.abs_diff(binding.issued_ms) >= 60_000 {
+        if now_ms.abs_diff(self.issued_ms) >= 60_000 {
             return Err(WitnessError::Expired);
         }
-        if !Arc::ptr_eq(&binding.revision, revision) {
+        if !Arc::ptr_eq(&self.revision, revision) {
             return Err(WitnessError::RevisionMismatch);
         }
-        if SettingsSummary::new(candidate).digest() != binding.digest {
+        if SettingsSummary::new(candidate).digest() != self.digest {
             return Err(WitnessError::DigestMismatch);
         }
         Ok(())
+    }
+}
+
+/// Present exactly this text. Return the first terminal event, including
+/// closure or session lock while open. Only an explicit local gesture on
+/// the still-visible review may return Approve.
+pub trait ConfirmationHandler {
+    fn present(&mut self, text: &str, deadline_ms: TimestampMs) -> ConfirmationEvent;
+}
+
+pub enum ConfirmationEvent {
+    Approve,
+    Deny,
+    Timeout,
+    Close,
+    Lock,
+}
+
+/// Payload-free projection for the audit timeline. No review text or identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmationAudit {
+    Approve,
+    Deny(DenyReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    Rejected,
+    Timeout,
+    Closed,
+    Locked,
+    Unavailable,
+    ClockRollback,
+}
+
+/// A local decision only. Even a hostile handler cannot obtain a witness.
+///
+/// ```compile_fail
+/// use cyberspine_ui::settings_confirmation::SettingsIntent;
+/// use cyberspine_policy::settings::Settings;
+/// use std::sync::Arc;
+/// fn twice(intent: SettingsIntent, candidate: &Settings, revision: &Arc<()>) {
+///     let _ = intent.consume(candidate, revision, 0);
+///     let _ = intent.consume(candidate, revision, 0);
+/// }
+/// ```
+#[must_use]
+pub struct SettingsIntent {
+    binding: Binding,
+    outcome: ConfirmationAudit,
+}
+
+impl SettingsIntent {
+    pub fn audit(&self) -> ConfirmationAudit {
+        self.outcome
+    }
+
+    /// Check both bindings before accepting the outcome. Failure is terminal.
+    pub fn consume(
+        self,
+        candidate: &Settings,
+        revision: &Arc<()>,
+        now_ms: TimestampMs,
+    ) -> Result<ConfirmationAudit, WitnessError> {
+        self.binding.check(candidate, revision, now_ms)?;
+        Ok(self.outcome)
+    }
+}
+
+impl From<ConfirmationEvent> for ConfirmationAudit {
+    fn from(event: ConfirmationEvent) -> Self {
+        use ConfirmationAudit::{Approve, Deny};
+        match event {
+            ConfirmationEvent::Approve => Approve,
+            ConfirmationEvent::Deny => Deny(DenyReason::Rejected),
+            ConfirmationEvent::Timeout => Deny(DenyReason::Timeout),
+            ConfirmationEvent::Close => Deny(DenyReason::Closed),
+            ConfirmationEvent::Lock => Deny(DenyReason::Locked),
+        }
+    }
+}
+
+impl SettingsReview {
+    pub(crate) fn finish(
+        self,
+        outcome: ConfirmationAudit,
+        issued_ms: TimestampMs,
+    ) -> SettingsIntent {
+        SettingsIntent {
+            binding: self.bind(issued_ms),
+            outcome,
+        }
     }
 }
 

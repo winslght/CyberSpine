@@ -245,3 +245,123 @@ fn shortcut_intents_follow_the_focused_card_without_transferring_focus_age() {
     shell.focus(None, now);
     assert_eq!(shell.decide(b.identity, Decision::Deny, now), None);
 }
+
+mod settings {
+    use super::*;
+    use crate::settings_confirmation::{ConfirmationEvent, WitnessError};
+    use cyberspine_policy::settings::{Consent, Settings};
+    use std::sync::Arc;
+
+    struct Handler<'a> {
+        expected: &'a str,
+        event: Option<ConfirmationEvent>,
+    }
+
+    impl ConfirmationHandler for Handler<'_> {
+        fn present(&mut self, text: &str, deadline_ms: TimestampMs) -> ConfirmationEvent {
+            assert_eq!(text, self.expected);
+            assert_eq!(deadline_ms, 100);
+            self.event.take().expect("presented twice")
+        }
+    }
+
+    fn dispatch(
+        review: SettingsReview,
+        event: ConfirmationEvent,
+        end: TimestampMs,
+    ) -> SettingsIntent {
+        let mut shell = Shell::default();
+        shell.apply(snapshot(1, &[]), Instant::now());
+        let text = review.text().to_owned();
+        let mut handler = Handler {
+            expected: &text,
+            event: Some(event),
+        };
+        let mut clock = [10, end].into_iter();
+        let intent = shell.present_settings(review, &mut handler, 100, || clock.next().unwrap());
+        assert!(handler.event.is_none());
+        intent
+    }
+
+    #[test]
+    fn only_timely_explicit_approval_can_approve() {
+        use ConfirmationAudit::{Approve, Deny};
+        use ConfirmationEvent as Event;
+        let candidate = Settings::default();
+        let revision = Arc::new(());
+        for (event, end, expected) in [
+            (Event::Approve, 99, Approve),
+            (Event::Deny, 11, Deny(DenyReason::Rejected)),
+            (Event::Timeout, 11, Deny(DenyReason::Timeout)),
+            (Event::Close, 11, Deny(DenyReason::Closed)),
+            (Event::Lock, 11, Deny(DenyReason::Locked)),
+            (Event::Approve, 100, Deny(DenyReason::Timeout)),
+            (Event::Approve, 9, Deny(DenyReason::ClockRollback)),
+        ] {
+            let review = SettingsReview::new(&candidate, revision.clone());
+            let intent = dispatch(review, event, end);
+            assert_eq!(intent.audit(), expected);
+            assert_eq!(intent.consume(&candidate, &revision, end), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn blocked_reviews_deny_without_display() {
+        let mut handler = Handler {
+            expected: "",
+            event: None,
+        };
+        for (status, start, reason) in [
+            (None, 10, DenyReason::Unavailable),
+            (Some(Resident::Running), 100, DenyReason::Timeout),
+            (Some(Resident::Locked), 10, DenyReason::Locked),
+        ] {
+            let mut shell = Shell::default();
+            if let Some(resident) = status {
+                let mut next = snapshot(1, &[]);
+                next.resident = resident;
+                shell.apply(next, Instant::now());
+            }
+            let review = SettingsReview::new(&Settings::default(), Arc::new(()));
+            let intent = shell.present_settings(review, &mut handler, 100, || start);
+            assert_eq!(intent.audit(), ConfirmationAudit::Deny(reason));
+        }
+    }
+
+    #[test]
+    fn both_decisions_reject_rebinding_and_audit_omits_payload() {
+        let candidate = Settings::default();
+        let changed = candidate
+            .import(
+                &candidate.export().replace("limbs=false", "limbs=true"),
+                Consent::Explicit,
+            )
+            .unwrap();
+        let revision = Arc::new(());
+        for (approve, label) in [(true, "Approve"), (false, "Deny(Rejected)")] {
+            let issue = |settings| {
+                let review = SettingsReview::new(settings, revision.clone());
+                let event = if approve {
+                    ConfirmationEvent::Approve
+                } else {
+                    ConfirmationEvent::Deny
+                };
+                dispatch(review, event, 11)
+            };
+            assert_eq!(format!("{:?}", issue(&candidate).audit()), label);
+            assert_eq!(format!("{:?}", issue(&changed).audit()), label);
+            assert_eq!(
+                issue(&candidate).consume(&candidate, &Arc::new(()), 11),
+                Err(WitnessError::RevisionMismatch)
+            );
+            assert_eq!(
+                issue(&candidate).consume(&changed, &revision, 11),
+                Err(WitnessError::DigestMismatch)
+            );
+            assert_eq!(
+                issue(&candidate).consume(&candidate, &revision, 60_011),
+                Err(WitnessError::Expired)
+            );
+        }
+    }
+}

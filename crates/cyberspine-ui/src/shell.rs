@@ -1,5 +1,8 @@
 //! Portable, single-session presentation state. See docs/ui-shell.md.
 use crate::confirmation::review::{ReviewModel, ReviewState, ReviewView};
+use crate::settings_confirmation::{
+    ConfirmationAudit, ConfirmationHandler, DenyReason, SettingsIntent, SettingsReview,
+};
 use cyberspine_core::review::{Identity, WorkspaceReview};
 use cyberspine_core::{Availability, TimestampMs};
 use std::collections::BTreeMap;
@@ -170,6 +173,46 @@ pub struct Shell {
 }
 
 impl Shell {
+    /// The review is the single-use presentation token. Sample the same
+    /// trusted clock before display and on return, even for enabled controls.
+    ///
+    /// ```compile_fail
+    /// use cyberspine_ui::{shell::Shell, settings_confirmation::{ConfirmationHandler, SettingsReview}};
+    /// fn twice(shell: &Shell, handler: &mut dyn ConfirmationHandler, review: SettingsReview) {
+    ///     let _ = shell.present_settings(review, handler, 100, || 0);
+    ///     let _ = shell.present_settings(review, handler, 100, || 0);
+    /// }
+    /// ```
+    pub fn present_settings(
+        &self,
+        review: SettingsReview,
+        handler: &mut dyn ConfirmationHandler,
+        deadline_ms: TimestampMs,
+        mut now: impl FnMut() -> TimestampMs,
+    ) -> SettingsIntent {
+        use ConfirmationAudit::Deny;
+        let start = now();
+        let blocked = match self.status {
+            None => Some(DenyReason::Unavailable),
+            Some((_, Resident::Locked, _)) => Some(DenyReason::Locked),
+            _ if start >= deadline_ms => Some(DenyReason::Timeout),
+            _ => None,
+        };
+        if let Some(reason) = blocked {
+            return review.finish(Deny(reason), start);
+        }
+        let event = handler.present(review.text(), deadline_ms);
+        let end = now();
+        let outcome = if end < start {
+            Deny(DenyReason::ClockRollback)
+        } else if end >= deadline_ms {
+            Deny(DenyReason::Timeout)
+        } else {
+            event.into()
+        };
+        review.finish(outcome, end)
+    }
+
     /// Ignore stale and duplicate snapshots before touching any presentation state.
     pub fn apply(&mut self, snapshot: Snapshot<'_>, now: Instant) -> bool {
         if self
