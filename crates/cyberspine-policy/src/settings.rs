@@ -7,6 +7,9 @@
 //! disables all new sources and uses the same budgets and quiet hours as a
 //! fresh install. Consent comes exclusively from the caller for one transition.
 
+mod summary;
+pub use summary::SettingsSummary;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 

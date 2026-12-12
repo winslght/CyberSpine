@@ -8,3 +8,4 @@ repository.workspace = true
 
 [dependencies]
 cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-policy = { path = "../cyberspine-policy" }
