@@ -123,6 +123,7 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     let path = dir.0.join("ledger");
     {
         let mut legacy = Store {
+            revision: None,
             connection: Connection::open(&path).unwrap(),
             limits: Default::default(),
         };
@@ -142,7 +143,7 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     }
     for _ in 0..2 {
         let store = Store::open(&path).unwrap();
-        assert_eq!(schema_version(&store.connection).unwrap(), "4");
+        assert_eq!(schema_version(&store.connection).unwrap(), "5");
         assert_eq!(store.recent_facts(3).unwrap(), [fact("first", 10)]);
         assert_eq!(current(&store, 10).as_deref(), Some("first"));
         assert_eq!(
@@ -158,12 +159,12 @@ fn upgrades_v1_once_and_refuses_future_schema() {
     }
     Connection::open(&path)
         .unwrap()
-        .execute("UPDATE schema_meta SET value='5'", [])
+        .execute("UPDATE schema_meta SET value='6'", [])
         .unwrap();
-    assert!(matches!(Store::open(&path), Err(StoreError::UnsupportedSchema(v)) if v == "5"));
+    assert!(matches!(Store::open(&path), Err(StoreError::UnsupportedSchema(v)) if v == "6"));
     assert_eq!(
         schema_version(&Connection::open(&path).unwrap()).unwrap(),
-        "5"
+        "6"
     );
 }
 

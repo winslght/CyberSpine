@@ -85,7 +85,7 @@ impl BackupReceipt {
             {
                 0
             }
-            "3" | "4" => {
+            "3" | "4" | "5" => {
                 Store::check_retention_metadata(&connection)?;
                 connection.query_row("SELECT count(*) FROM private_markers", [], |r| r.get(0))?
             }
@@ -95,10 +95,14 @@ impl BackupReceipt {
             return Err(StoreError::InvalidBackup);
         }
         let image = Store {
+            revision: None,
             connection,
             limits: Default::default(),
         };
-        if version == "4" {
+        if version == "5" {
+            super::SettingsRevision::read(&image.connection)?;
+        }
+        if matches!(version.as_str(), "4" | "5") {
             image.pending_revocation_count()?;
         }
         if image.counts()? != (self.events, self.current, self.audit) {

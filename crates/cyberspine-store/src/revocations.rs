@@ -95,6 +95,7 @@ impl Store {
         time: TimestampMs,
         outcome: RevocationOutcome,
     ) -> Result<(), StoreError> {
+        self.invalidate_reviews();
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -132,6 +132,7 @@ fn v3_upgrade_preserves_chain_and_pending_survives_retention_and_backup() {
         db.execute_batch(schema).unwrap();
     }
     let mut legacy = Store {
+        revision: None,
         connection: db,
         limits: Default::default(),
     };
@@ -140,7 +141,7 @@ fn v3_upgrade_preserves_chain_and_pending_survives_retention_and_backup() {
         .unwrap();
     drop(legacy);
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(schema_version(&store.connection).unwrap(), "4");
+    assert_eq!(schema_version(&store.connection).unwrap(), "5");
     assert_eq!(store.pending_revocation_count().unwrap(), 0);
     store.enqueue_revocation(2, EmergencyStop).unwrap();
     store.prune_events_before(i64::MAX).unwrap();
