@@ -103,7 +103,7 @@ impl Store {
         let version = schema_version(&tx)?;
         match version.as_str() {
             "1" => tx.execute_batch(include_str!("v2.sql"))?,
-            "2" | "3" | "4" | "5" => (),
+            "2" | "3" | "4" | "5" | "6" => (),
             version => return Err(StoreError::UnsupportedSchema(version.into())),
         }
         if matches!(version.as_str(), "1" | "2") {
@@ -112,9 +112,15 @@ impl Store {
         if matches!(version.as_str(), "1" | "2" | "3") {
             tx.execute_batch(include_str!("v4.sql"))?;
         }
-        if version != "5" {
+        if !matches!(version.as_str(), "5" | "6") {
             tx.execute_batch(include_str!("v5.sql"))?;
             SettingsRevision::seed(&tx)?;
+        }
+        if version != "6" {
+            tx.execute_batch(include_str!("v6.sql"))?;
+        }
+        if resident {
+            Self::recover_revocation_guard(&tx)?;
         }
         Self::check_retention_metadata(&tx)?;
         tx.commit()?;
