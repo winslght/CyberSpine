@@ -19,8 +19,20 @@ fn fields<'a>(role: &'a str, caps: &'a [&'a str]) -> Fields<'a> {
     input
 }
 
+fn present<'a>(principal: &'a str, fields: &'a [(&'a str, Value<'a>)]) -> Presentation<'a> {
+    Presentation { principal, fields }
+}
+
+fn refused<T>(result: Result<T, Refused>) {
+    let error = result.err().expect("expected refusal");
+    assert_eq!(error.floor(), Sensitivity::Restricted);
+    assert_eq!(format!("{error:?}"), "Refused");
+}
+
 fn reject(input: Fields<'_>, kind: Rejection) {
-    assert_eq!(verdict(&validate(&input)), Verdict::Rejected(kind));
+    let current = present("a", &input);
+    assert_eq!(parse(current).err(), Some(kind));
+    refused(validate(current));
 }
 
 #[test]
@@ -33,17 +45,17 @@ fn only_matching_single_operations_are_accepted() {
     for (name, expected, allowed) in roles {
         let caps = [allowed];
         let input = fields(name, &caps);
-        let manifest = validate(&input).unwrap();
+        let manifest = validate(present("a", &input)).unwrap();
         assert_eq!(manifest.protocol_version(), 1);
         assert_eq!(manifest.role(), expected);
         assert_eq!(manifest.id(), CANARY);
         if name != "sensor" {
-            assert_eq!(
-                manifest
-                    .stamp(DataClass::DeviceHealth, Sensitivity::Public)
-                    .err(),
-                Some(WrongIngressSource)
-            );
+            refused(Grants::new(&[manifest]).stamp(
+                &manifest,
+                present("a", &input),
+                DataClass::DeviceHealth,
+                Sensitivity::Public,
+            ));
         }
         reject(fields(name, &[]), RoleCapabilityMismatch);
         for cap in [
@@ -136,19 +148,21 @@ fn id_bounds() {
         let id = "x".repeat(size);
         let mut good = fields("sensor", &["ingress"]);
         good[1].1 = Text(&id);
-        assert!(validate(&good).is_ok());
+        assert!(validate(present("a", &good)).is_ok());
     }
 }
 
 #[test]
 fn sensor_cannot_substitute_class() {
-    let sensor = validate(&fields("sensor", &["ingress"])).unwrap();
-    assert_eq!(
-        sensor
-            .stamp(DataClass::ActivitySummary, Sensitivity::Restricted)
-            .err(),
-        Some(WrongIngressSource)
-    );
+    let input = fields("sensor", &["ingress"]);
+    let current = present("a", &input);
+    let sensor = validate(current).unwrap();
+    refused(Grants::new(&[sensor]).stamp(
+        &sensor,
+        current,
+        DataClass::ActivitySummary,
+        Sensitivity::Restricted,
+    ));
 }
 
 #[test]
@@ -172,10 +186,13 @@ fn every_class_declaration_and_label_combination() {
                 reject(input, FloorTooLow);
                 continue;
             }
-            let sensor = validate(&input).unwrap();
+            let sensor = validate(present("a", &input)).unwrap();
             assert_eq!(sensor.declared_floor(), declared);
             for (_, label) in levels {
-                let stamp = sensor.stamp(class, label).unwrap();
+                let active = [sensor];
+                let stamp = Grants::new(&active)
+                    .stamp(&sensor, present("a", &input), class, label)
+                    .unwrap();
                 assert_eq!(stamp.extension_id(), CANARY);
                 assert_eq!(stamp.trust_tier(), TrustTier::ThirdParty);
                 assert_eq!(stamp.data_class(), class);
@@ -186,12 +203,156 @@ fn every_class_declaration_and_label_combination() {
 }
 
 #[test]
-fn audit_projection_never_echoes_input() {
-    let good = fields("sensor", &["ingress"]);
-    let mut unknown = good.clone();
-    unknown.push((CANARY, Text(CANARY)));
-    for input in [good, unknown, fields("sensor", &[CANARY])] {
-        let result = validate(&input);
-        assert!(!format!("{:?}", verdict(&result)).contains(CANARY));
+fn binding_separates_fields_types_and_list_elements() {
+    let digest = |fields: &[(&str, Value<'_>)]| binding(present("a", fields));
+    assert_ne!(digest(&[("a|b", Text("c"))]), digest(&[("a", Text("b|c"))]));
+    assert_ne!(digest(&[("ab", Text("c"))]), digest(&[("a", Text("bc"))]));
+    assert_ne!(
+        digest(&[("x", Capabilities(&["a|b", "c"]))]),
+        digest(&[("x", Capabilities(&["a", "b|c"]))])
+    );
+    assert_ne!(
+        digest(&[("x", Text("abcd"))]),
+        digest(&[("x", Version(u32::from_be_bytes(*b"abcd")))])
+    );
+    assert_ne!(
+        digest(&[("x", Text("a"))]),
+        digest(&[("x", Capabilities(&["a"]))])
+    );
+}
+
+#[test]
+fn every_presentation_is_checked_against_the_original_grant() {
+    use Sensitivity::*;
+    let original = fields("sensor", &["ingress"]);
+    let current = present("a", &original);
+    let grant = validate(current).unwrap();
+    let active = [grant];
+    let table = Grants::new(&active);
+    let replay = |candidate: Presentation<'_>| {
+        assert_ne!(binding(candidate), grant.digest);
+        refused(table.stamp(&grant, candidate, DataClass::DeviceHealth, Restricted));
+    };
+    for principal in ["", "bad/id", "b"] {
+        replay(present(principal, &original));
+    }
+    for (index, value) in [
+        (0, Version(2)),
+        (1, Text("other")),
+        (2, Text("unknown")),
+        (3, Text("restricted")),
+        (4, Capabilities(&["scoped_read"])),
+        (5, Text("activity_summary")),
+    ] {
+        let mut changed = original.clone();
+        changed[index].1 = value;
+        replay(present("a", &changed));
+    }
+    let mut reordered = original.clone();
+    reordered.reverse();
+    replay(present("a", &reordered));
+    replay(present("a", &fields("sealed_limb", &["sealed_dispatch"])));
+    refused(Grants::new(&[]).stamp(&grant, current, DataClass::DeviceHealth, Restricted));
+}
+
+#[test]
+fn role_intersection_is_order_independent_and_uses_strictest_declaration() {
+    use Sensitivity::*;
+    let source = fields("sensor", &["ingress"]);
+    let current = present("p", &source);
+    let sensor = validate(current).unwrap();
+    let mut alias = source.clone();
+    alias[1].1 = Text("alias");
+    alias[3].1 = Text("restricted");
+    let strict = validate(present("p", &alias)).unwrap();
+    let reader = fields("audited_reader", &["scoped_read"]);
+    let read = validate(present("p", &reader)).unwrap();
+    for active in [[sensor, strict], [strict, sensor]] {
+        let envelope = Grants::new(&active)
+            .stamp(&sensor, current, DataClass::DeviceHealth, Public)
+            .unwrap();
+        assert_eq!(envelope.floor(), Restricted);
+    }
+    for active in [[sensor, read], [read, sensor]] {
+        refused(Grants::new(&active).stamp(&sensor, current, DataClass::DeviceHealth, Restricted));
+    }
+}
+
+#[test]
+fn relays_preserve_maximum_and_refuse_role_changes_even_after_rotation() {
+    use Capability::*;
+    use Sensitivity::*;
+    let source = fields("sensor", &["ingress"]);
+    let mut reader = fields("audited_reader", &["scoped_read"]);
+    reader[1].1 = Text("another-id");
+    reader[3].1 = Text("sensitive");
+    let limb = fields("sealed_limb", &["sealed_dispatch"]);
+    let s = present("origin", &source);
+    let r = present("a", &reader);
+    let l = present("b", &limb);
+    let [sensor, read, seal] = [s, r, l].map(|p| validate(p).unwrap());
+    let active = [sensor, read, seal];
+    let table = Grants::new(&active);
+    let initial = table
+        .stamp(&sensor, s, DataClass::DeviceHealth, Public)
+        .unwrap();
+    let first = table.relay(&read, r, ScopedRead, &initial, Public).unwrap();
+    assert_eq!(first.floor(), Sensitive);
+    let second = table
+        .relay(&seal, l, SealedDispatch, &first, Restricted)
+        .unwrap();
+    let back = table.relay(&read, r, ScopedRead, &second, Public).unwrap();
+    assert_eq!(back.floor(), Restricted);
+    assert_eq!(back.extension_id(), CANARY);
+    assert_eq!(back.data_class(), DataClass::DeviceHealth);
+    refused(table.relay(&read, r, SealedDispatch, &back, Public));
+    refused(table.relay(&read, l, ScopedRead, &back, Public));
+    refused(table.relay(&sensor, s, Ingress, &back, Public));
+
+    for (actor, fields, op) in [
+        ("origin", &reader, ScopedRead),
+        ("origin", &limb, SealedDispatch),
+        ("a", &limb, SealedDispatch),
+        ("b", &reader, ScopedRead),
+    ] {
+        let changed = present(actor, fields);
+        let grant = validate(changed).unwrap();
+        refused(Grants::new(&[grant]).relay(&grant, changed, op, &back, Public));
+        refused(
+            Grants::new(&[sensor, read, seal, grant]).relay(&grant, changed, op, &initial, Public),
+        );
+    }
+}
+
+#[test]
+fn relay_floor_includes_every_input_and_refusals_never_reveal_it() {
+    use Capability::*;
+    use Sensitivity::*;
+    let source = fields("sensor", &["ingress"]);
+    let s = present("sensor", &source);
+    let sensor = validate(s).unwrap();
+    for (name, declared) in [
+        ("public", Public),
+        ("internal", Internal),
+        ("sensitive", Sensitive),
+        ("restricted", Restricted),
+    ] {
+        let mut reader = fields("audited_reader", &["scoped_read"]);
+        reader[3].1 = Text(name);
+        let r = present("reader", &reader);
+        let read = validate(r).unwrap();
+        let active = [sensor, read];
+        let table = Grants::new(&active);
+        for incoming in [Internal, Sensitive, Restricted] {
+            let input = table
+                .stamp(&sensor, s, DataClass::DeviceHealth, incoming)
+                .unwrap();
+            for label in [Public, Internal, Sensitive, Restricted] {
+                let out = table.relay(&read, r, ScopedRead, &input, label).unwrap();
+                assert_eq!(out.floor(), incoming.max(declared).max(label));
+                refused(table.relay(&read, r, SealedDispatch, &input, label));
+                refused(table.relay(&read, s, ScopedRead, &input, label));
+            }
+        }
     }
 }
