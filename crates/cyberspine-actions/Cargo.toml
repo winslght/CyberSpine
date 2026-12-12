@@ -1,0 +1,13 @@
+[package]
+name = "cyberspine-actions"
+description = "Deterministic approval for registered workspace actions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-policy = { path = "../cyberspine-policy" }
+serde_json.workspace = true

@@ -70,7 +70,7 @@ detail.
 | `cyberspine-sensing` | sensor traits, registry, health, time-window integration |
 | `cyberspine-sensing-win` | [Win32 polling spike](windows-sensing.md) |
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
-| `cyberspine-actions` | bounded executors for approved structured actions (planned) |
+| `cyberspine-actions` | [Typed workspace proposals and in-memory approval](actions-approval.md). Execution planned |
 | `cyberspine-mcp` | [Read-only rmcp stdio bridge](mcp-stdio.md) over a local or IPC provider |
 | `cyberspine-cognition` | [In-memory local-mind loop, top-brain boundary and limb proposals](cognition.md) |
 | `cyberspine-localmodel` | [Synthetic replay, fake and opt-in loopback adapter](local-mind-replay.md) |
