@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cyberspine-disclosure = { path = "../cyberspine-disclosure" }
 cyberspine-core = { path = "../cyberspine-core" }
 rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
 serde.workspace = true

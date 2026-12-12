@@ -200,3 +200,22 @@ fn audit_binds_verdict_to_input_without_echoing_it() {
         assert!(!debug.contains(value));
     }
 }
+
+#[test]
+fn nested_plan_scopes_only_tighten_and_restore_on_unwind() {
+    let allowed = |text: &str| TaintSet::allows_plan(|gate| gate.check_text(text) == Allow);
+    TaintSet::new(vec!["outer".into()]).during_plan(|| {
+        let inner = TaintSet::new(vec!["inner".into()]);
+        inner.during_plan(|| {
+            assert!(!allowed("outer"));
+            assert!(!allowed("inner"));
+        });
+        let result = std::panic::catch_unwind(|| {
+            inner.during_plan(|| panic!("synthetic interruption"));
+        });
+        assert!(result.is_err());
+        assert!(allowed("inner"));
+        assert!(!allowed("outer"));
+    });
+    assert!(allowed("outer"));
+}

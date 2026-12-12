@@ -112,7 +112,7 @@ impl<T: Transport, C: Clock> cyberspine_cognition::TopBrain for Adapter<T, C> {
             .map_err(|error| match error {
                 Error::Expired => CognitionError::ExpiredPlan,
                 Error::InvalidEvidence | Error::StaleEvidence => CognitionError::InvalidEvidence,
-                Error::Privacy => CognitionError::Privacy,
+                Error::Privacy | Error::DisclosureBlocked => CognitionError::Privacy,
                 Error::ForbiddenAction => CognitionError::DirectExecution,
                 Error::InvalidEnvelope
                 | Error::InvalidPlan

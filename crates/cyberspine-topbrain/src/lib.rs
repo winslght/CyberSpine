@@ -7,12 +7,14 @@ pub use wire::{Api, parse_response, shape_request};
 pub use cyberspine_cognition::{Advice, Claim, TopBrainResponse as Plan};
 use cyberspine_cognition::{Limits, PLAN_WINDOW_MS, TopBrainRequest};
 use cyberspine_core::{Availability, PrivacyLevel, TimestampMs};
+use cyberspine_disclosure::{PlanScope, TaintSet, Verdict};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Privacy,
+    DisclosureBlocked,
     InvalidInput,
     InvalidEvidence,
     StaleEvidence,
@@ -44,6 +46,7 @@ struct Reading<'a> {
 /// References index the original request's evidence in order. Keep local IDs
 /// out of the wire representation. The resident must approve question and kinds.
 pub struct Projection<'a> {
+    scope: PlanScope,
     question: &'a str,
     confidence_milli: u16,
     readings: Vec<Reading<'a>>,
@@ -72,6 +75,14 @@ impl<'a> Projection<'a> {
         {
             return Err(Error::InvalidInput);
         }
+        if !TaintSet::allows_plan(|gate| {
+            gate.check_text(&e.question) == Verdict::Allow
+                && facts
+                    .iter()
+                    .all(|f| gate.check_kind(&f.kind) == Verdict::Allow)
+        }) {
+            return Err(Error::DisclosureBlocked);
+        }
         let ids = &e.evidence_fact_ids;
         let unique: BTreeSet<_> = facts.iter().map(|f| &f.id).collect();
         if unique.len() != facts.len()
@@ -86,7 +97,7 @@ impl<'a> Projection<'a> {
         }
         let mut until = deadline;
         for f in &facts {
-            if f.validate().is_err() || f.kind.len() > 128 {
+            if f.validate().is_err() {
                 return Err(Error::InvalidInput);
             }
             if f.observed_at_ms > now || f.is_expired_at(now) {
@@ -107,6 +118,7 @@ impl<'a> Projection<'a> {
             })
             .collect();
         Ok(Self {
+            scope: PlanScope::current(),
             question: &e.question,
             confidence_milli: e.confidence_milli,
             readings,

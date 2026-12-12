@@ -97,12 +97,13 @@ and fail closed if confirmation cannot be obtained.
 
 `cyberspine-agent` implements `Provider` for an agent-owned read handle.
 `Agent::provider()` gives the caller access to both views within the trusted
-process. A read takes the ledger lock, commits a payload-free
-`context_read` audit record with the tool name, then projects current state.
-Projection failures are audited too. Losing the agent or failing to write
-audit yields unavailable.
-The record tracks provider access even if the bridge later rejects a view
-that expired in transit.
+process. A read takes the ledger lock, commits a payload-free `context_read`
+audit record with the tool name, then projects current state. The
+[disclosure gate](disclosure-gate.md) removes blocked kinds with their
+entire facts and audits affected snapshots before release. Projection
+failures are audited too. Losing the agent or failing to write audit yields
+unavailable. The record tracks provider access even if the bridge later
+rejects a view that expired in transit.
 
 `cyberspine --agent` polls an empty registry once, reads both views, verifies
 the in-memory audit chain, prints counts and exits. It collects no OS data.

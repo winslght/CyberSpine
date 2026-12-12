@@ -22,11 +22,12 @@ Changing endpoints requires a new disclosure decision.
 
 ## What would leave the PC
 
-Nothing leaves in this spike. The resident must gate a fresh context snapshot,
-authorize the recipient and separately review derived text and fact kinds for
-disclosure before constructing a projection. The adapter cannot detect a
-secret copied into a question or a mislabeled fact. The cognition request
-does not carry snapshot expiry, so the resident must enforce that separately.
+Nothing leaves in this spike. The resident must gate a fresh context
+snapshot, authorize the recipient and separately review derived text and
+fact kinds for disclosure before constructing a projection. The [disclosure
+gate](disclosure-gate.md) checks the question, kinds and model ID. It cannot
+detect every secret or a mislabeled fact. The cognition request does not
+carry snapshot expiry, so the resident must enforce that separately.
 
 `Projection::new` rechecks **every** supplied fact against the Internal
 ceiling before shaping, including unexpected extras. It requires 1–16 unique,

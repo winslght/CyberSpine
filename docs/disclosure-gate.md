@@ -1,16 +1,18 @@
 # Derived text disclosure gate
 
-`cyberspine-disclosure` is a portable, std-only library. No egress path calls
-it yet. Run `cargo test --offline -p cyberspine-disclosure` on Linux.
+`cyberspine-disclosure` is a portable, std-only library. The agent,
+top-brain adapter and MCP snapshot path use it. Run `cargo test --offline -p
+cyberspine-disclosure` on Linux.
 
 ## Threat model
 
-A local model can copy private data into a question. A collector can hide
-it in a fact kind, even on a fact with an allowed privacy label. Either can
+A local model can copy private data into a question. A collector can hide it
+in a fact kind, even on a fact with an allowed privacy label. Either can
 reach a provider or client after raw payloads have been removed. Treat both
-fields as untrusted. A block rejects the entire outbound request or view.
-Never trim, redact a substring, retry without checks, or return rejected input
-as an error. Allow still requires resident authorization and fresh evidence.
+fields as untrusted. A block rejects the entire escalation or removes the
+entire MCP fact. Never trim, redact a substring, retry without checks, or
+return rejected input as an error. Allow still requires resident
+authorization and fresh evidence.
 
 ## Rules in evaluation order
 
@@ -49,32 +51,62 @@ plus or forward slash. Block at 32 or more bytes with at least 12 distinct
 case-sensitive bytes, or at least 8 distinct bytes if the whole run is hex.
 The thresholds measure character diversity. They cannot estimate secret strength.
 
-## Audit and integration plan
+## Integration and audit
 
-The resident supplies a complete Sensitive set for the current disclosure
-scope. An empty slice means a known empty set. If the scope or set cannot
-be established, stop before calling the gate. Do not collect additional
-private data to populate it. The gate borrows the strings and never persists
-them. The caller owns their lifetime.
+The trusted host supplies the complete in-memory set with
+`Agent::set_sensitive` or `ResidentController::set_sensitive`. Existing
+agent read handles see replacements. New sessions start with a known empty
+set for the current offline fixtures and stored-read mode. Nothing discovers
+taint automatically or restores it from storage. If the scope is unknown,
+withhold access until configured. An empty string blocks all checked fields.
+The set has no debug or serialization implementation. This does not change
+local fact storage or scan existing payloads for copies of a value.
 
-`check_with_audit` checks the exact field and returns an injected millisecond
-timestamp, channel, field type, verdict including any block code, byte count
-and fixed-size keyed digest. Keep these records local and access-controlled.
-Length and repeated digests can reveal correlations. Supply a reviewed
-resident-owned `KeyedHash` implementation with protected keys before use.
-It receives the original bytes even for blocks and must neither retain nor
-log them. The constant non-cryptographic double exists only in tests.
-No production hashing, key management or audit write is implemented here.
+### Top brain
 
-1. In the resident, check the [LocalMind question](cognition.md) and every
-   cited kind before TopBrain projection. Bind checks to the actual outgoing
-   values and authorized recipient. Recheck on retries and destination changes.
-2. Before [MCP](mcp-stdio.md) or [IPC](local-ipc.md) egress, check every
-   exposed kind and derived text field before serialization, including both
-   text and structured views. Keep enforcement in the resident.
-3. Require successful local audit write-back before release. On any block,
-   missing prerequisite or audit failure, withhold the whole message and
-   expose only a generic failure. Test this at each wire boundary.
+Before calling a [TopBrain](cognition.md), the agent checks the exact
+question and every cited kind. It writes one `disclosure_attempt` or
+`disclosure_blocked` entry with subject `top_brain` and null detail. A failed
+write prevents invocation. A block returns cognition's `Privacy` error
+without a plan. The contract has no closed template intent.
+
+The [adapter](top-brain-provider.md) checks question and kinds at projection
+and binds the immutable projection to the active taint sets. Shaping either
+wire format requires the same scope and checks the configured model ID.
+Fixed instructions and typed protocol constants have no free text slots. A
+disclosure refusal yields `DisclosureBlocked` and maps to `Privacy`. The
+agent audit records admission to the provider, so a later model ID refusal
+still leaves an attempt. Retries reuse the checked immutable body in the
+same synchronous call and recheck time and cancellation.
+
+The cognition trait carries no policy argument. `TaintSet::during_plan`
+binds the agent set to the current thread for that synchronous call only.
+Nested scopes apply all active sets. Standalone adapter tests use a known
+empty set unless explicitly scoped. Do not move shaping to another thread
+or defer it beyond the call without explicitly propagating scope. Standalone
+projections have no ledger or recipient authorization.
+
+### MCP
+
+For [MCP](mcp-stdio.md) reads, the agent filters the snapshot separately
+from local cognition. It removes blocked facts whole, increments the
+suppressed count and clears any hypotheses on a drop. It commits one
+`mcp / disclosure_blocked / fact_kind` entry with null detail per affected
+snapshot in addition to the existing read audit. Either write failing makes
+the view unavailable. Both direct and resident-backed reads use this path.
+The stdio bridge validates the view and repeats baseline kind checks before
+creating text and structured content. Injected providers own their session
+checks and audit. The bridge has no ledger. There is no separate fact tool.
+
+### Remaining work
+
+IPC UI output and limb prompts have no dedicated disclosure checks. MCP
+sensor IDs, fact IDs, source names and payload contents are outside this
+kind check. Recipient authorization and live provider transport remain
+separate work. No production keyed digest or key management is implemented.
+`check_with_audit` remains an optional interface for a reviewed local
+`KeyedHash`. The current ledger entries omit digests, lengths and input
+values. Never log the original bytes or the taint set.
 
 ## Limits and stricter option
 

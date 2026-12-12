@@ -95,6 +95,7 @@ dependencies = [
  "cyberspine-cognition",
  "cyberspine-context",
  "cyberspine-core",
+ "cyberspine-disclosure",
  "cyberspine-mcp",
  "cyberspine-resident",
  "cyberspine-sensing",
@@ -176,6 +177,7 @@ name = "cyberspine-mcp"
 version = "0.1.0"
 dependencies = [
  "cyberspine-core",
+ "cyberspine-disclosure",
  "rmcp",
  "serde",
  "serde_json",
@@ -232,6 +234,7 @@ version = "0.1.0"
 dependencies = [
  "cyberspine-cognition",
  "cyberspine-core",
+ "cyberspine-disclosure",
  "serde",
  "serde_json",
 ]

@@ -270,3 +270,106 @@ fn recheck_existing_heads_and_strip_local_keys_on_every_read() {
 }
 
 mod controller;
+
+struct Ask(&'static str);
+
+impl LocalMind for Ask {
+    fn perceive(
+        &mut self,
+        input: LocalMindInput<'_>,
+    ) -> Result<LocalMindOutput, cyberspine_cognition::Error> {
+        Ok(LocalMindOutput {
+            summary: "state".into(),
+            hypotheses: vec![],
+            escalation: Some(cyberspine_cognition::Escalation {
+                question: self.0.into(),
+                evidence_fact_ids: vec![input.snapshot.facts[0].id.clone()],
+                confidence_milli: 800,
+            }),
+            intent: Intent::NoActionAuthority,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CountingBrain(usize);
+
+impl TopBrain for CountingBrain {
+    fn plan(
+        &mut self,
+        _: TopBrainRequest<'_>,
+    ) -> Result<TopBrainResponse, cyberspine_cognition::Error> {
+        self.0 += 1;
+        Err(cyberspine_cognition::Error::ProviderUnavailable)
+    }
+}
+
+#[test]
+fn blocks_before_provider_and_audits_only_fixed_metadata() {
+    let path = std::env::temp_dir().join(format!(
+        "disclosure-{}-{}.db",
+        std::process::id(),
+        now_ms().unwrap()
+    ));
+    let (mut agent, _) = setup(Store::open(&path).unwrap());
+    let provider = agent.provider();
+    let now = now_ms().unwrap();
+    agent.admit(&reading(now)).unwrap();
+    let mut brain = CountingBrain::default();
+    for (i, (needle, question)) in [
+        ("violet", "Check Bearer fixture?"),
+        ("violet", "Check violet?"),
+        ("pow", "Check state?"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        agent.set_sensitive(vec![needle.into()]).unwrap();
+        let result = agent.tick_at(now + i as i64 * 5000, &mut Ask(question), &mut brain);
+        assert!(matches!(
+            result,
+            Err(Error::Cognition(cyberspine_cognition::Error::Privacy))
+        ));
+        assert_eq!(brain.0, 0);
+    }
+    assert!(provider.snapshot().unwrap().facts.is_empty());
+    agent.set_sensitive(vec![]).unwrap();
+    assert_eq!(provider.snapshot().unwrap().facts.len(), 1);
+    assert_eq!(agent.verify_audit().unwrap(), 7);
+    drop(agent);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let rows: String = db
+        .query_row(
+            "SELECT group_concat(entry, ',') FROM
+        (SELECT actor || '/' || subject || '/' || detail_json AS entry FROM audit
+        WHERE action='disclosure_blocked' ORDER BY id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows,
+        "agent/top_brain/null,agent/top_brain/null,agent/top_brain/null,mcp/fact_kind/null"
+    );
+
+    db.execute_batch(
+        "CREATE TRIGGER reject_disclosure BEFORE INSERT ON audit
+        WHEN NEW.action LIKE 'disclosure_%' BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let (mut agent, _) = setup(Store::open(&path).unwrap());
+    let provider = agent.provider();
+    agent.set_sensitive(vec!["pow".into()]).unwrap();
+    assert!(provider.snapshot().is_none());
+    agent.set_sensitive(vec![]).unwrap();
+    assert!(matches!(
+        agent.tick_at(now + 20000, &mut Ask("Is power available?"), &mut brain),
+        Err(Error::Cognition(
+            cyberspine_cognition::Error::ProviderUnavailable
+        ))
+    ));
+    assert_eq!(brain.0, 0);
+    drop(agent);
+    std::fs::remove_file(path).unwrap();
+}

@@ -22,6 +22,12 @@ pub fn shape_request(
     if model.trim().is_empty() || model.len() > 128 {
         return Err(Error::InvalidInput);
     }
+    // The projection borrows immutable, already checked question and kinds.
+    if !input.scope.is_current()
+        || !TaintSet::allows_plan(|gate| gate.check_text(model) == Verdict::Allow)
+    {
+        return Err(Error::DisclosureBlocked);
+    }
     let data = json!({
         "question": input.question,
         "confidence_milli": input.confidence_milli,

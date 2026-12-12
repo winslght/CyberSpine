@@ -1,6 +1,7 @@
 //! Read-only stdio boundary. The resident agent owns authorization, projection
 //! and auditing. No sensor registry, policy engine or ledger lives here.
 use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
+use cyberspine_disclosure::{DisclosureGate, Verdict};
 use rmcp::{
     RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -83,6 +84,20 @@ pub fn shareable(view: &ContextSnapshot, now: i64) -> bool {
         })
 }
 
+/// Remove whole facts. A derived statement may repeat hidden evidence even
+/// without a correct citation, so discard all hypotheses on a drop.
+pub fn filter_kinds(view: &mut ContextSnapshot, gate: &DisclosureGate<'_>) -> usize {
+    let before = view.facts.len();
+    view.facts
+        .retain(|fact| gate.check_kind(&fact.kind) == Verdict::Allow);
+    let dropped = before - view.facts.len();
+    if dropped != 0 {
+        view.hypotheses.clear();
+        view.suppressed_fact_count = view.suppressed_fact_count.saturating_add(dropped);
+    }
+    dropped
+}
+
 struct Bridge<P>(P);
 
 impl<P: Provider> Bridge<P> {
@@ -91,14 +106,20 @@ impl<P: Provider> Bridge<P> {
             return Err(ErrorData::invalid_params("No arguments accepted", None));
         }
         let result = match request.name.as_ref() {
-            SNAPSHOT => self.0.snapshot().and_then(|snapshot| {
+            SNAPSHOT => self.0.snapshot().and_then(|mut snapshot| {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .ok()?
                     .as_millis()
                     .try_into()
                     .ok()?;
-                shareable(&snapshot, now).then(|| json!({"snapshot":snapshot}))
+                if !shareable(&snapshot, now) {
+                    return None;
+                }
+                // Agent providers already applied session taint and audited drops.
+                // Recheck the actual client view, including injected providers.
+                filter_kinds(&mut snapshot, &DisclosureGate::new(&[]));
+                Some(json!({"snapshot":snapshot}))
             }),
             STATUS => self.0.sensors().map(|sensors| {
                 let sensors: Vec<_> = sensors.into_iter().map(|s| json!({
@@ -215,6 +236,33 @@ mod tests {
             let result = bridge.read(CallToolRequestParams::new(name)).unwrap();
             assert_eq!(result.is_error, Some(false));
             assert_eq!(result.structured_content, Some(expected));
+        }
+    }
+
+    #[test]
+    fn invalid_kinds_drop_entire_facts_before_both_representations() {
+        for kind in ["Load", "cpu load", "power.", "-power", "ghp_fixture"] {
+            let mut snapshot = view();
+            let mut hidden = snapshot.facts[0].clone();
+            hidden.kind = kind.into();
+            hidden.id = "hidden-id".into();
+            hidden.payload = json!({"level":"hidden-payload"});
+            snapshot.facts.push(hidden);
+            snapshot.hypotheses[0]
+                .evidence_fact_ids
+                .push("hidden-id".into());
+            let result = Bridge(Fixture(snapshot))
+                .read(CallToolRequestParams::new(SNAPSHOT))
+                .unwrap();
+            assert_eq!(result.is_error, Some(false));
+            let wire = json!(result);
+            let snapshot = &wire["structuredContent"]["snapshot"];
+            assert_eq!(snapshot["facts"], json!(view().facts));
+            assert_eq!(snapshot["hypotheses"], json!([]));
+            assert_eq!(snapshot["suppressed_fact_count"], 1);
+            for marker in [kind, "hidden-id", "hidden-payload", "Possibly idle"] {
+                assert!(!wire.to_string().contains(marker));
+            }
         }
     }
 
