@@ -182,6 +182,9 @@ impl Drop for Scratch {
 fn main() {
     let exe = env::current_exe().unwrap();
     match env::args().nth(1).as_deref() {
+        // This harness-free binary has no ignored cases of its own.
+        #[cfg(windows)]
+        Some("--ignored") => return,
         Some("grandchild") => {
             send(
                 json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":"agent_message_chunk","content":{"text":std::process::id().to_string()}}}}),

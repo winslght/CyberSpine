@@ -44,6 +44,8 @@ impl Workspace {
         turn: Turn<'_>,
         handler: &mut impl Handler,
     ) -> io::Result<Report> {
+        #[cfg(windows)]
+        let limits = crate::limits::JobLimits::for_turn(turn.timeout)?;
         let program = Path::new(command.get_program());
         if !program.is_absolute() || turn.timeout.is_zero() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -62,9 +64,15 @@ impl Workspace {
             std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?,
         );
 
-        let deadline = Instant::now()
+        let start = Instant::now();
+        let deadline = start
             .checked_add(turn.timeout)
             .ok_or(io::ErrorKind::InvalidInput)?;
+        #[cfg(windows)]
+        let cutoff = start
+            .checked_add(limits.lifetime)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        #[cfg(not(windows))]
         let cutoff = deadline
             .checked_add(super::CANCEL_GRACE)
             .ok_or(io::ErrorKind::InvalidInput)?;
@@ -72,7 +80,14 @@ impl Workspace {
             return Err(io::ErrorKind::Interrupted.into());
         }
         thread::scope(|scope| {
-            let mut peer = StdioAgent::spawn(&mut clean, scope, cutoff, turn.cancel)?;
+            let mut peer = StdioAgent::spawn(
+                &mut clean,
+                scope,
+                cutoff,
+                turn.cancel,
+                #[cfg(windows)]
+                &limits,
+            )?;
             let mut report = run_inner(
                 &mut peer,
                 Turn { cwd: &cwd, ..turn },
@@ -115,6 +130,7 @@ impl<'s> StdioAgent<'s> {
         scope: &'s thread::Scope<'s, '_>,
         cutoff: Instant,
         cancel: &'s AtomicBool,
+        #[cfg(windows)] limits: &crate::limits::JobLimits,
     ) -> io::Result<Self> {
         let (tx, incoming) = mpsc::sync_channel(1);
         let (outgoing, rx) = mpsc::sync_channel::<WriteJob>(1);
@@ -123,6 +139,8 @@ impl<'s> StdioAgent<'s> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
+            #[cfg(windows)]
+            limits,
         )?;
         let mut input = tree.child.stdin.take().unwrap();
         let mut output = BufReader::new(tree.child.stdout.take().unwrap());
