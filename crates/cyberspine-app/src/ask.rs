@@ -7,14 +7,16 @@
 //! Q&A model adapter implements `AskProvider` later without changing the
 //! gate/audit/single-flight rules below.
 
-use cyberspine_core::{ContextSnapshot, PrivacyLevel};
+use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
 use cyberspine_disclosure::{DisclosureGate, Verdict};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 pub const MAX_CONTEXT_FIELDS: usize = 16;
 pub const MAX_CONTEXT_BYTES: usize = 4096;
+pub const MAX_ANSWER_BYTES: usize = 8192;
+const MAX_AUDIT_ROWS: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AskOutcome {
@@ -38,7 +40,7 @@ pub enum AskProviderError {
 }
 
 /// Sanitized by construction: errors carry no prompt/payload/provider text.
-pub trait AskProvider: Send + Sync {
+pub trait AskProvider: Send + Sync + 'static {
     fn ask(&self, prompt: &str, deadline: Instant) -> Result<String, AskProviderError>;
 }
 
@@ -62,26 +64,38 @@ pub struct AskAudit {
 }
 
 pub struct AskService<P: AskProvider> {
-    provider: P,
+    provider: Arc<P>,
     sensitive: Vec<String>,
-    in_flight: AtomicBool,
+    in_flight: Arc<AtomicBool>,
     audit: Mutex<Vec<AskAudit>>,
 }
 
-struct FlightGuard<'a>(&'a AtomicBool);
+struct FlightGuard(Arc<AtomicBool>);
 
-impl Drop for FlightGuard<'_> {
+impl Drop for FlightGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
+fn answer_is_safe(text: &str, sensitive: &[String]) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= MAX_ANSWER_BYTES
+        && !text.chars().any(|c| {
+            (c.is_control() && c != '\n' && c != '\t')
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        && !sensitive
+            .iter()
+            .any(|needle| text.contains(needle.as_str()))
+}
+
 impl<P: AskProvider> AskService<P> {
     pub fn new(provider: P, sensitive: Vec<String>) -> Self {
         Self {
-            provider,
-            sensitive,
-            in_flight: AtomicBool::new(false),
+            provider: Arc::new(provider),
+            sensitive: sensitive.into_iter().filter(|n| !n.is_empty()).collect(),
+            in_flight: Arc::new(AtomicBool::new(false)),
             audit: Mutex::new(Vec::new()),
         }
     }
@@ -100,10 +114,14 @@ impl<P: AskProvider> AskService<P> {
             fields_dropped: dropped,
             elapsed_ms: start.elapsed().as_millis() as u64,
         };
-        self.audit
+        let mut audit = self
+            .audit
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(entry);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if audit.len() >= MAX_AUDIT_ROWS {
+            audit.remove(0);
+        }
+        audit.push(entry);
     }
 
     /// `snapshot` is called only after the query passes the gate and only
@@ -124,7 +142,7 @@ impl<P: AskProvider> AskService<P> {
             self.record("busy", false, 0, start);
             return AskOutcome::Busy;
         }
-        let _guard = FlightGuard(&self.in_flight);
+        let guard = FlightGuard(Arc::clone(&self.in_flight));
 
         let needles: Vec<&str> = self.sensitive.iter().map(String::as_str).collect();
         let gate = DisclosureGate::new(&needles);
@@ -143,26 +161,41 @@ impl<P: AskProvider> AskService<P> {
         let mut dropped = 0usize;
         let mut context_bytes = 0usize;
         if include_context {
-            let view = match snapshot() {
-                Ok(view) => view,
-                Err(()) => {
+            let view = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(snapshot)) {
+                Ok(Ok(view)) => view,
+                Ok(Err(())) | Err(_) => {
                     self.record("unavailable", false, 0, start);
                     return AskOutcome::Unavailable;
                 }
             };
+            if Instant::now() >= deadline {
+                self.record("timed_out", false, 0, start);
+                return AskOutcome::TimedOut;
+            }
             for fact in &view.facts {
-                let rendered = format!("{}: {}", fact.kind, fact.payload);
-                let allowed = fact.privacy.may_enter_context(PrivacyLevel::Internal)
+                let availability = match fact.availability {
+                    Availability::Observed => "observed",
+                    Availability::TemporarilyUnavailable => "temporarily_unavailable",
+                    Availability::Unavailable => "unavailable",
+                };
+                let rendered = format!(
+                    "{} [{} observed_at_ms={}]: {}",
+                    fact.kind, availability, fact.observed_at_ms, fact.payload
+                );
+                let separator = usize::from(!fields.is_empty());
+                let allowed = fact.validate().is_ok()
+                    && !fact.is_expired_at(view.generated_at_ms)
+                    && fact.privacy.may_enter_context(PrivacyLevel::Internal)
                     && gate.check_kind(&fact.kind) == Verdict::Allow
                     && gate.check_text(&rendered) == Verdict::Allow;
                 if !allowed
                     || fields.len() >= MAX_CONTEXT_FIELDS
-                    || context_bytes + rendered.len() > MAX_CONTEXT_BYTES
+                    || context_bytes + separator + rendered.len() > MAX_CONTEXT_BYTES
                 {
                     dropped += 1;
                     continue;
                 }
-                context_bytes += rendered.len();
+                context_bytes += separator + rendered.len();
                 fields.push(rendered);
             }
         }
@@ -176,8 +209,36 @@ impl<P: AskProvider> AskService<P> {
             self.record("timed_out", context_used, dropped, start);
             return AskOutcome::TimedOut;
         }
-        match self.provider.ask(&prompt, deadline) {
-            Ok(text) => {
+        // Provider runs on a detached worker: a hung/panicking adapter
+        // cannot freeze the caller. On timeout the flight slot stays held
+        // (Busy) until the worker actually returns, so hung adapters
+        // cannot accumulate; the worker releases it.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let provider = Arc::clone(&self.provider);
+        let flight = Arc::clone(&self.in_flight);
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.ask(&prompt, deadline)
+            }));
+            let _ = tx.send(match outcome {
+                Ok(result) => result,
+                Err(_) => Err(AskProviderError::Unavailable),
+            });
+            // Release even if the caller already timed out and forgot its
+            // guard, so a stalled adapter wedges Busy only until it returns.
+            flight.store(false, Ordering::Release);
+        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(text)) => {
+                if Instant::now() >= deadline {
+                    self.record("timed_out", context_used, dropped, start);
+                    return AskOutcome::TimedOut;
+                }
+                if !answer_is_safe(&text, &self.sensitive) {
+                    self.record("unavailable", context_used, dropped, start);
+                    return AskOutcome::Unavailable;
+                }
                 self.record("answered", context_used, dropped, start);
                 AskOutcome::Answered {
                     text,
@@ -185,13 +246,20 @@ impl<P: AskProvider> AskService<P> {
                     fields_dropped: dropped,
                 }
             }
-            Err(AskProviderError::Timeout) => {
+            Ok(Err(AskProviderError::Timeout)) => {
                 self.record("timed_out", context_used, dropped, start);
                 AskOutcome::TimedOut
             }
-            Err(AskProviderError::Unavailable) => {
+            Ok(Err(AskProviderError::Unavailable)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.record("unavailable", context_used, dropped, start);
                 AskOutcome::Unavailable
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Worker still running: keep slot held (Busy) until it
+                // returns and releases the flag itself.
+                std::mem::forget(guard);
+                self.record("timed_out", context_used, dropped, start);
+                AskOutcome::TimedOut
             }
         }
     }
@@ -348,7 +416,7 @@ mod tests {
         assert!(fields_dropped >= 40 - MAX_CONTEXT_FIELDS);
         let prompts = service.provider.prompts.lock().unwrap();
         let context = prompts[0].split("Context:\n").nth(1).unwrap();
-        assert!(context.len() <= MAX_CONTEXT_BYTES + MAX_CONTEXT_FIELDS);
+        assert!(context.len() <= MAX_CONTEXT_BYTES);
         assert!(context.lines().count() <= MAX_CONTEXT_FIELDS);
     }
 
@@ -432,6 +500,64 @@ mod tests {
             worker.join().unwrap(),
             AskOutcome::Answered { .. }
         ));
+    }
+
+    struct Slow;
+    impl AskProvider for Slow {
+        fn ask(&self, _p: &str, _d: Instant) -> Result<String, AskProviderError> {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok("late answer".into())
+        }
+    }
+
+    #[test]
+    fn hung_provider_times_out_and_busy_until_it_returns() {
+        let service = AskService::new(Slow, vec![]);
+        let outcome = service.ask(
+            "hello there",
+            false,
+            Instant::now() + Duration::from_millis(50),
+            || Err(()),
+        );
+        assert_eq!(outcome, AskOutcome::TimedOut);
+        // Slot still held by the stalled worker.
+        assert_eq!(
+            service.ask("again please", false, deadline(), || Err(())),
+            AskOutcome::Busy
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(matches!(
+            service.ask("again please", false, deadline(), || Err(())),
+            AskOutcome::Answered { .. }
+        ));
+    }
+
+    struct BadAnswer(&'static str);
+    impl AskProvider for BadAnswer {
+        fn ask(&self, _p: &str, _d: Instant) -> Result<String, AskProviderError> {
+            Ok(self.0.to_owned())
+        }
+    }
+
+    #[test]
+    fn unsafe_answers_are_refused() {
+        for bad in ["echo private-canary here", "spoof \u{202e} text", ""] {
+            let service = AskService::new(BadAnswer(bad), vec!["private-canary".to_owned()]);
+            assert_eq!(
+                service.ask("hello there", false, deadline(), || Err(())),
+                AskOutcome::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn panicking_snapshot_and_provider_are_unavailable_with_audit() {
+        let service = AskService::new(Capturing::default(), vec![]);
+        assert_eq!(
+            service.ask("hello there", true, deadline(), || panic!("boom")),
+            AskOutcome::Unavailable
+        );
+        assert_eq!(service.audit().len(), 1);
     }
 
     #[test]
