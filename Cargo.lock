@@ -192,6 +192,7 @@ version = "0.1.0"
 dependencies = [
  "cyberspine-cognition",
  "cyberspine-core",
+ "libc",
  "serde",
  "serde_json",
 ]

@@ -1,4 +1,6 @@
 //! Synthetic event experiments only. Use through CognitionLoop::step.
+#[cfg(target_os = "linux")]
+pub mod lifecycle;
 #[cfg(feature = "llama-http")]
 pub mod llama;
 pub mod offline;
