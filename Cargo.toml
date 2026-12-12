@@ -6,6 +6,7 @@ members = [
   "crates/cyberspine-resident",
   "crates/cyberspine-scheduler",
   "crates/cyberspine-secrets",
+  "crates/cyberspine-secrets-win",
   "crates/cyberspine-ipc",
   "crates/cyberspine-core",
   "crates/cyberspine-disclosure",
