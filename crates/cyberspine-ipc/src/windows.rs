@@ -36,7 +36,7 @@ pub struct Connection(File);
 
 impl ReadServer<PipeListener> {
     /// Use the current interactive user's trusted SID, never request data.
-    pub fn bind_pipe(sid: &str, token: [u8; 32]) -> io::Result<Self> {
+    pub fn bind_legacy_pipe(sid: &str, token: [u8; 32], audit: Store) -> io::Result<Self> {
         let path: Vec<_> = name(sid)?.encode_utf16().chain([0]).collect();
         let acl: Vec<_> = format!("D:P(A;;GA;;;{sid})")
             .encode_utf16()
@@ -78,6 +78,9 @@ impl ReadServer<PipeListener> {
             Ok(Self {
                 listener: PipeListener(File::from_raw_handle(handle)),
                 token,
+                audit: Mutex::new(audit),
+                ui_token: None,
+                timeout: FRAME_TIMEOUT,
             })
         }
     }
@@ -85,7 +88,7 @@ impl ReadServer<PipeListener> {
 
 impl Listener for PipeListener {
     type Stream = Connection;
-    fn accept(&self) -> io::Result<Connection> {
+    fn accept(&self) -> io::Result<(Role, Connection)> {
         let pipe = self.0.try_clone()?;
         // SAFETY: live synchronous pipe handle, no OVERLAPPED state.
         if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } == 0 {
@@ -94,7 +97,7 @@ impl Listener for PipeListener {
                 return Err(error);
             }
         }
-        Ok(Connection(pipe))
+        Ok((Role::Mcp, Connection(pipe)))
     }
 }
 
@@ -129,12 +132,14 @@ pub struct PipePath {
 }
 
 impl ReadClient<PipePath> {
-    pub fn open_pipe(
+    pub fn open_legacy_pipe(
         sid: &str,
         token: [u8; 32],
         verify_server: fn(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
         Ok(Self {
+            role: Role::Mcp,
+            timeout: FRAME_TIMEOUT,
             endpoint: PipePath {
                 name: name(sid)?,
                 verify_server,
@@ -154,5 +159,18 @@ impl Connector for PipePath {
             .open(&self.name)?;
         (self.verify_server)(&pipe)?;
         Ok(pipe)
+    }
+}
+
+// Fail closed until the pipe adapter supports cancellable I/O.
+impl FrameStream for File {
+    fn set_remaining(&self, _: Duration) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl FrameStream for Connection {
+    fn set_remaining(&self, remaining: Duration) -> io::Result<()> {
+        self.0.set_remaining(remaining)
     }
 }

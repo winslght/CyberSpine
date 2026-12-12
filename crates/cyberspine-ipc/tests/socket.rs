@@ -33,7 +33,7 @@ impl Dir {
         Self(path)
     }
     fn token(&self) -> Vec<u8> {
-        fs::read(self.0.join("agent.token")).unwrap()
+        fs::read(self.0.join("mcp.token")).unwrap()
     }
     fn socket(&self) -> PathBuf {
         self.0.join("agent.sock")
@@ -177,7 +177,7 @@ fn exclusive_bind_recovers_stale_socket_only() {
 fn insecure_paths_and_corrupt_tokens_fail_closed() {
     let dir = Dir::new();
     drop(Server::bind(&dir.0).unwrap());
-    let file = dir.0.join("agent.token");
+    let file = dir.0.join("mcp.token");
     assert_eq!(dir.token().len(), 32);
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let reject = || {
@@ -237,4 +237,75 @@ fn client_rejects_redirected_socket_and_invalid_responses() {
             assert!(client.sensors().is_none());
         });
     }
+}
+
+#[test]
+fn role_files_and_channels_are_distinct_and_legacy_is_explicit() {
+    let dir = Dir::new();
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let legacy = Server::bind_legacy(&dir.0).unwrap();
+    assert!(Client::open(&dir.0).is_err());
+    assert!(Client::open_ui(&dir.0).is_err());
+    let old = Client::open_legacy(&dir.0).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| legacy.serve_one(&provider).unwrap());
+        assert!(old.sensors().unwrap().is_empty());
+    });
+    drop(legacy);
+    let server = Server::bind(&dir.0).unwrap();
+    let ui = dir.0.join("ui.token");
+    assert_eq!(ui.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let ui_bytes = fs::read(&ui).unwrap();
+    assert!(ui_bytes != dir.token());
+    let mcp = Client::open(&dir.0).unwrap();
+    let client = Client::open_ui(&dir.0).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..5 {
+                server.serve_one(&provider).unwrap();
+            }
+        });
+        assert!(old.sensors().is_none());
+        assert!(client.probe());
+        assert!(client.sensors().is_none());
+        assert!(!mcp.probe());
+        assert!(mcp.sensors().is_some());
+    });
+    drop(server);
+    fs::write(&ui, dir.token()).unwrap();
+    assert!(Server::bind(&dir.0).is_err());
+}
+
+#[test]
+fn byte_trickle_cannot_block_next_socket() {
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0)
+        .unwrap()
+        .with_frame_timeout(Duration::from_millis(100));
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let mut stalled = UnixStream::connect(dir.socket()).unwrap();
+    stalled.write_all(&1024_u32.to_be_bytes()).unwrap();
+    let client = Client::open(&dir.0)
+        .unwrap()
+        .with_frame_timeout(Duration::from_secs(2));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            server.serve_one(&provider).unwrap();
+            server.serve_one(&provider).unwrap();
+        });
+        s.spawn(move || {
+            // Progress every 10 ms would defeat a fresh 100 ms timeout per read.
+            for _ in 0..300 {
+                if stalled.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("connection outlived frame budget");
+        });
+        assert!(client.sensors().is_some());
+    });
+    assert_eq!(agent.verify_audit().unwrap(), 1);
 }
