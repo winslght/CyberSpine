@@ -33,6 +33,10 @@ instead fail protocol validation. No automatic retry or session reuse occurs.
 Preflight and spawn errors return an I/O error before the lifecycle starts.
 Do not log raw I/O errors. Unwind invokes teardown but cannot return a report.
 
+`Report::events()` records permission requests, grants or denials, local
+cancellation requests (including timeout), successful cancel writes, confirmed
+cancellation and the termination result in order. A grant records a decision
+even if writing the reply fails. A late end_turn cannot confirm cancellation.
 Events contain only local enums. Report metadata includes byte counts,
 truncation flags, phase, permission and update counts, cancellation and
 cleanup. Keep paths, identifiers, prompts, diagnostics and transient handler
@@ -47,6 +51,8 @@ data out of audit. The resident caller owns correlation and persistence.
 * Use one monotonic deadline from before spawn. During a prompt allow up to
   250 ms for cancellation. An independent watchdog terminates the original
   process group and waits for the leader on Unix, including on timeout.
+  The watchdog polls for early cancellation even during blocked writes or
+  callbacks. The grace interval bounds when termination is requested.
   Synchronous callbacks can delay return.
 * Accept at most 1 MiB per stdout frame and 4 MiB total, including LF.
   Count bytes through the last frame consumed by the driver, including the
