@@ -1,0 +1,16 @@
+# Staged one directory below the checkout root.
+[workspace]
+
+[package]
+name = "sensing-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "sensing-check"
+path = "sensing.rs"
+
+[dependencies]
+cyberspine-core = { path = "../crates/cyberspine-core" }
+cyberspine-sensing-win = { path = "../crates/cyberspine-sensing-win" }
