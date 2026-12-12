@@ -10,6 +10,7 @@ pub use settings::{ConfirmationWitness, Consent, Settings, SettingsReview};
 pub mod synthetic;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
+use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_mcp::ResidentStatus;
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
@@ -40,6 +41,29 @@ pub trait AuditSink {
 impl AuditSink for Vec<DropAudit> {
     fn record(&mut self, entry: DropAudit) {
         self.push(entry);
+    }
+}
+
+/// Opaque Ask admission ticket. Exposes gate verdicts only; the sensitive
+/// values themselves never leave the resident.
+pub struct AskTicket {
+    stamp: generation::Stamp,
+    taint: TaintSet,
+}
+
+impl AskTicket {
+    pub fn allows_text(&self, text: &str) -> bool {
+        self.taint
+            .with_gate(|gate| gate.check_text(text) == Verdict::Allow)
+    }
+
+    pub fn allows_kind(&self, kind: &str) -> bool {
+        self.taint
+            .with_gate(|gate| gate.check_kind(kind) == Verdict::Allow)
+    }
+
+    pub fn answer_tainted(&self, text: &str) -> bool {
+        self.taint.contains_taint(text)
     }
 }
 
@@ -330,6 +354,55 @@ impl<A: AuditSink> ResidentController<A> {
         let mut state = self.agent.state().unwrap();
         self.pending.close(&mut state.store);
         state.store = store;
+    }
+
+    /// Begin an explicit Ask: only while Running with an unlocked session.
+    /// The ticket carries the live taint set and the generation stamp;
+    /// `finish_ask` re-checks both before an answer may be delivered, so a
+    /// pause or settings/source change during provider work withholds it.
+    pub fn begin_ask(&mut self, clock: Clock, session: Session) -> Result<AskTicket, Error> {
+        self.apply(clock, Command::Tick);
+        if session != Session::Unlocked || self.policy.state() != State::Running {
+            return Err(Error::Rejected);
+        }
+        Ok(AskTicket {
+            stamp: self.generations.capture(),
+            taint: self.agent.state()?.sensitive.clone(),
+        })
+    }
+
+    /// Record the Ask outcome in the hash-chained Store audit (payload-free:
+    /// outcome in the action tag, null detail) and re-validate admission.
+    /// Err means the answer must be withheld, including on audit failure.
+    pub fn finish_ask(
+        &mut self,
+        clock: Clock,
+        ticket: AskTicket,
+        outcome: &'static str,
+    ) -> Result<(), Error> {
+        self.apply(clock, Command::Tick);
+        let admitted =
+            self.policy.state() == State::Running && self.generations.current(&ticket.stamp);
+        let action = match (admitted, outcome) {
+            (false, _) => "ask_stale",
+            (true, "answered") => "ask_answered",
+            (true, "denied") => "ask_denied",
+            (true, "busy") => "ask_busy",
+            (true, "timed_out") => "ask_timed_out",
+            (true, _) => "ask_unavailable",
+        };
+        self.agent.state()?.store.append_audit(
+            clock.unix_ms,
+            "agent",
+            action,
+            "local_mind",
+            serde_json::Value::Null,
+        )?;
+        if admitted {
+            Ok(())
+        } else {
+            Err(Error::Rejected)
+        }
     }
 
     pub fn verify_audit(&self) -> Result<usize, Error> {

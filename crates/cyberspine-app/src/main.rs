@@ -176,12 +176,18 @@ fn resident(args: &[String]) -> ExitCode {
 fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
     let mut host = crate::synthetic::start()?;
     host.poll(crate::synthetic::CLOCK)?;
-    let service = ask::AskService::new(ask::FakeAskProvider, vec!["private-canary".to_owned()]);
+    host.set_sensitive(vec![crate::synthetic::CANARY.to_owned()])?;
+    let service = ask::AskService::new(ask::FakeAskProvider, vec![]);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let outcome = service.ask("how is the synthetic power level", true, deadline, || {
-        host.audited_snapshot(crate::synthetic::CLOCK)
-            .map_err(|_| ())
-    });
+    let outcome = ask::ask_resident(
+        &service,
+        &mut host,
+        crate::synthetic::CLOCK,
+        cyberspine_agent::resident::Session::Unlocked,
+        "how is the synthetic power level",
+        true,
+        deadline,
+    );
     let verified = host.verify_audit()?;
     match outcome {
         ask::AskOutcome::Answered {

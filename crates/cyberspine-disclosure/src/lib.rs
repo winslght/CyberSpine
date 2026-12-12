@@ -220,6 +220,12 @@ impl TaintSet {
         Self(values.into())
     }
 
+    /// Substring taint check for long text (answers) that `check_text`
+    /// would reject on length alone. An empty entry matches everything.
+    pub fn contains_taint(&self, text: &str) -> bool {
+        self.0.iter().any(|needle| text.contains(needle.as_str()))
+    }
+
     pub fn with_gate<R>(&self, check: impl FnOnce(&DisclosureGate<'_>) -> R) -> R {
         let values: Vec<_> = self.0.iter().map(String::as_str).collect();
         check(&DisclosureGate::new(&values))

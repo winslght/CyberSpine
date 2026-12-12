@@ -7,6 +7,7 @@
 //! Q&A model adapter implements `AskProvider` later without changing the
 //! gate/audit/single-flight rules below.
 
+use cyberspine_agent::resident::{AskTicket, AuditSink, Clock, ResidentController, Session};
 use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
 use cyberspine_disclosure::{DisclosureGate, Verdict};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,11 +127,24 @@ impl<P: AskProvider> AskService<P> {
 
     /// `snapshot` is called only after the query passes the gate and only
     /// when `include_context` is true; wire it to `audited_snapshot`.
+    // Unanchored entry kept for unit tests; production paths use ask_resident.
+    #[allow(dead_code)]
     pub fn ask(
         &self,
         query: &str,
         include_context: bool,
         deadline: Instant,
+        snapshot: impl FnOnce() -> Result<ContextSnapshot, ()>,
+    ) -> AskOutcome {
+        self.ask_inner(query, include_context, deadline, None, snapshot)
+    }
+
+    fn ask_inner(
+        &self,
+        query: &str,
+        include_context: bool,
+        deadline: Instant,
+        ticket: Option<&AskTicket>,
         snapshot: impl FnOnce() -> Result<ContextSnapshot, ()>,
     ) -> AskOutcome {
         let start = Instant::now();
@@ -148,7 +162,9 @@ impl<P: AskProvider> AskService<P> {
         let gate = DisclosureGate::new(&needles);
         // Query first: a denied query never touches snapshot or provider.
         // check_text also rejects empty/whitespace and >1024-byte queries.
-        if gate.check_text(query) != Verdict::Allow {
+        if gate.check_text(query) != Verdict::Allow
+            || ticket.is_some_and(|ticket| !ticket.allows_text(query))
+        {
             self.record("denied", false, 0, start);
             return AskOutcome::Denied;
         }
@@ -187,7 +203,10 @@ impl<P: AskProvider> AskService<P> {
                     && !fact.is_expired_at(view.generated_at_ms)
                     && fact.privacy.may_enter_context(PrivacyLevel::Internal)
                     && gate.check_kind(&fact.kind) == Verdict::Allow
-                    && gate.check_text(&rendered) == Verdict::Allow;
+                    && gate.check_text(&rendered) == Verdict::Allow
+                    && ticket.is_none_or(|ticket| {
+                        ticket.allows_kind(&fact.kind) && ticket.allows_text(&rendered)
+                    });
                 if !allowed
                     || fields.len() >= MAX_CONTEXT_FIELDS
                     || context_bytes + separator + rendered.len() > MAX_CONTEXT_BYTES
@@ -235,7 +254,9 @@ impl<P: AskProvider> AskService<P> {
                     self.record("timed_out", context_used, dropped, start);
                     return AskOutcome::TimedOut;
                 }
-                if !answer_is_safe(&text, &self.sensitive) {
+                if !answer_is_safe(&text, &self.sensitive)
+                    || ticket.is_some_and(|ticket| ticket.answer_tainted(&text))
+                {
                     self.record("unavailable", context_used, dropped, start);
                     return AskOutcome::Unavailable;
                 }
@@ -263,6 +284,39 @@ impl<P: AskProvider> AskService<P> {
             }
         }
     }
+}
+
+/// Anchored Ask: admission, live taint, pause/generation re-check and the
+/// hash-chained Store audit all come from the resident. The host borrow is
+/// held across provider work in-process; the ticket re-check is what makes
+/// the same flow safe once IPC lets pause/settings interleave. An answer
+/// is delivered only if `finish_ask` re-validates and audits successfully.
+pub fn ask_resident<P: AskProvider, A: AuditSink>(
+    service: &AskService<P>,
+    host: &mut ResidentController<A>,
+    clock: Clock,
+    session: Session,
+    query: &str,
+    include_context: bool,
+    deadline: Instant,
+) -> AskOutcome {
+    let Ok(ticket) = host.begin_ask(clock, session) else {
+        return AskOutcome::Unavailable;
+    };
+    let outcome = service.ask_inner(query, include_context, deadline, Some(&ticket), || {
+        host.audited_snapshot(clock).map_err(|_| ())
+    });
+    let tag = match outcome {
+        AskOutcome::Answered { .. } => "answered",
+        AskOutcome::Denied => "denied",
+        AskOutcome::Busy => "busy",
+        AskOutcome::TimedOut => "timed_out",
+        AskOutcome::Unavailable => "unavailable",
+    };
+    if host.finish_ask(clock, ticket, tag).is_err() {
+        return AskOutcome::Unavailable;
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -577,5 +631,92 @@ mod tests {
         assert!(!bytes.contains("private-canary"));
         assert!(!bytes.contains("unique query words"));
         assert!(!bytes.contains("canned response text"));
+    }
+
+    #[test]
+    fn anchored_ask_uses_live_taint_pause_and_store_audit() {
+        use crate::synthetic::{CANARY, CLOCK, start};
+        use cyberspine_agent::resident::Pause;
+        let mut host = start().unwrap();
+        host.poll(CLOCK).unwrap();
+        host.set_sensitive(vec![CANARY.to_owned()]).unwrap();
+        // Service itself knows no needles: only the resident taint can deny.
+        let service = AskService::new(Capturing::default(), vec![]);
+        let before = host.verify_audit().unwrap();
+        assert_eq!(
+            ask_resident(
+                &service,
+                &mut host,
+                CLOCK,
+                Session::Unlocked,
+                "tell me private-canary",
+                true,
+                deadline(),
+            ),
+            AskOutcome::Denied
+        );
+        assert!(service.provider.prompts.lock().unwrap().is_empty());
+        let outcome = ask_resident(
+            &service,
+            &mut host,
+            CLOCK,
+            Session::Unlocked,
+            "how is power",
+            true,
+            deadline(),
+        );
+        assert!(matches!(
+            outcome,
+            AskOutcome::Answered {
+                context_used: true,
+                ..
+            }
+        ));
+        let prompts = service.provider.prompts.lock().unwrap();
+        assert!(!prompts[0].contains(CANARY));
+        drop(prompts);
+        // Denied + answered both landed in the hash-chained Store audit,
+        // plus the audited snapshot read.
+        assert_eq!(host.verify_audit().unwrap(), before + 3);
+        host.verify_empty_audit_details().unwrap();
+        host.pause(CLOCK, Pause::Full);
+        assert_eq!(
+            ask_resident(
+                &service,
+                &mut host,
+                CLOCK,
+                Session::Unlocked,
+                "how is power",
+                false,
+                deadline(),
+            ),
+            AskOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn anchored_ask_withholds_tainted_answer_and_stale_ticket() {
+        use crate::synthetic::{CANARY, CLOCK, start};
+        use cyberspine_agent::resident::Pause;
+        let mut host = start().unwrap();
+        host.set_sensitive(vec![CANARY.to_owned()]).unwrap();
+        let service = AskService::new(BadAnswer("echo private-canary"), vec![]);
+        assert_eq!(
+            ask_resident(
+                &service,
+                &mut host,
+                CLOCK,
+                Session::Unlocked,
+                "how is power",
+                false,
+                deadline(),
+            ),
+            AskOutcome::Unavailable
+        );
+        // Pause between begin and finish: ticket is stale, answer withheld.
+        let ticket = host.begin_ask(CLOCK, Session::Unlocked).unwrap();
+        host.pause(CLOCK, Pause::Full);
+        assert!(host.finish_ask(CLOCK, ticket, "answered").is_err());
+        host.verify_empty_audit_details().unwrap();
     }
 }
