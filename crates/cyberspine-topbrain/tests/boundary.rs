@@ -1,8 +1,23 @@
-use cyberspine_cognition::{Escalation, Limits, TopBrainRequest};
+use cyberspine_cognition::{
+    Error as LoopError, Escalation, Intent, Limits, LocalMind, LocalMindInput, LocalMindOutput,
+    TopBrainRequest,
+};
 use cyberspine_core::{Availability, Fact, PrivacyLevel};
 use cyberspine_topbrain::*;
 use serde_json::{Value, json};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
+
+struct Mind(Escalation);
+impl LocalMind for Mind {
+    fn perceive(&mut self, _: LocalMindInput<'_>) -> Result<LocalMindOutput, LoopError> {
+        Ok(LocalMindOutput {
+            summary: "local-summary".into(),
+            hypotheses: vec![],
+            escalation: Some(self.0.clone()),
+            intent: Intent::NoActionAuthority,
+        })
+    }
+}
 
 fn fact() -> Fact {
     Fact {
@@ -376,24 +391,9 @@ fn fact_lifetime_caps_retries_and_proposal_count_respects_caller() {
 
 #[test]
 fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
-    use cyberspine_cognition::{
-        CognitionLoop, Error as LoopError, Intent, LocalMind, LocalMindInput, LocalMindOutput,
-        Outcome,
-    };
+    use cyberspine_cognition::{CognitionLoop, Outcome};
     use cyberspine_core::ContextSnapshot;
     use std::time::Duration;
-
-    struct Mind;
-    impl LocalMind for Mind {
-        fn perceive(&mut self, _: LocalMindInput<'_>) -> Result<LocalMindOutput, LoopError> {
-            Ok(LocalMindOutput {
-                summary: "Review availability".into(),
-                hypotheses: vec![],
-                escalation: Some(escalation()),
-                intent: Intent::NoActionAuthority,
-            })
-        }
-    }
 
     let input = ContextSnapshot {
         generated_at_ms: 100,
@@ -407,7 +407,9 @@ fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
     };
     let mut state = CognitionLoop::new(Limits::default(), Duration::ZERO);
     let mut brain = adapter(vec![success()]);
-    let step = state.step(100, &input, &mut Mind, &mut brain).unwrap();
+    let step = state
+        .step(100, &input, &mut Mind(escalation()), &mut brain)
+        .unwrap();
     assert_eq!(brain.clock.now_ms(), 110);
     let Outcome::Escalated(plan) = step.outcome else {
         panic!("expected historical advice")
@@ -424,7 +426,7 @@ fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
         .into_bytes())]);
     let mut state = CognitionLoop::new(Limits::default(), Duration::ZERO);
     assert_eq!(
-        state.step(100, &input, &mut Mind, &mut brain),
+        state.step(100, &input, &mut Mind(escalation()), &mut brain),
         Err(LoopError::ExpiredPlan)
     );
     assert_eq!(state.summary(), None);
@@ -497,4 +499,158 @@ fn projection_cannot_outlive_its_disclosure_scope_for_sending() {
         Err(Error::DisclosureBlocked)
     );
     set.during_plan(|| assert!(shape_request(Api::Responses, "test", &input, 100).is_ok()));
+}
+
+mod escalation {
+    use super::*;
+    use cyberspine_cognition::{CognitionLoop, Outcome, Step};
+    use cyberspine_core::ContextSnapshot;
+    use cyberspine_disclosure::TaintSet;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct FakeProvider {
+        calls: usize,
+        body: Option<Value>,
+        clock: FakeClock,
+        offline: bool,
+    }
+
+    impl Provider for FakeProvider {
+        fn plan(&mut self, input: &Projection<'_>) -> Result<Plan, Error> {
+            let api = Api::Responses;
+            self.calls += 1;
+            let now = self.clock.now_ms();
+            self.body = Some(shape_request(api, "test", input, now)?);
+            if self.offline {
+                return Err(Error::Offline);
+            }
+            parse_response(
+                api,
+                envelope(api, draft()).to_string().as_bytes(),
+                input,
+                now,
+            )
+        }
+    }
+
+    struct Replay {
+        state: CognitionLoop,
+        snapshot: ContextSnapshot,
+        mind: Mind,
+        provider: FakeProvider,
+        blocked: Vec<i64>,
+    }
+
+    impl Replay {
+        fn new() -> Self {
+            Self {
+                state: CognitionLoop::new(Limits::default(), Duration::ZERO),
+                snapshot: ContextSnapshot {
+                    generated_at_ms: 100,
+                    valid_until_ms: 5000,
+                    facts: vec![Fact {
+                        valid_until_ms: Some(5000),
+                        ..fact()
+                    }],
+                    hypotheses: vec![],
+                    suppressed_fact_count: 0,
+                },
+                mind: Mind(escalation()),
+                provider: FakeProvider::default(),
+                blocked: vec![],
+            }
+        }
+
+        fn tick(&mut self, now: i64) -> Result<Step, LoopError> {
+            let clock = self.provider.clock.clone();
+            clock.0.set(clock.elapsed_ms().max((now - 100) as u64));
+            self.state.step(
+                now,
+                &self.snapshot,
+                &mut self.mind,
+                &mut GatedProvider {
+                    provider: &mut self.provider,
+                    clock: &clock,
+                    sensitive: &TaintSet::new(vec!["violet".into()]),
+                    on_block: &mut |at| self.blocked.push(at),
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn one_minimal_projection_per_episode() {
+        let mut replay = Replay::new();
+        replay.snapshot.facts.push(Fact {
+            id: "other".into(),
+            kind: "uncited".into(),
+            ..fact()
+        });
+        let Outcome::Escalated(plan) = replay.tick(100).unwrap().outcome else {
+            panic!("expected advice");
+        };
+        assert_eq!(plan.claims[0].evidence_fact_ids, ["local-id"]);
+        assert_eq!(replay.tick(101).unwrap().outcome, Outcome::Quiet);
+        assert!(replay.blocked.is_empty());
+        assert_eq!(replay.provider.calls, 1);
+        let body = replay.provider.body.as_ref().unwrap();
+        assert!(!body.to_string().contains("local-"));
+        assert_eq!(
+            serde_json::from_str::<Value>(body["input"].as_str().unwrap()).unwrap(),
+            json!({"question":"Should we ask?","confidence_milli":700,"max_proposals":3,
+                   "now_ms":100,"valid_until_ms":300100,
+                   "readings":[{"reference":0,"kind":"load","availability":"temporarily_unavailable"}]})
+        );
+    }
+
+    #[test]
+    fn denial_records_only_tick_time_before_provider() {
+        for (question, kind) in [("Check violet?", "load"), ("Check?", "violet.load")] {
+            let mut replay = Replay::new();
+            replay.mind.0.question = question.into();
+            replay.snapshot.facts[0].kind = kind.into();
+            assert_eq!(replay.tick(100), Err(LoopError::Privacy));
+            assert_eq!(replay.blocked, [100]);
+            assert_eq!(replay.provider.calls, 0);
+            assert_eq!(replay.state.summary(), None);
+        }
+    }
+
+    #[test]
+    fn private_or_expired_snapshot_never_reaches_provider() {
+        for privacy in [PrivacyLevel::Sensitive, PrivacyLevel::Restricted] {
+            let mut replay = Replay::new();
+            replay.snapshot.facts[0].privacy = privacy;
+            assert_eq!(replay.tick(100), Err(LoopError::Privacy));
+            assert_eq!(replay.provider.calls, 0);
+        }
+        let mut replay = Replay::new();
+        replay.snapshot.facts[0].valid_until_ms = Some(100);
+        assert_eq!(replay.tick(101), Err(LoopError::InvalidSnapshot));
+        assert_eq!(replay.provider.calls, 0);
+    }
+
+    #[test]
+    fn evidence_expiring_between_tick_and_projection_is_rejected() {
+        let mut replay = Replay::new();
+        replay.snapshot.facts[0].valid_until_ms = Some(105);
+        replay.provider.clock.0.set(5);
+        assert_eq!(replay.tick(100), Err(LoopError::InvalidEvidence));
+        assert_eq!(replay.provider.calls, 0);
+    }
+
+    #[test]
+    fn provider_outage_uses_loop_backoff() {
+        let mut replay = Replay::new();
+        replay.provider.offline = true;
+        for (attempt, next) in [(100, 1100), (1100, 3100)] {
+            assert_eq!(replay.tick(attempt), Err(LoopError::ProviderUnavailable));
+            for now in [attempt + 1, next - 1] {
+                assert_eq!(replay.tick(now).unwrap().outcome, Outcome::Suppressed);
+            }
+        }
+        assert_eq!(replay.provider.calls, 2);
+        assert!(replay.blocked.is_empty());
+    }
 }

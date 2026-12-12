@@ -106,19 +106,49 @@ impl<T: Transport, C: Clock> Provider for Adapter<T, C> {
 
 impl<T: Transport, C: Clock> cyberspine_cognition::TopBrain for Adapter<T, C> {
     fn plan(&mut self, request: TopBrainRequest<'_>) -> Result<Plan, cyberspine_cognition::Error> {
-        use cyberspine_cognition::Error as CognitionError;
-        Projection::new(request, self.clock.now_ms())
-            .and_then(|input| Provider::plan(self, &input))
-            .map_err(|error| match error {
-                Error::Expired => CognitionError::ExpiredPlan,
-                Error::InvalidEvidence | Error::StaleEvidence => CognitionError::InvalidEvidence,
-                Error::Privacy | Error::DisclosureBlocked => CognitionError::Privacy,
-                Error::ForbiddenAction => CognitionError::DirectExecution,
-                Error::InvalidEnvelope
-                | Error::InvalidPlan
-                | Error::TooLarge
-                | Error::InvalidInput => CognitionError::InvalidOutput,
-                _ => CognitionError::ProviderUnavailable,
+        plan_once(self.clock.now_ms(), request, self)
+    }
+}
+
+/// Synchronous bridge for an injected advisory provider. The resident owns
+/// the disclosure scope and receives only the tick time on a privacy refusal.
+/// Retry scheduling stays with CognitionLoop.
+pub struct GatedProvider<'a> {
+    pub provider: &'a mut dyn Provider,
+    pub clock: &'a dyn Clock,
+    pub sensitive: &'a TaintSet,
+    pub on_block: &'a mut dyn FnMut(TimestampMs),
+}
+
+impl cyberspine_cognition::TopBrain for GatedProvider<'_> {
+    fn plan(&mut self, request: TopBrainRequest<'_>) -> Result<Plan, cyberspine_cognition::Error> {
+        let at = request.requested_at_ms;
+        self.sensitive
+            .during_plan(|| plan_once(self.clock.now_ms(), request, self.provider))
+            .inspect_err(|error| {
+                if *error == cyberspine_cognition::Error::Privacy {
+                    (self.on_block)(at);
+                }
             })
     }
+}
+
+fn plan_once(
+    now: TimestampMs,
+    request: TopBrainRequest<'_>,
+    provider: &mut dyn Provider,
+) -> Result<Plan, cyberspine_cognition::Error> {
+    use cyberspine_cognition::Error as CognitionError;
+    Projection::new(request, now)
+        .and_then(|input| provider.plan(&input))
+        .map_err(|error| match error {
+            Error::Expired => CognitionError::ExpiredPlan,
+            Error::InvalidEvidence | Error::StaleEvidence => CognitionError::InvalidEvidence,
+            Error::Privacy | Error::DisclosureBlocked => CognitionError::Privacy,
+            Error::ForbiddenAction => CognitionError::DirectExecution,
+            Error::InvalidEnvelope | Error::InvalidPlan | Error::TooLarge | Error::InvalidInput => {
+                CognitionError::InvalidOutput
+            }
+            _ => CognitionError::ProviderUnavailable,
+        })
 }
