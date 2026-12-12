@@ -106,7 +106,7 @@ fn replay_rejection_rotation_limits_and_revocation() {
     }
     insert(&mut host, 128, Internal);
     assert_eq!(recall(&mut host, 1, Internal).records.len(), 1);
-    host.set_enabled(at(1), Power, false).unwrap();
+    configure(&mut host, 1, |s| s.replace("power=true", "power=false"));
     assert!(recall(&mut host, 1, Internal).records.is_empty());
 }
 

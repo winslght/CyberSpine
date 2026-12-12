@@ -1,6 +1,11 @@
 //! Synchronous host. No collector or provider can run between commands.
 mod jobs;
+mod mind;
 mod projection;
+mod settings;
+pub use mind::Metered;
+pub use settings::{Consent, Settings, SettingsConsent};
+
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
@@ -12,7 +17,7 @@ pub use cyberspine_scheduler::{Job, JobId, JobKind, MissedRun, Schedule};
 pub use cyberspine_sensing::{Sensor, SensorDescriptor};
 pub use jobs::JobOutcome;
 pub use projection::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +45,8 @@ pub struct ResidentController<A: AuditSink> {
     policy: Resident,
     bindings: BTreeMap<SourceId, String>,
     audit: A,
+    settings: Settings,
+    epoch: Arc<()>,
 }
 
 impl<A: AuditSink> ResidentController<A> {
@@ -50,9 +57,7 @@ impl<A: AuditSink> ResidentController<A> {
         cooldown: Duration,
         audit: A,
     ) -> Result<Self, Error> {
-        let mut policy = Resident::new(hours);
-        let _ = policy.apply(clock, Command::Tick);
-        Self::build(clock, policy, cooldown, audit)
+        Self::build(clock, Resident::new(hours), cooldown, audit)
     }
 
     pub fn restart(
@@ -71,8 +76,17 @@ impl<A: AuditSink> ResidentController<A> {
         )
     }
 
-    fn build(clock: Clock, policy: Resident, cooldown: Duration, audit: A) -> Result<Self, Error> {
+    fn build(
+        clock: Clock,
+        mut policy: Resident,
+        cooldown: Duration,
+        audit: A,
+    ) -> Result<Self, Error> {
+        let settings = Settings::default();
+        settings::configure(&mut policy, &settings, clock);
         Ok(Self {
+            settings,
+            epoch: Arc::new(()),
             agent: Agent::new_at(Store::open_in_memory()?, cooldown, clock.unix_ms)?,
             policy,
             // Handlers run serially. Admit the whole batch without dropping
@@ -130,22 +144,6 @@ impl<A: AuditSink> ResidentController<A> {
         let name = sensor.descriptor().id.clone();
         self.agent.register(sensor, false)?;
         self.bindings.insert(id, name);
-        Ok(())
-    }
-
-    pub fn set_enabled(&mut self, clock: Clock, id: SourceId, enabled: bool) -> Result<(), Error> {
-        let name = self.bindings.get(&id).ok_or(Error::Rejected)?;
-        let _ = self.policy.apply(clock, Command::SetEnabled(id, enabled));
-        if matches!(self.policy.state(), State::Starting | State::Stopped)
-            || (enabled && self.policy.recovery().is_some())
-            || self.policy.enabled(id) != enabled
-        {
-            return Err(Error::Rejected);
-        }
-        if let Err(error) = self.agent.set_enabled(name, enabled) {
-            let _ = self.policy.apply(clock, Command::SetEnabled(id, false));
-            return Err(error);
-        }
         Ok(())
     }
 
@@ -251,16 +249,37 @@ impl<A: AuditSink> ResidentController<A> {
         Ok(self.agent.state()?.store.verify_empty_audit_details()?)
     }
 
+    /// The trusted adapter must independently authorize scope and permissions.
+    /// A proposed task or an enabled integration alone confers no authority.
+    pub fn dispatch_limb<T>(
+        &mut self,
+        clock: Clock,
+        session: Session,
+        task: &cyberspine_cognition::LimbTask,
+        dispatch: impl FnOnce(&cyberspine_cognition::LimbTask) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.apply(clock, Command::Tick);
+        if !self.settings.limbs_enabled()
+            || self.policy.job_admission(session) != cyberspine_resident::JobAdmission::Open
+        {
+            return Err(Error::Rejected);
+        }
+        task.validate().map_err(Error::Cognition)?;
+        dispatch(task)
+    }
+
     pub fn tick(
         &mut self,
         clock: Clock,
-        mind: &mut dyn LocalMind,
+        mind: &mut (impl LocalMind + Metered),
         brain: &mut dyn TopBrain,
     ) -> Result<Option<Step>, Error> {
-        self.apply(clock, Command::Tick);
-        if self.policy.state() != State::Running || self.policy.quiet() {
+        let Some(caps) = self.policy.reserve_inference(clock) else {
             return Ok(None);
-        }
-        self.agent.tick_at(clock.unix_ms, mind, brain).map(Some)
+        };
+        let brain = self.settings.top_brain_enabled().then_some(brain);
+        self.agent
+            .tick_authorized(clock.unix_ms, &mut mind::Limited(mind, caps), brain)
+            .map(Some)
     }
 }

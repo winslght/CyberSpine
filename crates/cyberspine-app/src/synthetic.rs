@@ -1,6 +1,6 @@
 use cyberspine_agent::{
     Error, ResidentController,
-    resident::{Clock, DropAudit, Sensor, SensorDescriptor, SourceId},
+    resident::{Clock, Consent, DropAudit, Sensor, SensorDescriptor, SourceId},
 };
 use cyberspine_core::{Availability, Fact, PrivacyLevel};
 use serde_json::json;
@@ -68,6 +68,30 @@ pub fn start_at(
         event_driven: false,
     });
     host.register(SourceId::Power, Box::new(sensor))?;
-    host.set_enabled(clock, SourceId::Power, true)?;
+    // Synthetic data only. Keep this clock outside the one-minute mute.
+    let minute = clock.unix_ms.div_euclid(60_000).rem_euclid(1440);
+    let mut config = host
+        .settings()
+        .export()
+        .replace("power=false", "power=true")
+        .replace(
+            "quiet_start_minute=1320",
+            &format!("quiet_start_minute={}", (minute + 720) % 1440),
+        )
+        .replace(
+            "quiet_end_minute=420",
+            &format!("quiet_end_minute={}", (minute + 721) % 1440),
+        );
+    if !include_tainted_kind {
+        config = config
+            .replace("top_brain=false", "top_brain=true")
+            .replace("inferences_per_minute=0", "inferences_per_minute=1");
+    }
+    let next = host
+        .settings()
+        .import(&config, Consent::Explicit)
+        .map_err(|_| Error::Rejected)?;
+    let proof = host.confirm_settings(clock, &next, Consent::Explicit);
+    host.apply_settings(clock, next, proof)?;
     Ok(host)
 }

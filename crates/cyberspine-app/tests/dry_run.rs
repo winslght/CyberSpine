@@ -51,7 +51,7 @@ fn only_public_projection_fields_cross_the_boundaries() {
             data["readings"],
             serde_json::json!([{"reference":0,"kind":"power","availability":"observed"}])
         );
-        assert_eq!(report.resident_entries, 3); // verified chain, every detail null
+        assert_eq!(report.resident_entries, 4); // verified chain, every detail null
         for surface in [
             wire,
             String::from_utf8(stdout).unwrap(),

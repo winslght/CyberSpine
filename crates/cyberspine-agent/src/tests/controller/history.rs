@@ -11,7 +11,7 @@ fn fixture() -> Controller {
     sensor.0.privacy = Public;
     host.register(Power, Box::new(sensor)).unwrap();
     host.start(at(0));
-    host.set_enabled(at(0), Power, true).unwrap();
+    fixture_settings(&mut host);
     host
 }
 
@@ -107,6 +107,7 @@ fn both_budgets_limit_whole_items() {
 }
 
 struct Reflector(Intent, bool);
+synthetic_meter!(Reflector);
 impl HistoricalMind for Reflector {
     fn reflect(
         &mut self,
@@ -150,6 +151,9 @@ fn history_cannot_supply_live_evidence_or_authority() {
         (Intent::DirectExecution, ModelError::DirectExecution),
         (Intent::NoActionAuthority, ModelError::InvalidEvidence),
     ] {
+        let mut host = fixture();
+        insert(&mut host, 1, 1, Public);
+        insert(&mut host, 60_001, 2, Internal);
         assert!(
             matches!(host.reflect(at(60_001), Unlocked, Public, &mut Reflector(intent, true)), Err(Error::Cognition(e)) if e == expected)
         );

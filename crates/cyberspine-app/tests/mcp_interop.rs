@@ -172,10 +172,10 @@ fn synthetic_resident_over_stdio() {
     let output = child.wait_with_output().unwrap();
     worker.join().unwrap();
     assert!(output.status.success());
-    // Three admissions, two snapshot reads with one taint denial each,
+    // One settings apply, three admissions, two snapshot reads with one taint denial each,
     // one history read. Rejected frames must cause no additional reads.
     assert_eq!(
         String::from_utf8(output.stderr).unwrap().trim(),
-        "Verified 8 synthetic audit rows with null details"
+        "Verified 9 synthetic audit rows with null details"
     );
 }

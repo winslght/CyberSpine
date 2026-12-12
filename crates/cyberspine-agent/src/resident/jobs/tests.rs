@@ -27,6 +27,18 @@ fn host(hours: Option<QuietHours>) -> Host {
     let mut host = Host::new(at(0), hours, Duration::ZERO, vec![]).unwrap();
     host.register_job(job(1)).unwrap();
     host.start(at(0));
+    let next = host
+        .settings()
+        .import(
+            &host
+                .settings()
+                .export()
+                .replace("quiet_end_minute=420", "quiet_end_minute=1439"),
+            crate::resident::Consent::Absent,
+        )
+        .unwrap();
+    let proof = host.confirm_settings(at(0), &next, crate::resident::Consent::Explicit);
+    host.apply_settings(at(0), next, proof).unwrap();
     host
 }
 

@@ -98,6 +98,7 @@ dependencies = [
  "cyberspine-disclosure",
  "cyberspine-mcp",
  "cyberspine-memory",
+ "cyberspine-policy",
  "cyberspine-resident",
  "cyberspine-scheduler",
  "cyberspine-sensing",

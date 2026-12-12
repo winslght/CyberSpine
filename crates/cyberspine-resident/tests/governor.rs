@@ -307,3 +307,46 @@ fn restart_rollback_cannot_age_out_the_hold_during_recovery() {
     assert_eq!(wake(&mut restored, 90_000, 1), Deny(RestartCooldown));
     assert_eq!(wake(&mut restored, 150_000, 1), AdmitWithinBudget);
 }
+
+#[test]
+fn settings_caps_share_reservations_with_wakes_and_bound_burst_duration() {
+    use std::time::Duration;
+    let mut resident = start(Resident::new(None));
+    let caps = ModelCaps {
+        calls_per_minute: 1,
+        generated_tokens: 4,
+        timeout: Duration::from_millis(25),
+    };
+    let burst = |r: &Resident| {
+        r.budget(
+            Budget {
+                local_model_burst: Duration::from_secs(1),
+                ..Budget::default()
+            },
+            Conditions {
+                on_battery: false,
+                fan_noise: false,
+            },
+        )
+        .local_model_burst
+    };
+    resident.set_model_caps(ModelCaps {
+        calls_per_minute: 0,
+        ..caps
+    });
+    assert_eq!(burst(&resident), Duration::ZERO);
+    assert_eq!(wake(&mut resident, 0, 1), Deny(WakeLimit));
+    resident.set_model_caps(caps);
+    assert_eq!(burst(&resident), caps.timeout);
+    assert_eq!(
+        resident
+            .reserve_inference(clock(0))
+            .unwrap()
+            .generated_tokens,
+        4
+    );
+    resident.set_model_caps(caps);
+    assert_eq!(wake(&mut resident, 59_999, 1), Deny(WakeLimit));
+    assert_eq!(wake(&mut resident, 60_000, 1), AdmitWithinBudget);
+    assert!(resident.reserve_inference(clock(60_001)).is_none());
+}

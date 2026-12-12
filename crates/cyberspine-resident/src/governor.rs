@@ -117,6 +117,7 @@ pub enum ReflexDecision {
 #[derive(Default)]
 pub(super) struct Governor {
     limits: WakeLimits,
+    pub(super) model_caps: Option<ModelCaps>,
     // At most wakes_per_minute entries. Denials never enqueue work.
     reservations: VecDeque<(i64, u32)>,
     tokens: u32,
@@ -126,7 +127,37 @@ pub(super) struct Governor {
     heat_reported: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct ModelCaps {
+    pub calls_per_minute: u32,
+    pub generated_tokens: u32,
+    pub timeout: std::time::Duration,
+}
+
 impl Resident {
+    /// Reconfiguration never resets outstanding reservations or cooldowns.
+    pub fn set_model_caps(&mut self, caps: ModelCaps) {
+        self.governor.model_caps = Some(caps);
+    }
+
+    /// Charge an already scheduled synchronous cognition pass. This cannot
+    /// authorize a wake. Wake requests still require fresh WakeFacts.
+    pub fn reserve_inference(&mut self, clock: Clock) -> Option<ModelCaps> {
+        let caps = self.governor.model_caps?;
+        if self.apply(clock, Command::Tick).is_some()
+            || self.state() != super::State::Running
+            || self.quiet()
+            || caps.timeout.is_zero()
+            || caps.generated_tokens == 0
+        {
+            return None;
+        }
+        self.governor
+            .reserve(clock.unix_ms, caps.generated_tokens)
+            .ok()?;
+        Some(caps)
+    }
+
     pub fn with_wake_limits(hours: Option<QuietHours>, limits: WakeLimits) -> Self {
         let mut resident = Self::new(hours);
         resident.governor.limits = limits;
@@ -258,7 +289,11 @@ impl Governor {
             self.tokens -= cost;
             self.reservations.pop_front();
         }
-        if self.reservations.len() >= usize::from(self.limits.wakes_per_minute.get()) {
+        if self.reservations.len() >= usize::from(self.limits.wakes_per_minute.get())
+            || self
+                .model_caps
+                .is_some_and(|caps| self.reservations.len() >= caps.calls_per_minute as usize)
+        {
             return Err(Denial::WakeLimit);
         }
         if tokens > self.limits.tokens_per_minute.get() - self.tokens {

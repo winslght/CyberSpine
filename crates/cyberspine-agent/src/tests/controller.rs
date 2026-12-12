@@ -1,3 +1,37 @@
+mod enforcement;
+use crate::resident::{Consent, Metered};
+
+fn configure(host: &mut Controller, time: i64, edit: impl FnOnce(String) -> String) {
+    let next = host
+        .settings()
+        .import(&edit(host.settings().export()), Consent::Explicit)
+        .unwrap();
+    let proof = host.confirm_settings(at(time), &next, Consent::Explicit);
+    host.apply_settings(at(time), next, proof).unwrap();
+}
+
+fn fixture_settings(host: &mut Controller) {
+    configure(host, 0, |s| {
+        s.replace("power=false", "power=true")
+            .replace("top_brain=false", "top_brain=true")
+            .replace("inferences_per_minute=0", "inferences_per_minute=3")
+            .replace("quiet_end_minute=420", "quiet_end_minute=1439")
+    });
+}
+
+macro_rules! synthetic_meter {
+    ($ty:ty) => {
+        impl Metered for $ty {
+            fn set_bounds(&mut self, _: u32, _: std::time::Instant) -> Result<(), ModelError> {
+                Ok(())
+            }
+            fn generated_tokens(&self) -> Option<u32> {
+                Some(0)
+            }
+        }
+    };
+}
+synthetic_meter!(Mind);
 mod history;
 mod memory_adapter;
 
@@ -23,7 +57,7 @@ fn running(hours: Option<QuietHours>) -> (Controller, Rc<Cell<usize>>) {
     host.register(Power, Box::new(probe(calls.clone())))
         .unwrap();
     host.start(at(0));
-    host.set_enabled(at(0), Power, true).unwrap();
+    fixture_settings(&mut host);
     (host, calls)
 }
 
@@ -123,7 +157,20 @@ fn revocation_clears_context_and_audits_without_untrusted_fields() {
     forged.payload = json!({"title":"hidden"});
     assert!(host.admit(at(2), Power, &forged).is_err());
     assert!(host.admit(at(2), CpuLoad, &reading(2)).is_err());
-    host.set_enabled(at(2), Power, false).unwrap();
+    host.apply_settings(
+        at(2),
+        host.settings()
+            .import(
+                &host
+                    .settings()
+                    .export()
+                    .replace("power=true", "power=false"),
+                Consent::Absent,
+            )
+            .unwrap(),
+        None,
+    )
+    .unwrap();
     assert_eq!(host.poll(at(2)).unwrap(), 0);
     assert_eq!(calls.get(), 1);
     let mut late = reading(2);
@@ -145,7 +192,7 @@ fn revocation_clears_context_and_audits_without_untrusted_fields() {
             }
         );
     }
-    host.set_enabled(at(3), Power, true).unwrap();
+    configure(&mut host, 3, |s| s.replace("power=false", "power=true"));
     host.tick(at(3), &mut mind, &mut brain).unwrap();
     assert_eq!((mind.0, brain.0), (2, vec![1]));
 }
@@ -229,11 +276,15 @@ fn poll_cannot_claim_another_enabled_collectors_identity() {
     // Probe always emits test.power, even with a different descriptor.
     other.0.id = "test.cpu".into();
     host.register(CpuLoad, Box::new(other)).unwrap();
-    host.set_enabled(at(0), CpuLoad, true).unwrap();
+    configure(&mut host, 0, |s| {
+        s.replace("cpu_load=false", "cpu_load=true")
+    });
     assert_eq!(host.poll(at(1)).unwrap(), 1);
     assert_eq!((power_calls.get(), other_calls.get()), (1, 1));
     assert_eq!(host.audit().len(), 1);
-    host.set_enabled(at(2), CpuLoad, false).unwrap();
+    configure(&mut host, 2, |s| {
+        s.replace("cpu_load=true", "cpu_load=false")
+    });
     host.poll(at(2)).unwrap();
     assert_eq!((power_calls.get(), other_calls.get()), (2, 1));
 }
@@ -253,6 +304,9 @@ fn quiet_exit_does_not_override_a_saved_pause() {
         RestartPolicy::ResumeRunning,
     )
     .unwrap();
+    configure(&mut restored, 119_999, |s| {
+        s.replace("quiet_end_minute=420", "quiet_end_minute=1439")
+    });
     assert!(restored.policy().quiet());
     let (mut mind, mut brain) = (Mind::default(), Brain::default());
     assert!(

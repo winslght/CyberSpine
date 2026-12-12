@@ -14,7 +14,7 @@ fn composition_prints_only_repeatable_status() {
             serde_json::json!({
                 "mode": "synthetic",
                 "context_facts": 1,
-                "verified_audit_entries": 3
+                "verified_audit_entries": 4
             })
         );
         output.stdout

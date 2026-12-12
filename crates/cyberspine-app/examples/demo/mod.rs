@@ -26,6 +26,14 @@ use synthetic::{CANARY, CLOCK};
 
 struct Mind;
 
+impl cyberspine_agent::resident::Metered for Mind {
+    fn set_bounds(&mut self, _: u32, _: Instant) -> Result<(), Error> {
+        Ok(())
+    }
+    fn generated_tokens(&self) -> Option<u32> {
+        Some(0)
+    }
+}
 impl LocalMind for Mind {
     fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, Error> {
         let [power] = input.snapshot.facts.as_slice() else {
@@ -234,7 +242,7 @@ pub fn run(decision: Decision) -> Result<Report, &'static str> {
         .map_err(|_| "resident audit")?;
     let events = book.drain_events();
     let results = executor.drain_audit();
-    if resident_entries != 3 || results.len() != opens.get() {
+    if resident_entries != 4 || results.len() != opens.get() {
         return Err("audit mismatch");
     }
     timeline.push("audit checked");

@@ -93,15 +93,24 @@ impl<A: AuditSink> ResidentController<A> {
         clock: Clock,
         session: Session,
         clearance: PrivacyLevel,
-        mind: &mut dyn HistoricalMind,
+        mind: &mut (impl HistoricalMind + super::Metered),
     ) -> Result<Option<LocalMindOutput>, Error> {
-        let history = self.audited_history(clock, session, clearance)?;
+        self.apply(clock, super::Command::Tick);
         if self.policy.job_admission(session) != cyberspine_resident::JobAdmission::Open {
             return Ok(None);
         }
+        let Some(caps) = self.policy.reserve_inference(clock) else {
+            return Ok(None);
+        };
+        let history = self.audited_history(clock, session, clearance)?;
         let snapshot = self.agent.state()?.snapshot_for(clock.unix_ms, clearance)?;
-        cyberspine_cognition::reflect(clock.unix_ms, &snapshot, &history, mind)
-            .map(Some)
-            .map_err(Error::Cognition)
+        cyberspine_cognition::reflect(
+            clock.unix_ms,
+            &snapshot,
+            &history,
+            &mut super::mind::Limited(mind, caps),
+        )
+        .map(Some)
+        .map_err(Error::Cognition)
     }
 }

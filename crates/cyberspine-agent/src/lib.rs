@@ -146,6 +146,8 @@ impl State {
     }
 }
 
+/// Public read host. Live sensing and model dispatch are confined to
+/// ResidentController so callers cannot bypass settings via raw adapters.
 pub struct Agent {
     registry: SensorRegistry,
     state: Arc<Mutex<State>>,
@@ -205,7 +207,7 @@ impl Agent {
     }
 
     /// The owner supplies the current local consent configuration on each start.
-    pub fn register(&mut self, sensor: Box<dyn Sensor>, enabled: bool) -> Result<(), Error> {
+    fn register(&mut self, sensor: Box<dyn Sensor>, enabled: bool) -> Result<(), Error> {
         self.register_descriptor(sensor.descriptor().clone(), enabled)?;
         self.registry.register(sensor, enabled);
         Ok(())
@@ -237,7 +239,8 @@ impl Agent {
         Ok(())
     }
 
-    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), Error> {
+    #[cfg(test)]
+    fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), Error> {
         if !self.registry.set_enabled(id, enabled) {
             return Err(Error::Rejected);
         }
@@ -260,11 +263,12 @@ impl Agent {
     }
 
     /// Push one normalized reading from a trusted adapter. False means replay.
-    pub fn admit(&mut self, fact: &Fact) -> Result<bool, Error> {
+    #[cfg(test)]
+    fn admit(&mut self, fact: &Fact) -> Result<bool, Error> {
         self.state()?.admit(fact, now_ms()?)
     }
 
-    pub fn poll(&mut self) -> Result<usize, Error> {
+    fn poll(&mut self) -> Result<usize, Error> {
         let batches = self.registry.collect_batches(now_ms()?);
         let mut state = self.state()?;
         let now = now_ms()?;
@@ -284,19 +288,26 @@ impl Agent {
     }
 
     /// Only local, authorized providers belong here. No execution or dispatch.
-    pub fn tick(
-        &mut self,
-        mind: &mut dyn LocalMind,
-        brain: &mut dyn TopBrain,
-    ) -> Result<Step, Error> {
+    #[cfg(test)]
+    fn tick(&mut self, mind: &mut dyn LocalMind, brain: &mut dyn TopBrain) -> Result<Step, Error> {
         self.tick_at(now_ms()?, mind, brain)
     }
 
+    #[cfg(test)]
     fn tick_at(
         &mut self,
         now: TimestampMs,
         mind: &mut dyn LocalMind,
         brain: &mut dyn TopBrain,
+    ) -> Result<Step, Error> {
+        self.tick_authorized(now, mind, Some(brain))
+    }
+
+    fn tick_authorized(
+        &mut self,
+        now: TimestampMs,
+        mind: &mut dyn LocalMind,
+        brain: Option<&mut dyn TopBrain>,
     ) -> Result<Step, Error> {
         let snapshot = self.state()?.snapshot(now)?;
         let mut guarded = GuardedBrain {
@@ -313,12 +324,12 @@ impl Agent {
     }
 }
 
-struct GuardedBrain<'a> {
+struct GuardedBrain<'a, 'b> {
     state: &'a Mutex<State>,
-    brain: &'a mut dyn TopBrain,
+    brain: Option<&'b mut dyn TopBrain>,
 }
 
-impl TopBrain for GuardedBrain<'_> {
+impl TopBrain for GuardedBrain<'_, '_> {
     fn plan(
         &mut self,
         request: cyberspine_cognition::TopBrainRequest<'_>,
@@ -329,13 +340,14 @@ impl TopBrain for GuardedBrain<'_> {
             .lock()
             .map_err(|_| ModelError::ProviderUnavailable)?;
         let sensitive = state.sensitive.clone();
-        let allowed = sensitive.with_gate(|gate| {
-            gate.check_text(&request.escalation.question) == Verdict::Allow
-                && request
-                    .evidence
-                    .iter()
-                    .all(|f| gate.check_kind(&f.kind) == Verdict::Allow)
-        });
+        let allowed = self.brain.is_some()
+            && sensitive.with_gate(|gate| {
+                gate.check_text(&request.escalation.question) == Verdict::Allow
+                    && request
+                        .evidence
+                        .iter()
+                        .all(|f| gate.check_kind(&f.kind) == Verdict::Allow)
+            });
         let action = if allowed {
             "disclosure_attempt"
         } else {
@@ -355,7 +367,8 @@ impl TopBrain for GuardedBrain<'_> {
         if !allowed {
             return Err(ModelError::Privacy);
         }
-        sensitive.during_plan(|| self.brain.plan(request))
+        let brain = self.brain.as_deref_mut().ok_or(ModelError::Privacy)?;
+        sensitive.during_plan(|| brain.plan(request))
     }
 }
 

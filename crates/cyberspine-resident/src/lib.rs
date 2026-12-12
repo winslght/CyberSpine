@@ -159,6 +159,7 @@ pub struct Resident {
     recovery: Option<RecoveryEvent>,
     high_water_ms: Option<i64>,
     hours: Option<QuietHours>,
+    utc_hours: Option<QuietHours>,
     quiet: bool,
     sources: BTreeMap<SourceId, SourceStatus>,
 }
@@ -171,9 +172,16 @@ impl Resident {
             recovery: None,
             high_water_ms: None,
             hours,
+            utc_hours: None,
             quiet: true,
             sources: BTreeMap::new(),
         }
+    }
+
+    /// An additional UTC window supplied by the controller. Recompute on
+    /// the next command, preserving local hours and lifecycle recovery.
+    pub fn set_utc_hours(&mut self, hours: QuietHours) {
+        self.utc_hours = Some(hours);
     }
 
     pub fn state(&self) -> State {
@@ -233,6 +241,13 @@ impl Resident {
     pub fn budget(&self, mut limits: Budget, conditions: Conditions) -> Budget {
         if !matches!(self.state, State::Running | State::Paused(Pause::Sensing)) {
             return Budget::default();
+        }
+        if let Some(caps) = self.governor.model_caps {
+            limits.local_model_burst = if caps.calls_per_minute == 0 || caps.generated_tokens == 0 {
+                Duration::ZERO
+            } else {
+                limits.local_model_burst.min(caps.timeout)
+            };
         }
         if self.quiet || conditions.on_battery || conditions.fan_noise {
             limits.local_model_burst = Duration::ZERO;
@@ -309,7 +324,13 @@ impl Resident {
                 self.state = State::Paused(crate::Pause::Full);
             }
         } else {
-            self.quiet = self.hours.is_some_and(|hours| hours.contains(clock));
+            self.quiet = self.hours.is_some_and(|hours| hours.contains(clock))
+                || self.utc_hours.is_some_and(|hours| {
+                    hours.contains(Clock {
+                        offset_minutes_east: 0,
+                        ..clock
+                    })
+                });
         }
         match (self.state, command) {
             (State::Draining, DrainProgress(0)) => self.state = State::Stopped,

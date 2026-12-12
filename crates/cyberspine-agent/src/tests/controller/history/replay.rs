@@ -36,6 +36,8 @@ struct Counter {
     recent: usize,
 }
 
+synthetic_meter!(Counter);
+synthetic_meter!(Attack);
 impl HistoricalMind for Counter {
     fn reflect(
         &mut self,
@@ -196,11 +198,6 @@ impl HistoricalMind for Attack {
 
 #[test]
 fn live_citation_cannot_authorize_escalation_execution_or_extra_ids() {
-    let mut host = fixture();
-    insert(&mut host, 1, 0, Internal);
-    let mut current = reading(70_001);
-    current.payload = json!({"online":false});
-    assert!(host.admit(at(70_001), Power, &current).unwrap());
     for (mut attack, expected) in [
         (Attack::Escalate, ModelError::InvalidOutput),
         (Attack::Execute, ModelError::DirectExecution),
@@ -213,6 +210,11 @@ fn live_citation_cannot_authorize_escalation_execution_or_extra_ids() {
             ModelError::InvalidEvidence,
         ),
     ] {
+        let mut host = fixture();
+        insert(&mut host, 1, 0, Internal);
+        let mut current = reading(70_001);
+        current.payload = json!({"online":false});
+        assert!(host.admit(at(70_001), Power, &current).unwrap());
         assert!(
             matches!(host.reflect(at(70_001), Unlocked, Internal, &mut attack),
             Err(Error::Cognition(e)) if e == expected)
