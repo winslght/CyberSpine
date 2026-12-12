@@ -83,8 +83,12 @@ quiet hours and exhausted inference budget return LimitExceeded before wake.
 Failed attempts count. Admission refusals do not increase backoff.
 The harness maps provider-side size errors to InvalidOutput after admission.
 Exhausted noise budget yields quiet before loop deduplication.
-Replay disables quiet hours and sets both budgets to ten
-per minute per timeline to accommodate relative timestamps and bursts.
+The score example starts at synthetic noon UTC and inserts a full rolling
+minute between timelines. It keeps the quiet gate active and sets both
+rolling caps to ten to accommodate the nine-event recurrence burst.
+These gates use replay time. They do not pace requests in wall time.
+Each event admits at most one attempt. Gaps and quiet hours generate no
+requests, and there is no background generation or automatic retry.
 
 The caller waits up to two seconds by default (five-second ceiling).
 Late results are discarded. A timed-out worker blocks further workers on
@@ -93,24 +97,81 @@ third-party code or guarantee cancellation inside a server. HTTP operations
 share the deadline. Responses require a Content-Length and connection close,
 at most 8 KiB including headers, with at most 512 bytes of model JSON.
 
+## Reading schema version 1
+
+The JSON preserves the checked `rule` and `fake` score groups. The rule
+uses no model. The top-level `budget` gives the replay gates and per-call
+limits. The new 256 prompt-token limit is an experimental guardrail.
+The existing generation cap is 64 tokens and the deadline is 2,000 ms.
+The client requests the generation cap and checks both counts after
+completion. It cannot prevent excess computation on the server.
+
+Only the eight natural timelines contribute to each model's `usage`.
+
+- `attempts` counts admissions, including failures and attempts blocked by
+  an outstanding worker. `admission_denied` counts gate refusals.
+  Cognition backoff can skip events before admission.
+- `latency_ms` is the sum across attempts. `max_latency_ms` is the worst
+  attempt. Measured times cover dispatch through return, rounded up to
+  milliseconds. They exclude model startup and time between events.
+- `prompt_tokens` and `generated_tokens` sum reported counts even when
+  the inner JSON is rejected. `missing_usage` counts attempts without
+  usable counters. In that case totals are partial.
+- `budget_exceeded` flags a rolling cap hit, noise suppression, deadline
+  breach or token overrun. Inspect `noise_suppressed`, `latency_exceeded`
+  and `tokens_exceeded` for counts. A quiet-hours refusal alone is expected.
+  Late and over-token results cannot escalate.
+- `fake.usage.source` is `fixture`. Its 35 attempts each cost a synthetic
+  10 ms, 96 prompt tokens and 12 generated tokens. These constants test
+  accounting only. The fake passes through the same strict JSON decoder.
+
 ## Future Qwen 0.5B comparison
 
-With an independently managed, trusted llama.cpp server already listening
-on 127.0.0.1:8080, explicitly enable the feature and request the model run.
+Use an isolated Windows machine with cached Cargo dependencies, a trusted
+local CPU build of llama.cpp and an already provisioned Qwen2.5-0.5B-Instruct
+Q4_K_M GGUF. Keep external networking disabled. Record the Git revision,
+CPU, RAM, server build and file hashes with the result. In PowerShell,
+adjust only the two local paths and start a dedicated foreground server.
 
-```sh
-cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --llama
+```powershell
+$server = 'C:\models\llama-server.exe'
+$model = 'C:\models\qwen2.5-0.5b-instruct-q4_k_m.gguf'
+Get-FileHash -Algorithm SHA256 -Path $server,$model
+& $server --version
+& $server -m $model --host 127.0.0.1 --port 8080 -ngl 0 -c 2048 -t 4 -np 1
 ```
 
-This adds `llama` to the same report. The adapter sends no credentials and
-has no redirect, proxy, download or external fallback path. It requests
-only content, stop and truncated fields, temperature zero, seed 42 and
-64 generated tokens. The prompt specifies the rule, so this evaluates
-instruction following on synthetic events. Check offline and rejection
-counts before interpreting misses. Pin the checkpoint, quantization, server
-version and context size. Verify offline operation, resource use, latency
-and server logging on Windows before drawing conclusions. No real model
-or server has been evaluated.
+Confirm CPU execution, loopback binding and readiness in the server console.
+In a second PowerShell window at the workspace root, use a fresh output path.
+
+```powershell
+git rev-parse HEAD
+cargo test --offline --locked -p cyberspine-localmodel --example score
+if ($LASTEXITCODE) { throw 'Baseline check failed' }
+$json = cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --llama
+if ($LASTEXITCODE) { throw 'Scorer failed' }
+$report = $json | ConvertFrom-Json
+$json | Out-File -Encoding utf8 -NoClobber qwen-run.json
+$report.llama.usage
+$report.llama.cases
+```
+
+Stop the server with Ctrl+C. Expect `llama.usage.source` to be `measured`,
+35 attempts and zero denied, missing, offline or rejected natural events.
+Check `budget_exceeded` even if the process exited successfully. Investigate
+incomplete runs before comparing misses, false alarms, repeats and
+mismatches with `rule.cases` and `fake.cases`. The intentional outage in
+`fault_injection` belongs to the rule fixture.
+
+The adapter requests native `/completion` with temperature zero, seed 42,
+a JSON schema and exactly `content`, `stop`, `truncated`, `tokens_evaluated`
+and `tokens_predicted`. Missing, zero or malformed counts invalidate the
+completion. No credentials, redirects, proxies or external fallback are
+used. The prompt states the rule, so this tests synthetic instruction
+following. Real model quality, server flags and response compatibility,
+token semantics with caching, Windows latency, memory, foreground impact,
+logging and cancellation remain unverified. No model or server was run
+for this change.
 
 ## Regression evidence
 

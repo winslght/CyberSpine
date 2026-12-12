@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, TcpStream};
 pub struct Llama;
 
 impl Provider for Llama {
-    fn infer(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
+    fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error> {
         complete(8080, request, deadline)
     }
 }
@@ -19,12 +19,12 @@ fn remaining(deadline: Instant) -> Result<Duration, Error> {
         .ok_or(ProviderUnavailable)
 }
 
-fn complete(port: u16, request: Request, deadline: Instant) -> Result<Response, Error> {
+fn complete(port: u16, request: Request, deadline: Instant) -> Result<Inference, Error> {
     let input = serde_json::to_string(&request).map_err(|_| InvalidOutput)?;
     let body = json!({
         "prompt": format!("Copy current into assessment. Escalate on peak or high following high. Otherwise stay quiet. Return JSON only.\nInput: {input}\nJSON:"),
-        "temperature": 0, "seed": 42, "n_predict": 64, "stream": false,
-        "response_fields": ["content", "stop", "truncated"],
+        "temperature": 0, "seed": 42, "n_predict": MAX_GENERATED_TOKENS, "stream": false,
+        "response_fields": ["content", "stop", "truncated", "tokens_evaluated", "tokens_predicted"],
         "json_schema": {
             "type": "object",
             "properties": {
@@ -79,9 +79,11 @@ struct Completion {
     content: String,
     stop: bool,
     truncated: bool,
+    tokens_evaluated: u32,
+    tokens_predicted: u32,
 }
 
-fn parse(bytes: &[u8]) -> Result<Response, Error> {
+fn parse(bytes: &[u8]) -> Result<Inference, Error> {
     let raw = std::str::from_utf8(bytes).map_err(|_| InvalidOutput)?;
     let (headers, body) = raw.split_once("\r\n\r\n").ok_or(InvalidOutput)?;
     let mut lines = headers.split("\r\n");
@@ -106,10 +108,18 @@ fn parse(bytes: &[u8]) -> Result<Response, Error> {
         return Err(InvalidOutput);
     }
     let completion: Completion = serde_json::from_str(body).map_err(|_| InvalidOutput)?;
-    if !completion.stop || completion.truncated {
+    if completion.tokens_evaluated == 0 || completion.tokens_predicted == 0 {
         return Err(InvalidOutput);
     }
-    Response::decode(completion.content.as_bytes())
+    Ok(Inference {
+        prompt_tokens: completion.tokens_evaluated,
+        generated_tokens: completion.tokens_predicted,
+        response: if completion.stop && !completion.truncated {
+            Response::decode(completion.content.as_bytes())
+        } else {
+            Err(InvalidOutput)
+        },
+    })
 }
 
 #[cfg(test)]
@@ -138,7 +148,7 @@ mod tests {
                     break;
                 }
             }
-            let body = json!({"stop":true,"truncated":false,"content":r#"{"assessment":"low","decision":"quiet"}"#}).to_string();
+            let body = json!({"stop":true,"truncated":false,"tokens_evaluated":90,"tokens_predicted":11,"content":r#"{"assessment":"low","decision":"quiet"}"#}).to_string();
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -157,7 +167,34 @@ mod tests {
             Instant::now() + MAX_TIMEOUT,
         );
         server.join().unwrap();
-        assert_eq!(result.unwrap().decision, Decision::Quiet);
+        assert_eq!(result.unwrap().response.unwrap().decision, Decision::Quiet);
+    }
+
+    #[test]
+    fn completion_requires_valid_usage_and_complete_content() {
+        fn decode(body: serde_json::Value) -> Result<Inference, Error> {
+            let body = body.to_string();
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            parse(wire.as_bytes())
+        }
+        let mut body = json!({
+            "content": r#"{"assessment":"peak","decision":"escalate"}"#,
+            "stop": true, "truncated": false, "tokens_evaluated": 105
+        });
+        assert!(matches!(decode(body.clone()), Err(InvalidOutput)));
+        for invalid in [json!(0), json!(-1), json!("12"), json!(4294967296_u64)] {
+            body["tokens_predicted"] = invalid;
+            assert!(matches!(decode(body.clone()), Err(InvalidOutput)));
+        }
+        body["tokens_predicted"] = json!(12);
+        let sample = decode(body.clone()).unwrap();
+        assert_eq!((sample.prompt_tokens, sample.generated_tokens), (105, 12));
+        assert_eq!(sample.response.unwrap().decision, Decision::Escalate);
+        body["truncated"] = json!(true);
+        assert_eq!(decode(body).unwrap().response, Err(InvalidOutput));
     }
 
     #[test]
