@@ -1,0 +1,8 @@
+[package]
+name = "cyberspine-disclosure"
+description = "Deterministic disclosure checks for derived text and fact kinds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
