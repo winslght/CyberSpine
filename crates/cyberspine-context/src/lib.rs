@@ -130,7 +130,7 @@ impl SensoryGate {
                 hypothesis
                     .evidence_fact_ids
                     .iter()
-                    .any(|id| emitted_fact_ids.contains(id.as_str()))
+                    .all(|id| emitted_fact_ids.contains(id.as_str()))
             })
             .collect::<Vec<_>>();
 
@@ -202,14 +202,17 @@ mod tests {
         let hypothesis = Hypothesis {
             id: "hyp-1".into(),
             statement: "The user may be coding".into(),
-            evidence_fact_ids: vec!["missing".into()],
+            evidence_fact_ids: vec!["fact-1".into(), "private".into()],
             confidence_milli: 600,
             uncertainty: "Foreground app alone is weak evidence".into(),
             created_at_ms: 1_000,
             valid_until_ms: Some(5_000),
         };
         let outcome = gate.project(
-            vec![fact("fact-1", 1_000, PrivacyLevel::Internal)],
+            vec![
+                fact("fact-1", 1_000, PrivacyLevel::Internal),
+                fact("private", 1_000, PrivacyLevel::Restricted),
+            ],
             vec![hypothesis],
             1_200,
         );

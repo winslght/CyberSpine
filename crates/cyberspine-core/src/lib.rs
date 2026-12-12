@@ -21,7 +21,7 @@ pub enum PrivacyLevel {
 
 impl PrivacyLevel {
     pub fn may_enter_context(self, ceiling: PrivacyLevel) -> bool {
-        self <= ceiling && self != PrivacyLevel::Restricted
+        self <= ceiling && self <= PrivacyLevel::Internal
     }
 }
 
@@ -241,6 +241,7 @@ mod tests {
 
     #[test]
     fn restricted_facts_never_enter_context() {
+        assert!(!PrivacyLevel::Sensitive.may_enter_context(PrivacyLevel::Restricted));
         assert!(!PrivacyLevel::Restricted.may_enter_context(PrivacyLevel::Restricted));
         assert!(PrivacyLevel::Internal.may_enter_context(PrivacyLevel::Sensitive));
         assert!(!PrivacyLevel::Sensitive.may_enter_context(PrivacyLevel::Internal));
