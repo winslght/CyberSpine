@@ -1,0 +1,58 @@
+{
+    "fake": {
+        "cases": {
+            "due": 7,
+            "escalated": 5,
+            "evidence_rejected": 0,
+            "false_escalations": 0,
+            "mismatches": 3,
+            "missed_escalations": 2,
+            "offline": 0,
+            "privacy_rejected": 0,
+            "repeated": 0,
+            "schema_rejected": 0,
+            "suppressed": 1
+        },
+        "fault_injection": {
+            "due": 1,
+            "escalated": 1,
+            "evidence_rejected": 1,
+            "false_escalations": 0,
+            "mismatches": 0,
+            "missed_escalations": 0,
+            "offline": 1,
+            "privacy_rejected": 1,
+            "repeated": 0,
+            "schema_rejected": 1,
+            "suppressed": 0
+        }
+    },
+    "rule": {
+        "cases": {
+            "due": 7,
+            "escalated": 7,
+            "evidence_rejected": 0,
+            "false_escalations": 0,
+            "mismatches": 0,
+            "missed_escalations": 0,
+            "offline": 0,
+            "privacy_rejected": 0,
+            "repeated": 0,
+            "schema_rejected": 0,
+            "suppressed": 2
+        },
+        "fault_injection": {
+            "due": 1,
+            "escalated": 1,
+            "evidence_rejected": 1,
+            "false_escalations": 0,
+            "mismatches": 0,
+            "missed_escalations": 0,
+            "offline": 1,
+            "privacy_rejected": 1,
+            "repeated": 0,
+            "schema_rejected": 1,
+            "suppressed": 0
+        }
+    }
+}

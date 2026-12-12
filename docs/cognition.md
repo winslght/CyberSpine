@@ -2,7 +2,8 @@
 
 [ADR 0002](adr/0002-local-mind-top-brain-limbs.md) defines the roles.
 `cyberspine-cognition` depends only on core. The caller supplies time, a
-gated snapshot and two providers. Only tests supply implementations today.
+gated snapshot and two providers. The [local model harness](local-mind-replay.md) supplies experimental
+providers outside the resident.
 
 ## One tick
 
