@@ -8,11 +8,8 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::Ordering,
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -77,33 +74,35 @@ impl Workspace {
         let mut peer = StdioAgent::spawn(&mut clean, cutoff)?;
         let mut report = run_inner(
             &mut peer,
-            Turn {
-                cwd: &cwd,
-                timeout: deadline.saturating_duration_since(Instant::now()),
-                ..turn
-            },
+            Turn { cwd: &cwd, ..turn },
             handler,
+            Some(deadline),
         );
         if peer.timed_out && report.outcome != Err(Failure::Cancelled) {
             report.outcome = Err(Failure::Timeout);
         }
-        report.stdout_truncated = peer.stdout_truncated.load(Ordering::Acquire);
+        report.stdout_bytes = peer.stdout_bytes;
+        report.stdout_truncated = peer.stdout_truncated;
         // Allow buffered diagnostics to drain after wait, but never depend on
         // EOF from a descendant that escaped the group. Mark incomplete reads.
-        report.stderr_truncated = peer
-            .stderr_truncated
-            .recv_timeout(Duration::from_millis(50))
-            .unwrap_or(true);
+        if let Ok((bytes, complete)) = peer.diagnostics.recv_timeout(Duration::from_millis(50)) {
+            report.stderr_bytes = bytes;
+            report.stderr_complete = complete;
+        }
+        report.stderr_truncated =
+            !report.stderr_complete || report.stderr_bytes > STDERR_LIMIT as u64;
+        report.finish();
         Ok(report)
     }
 }
 
 struct StdioAgent {
-    watchdog: Option<Watchdog>,
+    watchdog: Watchdog,
     timed_out: bool,
-    stdout_truncated: Arc<AtomicBool>,
-    stderr_truncated: Receiver<bool>,
-    incoming: Receiver<Result<Value, Failure>>,
+    stdout_truncated: bool,
+    stdout_bytes: usize,
+    diagnostics: Receiver<(u64, bool)>,
+    incoming: Receiver<(Result<Value, Failure>, usize)>,
     outgoing: SyncSender<WriteJob>,
 }
 
@@ -120,29 +119,29 @@ impl StdioAgent {
         let mut input = tree.child.stdin.take().unwrap();
         let mut output = BufReader::new(tree.child.stdout.take().unwrap());
         let mut errors = tree.child.stderr.take().unwrap();
-        let stdout_truncated = Arc::new(AtomicBool::new(false));
-        let (diagnostics, stderr_truncated) = mpsc::sync_channel(1);
+        let (tx_errors, diagnostics) = mpsc::sync_channel(1);
         let agent = Self {
-            watchdog: Some(tree.supervise(cutoff)?),
+            watchdog: tree.supervise(cutoff)?,
             timed_out: false,
-            stdout_truncated: stdout_truncated.clone(),
-            stderr_truncated,
+            stdout_truncated: false,
+            stdout_bytes: 0,
+            diagnostics,
             incoming,
             outgoing,
         };
         // Discard raw diagnostics. Drain excess to avoid blocking a valid turn.
         thread::Builder::new().spawn(move || {
-            let mut prefix = Vec::new();
-            let result = errors
-                .by_ref()
-                .take(STDERR_LIMIT as u64 + 1)
-                .read_to_end(&mut prefix);
-            let truncated = result.is_err() || prefix.len() > STDERR_LIMIT;
-            drop(prefix);
-            let _ = diagnostics.send(truncated);
-            if truncated {
-                let _ = io::copy(&mut errors, &mut io::sink());
-            }
+            let mut buf = [0; 8192];
+            let mut total = 0_u64;
+            let complete = loop {
+                match errors.read(&mut buf) {
+                    Ok(0) => break true,
+                    Ok(n) => total = total.saturating_add(n as u64),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break false,
+                }
+            };
+            let _ = tx_errors.send((total, complete));
         })?;
         // Neither a silent peer nor a full stdin pipe may block the control loop.
         thread::Builder::new().spawn(move || {
@@ -154,14 +153,11 @@ impl StdioAgent {
             }
         })?;
         thread::Builder::new().spawn(move || {
-            let mut remaining = STDOUT_LIMIT;
+            let mut total = 0;
             loop {
-                let frame = read_frame(&mut output, &mut remaining);
-                if matches!(frame, Err(Failure::OutputLimit)) {
-                    stdout_truncated.store(true, Ordering::Release);
-                }
+                let frame = read_frame(&mut output, &mut total);
                 let failed = frame.is_err();
-                if tx.send(frame).is_err() || failed {
+                if tx.send((frame, total)).is_err() || failed {
                     break;
                 }
             }
@@ -170,19 +166,18 @@ impl StdioAgent {
     }
 }
 
-fn read_frame(reader: &mut impl BufRead, remaining: &mut usize) -> Result<Value, Failure> {
+fn read_frame(reader: &mut impl BufRead, total: &mut usize) -> Result<Value, Failure> {
+    let limit = LIMIT.min(STDOUT_LIMIT.saturating_sub(*total));
     let mut line = Vec::new();
-    reader
-        .take(LIMIT.min(*remaining) as u64 + 1)
-        .read_until(b'\n', &mut line)
-        .map_err(|_| Failure::Transport)?;
+    let result = reader.take(limit as u64 + 1).read_until(b'\n', &mut line);
+    *total += line.len();
+    result.map_err(|_| Failure::Transport)?;
     if line.is_empty() {
         return Err(Failure::Transport);
     }
-    if line.len() > LIMIT.min(*remaining) {
+    if line.len() > limit {
         return Err(Failure::OutputLimit);
     }
-    *remaining -= line.len();
     if !line.ends_with(b"\n") {
         return Err(Failure::Protocol);
     }
@@ -216,17 +211,18 @@ impl Transport for StdioAgent {
             .incoming
             .recv_timeout(until.saturating_duration_since(Instant::now()))
         {
-            Ok(frame) => frame.map(Some),
+            Ok((frame, total)) => {
+                self.stdout_bytes = total;
+                self.stdout_truncated = matches!(frame, Err(Failure::OutputLimit));
+                frame.map(Some)
+            }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(Failure::Transport),
         }
     }
 
     fn cleanup(&mut self) -> Cleanup {
-        let Some(watchdog) = self.watchdog.take() else {
-            return Cleanup::Reaped;
-        };
-        let (cleanup, timed_out) = watchdog.stop();
+        let (cleanup, timed_out) = self.watchdog.stop();
         self.timed_out = timed_out;
         cleanup
     }
@@ -245,33 +241,34 @@ mod tests {
     #[test]
     fn exact_budget_includes_line_feed() {
         let mut input = b"{}\n{}\n".as_slice();
-        let mut remaining = 3;
+        let mut total = STDOUT_LIMIT - 3;
         assert_eq!(
-            read_frame(&mut input, &mut remaining),
+            read_frame(&mut input, &mut total),
             Ok(serde_json::json!({}))
         );
-        assert_eq!(remaining, 0);
+        assert_eq!(total, STDOUT_LIMIT);
         assert_eq!(
-            read_frame(&mut input, &mut remaining),
+            read_frame(&mut input, &mut total),
             Err(Failure::OutputLimit)
         );
     }
 
     #[test]
     fn reject_invalid_truncated_or_oversized_frames() {
-        let mut remaining = STDOUT_LIMIT;
+        let mut total = 0;
         assert_eq!(
-            read_frame(&mut vec![b' '; LIMIT + 1].as_slice(), &mut remaining),
+            read_frame(&mut vec![b' '; LIMIT + 1].as_slice(), &mut total),
             Err(Failure::OutputLimit)
         );
+        assert_eq!(total, LIMIT + 1);
         for bytes in [b"{\n".to_vec(), b"{}".to_vec()] {
             assert_eq!(
-                read_frame(&mut bytes.as_slice(), &mut remaining),
+                read_frame(&mut bytes.as_slice(), &mut total),
                 Err(Failure::Protocol)
             );
         }
         assert_eq!(
-            read_frame(&mut io::empty(), &mut remaining),
+            read_frame(&mut io::empty(), &mut total),
             Err(Failure::Transport)
         );
     }

@@ -20,8 +20,8 @@ No app or resident service calls this crate.
 
 * [Transport](https://agentclientprotocol.com/protocol/v1/transports) uses
   newline-delimited UTF-8 JSON-RPC 2.0 over stdio, capped here at 1 MiB per
-  frame including LF and 4 MiB total inbound. Stderr capture is transient
-  and capped at 64 KiB. We check envelopes, response IDs,
+  frame including LF and 4 MiB total inbound. Stderr is counted and discarded,
+  with overflow marked above 64 KiB. We check envelopes, response IDs,
   current session and relevant fields only. Unknown methods abort the run.
 * [Initialize](https://agentclientprotocol.com/protocol/v1/initialization)
   with protocolVersion 1 and empty client capabilities. Reject other versions.
@@ -50,7 +50,8 @@ No app or resident service calls this crate.
 * The watchdog tears down the Unix process group and waits for the leader.
   Check cleanup independently of turn outcome. Escaped descendants can hold
   pipes open. The Windows Job Object draft still needs compilation and testing.
-* Report records phase, stop or failure, update and permission decision counts,
+* The [session report](acp-limb-session.md) records state transitions,
+  byte counts, phase, stop or failure, update and permission decision counts,
   cancel delivery/confirmation, truncation flags and cleanup. Decisions do not prove delivery or
   execution. Keep prompt, paths, IDs, payloads and peer errors out of audit.
   The resident agent must supply trusted correlation, timing and ledger writes.

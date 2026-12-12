@@ -25,6 +25,7 @@ pub enum Failure {
     Version,
     Remote,
     Transport,
+    Cleanup,
     Timeout,
     Cancelled,
 }
@@ -45,9 +46,24 @@ pub enum Cleanup {
     NoProcess,
 }
 
+/// Each transition is also one payload-free audit event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Starting,
+    Ready,
+    Busy,
+    Closing,
+    Closed,
+    Failed(Failure),
+}
+
 /// Only local enums and counts. The caller supplies its own trusted correlation ID.
 #[derive(Debug)]
 pub struct Report {
+    audit: Vec<SessionState>,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: u64,
+    pub stderr_complete: bool,
     pub phase: Phase,
     pub outcome: Result<Stop, Failure>,
     pub updates: u64,
@@ -58,6 +74,60 @@ pub struct Report {
     pub cleanup: Cleanup,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+}
+
+impl Report {
+    fn starting() -> Self {
+        Self {
+            audit: vec![SessionState::Starting],
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stderr_complete: false,
+            phase: Phase::Initialize,
+            outcome: Err(Failure::InvalidInput),
+            updates: 0,
+            allowed: 0,
+            denied: 0,
+            cancel_sent: false,
+            cancel_confirmed: false,
+            cleanup: Cleanup::Failed,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    pub fn audit(&self) -> &[SessionState] {
+        &self.audit
+    }
+
+    pub fn state(&self) -> SessionState {
+        *self.audit.last().expect("sessions start in Starting")
+    }
+
+    fn transition(&mut self, next: SessionState) {
+        use SessionState::*;
+        match (self.state(), next) {
+            (Starting, Ready)
+            | (Ready, Busy)
+            | (Starting | Ready | Busy, Closing)
+            | (Closing, Closed | Failed(_)) => self.audit.push(next),
+            (Closed | Failed(_), _) => {}
+            _ => unreachable!("invalid single-turn session transition"),
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.state() != SessionState::Closing {
+            return;
+        }
+        if self.cleanup == Cleanup::Failed && self.outcome.is_ok() {
+            self.outcome = Err(Failure::Cleanup);
+        }
+        self.transition(match self.outcome {
+            Ok(_) => SessionState::Closed,
+            Err(reason) => SessionState::Failed(reason),
+        });
+    }
 }
 
 /// A fresh peer per run. Bound both directions by the supplied absolute deadline.
@@ -91,23 +161,23 @@ pub struct Turn<'a> {
 
 /// Protocol-only driver for injected transports. Use Workspace::run for processes.
 pub fn run(mut peer: impl Transport, turn: Turn<'_>, handler: &mut impl Handler) -> Report {
-    run_inner(&mut peer, turn, handler)
+    let deadline = Instant::now().checked_add(turn.timeout);
+    let mut report = run_inner(&mut peer, turn, handler, deadline);
+    report.finish();
+    report
 }
 
-fn run_inner(peer: &mut impl Transport, turn: Turn<'_>, handler: &mut impl Handler) -> Report {
-    let mut report = Report {
-        phase: Phase::Initialize,
-        outcome: Err(Failure::InvalidInput),
-        updates: 0,
-        allowed: 0,
-        denied: 0,
-        cancel_sent: false,
-        cancel_confirmed: false,
-        cleanup: Cleanup::Failed,
-        stdout_truncated: false,
-        stderr_truncated: false,
-    };
-    report.outcome = exchange(peer, turn, handler, &mut report);
+fn run_inner(
+    peer: &mut impl Transport,
+    turn: Turn<'_>,
+    handler: &mut impl Handler,
+    deadline: Option<Instant>,
+) -> Report {
+    let mut report = Report::starting();
+    report.outcome = deadline
+        .ok_or(Failure::InvalidInput)
+        .and_then(|deadline| exchange(peer, turn, handler, &mut report, deadline));
+    report.transition(SessionState::Closing);
     report.cleanup = peer.cleanup();
     report
 }
@@ -132,15 +202,14 @@ fn exchange(
     turn: Turn<'_>,
     handler: &mut impl Handler,
     report: &mut Report,
+    deadline: Instant,
 ) -> Result<Stop, Failure> {
     let cwd = turn
         .cwd
         .to_str()
         .filter(|_| turn.cwd.is_absolute())
         .ok_or(Failure::InvalidInput)?;
-    let deadline = Instant::now()
-        .checked_add(turn.timeout)
-        .ok_or(Failure::InvalidInput)?;
+    let grace_end = || deadline.min(Instant::now()) + CANCEL_GRACE;
     let mut until = deadline;
     let interrupt = || {
         if turn.cancel.load(Ordering::Acquire) {
@@ -174,7 +243,7 @@ fn exchange(
                 return Err(reason);
             }
             stopped = Some(reason);
-            until = Instant::now() + CANCEL_GRACE;
+            until = grace_end();
             peer.send(
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
                 until,
@@ -216,7 +285,7 @@ fn exchange(
                         && interrupt().is_some()
                         && stopped.is_none()
                     {
-                        Instant::now() + CANCEL_GRACE
+                        grace_end()
                     } else {
                         until
                     };
@@ -253,6 +322,7 @@ fn exchange(
                 if session.as_str().is_none_or(str::is_empty) {
                     return Err(Failure::Protocol);
                 }
+                report.transition(SessionState::Ready);
                 report.phase = Phase::Prompt;
                 peer.send(
                     request(
@@ -262,6 +332,7 @@ fn exchange(
                     ),
                     until,
                 )?;
+                report.transition(SessionState::Busy);
             }
             Phase::Prompt => {
                 return match response(&frame, 3)?["stopReason"].as_str() {
@@ -320,4 +391,41 @@ fn permission(
         return json!({"outcome":"selected","optionId":option["optionId"]});
     }
     json!({"outcome":"cancelled"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cleanup, Failure, Report, SessionState::*, Stop};
+
+    #[test]
+    fn terminal_states_absorb_late_events_and_repeated_close() {
+        for (cleanup, terminal) in [
+            (Cleanup::Reaped, Closed),
+            (Cleanup::Failed, Failed(Failure::Cleanup)),
+        ] {
+            let mut report = Report::starting();
+            report.transition(Ready);
+            report.transition(Busy);
+            report.outcome = Ok(Stop::EndTurn);
+            report.transition(Closing);
+            report.cleanup = cleanup;
+            report.finish();
+            assert_eq!(report.state(), terminal);
+            if cleanup == Cleanup::Failed {
+                assert_eq!(report.outcome, Err(Failure::Cleanup));
+            }
+            report.finish();
+            for late in [
+                Starting,
+                Ready,
+                Busy,
+                Closing,
+                Closed,
+                Failed(Failure::Timeout),
+            ] {
+                report.transition(late);
+            }
+            assert_eq!(report.audit(), [Starting, Ready, Busy, Closing, terminal]);
+        }
+    }
 }
