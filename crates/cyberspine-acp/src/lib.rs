@@ -5,7 +5,9 @@ pub use stdio::Workspace;
 
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::Path,
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -57,10 +59,22 @@ pub enum SessionState {
     Failed(Failure),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditEvent {
+    PermissionRequested,
+    GrantedOnce,
+    Denied,
+    CancelRequested,
+    CancelSent,
+    CancelConfirmed,
+    Termination(Cleanup),
+}
+
 /// Only local enums and counts. The caller supplies its own trusted correlation ID.
 #[derive(Debug)]
 pub struct Report {
     audit: Vec<SessionState>,
+    events: Vec<AuditEvent>,
     pub stdout_bytes: usize,
     pub stderr_bytes: u64,
     pub stderr_complete: bool,
@@ -79,6 +93,7 @@ pub struct Report {
 impl Report {
     fn starting() -> Self {
         Self {
+            events: Vec::new(),
             audit: vec![SessionState::Starting],
             stdout_bytes: 0,
             stderr_bytes: 0,
@@ -98,6 +113,10 @@ impl Report {
 
     pub fn audit(&self) -> &[SessionState] {
         &self.audit
+    }
+
+    pub fn events(&self) -> &[AuditEvent] {
+        &self.events
     }
 
     pub fn state(&self) -> SessionState {
@@ -120,6 +139,12 @@ impl Report {
         if self.state() != SessionState::Closing {
             return;
         }
+        if matches!(self.outcome, Err(Failure::Cancelled | Failure::Timeout))
+            && !self.events.contains(&AuditEvent::CancelRequested)
+        {
+            self.events.push(AuditEvent::CancelRequested);
+        }
+        self.events.push(AuditEvent::Termination(self.cleanup));
         if self.cleanup == Cleanup::Failed && self.outcome.is_ok() {
             self.outcome = Err(Failure::Cleanup);
         }
@@ -139,23 +164,44 @@ pub trait Transport {
     fn cleanup(&mut self) -> Cleanup;
 }
 
-/// Untrusted, transient data. Implementations must return promptly. Approval
-/// applies only to this complete request and requires independent authorization.
-pub trait Handler {
-    fn update(&mut self, _update: &Value) {}
-    fn approve_once(&mut self, _params: &Value) -> bool {
-        false
+/// A fresh identity even for byte-identical requests in different runs.
+pub struct PermissionRequest<'a> {
+    pub id: &'a Value,
+    pub params: &'a Value,
+    identity: Arc<()>,
+}
+
+pub struct Grant(Arc<()>);
+
+impl PermissionRequest<'_> {
+    /// Only after independent authorization of this complete request.
+    pub fn grant_once(&self) -> Grant {
+        Grant(self.identity.clone())
     }
+}
+
+/// Untrusted, transient data. Implementations must return promptly.
+pub trait Handler {
+    /// Display only. Tool notifications never reach this callback.
+    fn update(&mut self, _update: &Value) {}
+    fn approve_once(&mut self, _request: &PermissionRequest<'_>) -> Option<Grant> {
+        None
+    }
+    /// Forward the original authorized request once, never a peer-supplied
+    /// follow-up. This spike has no resident executor.
+    fn forward_tool(&mut self, _params: &Value) {}
 }
 pub struct Deny;
 impl Handler for Deny {}
 
+const POLL: Duration = Duration::from_millis(20);
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 
 pub struct Turn<'a> {
     pub cwd: &'a Path,
     pub prompt: &'a str,
     pub timeout: Duration,
+    /// Set once to cancel. Keep set until the run returns.
     pub cancel: &'a AtomicBool,
 }
 
@@ -176,7 +222,14 @@ fn run_inner(
     let mut report = Report::starting();
     report.outcome = deadline
         .ok_or(Failure::InvalidInput)
-        .and_then(|deadline| exchange(peer, turn, handler, &mut report, deadline));
+        .and_then(|deadline| exchange(peer, &turn, handler, &mut report, deadline));
+    // A malformed or disconnected peer during grace cannot change the
+    // local stop reason. Keep transport diagnostics in the report.
+    if turn.cancel.load(Ordering::Acquire) {
+        report.outcome = Err(Failure::Cancelled);
+    } else if report.cancel_sent {
+        report.outcome = Err(Failure::Timeout);
+    }
     report.transition(SessionState::Closing);
     report.cleanup = peer.cleanup();
     report
@@ -199,7 +252,7 @@ fn response(frame: &Value, id: u8) -> Result<&Value, Failure> {
 
 fn exchange(
     peer: &mut impl Transport,
-    turn: Turn<'_>,
+    turn: &Turn<'_>,
     handler: &mut impl Handler,
     report: &mut Report,
     deadline: Instant,
@@ -233,6 +286,8 @@ fn exchange(
     )?;
     let mut session = Value::Null;
     let mut stopped = None;
+    let mut requests = HashSet::new();
+    let mut calls = HashSet::new();
     loop {
         if let Some(reason) = stopped {
             if Instant::now() >= until {
@@ -242,6 +297,7 @@ fn exchange(
             if report.phase != Phase::Prompt {
                 return Err(reason);
             }
+            report.events.push(AuditEvent::CancelRequested);
             stopped = Some(reason);
             until = grace_end();
             peer.send(
@@ -250,8 +306,9 @@ fn exchange(
             )
             .map_err(|_| reason)?;
             report.cancel_sent = true;
+            report.events.push(AuditEvent::CancelSent);
         }
-        let poll = until.min(Instant::now() + Duration::from_millis(20));
+        let poll = until.min(Instant::now() + POLL);
         let Some(frame) = peer.receive(poll).map_err(|e| stopped.unwrap_or(e))? else {
             continue;
         };
@@ -270,13 +327,26 @@ fn exchange(
             match (method.as_str(), frame.get("id")) {
                 (Some("session/update"), None) if params["update"]["sessionUpdate"].is_string() => {
                     report.updates += 1;
-                    if stopped.is_none() && interrupt().is_none() {
+                    if stopped.is_none()
+                        && interrupt().is_none()
+                        && params["update"]["sessionUpdate"] == "agent_message_chunk"
+                    {
                         handler.update(&params["update"]);
                     }
                 }
                 (Some("session/request_permission"), Some(id)) if id.is_string() || id.is_i64() => {
-                    let outcome = permission(
-                        params,
+                    report.events.push(AuditEvent::PermissionRequested);
+                    let fresh = requests.insert(id.clone())
+                        && params["toolCall"]["toolCallId"]
+                            .as_str()
+                            .is_some_and(|call| !call.is_empty() && calls.insert(call.to_owned()));
+                    let (outcome, granted) = permission(
+                        &PermissionRequest {
+                            id,
+                            params,
+                            identity: Arc::new(()),
+                        },
+                        fresh,
                         handler,
                         || stopped.is_some() || interrupt().is_some(),
                         report,
@@ -293,6 +363,9 @@ fn exchange(
                         json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}),
                         deadline,
                     )?;
+                    if granted && interrupt().is_none() {
+                        handler.forward_tool(params);
+                    }
                 }
                 _ => return Err(Failure::Protocol),
             }
@@ -301,6 +374,9 @@ fn exchange(
         if let Some(reason) = stopped {
             report.cancel_confirmed =
                 response(&frame, 3).is_ok_and(|v| v["stopReason"] == "cancelled");
+            if report.cancel_confirmed {
+                report.events.push(AuditEvent::CancelConfirmed);
+            }
             return Err(reason);
         }
         if let Some(reason) = interrupt() {
@@ -349,19 +425,18 @@ fn exchange(
 }
 
 fn permission(
-    params: &Value,
+    request: &PermissionRequest<'_>,
+    fresh: bool,
     handler: &mut impl Handler,
     interrupted: impl Fn() -> bool,
     report: &mut Report,
-) -> Value {
-    let options = params["options"]
+) -> (Value, bool) {
+    let options = request.params["options"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut ids = std::collections::HashSet::new();
-    let valid = params["toolCall"]["toolCallId"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty())
+    let mut ids = HashSet::new();
+    let valid = fresh
         && options.iter().all(|o| {
             o["optionId"]
                 .as_str()
@@ -377,20 +452,27 @@ fn permission(
     let allow = valid
         && !interrupted()
         && find("allow_once").is_some()
-        && handler.approve_once(params)
+        // A denial closes the forwarding path for the rest of this turn.
+        && report.denied == 0
+        && handler.approve_once(request).is_some_and(|grant| Arc::ptr_eq(&grant.0, &request.identity))
         && !interrupted();
     if allow {
+        report.events.push(AuditEvent::GrantedOnce);
         report.allowed += 1;
     } else {
+        report.events.push(AuditEvent::Denied);
         report.denied += 1;
     }
     if valid
         && (allow || !interrupted())
         && let Some(option) = find(if allow { "allow_once" } else { "reject_once" })
     {
-        return json!({"outcome":"selected","optionId":option["optionId"]});
+        return (
+            json!({"outcome":"selected","optionId":option["optionId"]}),
+            allow,
+        );
     }
-    json!({"outcome":"cancelled"})
+    (json!({"outcome":"cancelled"}), false)
 }
 
 #[cfg(test)]

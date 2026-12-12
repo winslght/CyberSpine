@@ -40,8 +40,9 @@ read accessible files, contact services and use the network under their OS right
 
 A positive turn budget starts immediately before launch. The watchdog uses
 that deadline plus the existing 250 ms ACP cancellation grace, even if a
-synchronous handler blocks. Every return path requests teardown, including
-success and unwind. Launch, OS scheduling, wait and callbacks can delay return.
+synchronous handler blocks. A latched local cancellation flag shortens this
+cutoff to 250 ms after watchdog observation (20 ms poll interval).
+Every return path requests teardown, including success and unwind. Launch, OS scheduling, wait and callbacks can delay return.
 On Unix the watchdog signals the entire original process group with SIGKILL
 before reaping its leader. `Cleanup::Reaped` records successful group signalling
 and direct-child wait. It cannot certify every descendant exited. Check cleanup
@@ -77,9 +78,10 @@ and approval surfaces until OS isolation and independent approval are verified.
 
 `cargo test -p cyberspine-acp` runs a local executable as a scripted peer.
 It checks inherited and explicit synthetic secret removal, real temporary
-directories and symlink escapes, OS and protocol cwd agreement, cancellation,
-a stalled peer whose grandchild is adopted and checked with waitpid for
-SIGKILL, and a flood of valid frames plus stderr. No vendor agent is required.
+directories and symlink escapes, OS and protocol cwd agreement and a flood
+of valid frames plus stderr. For both explicit cancellation and timeout,
+the test adopts the stalled peer's grandchild and checks for SIGKILL
+with waitpid. No vendor agent is required.
 
 ## Dependency review before implementation
 

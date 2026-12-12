@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 fn read() -> Value {
@@ -61,6 +61,12 @@ fn fixture(mode: &str) {
         eprintln!("sensitive-diagnostics");
         std::process::exit(17);
     }
+    if mode == "oversize" {
+        io::stdout()
+            .write_all(&vec![b'x'; 1024 * 1024 + 1])
+            .unwrap();
+        return;
+    }
     if mode == "flood" {
         io::stderr().write_all(&vec![b'e'; 256 * 1024]).unwrap();
         // Stop exactly at the first over-budget byte, even counting the
@@ -76,7 +82,7 @@ fn fixture(mode: &str) {
         stdout.flush().unwrap();
         return;
     }
-    if mode == "stall" {
+    if matches!(mode, "stall" | "ignore") {
         #[cfg(target_os = "linux")]
         {
             // Exit the leader immediately. Its child holds the pipes open
@@ -88,6 +94,12 @@ fn fixture(mode: &str) {
                 .unwrap();
         }
         #[cfg(not(target_os = "linux"))]
+        if mode == "ignore" {
+            send(
+                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ready"}}}}),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
         io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
         return;
     }
@@ -96,15 +108,21 @@ fn fixture(mode: &str) {
             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}),
         );
     }
-    send(
-        json!({"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"private","toolCall":{"toolCallId":"call"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}}),
-    );
-    let (outcome, stop) = if mode == "cancel" {
+    let ask = json!({"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"private","toolCall":{"toolCallId":"call","rawInput":"sensitive-tool"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}});
+    send(ask.clone());
+    let (outcome, stop) = if matches!(mode, "cancel" | "late") {
         assert_eq!(
             read(),
             json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"private"}})
         );
-        (json!({"outcome":"cancelled"}), "cancelled")
+        (
+            json!({"outcome":"cancelled"}),
+            if mode == "late" {
+                "end_turn"
+            } else {
+                "cancelled"
+            },
+        )
     } else {
         (json!({"outcome":"selected","optionId":"no"}), "end_turn")
     };
@@ -112,6 +130,18 @@ fn fixture(mode: &str) {
         read(),
         json!({"jsonrpc":"2.0","id":"ask","result":{"outcome":outcome}})
     );
+    if mode == "replay" {
+        send(ask);
+        assert_eq!(
+            read(),
+            json!({"jsonrpc":"2.0","id":"ask","result":{"outcome":{"outcome":"cancelled"}}})
+        );
+        for kind in ["tool_call", "tool_call_update"] {
+            send(
+                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":kind,"toolCallId":"call","rawInput":"sensitive-tool"}}}),
+            );
+        }
+    }
     send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":stop}}));
 }
 
@@ -121,6 +151,9 @@ struct Stream<'a> {
     large_chunks: usize,
 }
 impl Handler for Stream<'_> {
+    fn forward_tool(&mut self, _: &Value) {
+        panic!("unexpected tool dispatch");
+    }
     fn update(&mut self, update: &Value) {
         let text = update["content"]["text"].as_str().unwrap();
         if text.len() > 64 {
@@ -159,7 +192,7 @@ fn main() {
             return;
         }
         Some("parent") => assert!(env::var_os("CYBERSPINE_TEST_SECRET").is_some()),
-        Some(mode @ ("normal" | "cancel" | "stall" | "flood" | "crash")) => return fixture(mode),
+        Some(mode) => return fixture(mode),
         _ => {
             // Plant an inherited variable without mutating a multithreaded environment.
             assert!(
@@ -213,7 +246,9 @@ fn main() {
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
         0
     );
-    for mode in ["normal", "cancel", "stall", "flood", "crash"] {
+    for mode in [
+        "normal", "cancel", "late", "ignore", "replay", "stall", "oversize", "flood", "crash",
+    ] {
         let mut command = Command::new(&exe);
         command
             .arg(mode)
@@ -221,20 +256,25 @@ fn main() {
             .current_dir(&base);
         let flag = AtomicBool::new(false);
         let mut stream = Stream {
-            cancel: (mode == "cancel").then_some(&flag),
+            cancel: matches!(mode, "cancel" | "ignore" | "late").then_some(&flag),
             chunks: vec![],
             large_chunks: 0,
         };
         #[cfg(target_os = "linux")]
         let mut adopted = AdoptedChild {
-            pending: mode == "stall",
+            pending: matches!(mode, "stall" | "ignore"),
         };
+        let start = Instant::now();
         let report = workspace.run(
             &command,
             Turn {
                 cwd: Path::new("inside"),
                 prompt: "private\n你好",
-                timeout: Duration::from_secs(if mode == "flood" { 10 } else { 2 }),
+                timeout: Duration::from_secs(if matches!(mode, "flood" | "ignore") {
+                    10
+                } else {
+                    2
+                }),
                 cancel: &flag,
             },
             &mut stream,
@@ -257,8 +297,8 @@ fn main() {
         let terminal = match mode {
             "crash" => Failed(Failure::Transport),
             "stall" => Failed(Failure::Timeout),
-            "flood" => Failed(Failure::OutputLimit),
-            "cancel" => Failed(Failure::Cancelled),
+            "flood" | "oversize" => Failed(Failure::OutputLimit),
+            "cancel" | "late" | "ignore" => Failed(Failure::Cancelled),
             _ => Closed,
         };
         assert_eq!(report.state(), terminal, "{mode}: {report:?}");
@@ -275,7 +315,35 @@ fn main() {
         ] {
             assert!(!audit.contains(marker));
         }
+        use AuditEvent::*;
+        assert_eq!(report.events().last(), Some(&Termination(Cleanup::Reaped)));
         match mode {
+            "ignore" => {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                assert!(report.cancel_sent && !report.cancel_confirmed);
+                assert_eq!(
+                    report.events(),
+                    [CancelRequested, CancelSent, Termination(Cleanup::Reaped)]
+                );
+            }
+            "oversize" => {
+                assert!(report.stdout_truncated);
+                assert_eq!(report.updates, 0);
+            }
+            "replay" => {
+                assert_eq!(report.updates, 4);
+                assert_eq!(stream.chunks, ["one", "two"]);
+                assert_eq!(
+                    report.events(),
+                    [
+                        PermissionRequested,
+                        Denied,
+                        PermissionRequested,
+                        Denied,
+                        Termination(Cleanup::Reaped)
+                    ]
+                );
+            }
             "crash" => {
                 assert_eq!(report.outcome, Err(Failure::Transport));
                 assert_eq!(stream.chunks, ["sensitive-update"]);
@@ -296,9 +364,11 @@ fn main() {
                 assert_eq!(report.outcome, Err(Failure::Timeout));
                 assert!(report.cancel_sent && !report.cancel_confirmed);
             }
-            "cancel" => {
+            "cancel" | "late" => {
                 assert_eq!(report.outcome, Err(Failure::Cancelled));
-                assert!(report.cancel_sent && report.cancel_confirmed);
+                assert!(report.cancel_sent);
+                assert_eq!(report.cancel_confirmed, mode == "cancel");
+                assert_eq!(report.events().contains(&CancelConfirmed), mode == "cancel");
                 assert_eq!(stream.chunks, ["one"]);
                 assert_eq!(report.denied, 1);
             }

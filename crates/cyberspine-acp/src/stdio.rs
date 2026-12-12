@@ -8,7 +8,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -71,34 +71,37 @@ impl Workspace {
         if turn.cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut peer = StdioAgent::spawn(&mut clean, cutoff)?;
-        let mut report = run_inner(
-            &mut peer,
-            Turn { cwd: &cwd, ..turn },
-            handler,
-            Some(deadline),
-        );
-        if peer.timed_out && report.outcome != Err(Failure::Cancelled) {
-            report.outcome = Err(Failure::Timeout);
-        }
-        report.stdout_bytes = peer.stdout_bytes;
-        report.stdout_truncated = peer.stdout_truncated;
-        // Allow buffered diagnostics to drain after wait, but never depend on
-        // EOF from a descendant that escaped the group. Mark incomplete reads.
-        if let Ok((bytes, complete)) = peer.diagnostics.recv_timeout(Duration::from_millis(50)) {
-            report.stderr_bytes = bytes;
-            report.stderr_complete = complete;
-        }
-        report.stderr_truncated =
-            !report.stderr_complete || report.stderr_bytes > STDERR_LIMIT as u64;
-        report.finish();
-        Ok(report)
+        thread::scope(|scope| {
+            let mut peer = StdioAgent::spawn(&mut clean, scope, cutoff, turn.cancel)?;
+            let mut report = run_inner(
+                &mut peer,
+                Turn { cwd: &cwd, ..turn },
+                handler,
+                Some(deadline),
+            );
+            if let Some(reason) = peer.escalation {
+                report.outcome = Err(reason);
+            }
+            report.stdout_bytes = peer.stdout_bytes;
+            report.stdout_truncated = peer.stdout_truncated;
+            // Allow buffered diagnostics to drain after wait, but never depend on
+            // EOF from a descendant that escaped the group. Mark incomplete reads.
+            if let Ok((bytes, complete)) = peer.diagnostics.recv_timeout(Duration::from_millis(50))
+            {
+                report.stderr_bytes = bytes;
+                report.stderr_complete = complete;
+            }
+            report.stderr_truncated =
+                !report.stderr_complete || report.stderr_bytes > STDERR_LIMIT as u64;
+            report.finish();
+            Ok(report)
+        })
     }
 }
 
-struct StdioAgent {
-    watchdog: Watchdog,
-    timed_out: bool,
+struct StdioAgent<'s> {
+    watchdog: Watchdog<'s>,
+    escalation: Option<Failure>,
     stdout_truncated: bool,
     stdout_bytes: usize,
     diagnostics: Receiver<(u64, bool)>,
@@ -106,8 +109,13 @@ struct StdioAgent {
     outgoing: SyncSender<WriteJob>,
 }
 
-impl StdioAgent {
-    fn spawn(command: &mut Command, cutoff: Instant) -> io::Result<Self> {
+impl<'s> StdioAgent<'s> {
+    fn spawn(
+        command: &mut Command,
+        scope: &'s thread::Scope<'s, '_>,
+        cutoff: Instant,
+        cancel: &'s AtomicBool,
+    ) -> io::Result<Self> {
         let (tx, incoming) = mpsc::sync_channel(1);
         let (outgoing, rx) = mpsc::sync_channel::<WriteJob>(1);
         let mut tree = Tree::spawn(
@@ -121,8 +129,8 @@ impl StdioAgent {
         let mut errors = tree.child.stderr.take().unwrap();
         let (tx_errors, diagnostics) = mpsc::sync_channel(1);
         let agent = Self {
-            watchdog: tree.supervise(cutoff)?,
-            timed_out: false,
+            watchdog: tree.supervise(scope, cutoff, cancel)?,
+            escalation: None,
             stdout_truncated: false,
             stdout_bytes: 0,
             diagnostics,
@@ -184,7 +192,7 @@ fn read_frame(reader: &mut impl BufRead, total: &mut usize) -> Result<Value, Fai
     serde_json::from_slice(&line).map_err(|_| Failure::Protocol)
 }
 
-impl Transport for StdioAgent {
+impl Transport for StdioAgent<'_> {
     fn send(&mut self, frame: Value, until: Instant) -> Result<(), Failure> {
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| Failure::Protocol)?;
         bytes.push(b'\n');
@@ -222,13 +230,13 @@ impl Transport for StdioAgent {
     }
 
     fn cleanup(&mut self) -> Cleanup {
-        let (cleanup, timed_out) = self.watchdog.stop();
-        self.timed_out = timed_out;
+        let (cleanup, escalation) = self.watchdog.stop();
+        self.escalation = escalation;
         cleanup
     }
 }
 
-impl Drop for StdioAgent {
+impl Drop for StdioAgent<'_> {
     fn drop(&mut self) {
         self.cleanup();
     }

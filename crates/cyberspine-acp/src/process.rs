@@ -1,9 +1,10 @@
-use crate::Cleanup;
+use crate::{CANCEL_GRACE, Cleanup, Failure, POLL};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     io,
     process::{Child, Command},
     sync::mpsc::{self, RecvTimeoutError, Sender},
-    thread::{self, JoinHandle},
+    thread::{self, ScopedJoinHandle},
     time::Instant,
 };
 
@@ -59,19 +60,35 @@ impl Tree {
         }
     }
 
-    pub fn supervise(mut self, deadline: Instant) -> io::Result<Watchdog> {
+    pub fn supervise<'s>(
+        mut self,
+        scope: &'s thread::Scope<'s, '_>,
+        mut cutoff: Instant,
+        cancel: &'s AtomicBool,
+    ) -> io::Result<Watchdog<'s>> {
         let (stop, rx) = mpsc::channel();
-        let worker = thread::Builder::new().spawn(move || {
-            let timed_out = matches!(
-                rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                Err(RecvTimeoutError::Timeout)
-            );
-            (self.finish(), timed_out)
+        // Observe cancellation independently of blocked callbacks and pipe I/O.
+        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+            let mut reason = Failure::Timeout;
+            loop {
+                let now = Instant::now();
+                if reason != Failure::Cancelled && cancel.load(Ordering::Acquire) {
+                    cutoff = cutoff.min(now + CANCEL_GRACE);
+                    reason = Failure::Cancelled;
+                }
+                if now >= cutoff {
+                    return (self.finish(), Some(reason));
+                }
+                match rx.recv_timeout((cutoff - now).min(POLL)) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    _ => return (self.finish(), None),
+                }
+            }
         })?;
         Ok(Watchdog {
             stop,
             worker: Some(worker),
-            result: (Cleanup::Failed, false),
+            result: (Cleanup::Failed, None),
         })
     }
 }
@@ -85,17 +102,17 @@ impl Drop for Tree {
     }
 }
 
-pub(super) struct Watchdog {
+pub(super) struct Watchdog<'s> {
     stop: Sender<()>,
-    worker: Option<JoinHandle<(Cleanup, bool)>>,
-    result: (Cleanup, bool),
+    worker: Option<ScopedJoinHandle<'s, (Cleanup, Option<Failure>)>>,
+    result: (Cleanup, Option<Failure>),
 }
 
-impl Watchdog {
-    pub fn stop(&mut self) -> (Cleanup, bool) {
+impl Watchdog<'_> {
+    pub fn stop(&mut self) -> (Cleanup, Option<Failure>) {
         if let Some(worker) = self.worker.take() {
             let _ = self.stop.send(());
-            self.result = worker.join().unwrap_or((Cleanup::Failed, false));
+            self.result = worker.join().unwrap_or((Cleanup::Failed, None));
         }
         self.result
     }
@@ -105,32 +122,43 @@ impl Watchdog {
 #[test]
 fn watchdog_expires_without_protocol_cleanup() {
     use std::time::Duration;
-    let tree = Tree::spawn(Command::new("/bin/sleep").arg("30").env_clear()).unwrap();
-    let mut watchdog = tree
-        .supervise(Instant::now() + Duration::from_millis(50))
-        .unwrap();
-    // Keep the sender alive, as if the protocol handler were blocked.
-    let until = Instant::now() + Duration::from_secs(2);
-    while !watchdog.worker.as_ref().unwrap().is_finished() && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
+    let cancel = AtomicBool::new(false);
+    for (budget, reason) in [
+        (Duration::from_millis(50), Failure::Timeout),
+        (Duration::from_secs(10), Failure::Cancelled),
+    ] {
+        thread::scope(|scope| {
+            let tree = Tree::spawn(Command::new("/bin/sleep").arg("30").env_clear()).unwrap();
+            let mut watchdog = tree
+                .supervise(scope, Instant::now() + budget, &cancel)
+                .unwrap();
+            cancel.store(reason == Failure::Cancelled, Ordering::Release);
+            // Keep the sender alive, as if the protocol handler were blocked.
+            let until = Instant::now() + Duration::from_secs(2);
+            while !watchdog.worker.as_ref().unwrap().is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(watchdog.worker.as_ref().unwrap().is_finished());
+            assert_eq!(watchdog.stop(), (Cleanup::Reaped, Some(reason)));
+            assert_eq!(watchdog.stop(), (Cleanup::Reaped, Some(reason)));
+        });
     }
-    assert!(watchdog.worker.as_ref().unwrap().is_finished());
-    assert_eq!(watchdog.stop(), (Cleanup::Reaped, true));
-    assert_eq!(watchdog.stop(), (Cleanup::Reaped, true));
 }
 
 #[cfg(test)]
 #[test]
 fn double_close_keeps_failed_cleanup() {
-    let (stop, rx) = mpsc::channel();
-    let mut watchdog = Watchdog {
-        stop,
-        worker: Some(thread::spawn(move || {
-            rx.recv().unwrap();
-            (Cleanup::Failed, true)
-        })),
-        result: (Cleanup::Failed, false),
-    };
-    assert_eq!(watchdog.stop(), (Cleanup::Failed, true));
-    assert_eq!(watchdog.stop(), (Cleanup::Failed, true));
+    thread::scope(|scope| {
+        let (stop, rx) = mpsc::channel();
+        let mut watchdog = Watchdog {
+            stop,
+            worker: Some(scope.spawn(move || {
+                rx.recv().unwrap();
+                (Cleanup::Failed, Some(Failure::Timeout))
+            })),
+            result: (Cleanup::Failed, None),
+        };
+        assert_eq!(watchdog.stop(), (Cleanup::Failed, Some(Failure::Timeout)));
+        assert_eq!(watchdog.stop(), (Cleanup::Failed, Some(Failure::Timeout)));
+    })
 }
