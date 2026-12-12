@@ -1,5 +1,5 @@
 use super::*;
-use cyberspine_actions::{ProposalId, Registry, Source};
+use cyberspine_actions::{IdentityDigests, ProposalId, Registry, Source};
 use std::num::NonZeroU128;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -34,6 +34,10 @@ impl Drop for Case {
 }
 
 const NONCE: NonZeroU128 = NonZeroU128::MIN;
+const DIGESTS: IdentityDigests = IdentityDigests {
+    target: [1; 32],
+    opener: [2; 32],
+};
 
 fn setup(target: &str) -> (Case, Approval) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -54,10 +58,13 @@ fn setup(target: &str) -> (Case, Approval) {
         RecordingOpener::default(),
     )
     .unwrap();
-    let mut registry = Registry::default();
-    registry.register(action.clone()).unwrap();
+    let mut registry = Registry::new(1);
+    registry.register(action.clone(), DIGESTS).unwrap();
     registry
-        .register(OpenWorkspace::new("private-workspace", "other").unwrap())
+        .register(
+            OpenWorkspace::new("private-workspace", "other").unwrap(),
+            DIGESTS,
+        )
         .unwrap();
     let mut book = ApprovalBook::new(registry, 100).unwrap();
     let mut policy = Policy::default();
