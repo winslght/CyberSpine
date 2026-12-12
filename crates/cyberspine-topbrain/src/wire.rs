@@ -2,7 +2,7 @@ use super::*;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Api {
     ChatCompletions,
     Responses,

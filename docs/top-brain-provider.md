@@ -59,7 +59,7 @@ is discarded. Only defined fields can survive into a plan.
 - Only `review_evidence` and `ask_user` are recommendations. There is no
   free-text instruction field or parameter channel. Shell, credential access,
   sensitive collection and all other action values fail validation.
-- Every send and retry requires unexpired facts. The wire `valid_until_ms`
+- Every send requires unexpired facts. The wire `valid_until_ms`
   is the advisory ceiling, five minutes after the requesting tick. A reply
   may arrive after fact expiry. It cites historical availability and must
   still be unexpired at receipt. Recheck plan expiry before use and collect
@@ -67,35 +67,44 @@ is discarded. Only defined fields can survive into a plan.
   exact proposal binding, confirmation, cancellation, execution and audit.
   No recommendation grants permission or sends a message.
 
-For an injected fake `Provider`, pass `GatedProvider` as the brain to
-`CognitionLoop::step`. Supply the session taint set, a clock and an
-`on_block` callback. The bridge checks the cited evidence at projection
-time under all active disclosure scopes. Only a successful projection
-reaches the provider, once per admitted attempt. A privacy refusal within
-the bridge reports only the requesting tick timestamp to the callback.
-The host owns audit persistence. Snapshot rejection happens earlier in
-cognition, before this callback. The resident's existing preflight audit
-still applies when using the agent.
+## Single-use dispatch
 
-The fake-provider replay checks the exact projected readings and restored
-citations, suppression of repeated evidence, and retries after one and two
-seconds of loop backoff. No transport retries run in that replay.
+Pass `GatedProvider` to `CognitionLoop::step`. The host supplies an
+`Adapter`, session taints, a local approval callback and a timestamp-only
+block callback. The adapter alone cannot plan. The public projection,
+shaping and response helpers support offline inspection and the synthetic
+demo. None can call a transport or construct a grant.
 
-`Adapter` implements cognition's `TopBrain` directly. `Plan` aliases
-`TopBrainResponse`. A fixed local summary accompanies typed claims and
-recommendations. Wire advice produces no limb tasks. The fake-clock loop
-test sends at 100 ms with fact validity ending at 107 ms. At 110 ms it
-accepts advice expiring at 300 ms with restored local citations and rejects
-advice expiring at 110 ms with `ExpiredPlan`.
+1. Under all active taint scopes, validate the evidence, question, kinds
+   and model. Serialize the selected wire format once.
+2. The host reviews the exact bytes, API, independently selected recipient
+   and exclusive deadline (earliest fact expiry or plan ceiling). A refusal
+   maps to `Privacy`. Snapshot rejection happens earlier in cognition.
+3. Only after approval, borrow that immutable review into a private-field
+   `ApprovedDispatch`. Its process-local standard library hash covers provider,
+   API, expiry and bytes. Validation also compares the exact approved bytes.
+   The hash is a consistency check only. It provides no cryptographic
+   authentication or durable replay protection.
+4. Consume the grant before checking the sink identity, binding, scope,
+   clock, budget and cancellation. Any failure burns it. Only a valid grant
+   reaches `Transport::send` by value. The sink consumes it with `open`
+   using its own provider ID, repeating the checks before accessing bytes.
+   Compile-fail doctests cover private fields, cloning, reuse and raw
+   projection submission.
 
-A single monotonic budget (1–60,000 ms) covers all attempts. Only explicit
-transient failures allow up to two retries. Use zero retries when delivery is
-uncertain. A transport must honor cancellation and the remaining deadline,
-and stop reading at 32 KiB. The synchronous adapter can reject late results
-but cannot interrupt a blocked implementation. Typed failures contain no
-provider payload. Offline, cancelled, expired or invalid results produce no
-plan. Keep local sensing, gating and local-mind ticks running independently.
-Do not queue old evidence or silently fall back to a cloud service.
+The host must assign distinct stable IDs to different destinations and
+accounts, including those sharing an API. The host policy, clock, identity
+mapping and sink are trusted. Rust ownership cannot prevent arbitrary code
+from copying bytes it sees, lying about the route or doing its own I/O.
+There is no live endpoint authentication or user consent UI in this spike.
+
+The monotonic budget (1–60,000 ms) includes review. The send budget also
+ends at evidence expiry. A synchronous transport must honor cancellation
+and deadlines and stop reading at 32 KiB. Cancellation after entry can
+discard a response but cannot undo a send. Errors contain no payload,
+credentials or URLs. There is no transport retry, queue or fallback.
+A later cognition tick after backoff requires a new review and grant.
+The host still owns audit persistence.
 
 ## Windows credential design only
 

@@ -76,8 +76,10 @@ wire format requires the same scope and checks the configured model ID.
 Fixed instructions and typed protocol constants have no free text slots. A
 disclosure refusal yields `DisclosureBlocked` and maps to `Privacy`. The
 agent audit records admission to the provider, so a later model ID refusal
-still leaves an attempt. Retries reuse the checked immutable body in the
-same synchronous call and recheck time and cancellation.
+still leaves an attempt. Only the gated bridge can issue a
+[single-use dispatch](top-brain-provider.md#single-use-dispatch) after a
+separate host decision on the recipient, exact bytes, API and expiry.
+Every later attempt requires fresh checks and approval.
 
 The cognition trait carries no policy argument. `TaintSet::during_plan`
 binds the agent set to the current thread for that synchronous call only.
@@ -102,7 +104,7 @@ checks and audit. The bridge has no ledger. There is no separate fact tool.
 
 IPC UI output and limb prompts have no dedicated disclosure checks. MCP
 sensor IDs, fact IDs, source names and payload contents are outside this
-kind check. Recipient authorization and live provider transport remain
+kind check. Production recipient policy and live provider transport remain
 separate work. No production keyed digest or key management is implemented.
 `check_with_audit` remains an optional interface for a reviewed local
 `KeyedHash`. The current ledger entries omit digests, lengths and input

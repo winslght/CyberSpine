@@ -27,11 +27,10 @@ pub enum Error {
     Cancelled,
     Timeout,
     Offline,
-    RetryExhausted,
-}
-
-pub trait Provider {
-    fn plan(&mut self, input: &Projection<'_>) -> Result<Plan, Error>;
+    Transient,
+    ProviderMismatch,
+    InvalidDispatch,
+    Replayed,
 }
 
 #[derive(Serialize)]

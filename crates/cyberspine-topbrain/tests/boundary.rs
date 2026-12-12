@@ -252,18 +252,21 @@ struct Fake {
     responses: VecDeque<Result<Vec<u8>, TransportError>>,
     budgets: Vec<u64>,
     cancel_in_flight: bool,
+    body: Vec<u8>,
+    id: ProviderId,
 }
 impl Transport for Fake {
-    fn send(
-        &mut self,
-        api: Api,
-        body: &Value,
-        remaining: u64,
-        cancel: &Cancellation,
-    ) -> Result<Vec<u8>, TransportError> {
-        assert_eq!(api, Api::Responses);
+    fn provider_id(&self) -> ProviderId {
+        self.id
+    }
+    fn send(&mut self, dispatch: ApprovedDispatch<'_>) -> Result<Vec<u8>, TransportError> {
+        let request = dispatch.open(self.id).unwrap();
+        assert_eq!(request.api, Api::Responses);
+        let body: Value = serde_json::from_slice(request.payload).unwrap();
         assert!(body["input"].is_string());
-        self.budgets.push(remaining);
+        self.body = request.payload.to_vec();
+        self.budgets.push(request.remaining_ms);
+        let cancel = request.cancel;
         self.clock.0.set(self.clock.elapsed_ms() + 10);
         if self.cancel_in_flight {
             cancel.cancel()
@@ -274,6 +277,7 @@ impl Transport for Fake {
 fn adapter(responses: Vec<Result<Vec<u8>, TransportError>>) -> Adapter<Fake, FakeClock> {
     let clock = FakeClock::default();
     Adapter {
+        recipient: ProviderId(1),
         api: Api::Responses,
         model: "test".into(),
         transport: Fake {
@@ -281,59 +285,131 @@ fn adapter(responses: Vec<Result<Vec<u8>, TransportError>>) -> Adapter<Fake, Fak
             responses: responses.into(),
             budgets: vec![],
             cancel_in_flight: false,
+            body: vec![],
+            id: ProviderId(1),
         },
         clock,
         cancel: Cancellation::default(),
         timeout: TimeoutMs(50),
-        retries: RetryBudget(1),
     }
 }
 fn success() -> Result<Vec<u8>, TransportError> {
     Ok(envelope(Api::Responses, draft()).to_string().into_bytes())
 }
+macro_rules! gated {
+    ($a:expr) => {
+        GatedProvider {
+            provider: $a,
+            sensitive: &cyberspine_disclosure::TaintSet::default(),
+            approve: &mut |_| true,
+            on_block: &mut |_| {},
+        }
+    };
+}
+
+fn request<'a>(f: &'a Fact, e: &'a Escalation) -> TopBrainRequest<'a> {
+    TopBrainRequest {
+        requested_at_ms: 100,
+        escalation: e,
+        evidence: vec![f],
+        limits: Limits::default(),
+    }
+}
+
+fn run(a: &mut Adapter<Fake, FakeClock>) -> Result<Plan, LoopError> {
+    cyberspine_cognition::TopBrain::plan(&mut gated!(a), request(&fact(), &escalation()))
+}
+
 #[test]
-fn one_deadline_across_transient_retries() {
-    let (f, e) = (fact(), escalation());
-    let input = project(&f, &e).unwrap();
-    let mut a = adapter(vec![Err(TransportError::Transient), success()]);
-    assert!(a.plan(&input).is_ok());
-    assert_eq!(a.transport.budgets, [50, 40]);
-    let mut a = adapter(vec![Err(TransportError::Transient), success()]);
-    a.timeout = TimeoutMs(20);
-    assert_eq!(a.plan(&input), Err(Error::Timeout));
+fn same_api_different_recipient_never_invokes_sink() {
+    let mut a = adapter(vec![]);
+    a.transport.id = ProviderId(2);
+    assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
+    assert!(a.transport.budgets.is_empty());
+}
+
+#[test]
+fn approved_wire_bytes_reach_exactly_one_send() {
+    use cyberspine_cognition::TopBrain;
+    let mut a = adapter(vec![success()]);
+    let mut reviews = vec![];
+    let mut approve = |review: &Review<'_>| {
+        reviews.push(review.payload.to_vec());
+        true
+    };
+    let mut g = gated!(&mut a);
+    g.approve = &mut approve;
+    g.plan(request(&fact(), &escalation())).unwrap();
+    assert_eq!(a.transport.budgets, [50]);
+    assert_eq!(reviews, [a.transport.body]);
+}
+
+#[test]
+fn no_retry_even_on_transient_failure() {
+    for err in [TransportError::Transient, TransportError::Offline] {
+        let mut a = adapter(vec![Err(err), success()]);
+        assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
+        assert_eq!(a.transport.budgets, [50]);
+    }
     assert_eq!(
-        adapter(vec![
-            Err(TransportError::Transient),
-            Err(TransportError::Transient)
-        ])
-        .plan(&input),
-        Err(Error::RetryExhausted)
-    );
-    assert_eq!(
-        adapter(vec![Err(TransportError::Offline)]).plan(&input),
-        Err(Error::Offline)
-    );
-    assert_eq!(
-        adapter(vec![Ok(vec![])]).plan(&input),
-        Err(Error::InvalidEnvelope)
+        run(&mut adapter(vec![Ok(vec![])])),
+        Err(LoopError::InvalidOutput)
     );
 }
+
 #[test]
 fn cancellation_and_invalid_budgets_fail_closed() {
-    let (f, e) = (fact(), escalation());
-    let input = project(&f, &e).unwrap();
     let mut a = adapter(vec![]);
-    a.retries = RetryBudget(3);
-    assert_eq!(a.plan(&input), Err(Error::InvalidBudget));
-    a.retries = RetryBudget(0);
     a.timeout = TimeoutMs(0);
-    assert_eq!(a.plan(&input), Err(Error::InvalidBudget));
+    assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
     a.timeout = TimeoutMs(5);
     a.cancel.cancel();
-    assert_eq!(a.plan(&input), Err(Error::Cancelled));
+    assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
+    assert!(a.transport.budgets.is_empty());
     let mut a = adapter(vec![success()]);
     a.transport.cancel_in_flight = true;
-    assert_eq!(a.plan(&input), Err(Error::Cancelled));
+    assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
+    assert_eq!(a.transport.budgets, [50]);
+    let mut a = adapter(vec![success()]);
+    a.timeout = TimeoutMs(5);
+    assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
+}
+
+#[test]
+fn deny_cancel_timeout_or_expiry_during_review_never_calls_sink() {
+    use cyberspine_cognition::TopBrain;
+    for mode in ["deny", "cancel", "timeout", "expire"] {
+        let mut a = adapter(vec![]);
+        a.timeout = TimeoutMs(1000);
+        let clock = a.clock.clone();
+        let cancel = a.cancel.clone();
+        let mut reviewed = false;
+        let mut approve = |r: &Review<'_>| {
+            reviewed = true;
+            assert!(r.provider == ProviderId(1));
+            assert_eq!(r.expires_at_ms, 500);
+            match mode {
+                "cancel" => cancel.cancel(),
+                "timeout" => clock.0.set(1000),
+                "expire" => clock.0.set(400),
+                _ => return false,
+            }
+            true
+        };
+        let mut g = gated!(&mut a);
+        g.approve = &mut approve;
+        let result = g.plan(request(&fact(), &escalation()));
+        assert_eq!(
+            result,
+            Err(match mode {
+                "deny" => LoopError::Privacy,
+                "expire" => LoopError::ExpiredPlan,
+                _ => LoopError::ProviderUnavailable,
+            })
+        );
+        assert!(reviewed);
+        assert!(a.transport.budgets.is_empty());
+    }
 }
 
 #[test]
@@ -354,13 +430,12 @@ fn instruction_fields_cannot_hide_in_otherwise_valid_objects() {
 }
 
 #[test]
-fn fact_lifetime_caps_retries_and_proposal_count_respects_caller() {
+fn fact_lifetime_caps_send_budget_and_proposal_count_respects_caller() {
     let (mut f, e) = (fact(), escalation());
     f.valid_until_ms = Some(107);
-    let input = project(&f, &e).unwrap();
-    let mut a = adapter(vec![Err(TransportError::Transient)]);
-    assert_eq!(a.plan(&input), Err(Error::StaleEvidence));
-    assert_eq!(a.transport.budgets, [50]);
+    let mut a = adapter(vec![success()]);
+    assert!(cyberspine_cognition::TopBrain::plan(&mut gated!(&mut a), request(&f, &e)).is_ok());
+    assert_eq!(a.transport.budgets, [7]);
     let input = Projection::new(
         TopBrainRequest {
             requested_at_ms: 100,
@@ -408,7 +483,12 @@ fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
     let mut state = CognitionLoop::new(Limits::default(), Duration::ZERO);
     let mut brain = adapter(vec![success()]);
     let step = state
-        .step(100, &input, &mut Mind(escalation()), &mut brain)
+        .step(
+            100,
+            &input,
+            &mut Mind(escalation()),
+            &mut gated!(&mut brain),
+        )
         .unwrap();
     assert_eq!(brain.clock.now_ms(), 110);
     let Outcome::Escalated(plan) = step.outcome else {
@@ -426,7 +506,12 @@ fn loop_accepts_historical_citations_but_rejects_expired_advice_at_arrival() {
         .into_bytes())]);
     let mut state = CognitionLoop::new(Limits::default(), Duration::ZERO);
     assert_eq!(
-        state.step(100, &input, &mut Mind(escalation()), &mut brain),
+        state.step(
+            100,
+            &input,
+            &mut Mind(escalation()),
+            &mut gated!(&mut brain)
+        ),
         Err(LoopError::ExpiredPlan)
     );
     assert_eq!(state.summary(), None);
@@ -456,7 +541,7 @@ fn blocked_fields_never_reach_transport() {
         };
         let result = TaintSet::new(vec!["violet".into()]).during_plan(|| {
             TopBrain::plan(
-                &mut provider,
+                &mut gated!(&mut provider),
                 TopBrainRequest {
                     requested_at_ms: 100,
                     escalation: &e,
@@ -482,7 +567,10 @@ fn plain_state_questions_reach_transport_unchanged() {
         );
         let input = project(&f, &e).unwrap();
         let mut provider = adapter(vec![success()]);
-        assert!(provider.plan(&input).is_ok());
+        assert!(
+            cyberspine_cognition::TopBrain::plan(&mut gated!(&mut provider), request(&f, &e))
+                .is_ok()
+        );
         assert_eq!(provider.transport.budgets, [50]);
         let body = shape_request(Api::Responses, "test", &input, 100).unwrap();
         assert!(body["input"].as_str().unwrap().contains(question));
@@ -508,37 +596,11 @@ mod escalation {
     use cyberspine_disclosure::TaintSet;
     use std::time::Duration;
 
-    #[derive(Default)]
-    struct FakeProvider {
-        calls: usize,
-        body: Option<Value>,
-        clock: FakeClock,
-        offline: bool,
-    }
-
-    impl Provider for FakeProvider {
-        fn plan(&mut self, input: &Projection<'_>) -> Result<Plan, Error> {
-            let api = Api::Responses;
-            self.calls += 1;
-            let now = self.clock.now_ms();
-            self.body = Some(shape_request(api, "test", input, now)?);
-            if self.offline {
-                return Err(Error::Offline);
-            }
-            parse_response(
-                api,
-                envelope(api, draft()).to_string().as_bytes(),
-                input,
-                now,
-            )
-        }
-    }
-
     struct Replay {
         state: CognitionLoop,
         snapshot: ContextSnapshot,
         mind: Mind,
-        provider: FakeProvider,
+        provider: Adapter<Fake, FakeClock>,
         blocked: Vec<i64>,
     }
 
@@ -557,7 +619,7 @@ mod escalation {
                     suppressed_fact_count: 0,
                 },
                 mind: Mind(escalation()),
-                provider: FakeProvider::default(),
+                provider: adapter(vec![success()]),
                 blocked: vec![],
             }
         }
@@ -571,7 +633,7 @@ mod escalation {
                 &mut self.mind,
                 &mut GatedProvider {
                     provider: &mut self.provider,
-                    clock: &clock,
+                    approve: &mut |_| true,
                     sensitive: &TaintSet::new(vec!["violet".into()]),
                     on_block: &mut |at| self.blocked.push(at),
                 },
@@ -593,8 +655,8 @@ mod escalation {
         assert_eq!(plan.claims[0].evidence_fact_ids, ["local-id"]);
         assert_eq!(replay.tick(101).unwrap().outcome, Outcome::Quiet);
         assert!(replay.blocked.is_empty());
-        assert_eq!(replay.provider.calls, 1);
-        let body = replay.provider.body.as_ref().unwrap();
+        assert_eq!(replay.provider.transport.budgets.len(), 1);
+        let body: Value = serde_json::from_slice(&replay.provider.transport.body).unwrap();
         assert!(!body.to_string().contains("local-"));
         assert_eq!(
             serde_json::from_str::<Value>(body["input"].as_str().unwrap()).unwrap(),
@@ -612,7 +674,7 @@ mod escalation {
             replay.snapshot.facts[0].kind = kind.into();
             assert_eq!(replay.tick(100), Err(LoopError::Privacy));
             assert_eq!(replay.blocked, [100]);
-            assert_eq!(replay.provider.calls, 0);
+            assert_eq!(replay.provider.transport.budgets.len(), 0);
             assert_eq!(replay.state.summary(), None);
         }
     }
@@ -623,12 +685,12 @@ mod escalation {
             let mut replay = Replay::new();
             replay.snapshot.facts[0].privacy = privacy;
             assert_eq!(replay.tick(100), Err(LoopError::Privacy));
-            assert_eq!(replay.provider.calls, 0);
+            assert_eq!(replay.provider.transport.budgets.len(), 0);
         }
         let mut replay = Replay::new();
         replay.snapshot.facts[0].valid_until_ms = Some(100);
         assert_eq!(replay.tick(101), Err(LoopError::InvalidSnapshot));
-        assert_eq!(replay.provider.calls, 0);
+        assert_eq!(replay.provider.transport.budgets.len(), 0);
     }
 
     #[test]
@@ -637,20 +699,21 @@ mod escalation {
         replay.snapshot.facts[0].valid_until_ms = Some(105);
         replay.provider.clock.0.set(5);
         assert_eq!(replay.tick(100), Err(LoopError::InvalidEvidence));
-        assert_eq!(replay.provider.calls, 0);
+        assert_eq!(replay.provider.transport.budgets.len(), 0);
     }
 
     #[test]
     fn provider_outage_uses_loop_backoff() {
         let mut replay = Replay::new();
-        replay.provider.offline = true;
+        replay.provider.transport.responses =
+            [Err(TransportError::Offline), Err(TransportError::Offline)].into();
         for (attempt, next) in [(100, 1100), (1100, 3100)] {
             assert_eq!(replay.tick(attempt), Err(LoopError::ProviderUnavailable));
             for now in [attempt + 1, next - 1] {
                 assert_eq!(replay.tick(now).unwrap().outcome, Outcome::Suppressed);
             }
         }
-        assert_eq!(replay.provider.calls, 2);
+        assert_eq!(replay.provider.transport.budgets.len(), 2);
         assert!(replay.blocked.is_empty());
     }
 }
