@@ -68,7 +68,11 @@ impl Tree {
             );
             (self.finish(), timed_out)
         })?;
-        Ok(Watchdog { stop, worker })
+        Ok(Watchdog {
+            stop,
+            worker: Some(worker),
+            result: (Cleanup::Failed, false),
+        })
     }
 }
 
@@ -83,13 +87,17 @@ impl Drop for Tree {
 
 pub(super) struct Watchdog {
     stop: Sender<()>,
-    worker: JoinHandle<(Cleanup, bool)>,
+    worker: Option<JoinHandle<(Cleanup, bool)>>,
+    result: (Cleanup, bool),
 }
 
 impl Watchdog {
-    pub fn stop(self) -> (Cleanup, bool) {
-        let _ = self.stop.send(());
-        self.worker.join().unwrap_or((Cleanup::Failed, false))
+    pub fn stop(&mut self) -> (Cleanup, bool) {
+        if let Some(worker) = self.worker.take() {
+            let _ = self.stop.send(());
+            self.result = worker.join().unwrap_or((Cleanup::Failed, false));
+        }
+        self.result
     }
 }
 
@@ -98,14 +106,31 @@ impl Watchdog {
 fn watchdog_expires_without_protocol_cleanup() {
     use std::time::Duration;
     let tree = Tree::spawn(Command::new("/bin/sleep").arg("30").env_clear()).unwrap();
-    let watchdog = tree
+    let mut watchdog = tree
         .supervise(Instant::now() + Duration::from_millis(50))
         .unwrap();
     // Keep the sender alive, as if the protocol handler were blocked.
     let until = Instant::now() + Duration::from_secs(2);
-    while !watchdog.worker.is_finished() && Instant::now() < until {
+    while !watchdog.worker.as_ref().unwrap().is_finished() && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(watchdog.worker.is_finished());
+    assert!(watchdog.worker.as_ref().unwrap().is_finished());
     assert_eq!(watchdog.stop(), (Cleanup::Reaped, true));
+    assert_eq!(watchdog.stop(), (Cleanup::Reaped, true));
+}
+
+#[cfg(test)]
+#[test]
+fn double_close_keeps_failed_cleanup() {
+    let (stop, rx) = mpsc::channel();
+    let mut watchdog = Watchdog {
+        stop,
+        worker: Some(thread::spawn(move || {
+            rx.recv().unwrap();
+            (Cleanup::Failed, true)
+        })),
+        result: (Cleanup::Failed, false),
+    };
+    assert_eq!(watchdog.stop(), (Cleanup::Failed, true));
+    assert_eq!(watchdog.stop(), (Cleanup::Failed, true));
 }

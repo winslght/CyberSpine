@@ -9,7 +9,7 @@ and offers no OS safeguards.
 | --- | --- | --- |
 | v1 enforced on Linux | Launch | Fresh environment, absolute executable, canonical initial cwd shared with ACP |
 | v1 enforced on Linux | Lifetime | Separate Unix process group, independent deadline, group kill and leader wait |
-| v1 enforced on Linux | Output | Per-frame and aggregate stdout budgets, bounded stderr capture and structured truncation markers |
+| v1 enforced on Linux | Output | Per-frame and aggregate stdout budgets, bounded stderr buffering and structured truncation markers |
 | Windows draft | Job Object | Suspended launch and job assignment behind cfg(windows). Uncompiled and untested |
 | Advisory only | ACP | Permission answers, cancel requests, prompt constraints and staying in the workspace after launch depend on peer cooperation |
 | Later | Restricted token | Reduce privileges and test effective file and desktop access |
@@ -51,11 +51,10 @@ and CPU, memory, disk and network quotas are outside v1.
 
 Stdout accepts complete JSON lines up to 1 MiB each and 4 MiB total including
 line endings. Crossing either limit sets `stdout_truncated` and aborts parsing
-with `Failure::OutputLimit`. Partial frames never reach handlers. Stderr captures
-a transient 64 KiB prefix with one overflow probe byte, then discards excess
-while draining the pipe. `stderr_truncated` marks overflow, read error or
-missing completion within 50 ms of cleanup. These boolean markers avoid
-injecting text into JSON or logging diagnostics. Keep raw updates out of the
+with `Failure::OutputLimit`. Partial frames never reach handlers. The adapter
+counts and discards stderr. `stderr_truncated` marks output above 64 KiB,
+read error or missing completion within 50 ms of cleanup. See the
+[session audit](acp-limb-session.md) for byte counts. Keep raw updates out of the
 ledger. The limits cover incoming bytes, not handler allocation or work.
 
 ## Windows validation required

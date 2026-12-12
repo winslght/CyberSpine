@@ -137,6 +137,8 @@ fn invalid_peer_stops_and_redacts() {
         &AtomicBool::new(false),
         &mut Deny,
     );
+    use SessionState::*;
+    assert_eq!(report.audit(), [Starting, Closing, Failed(Failure::Remote)]);
     assert_eq!(report.outcome, Err(Failure::Remote));
     assert!(!format!("{report:?}").contains("secret"));
 }

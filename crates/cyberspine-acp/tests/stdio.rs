@@ -23,7 +23,11 @@ fn fixture(mode: &str) {
     assert!(env::var_os("CYBERSPINE_TEST_SECRET").is_none());
     assert!(env::var_os("CYBERSPINE_COMMAND_SECRET").is_none());
     #[cfg(unix)]
-    assert_eq!(env::var("PATH").unwrap(), "/usr/bin:/bin");
+    {
+        assert_eq!(env::var("PATH").unwrap(), "/usr/bin:/bin");
+        assert_eq!(env::vars_os().count(), 1);
+    }
+    assert!(env::current_dir().unwrap().ends_with("inside"));
     let init = read();
     assert_eq!(init["method"], "initialize");
     assert_eq!(
@@ -47,12 +51,23 @@ fn fixture(mode: &str) {
         prompt["params"],
         json!({"sessionId":"private","prompt":[{"type":"text","text":"private\n你好"}]})
     );
+    if mode == "crash" {
+        send(
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"sensitive-update"}}}}),
+        );
+        eprintln!("sensitive-diagnostics");
+        std::process::exit(17);
+    }
     if mode == "flood" {
         io::stderr().write_all(&vec![b'e'; 256 * 1024]).unwrap();
+        // Encode once so the test stresses the reader even on busy debug builds.
+        let frame = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"x".repeat(900_000)}}}});
+        let line = format!("{frame}\n");
+        let mut stdout = io::stdout().lock();
         for _ in 0..6 {
-            send(
-                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"x".repeat(900_000)}}}}),
-            );
+            if stdout.write_all(line.as_bytes()).is_err() {
+                break;
+            }
         }
         return;
     }
@@ -62,6 +77,9 @@ fn fixture(mode: &str) {
             .arg("grandchild")
             .spawn()
             .unwrap();
+        // A blocked wait can reap the grandchild during group kill before
+        // the subreaper adopts it. Leave reaping to the test on timeout.
+        std::thread::sleep(Duration::from_secs(30));
         child.wait().unwrap();
         return;
     }
@@ -96,11 +114,16 @@ fn fixture(mode: &str) {
 struct Stream<'a> {
     cancel: Option<&'a AtomicBool>,
     chunks: Vec<String>,
+    large_chunks: usize,
 }
 impl Handler for Stream<'_> {
     fn update(&mut self, update: &Value) {
-        self.chunks
-            .push(update["content"]["text"].as_str().unwrap().into());
+        let text = update["content"]["text"].as_str().unwrap();
+        if text.len() > 64 {
+            self.large_chunks += 1;
+        } else {
+            self.chunks.push(text.into());
+        }
         if let Some(cancel) = self.cancel {
             cancel.store(true, Ordering::Release);
         }
@@ -116,7 +139,7 @@ fn main() {
             return;
         }
         Some("parent") => assert!(env::var_os("CYBERSPINE_TEST_SECRET").is_some()),
-        Some(mode @ ("normal" | "cancel" | "stall" | "flood")) => return fixture(mode),
+        Some(mode @ ("normal" | "cancel" | "stall" | "flood" | "crash")) => return fixture(mode),
         _ => {
             // Plant an inherited variable without mutating a multithreaded environment.
             assert!(
@@ -165,7 +188,7 @@ fn main() {
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
         0
     );
-    for mode in ["normal", "cancel", "stall", "flood"] {
+    for mode in ["normal", "cancel", "stall", "flood", "crash"] {
         let mut command = Command::new(&exe);
         command
             .arg(mode)
@@ -175,6 +198,7 @@ fn main() {
         let mut stream = Stream {
             cancel: (mode == "cancel").then_some(&flag),
             chunks: vec![],
+            large_chunks: 0,
         };
         let report = workspace
             .run(
@@ -182,7 +206,7 @@ fn main() {
                 Turn {
                     cwd: Path::new("inside"),
                     prompt: "private\n你好",
-                    timeout: Duration::from_secs(2),
+                    timeout: Duration::from_secs(if mode == "flood" { 10 } else { 2 }),
                     cancel: &flag,
                 },
                 &mut stream,
@@ -190,12 +214,44 @@ fn main() {
             .unwrap();
         assert_eq!(report.cleanup, Cleanup::Reaped);
         assert_eq!(report.phase, Phase::Prompt);
-        assert!(!format!("{report:?}").contains("private"));
+        use SessionState::*;
+        let terminal = match mode {
+            "crash" => Failed(Failure::Transport),
+            "stall" => Failed(Failure::Timeout),
+            "flood" => Failed(Failure::OutputLimit),
+            "cancel" => Failed(Failure::Cancelled),
+            _ => Closed,
+        };
+        assert_eq!(report.state(), terminal);
+        assert_eq!(report.audit(), [Starting, Ready, Busy, Closing, terminal]);
+        let audit = format!("{report:?}");
+        for marker in [
+            "private",
+            "你好",
+            "sensitive",
+            "inside",
+            "synthetic",
+            "eeeeeeee",
+            "xxxxxxxx",
+        ] {
+            assert!(!audit.contains(marker));
+        }
         match mode {
+            "crash" => {
+                assert_eq!(report.outcome, Err(Failure::Transport));
+                assert_eq!(stream.chunks, ["sensitive-update"]);
+                assert_eq!(report.updates, 1);
+                assert!(report.stderr_complete && !report.stderr_truncated);
+                assert_eq!(report.stderr_bytes, b"sensitive-diagnostics\n".len() as u64);
+            }
             "flood" => {
+                assert_eq!(report.stdout_bytes, 4 * 1024 * 1024 + 1);
+                assert!(report.stderr_complete);
+                assert_eq!(report.stderr_bytes, 256 * 1024);
                 assert_eq!(report.outcome, Err(Failure::OutputLimit));
                 assert!(report.stdout_truncated && report.stderr_truncated);
-                assert_eq!(stream.chunks.len(), 4);
+                assert_eq!(stream.large_chunks, 4);
+                assert!(stream.chunks.is_empty());
             }
             "stall" => {
                 #[cfg(target_os = "linux")]
