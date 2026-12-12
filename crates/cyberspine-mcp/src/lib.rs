@@ -26,8 +26,24 @@ pub struct SensorStatus {
     pub availability: Availability,
 }
 
+/// Projected admissions only. Raw memory never crosses this boundary.
+#[derive(serde::Serialize)]
+pub struct HistoryItem {
+    pub kind: &'static str,
+    pub text: String,
+}
+
 /// Supply already authorized, redacted views. None means no view is available.
 pub trait Provider: Send + Sync + 'static {
+    /// Only opt in when the resident can audit and gate each history read.
+    fn has_history(&self) -> bool {
+        false
+    }
+
+    fn history(&self) -> Option<Vec<HistoryItem>> {
+        None
+    }
+
     fn snapshot(&self) -> Option<ContextSnapshot>;
     fn sensors(&self) -> Option<Vec<SensorStatus>>;
 }
@@ -45,8 +61,9 @@ impl Provider for Disconnected {
 
 const SNAPSHOT: &str = "context_snapshot";
 const STATUS: &str = "sensor_status";
+const HISTORY: &str = "context_history";
 
-fn tools() -> Vec<Tool> {
+fn tools(provider: &impl Provider) -> Vec<Tool> {
     [
         (SNAPSHOT, "Read the agent's gated context snapshot."),
         (
@@ -55,6 +72,10 @@ fn tools() -> Vec<Tool> {
         ),
     ]
     .into_iter()
+    .chain(provider.has_history().then_some((
+        HISTORY,
+        "Read audited historical admissions, separate from live facts.",
+    )))
     .map(|(name, description)| {
         let schema = json!({"type":"object","properties":{},"additionalProperties":false});
         Tool::new(name, description, schema.as_object().unwrap().clone())
@@ -121,6 +142,16 @@ impl<P: Provider> Bridge<P> {
                 filter_kinds(&mut snapshot, &DisclosureGate::new(&[]));
                 Some(json!({"snapshot":snapshot}))
             }),
+            HISTORY if self.0.has_history() => self.0.history().and_then(|history| {
+                let gate = DisclosureGate::new(&[]);
+                history
+                    .iter()
+                    .all(|item| {
+                        gate.check_kind(item.kind) == Verdict::Allow
+                            && gate.check_text(&item.text) == Verdict::Allow
+                    })
+                    .then(|| json!({"history":history}))
+            }),
             STATUS => self.0.sensors().map(|sensors| {
                 let sensors: Vec<_> = sensors.into_iter().map(|s| json!({
                     "sensor_id":s.sensor_id, "enabled":s.enabled, "availability":s.availability
@@ -143,7 +174,7 @@ impl<P: Provider> ServerHandler for Bridge<P> {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|tool| tool.name == name)
+        tools(&self.0).into_iter().find(|tool| tool.name == name)
     }
 
     async fn list_tools(
@@ -151,7 +182,7 @@ impl<P: Provider> ServerHandler for Bridge<P> {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        Ok(ListToolsResult::with_all_items(tools(&self.0)))
     }
 
     async fn call_tool(

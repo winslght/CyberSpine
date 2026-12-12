@@ -298,6 +298,7 @@ fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
             json!({"name":"context_snapshot","arguments":{"include_private":true}}),
         ),
         (6, json!({"name":"execute"})),
+        (7, json!({"name":"context_history","arguments":{}})),
     ] {
         assert!(request(id, "tools/call", params)["error"].is_object());
     }
