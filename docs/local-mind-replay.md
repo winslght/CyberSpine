@@ -52,23 +52,61 @@ LimitExceeded), invalid evidence and privacy. ProviderUnavailable counts
 as offline. Wire decoding is outside this test. A separate scorer test
 deliberately mislabels samples to exercise nonzero error counts.
 
+## Local model experiment
+
+Run the offline comparison and print one JSON object from the workspace root.
+
+```sh
+cargo run --offline --locked -q -p cyberspine-localmodel --example score
+```
+
+The [checked baseline](local-mind-baselines.json) is compared with two fresh
+runs in tests. Each provider gets eight independent timelines in `cases`.
+The ninth, `fault_injection`, always uses the rule fixture so the model
+never sees fault tokens. Sum the two groups for corpus totals. The peak-only
+fake misses two of seven natural due ticks and skips one expected cooldown
+block. The rule misses none. Both have zero false or repeated escalations.
+
+The experimental harness receives events only via `CognitionLoop::step`.
+The caller gates facts and supplies a trusted, increasing snapshot timestamp
+in milliseconds. Only a single synthetic fact with matching stream, token,
+availability and Internal-or-lower privacy passes projection. IDs stay local.
+The prior assessment is a closed enum. Only quiet or escalate is accepted.
+The harness binds any escalation to the sole fact with a fixed question and
+800/1000 fixture confidence. There is no action authority or resident wiring.
+
+Defaults allow six attempts and one escalation request per rolling minute,
+muted from 22:00 through 06:59 UTC. Duplicate or regressing event times,
+quiet hours and exhausted inference budget return LimitExceeded before wake.
+Failed attempts count. Exhausted noise budget yields quiet before loop
+deduplication. Replay disables quiet hours and sets both budgets to ten
+per minute per timeline to accommodate relative timestamps and bursts.
+
+The caller waits up to two seconds by default (five-second ceiling).
+Late results are discarded. A timed-out worker blocks further workers on
+that harness until it returns. This bounds waiting but cannot forcibly stop
+third-party code or guarantee cancellation inside a server. HTTP operations
+share the deadline. Responses require a Content-Length and connection close,
+at most 8 KiB including headers, with at most 512 bytes of model JSON.
+
 ## Future Qwen 0.5B comparison
 
-Keep CI offline. In a separate opt-in adapter experiment, supply a fresh
-`LocalMind` implementation per case to [replay](../crates/cyberspine-cognition/tests/replay.rs).
-Run the same pinned Qwen 0.5B checkpoint and quantization through local
-llama.cpp and Ollama adapters. Fix the prompt, context budget, sampling,
-seed where supported and timeout. Send only the validated input and prior
-summary. Keep the fake brain, labels, clock, limits and scorer unchanged.
-Reserve the validation case for deterministic fault injection and report
-natural model errors separately on the remaining cases.
+With an independently managed, trusted llama.cpp server already listening
+on 127.0.0.1:8080, explicitly enable the feature and request the model run.
 
-Decode strictly into the existing output contract, reject unknown fields
-and tool calls, and preserve loop validation for every citation and intent.
-Keep transport types outside cognition. Disable external fallback and
-verify offline operation. Record aggregate counts, versions, hardware,
-cold start, warm latency percentiles and resource usage on the same Windows
-PC. Retain no prompts, responses or payloads. No runtime has been evaluated.
+```sh
+cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --llama
+```
+
+This adds `llama` to the same report. The adapter sends no credentials and
+has no redirect, proxy, download or external fallback path. It requests
+only content, stop and truncated fields, temperature zero, seed 42 and
+64 generated tokens. The prompt specifies the rule, so this evaluates
+instruction following on synthetic events. Check offline and rejection
+counts before interpreting misses. Pin the checkpoint, quantization, server
+version and context size. Verify offline operation, resource use, latency
+and server logging on Windows before drawing conclusions. No real model
+or server has been evaluated.
 
 ## Regression evidence
 
@@ -84,3 +122,14 @@ quiet intervals. It assumes source and kind identify a comparable stream.
 A valid quiet observation of a different value can rearm the same peak
 even after one sample. Gaps alone cannot. This heuristic and the sample
 labels need further evaluation on more varied synthetic sequences.
+
+## Adapter choice
+
+Use the [llama.cpp server native completion contract](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+for a single non-streaming JSON completion with a constrained grammar.
+This avoids chat role templates and tool dispatch for the first experiment.
+Reuse workspace serde 1.0.230 and serde_json 1.0.157 (both maintained,
+MIT OR Apache-2.0, already locked) for typed serialization and strict
+decoding instead of a custom JSON parser. Rust std TCP suffices for the
+fixed loopback, connection-close subset. Revisit a maintained HTTP client
+before supporting broader framing or transports. No new external packages.

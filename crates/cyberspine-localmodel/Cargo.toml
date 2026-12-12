@@ -1,0 +1,21 @@
+[package]
+name = "cyberspine-localmodel"
+description = "Event-driven local model replay harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-cognition = { path = "../cyberspine-cognition" }
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+llama-http = []
+
+[[example]]
+name = "score"
+test = true
