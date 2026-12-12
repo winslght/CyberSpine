@@ -1,6 +1,7 @@
-//! Single-use ACP v1 adapter. No execution, persistence or ambient permissions.
+//! Single-use ACP v1 adapter. External process launches go through Workspace.
+mod process;
 mod stdio;
-pub use stdio::StdioAgent;
+pub use stdio::Workspace;
 
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +21,7 @@ pub enum Phase {
 pub enum Failure {
     InvalidInput,
     Protocol,
+    OutputLimit,
     Version,
     Remote,
     Transport,
@@ -54,6 +56,8 @@ pub struct Report {
     pub cancel_sent: bool,
     pub cancel_confirmed: bool,
     pub cleanup: Cleanup,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// A fresh peer per run. Bound both directions by the supplied absolute deadline.
@@ -76,6 +80,8 @@ pub trait Handler {
 pub struct Deny;
 impl Handler for Deny {}
 
+const CANCEL_GRACE: Duration = Duration::from_millis(250);
+
 pub struct Turn<'a> {
     pub cwd: &'a Path,
     pub prompt: &'a str,
@@ -83,7 +89,12 @@ pub struct Turn<'a> {
     pub cancel: &'a AtomicBool,
 }
 
+/// Protocol-only driver for injected transports. Use Workspace::run for processes.
 pub fn run(mut peer: impl Transport, turn: Turn<'_>, handler: &mut impl Handler) -> Report {
+    run_inner(&mut peer, turn, handler)
+}
+
+fn run_inner(peer: &mut impl Transport, turn: Turn<'_>, handler: &mut impl Handler) -> Report {
     let mut report = Report {
         phase: Phase::Initialize,
         outcome: Err(Failure::InvalidInput),
@@ -93,8 +104,10 @@ pub fn run(mut peer: impl Transport, turn: Turn<'_>, handler: &mut impl Handler)
         cancel_sent: false,
         cancel_confirmed: false,
         cleanup: Cleanup::Failed,
+        stdout_truncated: false,
+        stderr_truncated: false,
     };
-    report.outcome = exchange(&mut peer, turn, handler, &mut report);
+    report.outcome = exchange(peer, turn, handler, &mut report);
     report.cleanup = peer.cleanup();
     report
 }
@@ -161,7 +174,7 @@ fn exchange(
                 return Err(reason);
             }
             stopped = Some(reason);
-            until = Instant::now() + Duration::from_millis(250);
+            until = Instant::now() + CANCEL_GRACE;
             peer.send(
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
                 until,
@@ -203,7 +216,7 @@ fn exchange(
                         && interrupt().is_some()
                         && stopped.is_none()
                     {
-                        Instant::now() + Duration::from_millis(250)
+                        Instant::now() + CANCEL_GRACE
                     } else {
                         until
                     };

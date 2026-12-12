@@ -12,14 +12,16 @@ escaping. Revisit the SDK pin with registry access before expanding the subset.
 
 ## Contract
 
-One run owns one fresh peer. The caller supplies a trusted Command, restricted
-environment, isolated workspace, approved prompt and deadline budget. Direct
-process launch inherits the caller's privileges and environment unless restricted.
+One run owns one fresh peer. Use [Workspace::run](limb-containment.md)
+with a registered root, trusted executable and arguments, approved prompt and
+deadline budget. The adapter rebuilds the environment and binds the OS and
+session directories. The peer retains the caller's user privileges.
 No app or resident service calls this crate.
 
 * [Transport](https://agentclientprotocol.com/protocol/v1/transports) uses
   newline-delimited UTF-8 JSON-RPC 2.0 over stdio, capped here at 1 MiB per
-  frame including LF. Stderr is discarded. We check envelopes, response IDs,
+  frame including LF and 4 MiB total inbound. Stderr capture is transient
+  and capped at 64 KiB. We check envelopes, response IDs,
   current session and relevant fields only. Unknown methods abort the run.
 * [Initialize](https://agentclientprotocol.com/protocol/v1/initialization)
   with protocolVersion 1 and empty client capabilities. Reject other versions.
@@ -45,13 +47,11 @@ No app or resident service calls this crate.
   Blocking writes can defer flag handling until the deadline. A failed write
   may require immediate teardown without a cancel notification. Handlers must
   return promptly since the adapter cannot preempt them.
-* Always attempt direct-child termination and wait, including on success.
-  Drop backs up explicit cleanup. Check cleanup independently of turn outcome.
-  Process launch, OS reaping and synchronous callbacks are outside hard timeout
-  guarantees. Descendants can survive and hold worker pipe handles open.
-  Windows process-tree containment and leak testing remain open.
+* The watchdog tears down the Unix process group and waits for the leader.
+  Check cleanup independently of turn outcome. Escaped descendants can hold
+  pipes open. The Windows Job Object draft still needs compilation and testing.
 * Report records phase, stop or failure, update and permission decision counts,
-  cancel delivery/confirmation and cleanup. Decisions do not prove delivery or
+  cancel delivery/confirmation, truncation flags and cleanup. Decisions do not prove delivery or
   execution. Keep prompt, paths, IDs, payloads and peer errors out of audit.
   The resident agent must supply trusted correlation, timing and ledger writes.
 
@@ -60,7 +60,7 @@ No app or resident service calls this crate.
 Run `cargo test -p cyberspine-acp`. Scripted transports test policy and
 malformed exchanges. The stdio integration executable re-launches itself
 with a cleared environment as a fake agent. Linux pipes, streaming, denial,
-cancellation, timeout and direct-child reaping are real. Agent work is simulated.
+cancellation, timeout and process-group teardown are real. Agent work is simulated.
 
 Separately, the installed Linux `agy acp` answered a manual initialize-only
 probe with protocolVersion 1 and exited 0 after EOF. The probe used an empty
