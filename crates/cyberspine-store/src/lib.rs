@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+pub mod approvals;
 mod backup;
 pub use backup::BackupReceipt;
 
@@ -55,14 +56,24 @@ pub struct AuditEntry {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_file(path.as_ref(), true)
+    }
+
+    fn open_file(path: &Path, exclusive: bool) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_millis(250))?;
-        connection.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")?;
+        if exclusive {
+            connection.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")?;
+        }
         let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if mode != "wal" {
             return Err(StoreError::Invalid("WAL unavailable".into()));
         }
-        connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        if exclusive {
+            connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        } else {
+            connection.execute_batch("PRAGMA synchronous = FULL;")?;
+        }
         Self::initialize(connection)
     }
 
@@ -227,6 +238,9 @@ impl Store {
         subject: &str,
         detail: Value,
     ) -> Result<AuditEntry, StoreError> {
+        if action == approvals::ACTION {
+            return Err(StoreError::Invalid("reserved approval action".into()));
+        }
         let transaction = self.connection.transaction()?;
         let entry = Self::write_audit(&transaction, created_at_ms, actor, action, subject, detail)?;
         transaction.commit()?;
@@ -258,7 +272,7 @@ impl Store {
             subject,
             &detail_json,
         );
-        transaction.execute(
+        let written = transaction.execute(
             "INSERT INTO audit (
                 created_at_ms, actor, action, subject, detail_json,
                 previous_hash, hash
@@ -273,6 +287,9 @@ impl Store {
                 hash,
             ],
         )?;
+        if written != 1 {
+            return Err(StoreError::AuditChainBroken);
+        }
         let id = transaction.last_insert_rowid();
         Ok(AuditEntry {
             id,
@@ -287,7 +304,11 @@ impl Store {
     }
 
     pub fn verify_audit_chain(&self) -> Result<usize, StoreError> {
-        let mut statement = self.connection.prepare(
+        Self::verify_chain(&self.connection)
+    }
+
+    fn verify_chain(connection: &Connection) -> Result<usize, StoreError> {
+        let mut statement = connection.prepare(
             "SELECT created_at_ms, actor, action, subject, detail_json,
                     previous_hash, hash
              FROM audit ORDER BY id ASC",

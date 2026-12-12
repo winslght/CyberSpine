@@ -301,3 +301,233 @@ fn invalid_times_and_overflow_fail_closed() {
         Err(Error::CoolingDown)
     );
 }
+
+struct Database(std::path::PathBuf);
+
+impl Database {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cs-approvals-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("ledger")
+    }
+
+    fn open(&self) -> ApprovalBook {
+        ApprovalBook::open(self.path(), setup().0.registry, 20).unwrap()
+    }
+
+    fn pending(&self) -> (Challenge, ActionProposal, Policy) {
+        let policy = setup().1;
+        self.open()
+            .port(&policy, LocalMind, ID, 10, 100)
+            .propose(pair("demo", "edit"))
+            .unwrap();
+        let book = &mut self.open();
+        let challenge = book.request_confirmation(ID, NONCE, 11).unwrap();
+        let candidate = book.pending(&challenge).unwrap().clone();
+        (challenge, candidate, policy)
+    }
+
+    fn approved(&self) -> (Approval, ActionProposal, Policy) {
+        let (challenge, candidate, policy) = self.pending();
+        let approval = self.open().approve(&challenge, 12).unwrap();
+        (approval, candidate, policy)
+    }
+
+    fn states(&self) -> Vec<State> {
+        self.open()
+            .ledger
+            .records()
+            .unwrap()
+            .iter()
+            .map(|row| event(row).state)
+            .collect()
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn reopen_recovers_exact_grant_and_burns_id_and_nonce() {
+    let db = Database::new();
+    let (_, candidate, policy) = db.approved();
+    let mut book = db.open();
+    assert!(matches!(
+        book.recover_approval(&candidate, NonZeroU128::MIN, 13),
+        Err(Error::BindingMismatch)
+    ));
+    let mut changed = candidate.clone();
+    changed.expires_at_ms += 1;
+    assert!(matches!(
+        book.recover_approval(&changed, NONCE, 13),
+        Err(Error::BindingMismatch)
+    ));
+    let approval = book.recover_approval(&candidate, NONCE, 99).unwrap();
+    assert_eq!(
+        book.consume(&approval, &candidate, &Policy::default(), 99),
+        Err(Error::Denied)
+    );
+    book.consume(&approval, &candidate, &policy, 99).unwrap();
+    drop(book);
+    assert_eq!(
+        db.open().consume(&approval, &candidate, &policy, 99),
+        Err(Error::InvalidTransition)
+    );
+    assert_eq!(
+        db.states(),
+        [
+            State::Proposed,
+            State::Pending,
+            State::Approved,
+            State::Consumed
+        ]
+    );
+    assert_eq!(
+        db.open()
+            .port(&policy, TopBrain, ID, 99, 110)
+            .propose(candidate.action.clone()),
+        Err(Error::DuplicateProposal)
+    );
+    let next = ProposalId(u128::MAX);
+    db.open()
+        .port(&policy, TopBrain, next, 99, 110)
+        .propose(candidate.action)
+        .unwrap();
+    assert!(matches!(
+        db.open().request_confirmation(next, NONCE, 99),
+        Err(Error::ReusedNonce)
+    ));
+}
+
+#[test]
+fn expiry_on_failed_recovery_and_clock_survive_reopen() {
+    let db = Database::new();
+    let (approval, candidate, policy) = db.approved();
+    db.open().advance(90).unwrap();
+    assert_eq!(db.open().advance(89), Err(Error::ClockRollback));
+    assert!(matches!(
+        db.open().recover_approval(&candidate, NONCE, 100),
+        Err(Error::InvalidTransition)
+    ));
+    assert_eq!(
+        db.open().consume(&approval, &candidate, &policy, 99),
+        Err(Error::ClockRollback)
+    );
+    assert_eq!(
+        db.open().consume(&approval, &candidate, &policy, 101),
+        Err(Error::InvalidTransition)
+    );
+    assert_eq!(
+        db.states(),
+        [
+            State::Proposed,
+            State::Pending,
+            State::Approved,
+            State::Expired
+        ]
+    );
+}
+
+#[test]
+fn rejection_deadline_survives_changed_cooldown_and_source() {
+    let db = Database::new();
+    let (challenge, candidate, policy) = db.pending();
+    db.open().reject(&challenge, 12).unwrap();
+    assert_eq!(
+        db.states(),
+        [State::Proposed, State::Pending, State::Rejected]
+    );
+    let mut book = ApprovalBook::open(db.path(), setup().0.registry, 1).unwrap();
+    assert_eq!(
+        book.port(&policy, McpClient, ProposalId(2), 31, 100)
+            .propose(candidate.action.clone()),
+        Err(Error::CoolingDown)
+    );
+    book.port(&policy, McpClient, ProposalId(3), 31, 100)
+        .propose(pair("demo", "view"))
+        .unwrap();
+    drop(book);
+    db.open()
+        .port(&policy, TopBrain, ProposalId(2), 32, 100)
+        .propose(candidate.action)
+        .unwrap();
+}
+
+#[test]
+fn two_live_connections_race_for_one_consumption() {
+    let db = Database::new();
+    let (approval, candidate, policy) = db.approved();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        let race = |mut book: ApprovalBook| {
+            barrier.wait();
+            book.consume(&approval, &candidate, &policy, 13)
+        };
+        let first = db.open();
+        let second = db.open();
+        let one = threads.spawn(move || race(first));
+        let two = race(second);
+        let outcomes = [one.join().unwrap(), two];
+        assert!(outcomes.contains(&Ok(())));
+        assert!(outcomes.contains(&Err(Error::InvalidTransition)));
+    });
+    assert_eq!(
+        db.states(),
+        [
+            State::Proposed,
+            State::Pending,
+            State::Approved,
+            State::Consumed
+        ]
+    );
+}
+
+#[test]
+fn lost_consume_reply_after_process_exit_is_terminal() {
+    const CHILD: &str = "CS_TEST_APPROVAL_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let db = std::mem::ManuallyDrop::new(Database(path.into()));
+        let (approval, candidate, policy) = db.approved();
+        let mut book = db.open();
+        book.consume(&approval, &candidate, &policy, 13).unwrap();
+        // Exit without delivering a reply or running SQLite destructors.
+        std::process::exit(42);
+    }
+    let db = Database::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::lost_consume_reply_after_process_exit_is_terminal",
+        ])
+        .env(CHILD, &db.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let (_, _, _, candidate) = pending();
+    assert!(matches!(
+        db.open().recover_approval(&candidate, NONCE, 13),
+        Err(Error::InvalidTransition)
+    ));
+    assert_eq!(
+        db.states(),
+        [
+            State::Proposed,
+            State::Pending,
+            State::Approved,
+            State::Consumed
+        ]
+    );
+}

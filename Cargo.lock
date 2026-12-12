@@ -84,6 +84,7 @@ version = "0.1.0"
 dependencies = [
  "cyberspine-core",
  "cyberspine-policy",
+ "cyberspine-store",
  "serde_json",
 ]
 

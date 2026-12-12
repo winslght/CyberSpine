@@ -11,3 +11,4 @@ repository.workspace = true
 cyberspine-core = { path = "../cyberspine-core" }
 cyberspine-policy = { path = "../cyberspine-policy" }
 serde_json.workspace = true
+cyberspine-store = { path = "../cyberspine-store" }
