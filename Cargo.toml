@@ -18,6 +18,7 @@ members = [
   "crates/cyberspine-memory",
   "crates/cyberspine-manifest",
   "crates/cyberspine-topbrain",
+  "crates/cyberspine-journal",
   "crates/cyberspine-store",
   "crates/cyberspine-sensing",
   "crates/cyberspine-sensing-win",
