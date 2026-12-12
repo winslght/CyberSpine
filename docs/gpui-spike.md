@@ -25,24 +25,29 @@ host into the single binary until Windows validation and lock review.
 
 The [window guide](https://gpui-kit.com/docs/window/) documents the Kit
 Root wrapper and asynchronous open task. Initialize once, detach the task
-with error logging, and keep one view entity. The compact Fluent-style rail
-uses standard buttons, a page heading and a decorative system accent sampled
-once at startup. Kit supplies theme colors. Request Mica via
+with error logging, and keep one view entity. The shell uses a decorative system
+accent sampled once at startup and Kit theme colors. Request Mica via
 [WindowOptions.window_background](https://docs.rs/gpui-kit/latest/gpui_kit/struct.WindowOptions.html).
 The [enum reference](https://docs.rs/gpui-kit/latest/gpui_kit/enum.WindowBackgroundAppearance.html)
 served 0.12.0 when checked, so reconfirm MicaBackdrop against 0.13.0 on build.
 Check whether Root paints over the material. Use --opaque if composition
-fails or contrast suffers. No polling, global hooks or automatic activation
-on page changes.
+fails or contrast suffers. No global hooks or automatic activation.
 
-The four pages show disconnected state. Unknown permissions and missing
-history say nothing about collection or sharing. No sensor controls,
-persistence, export, deletion or agent calls. Confirmation is a separate
-state model for a workspace proposal. Closing, expiry or disconnect removes
-review details. No affirmative path, token, execution, audit write or simulated
-rejection. A future agent must authenticate the session, bind exact parameters
-and expiry, recheck policy and record outcomes including rejection cooldown.
-Keep dismissal distinct from an explicit rejection.
+The [portable shell](ui-shell.md) receives deterministic fixtures through
+`cyberspine_ui::preview::Preview`. F6 cycles running, paused, quiet and
+locked. Each starts a fresh session with status focused and two synthetic
+reviews expiring after 60 and 120 seconds. Lock hides both. A one-second
+refresh runs while reviews are visible. The display uses no animations,
+even when reduced motion is off. Audit history uses fixed category labels
+only. Unavailable history cannot establish that nothing happened.
+
+This is a keyboard-only preview with one GPUI focus handle. The triangle
+marks logical focus within the shell. Tab and Shift+Tab follow shell order.
+Escape dismisses the focused review. Enter or Space on Deny requests
+denial. Ctrl+Enter within a card requests approval after one continuous
+second of card focus. A local intent removes that fixture card and leaves
+only a decision label. No agent calls, grants, execution, storage, audit
+writes or cooldown. The labels cannot identify a real workspace for consent.
 
 ## Run on the Windows PC
 
@@ -78,14 +83,13 @@ titles, typed text and screenshots.
    without accent. Change accent, relaunch and compare. Test remote desktop
    or unsupported composition and record startup errors and fallback.
 2. Check [focus](https://gpui-kit.com/docs/focus/) from launch. Tab and
-   Shift+Tab should visit the four buttons in visual order and reverse.
-   Activate with Enter and Space, then mouse. Verify focus indication,
-   no jump on redraw, Alt+Tab away and back, minimize, restore, Alt+F4 and
-   process exit. Check coexistence with existing tray menus and hotkeys.
-   This host registers neither. Future confirmation should focus Cancel,
-   dismiss on Escape, restore the invoker and never approve on focus loss.
-3. With Narrator and Accessibility Insights inspect button names, roles,
-   focus, heading change announcements and reading order using the
+   Shift+Tab should traverse the logical list in both directions. Check
+   early Ctrl+Enter, plain Enter, held keys, expiry during navigation and
+   F6 while focused. Verify Alt+Tab and minimize/restore reset focus and
+   clear eligibility. Check Alt+F4 and process exit. Test coexistence
+   with tray menus and hotkeys. This host registers neither.
+3. With Narrator and Accessibility Insights inspect status text, roles,
+   logical focus, change announcements and reading order using the
    [AccessKit guidance](https://gpui-kit.com/docs/accessibility/).
    Switch Chinese/Japanese IMEs during navigation. No editable field exists,
    so preedit, candidate positioning, commit and cancellation need a later
@@ -96,7 +100,7 @@ titles, typed text and screenshots.
 5. Time five release launches to first usable frame excluding build time.
    After 30 seconds warmup, sample CPU, GPU, private bytes, working set
    and handle count every 5 seconds for 5 minutes visible and minimized.
-   Repeat after 100 page changes and 20 minimize/restore cycles. Compare
+   Repeat after 100 fixture changes and 20 minimize/restore cycles. Compare
    opaque and Mica medians and peaks. Investigate sustained idle rendering,
    memory growth or leaked handles before integration.
 

@@ -1,6 +1,7 @@
-use cyberspine_ui::{Dashboard, Page};
-use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, v_flex};
+use cyberspine_ui::preview::Preview as Model;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
+use std::time::{Duration, Instant};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 
 fn accent_rgb() -> u32 {
@@ -11,58 +12,89 @@ fn accent_rgb() -> u32 {
 }
 
 struct Preview {
-    model: Dashboard,
+    model: Model,
     focus: FocusHandle,
     accent: u32,
+    opaque: bool,
+    refresh_pending: bool,
+}
+
+impl Preview {
+    fn reset_focus(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.model.blur(Instant::now());
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let mods = &stroke.modifiers;
+        if event.is_held
+            || event.prefer_character_input
+            || mods.alt
+            || mods.platform
+            || mods.function
+            || !window.is_window_active()
+            || !self.focus.is_focused(window)
+        {
+            return;
+        }
+        if self
+            .model
+            .key(&stroke.key, mods.control, mods.shift, Instant::now())
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+        }
+    }
 }
 
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rail = v_flex().w(px(196.)).gap_2().child("CyberSpine · Preview");
-        for page in Page::ALL {
-            let button = Button::new(page.title())
-                .label(page.title())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.model.page = page;
+        let frame = self.model.frame(Instant::now());
+        if frame.ticking && !self.refresh_pending {
+            self.refresh_pending = true;
+            let timer = cx.background_executor().timer(Duration::from_secs(1));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_pending = false;
                     cx.notify();
-                }));
-            let mut marker = div().w(px(3.)).h(px(18.)).rounded_md();
-            if page == self.model.page {
-                marker = marker.bg(rgb(self.accent));
-            }
-            rail = rail.child(h_flex().gap_2().items_center().child(marker).child(button));
+                });
+            })
+            .detach();
         }
-
-        let title = self.model.page.title();
         let content = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .rounded_lg()
+            .id("fixture")
+            .role(Role::Status)
+            .aria_label("Disconnected fixture reviews")
             .bg(cx.theme().background)
+            .border_l_4()
+            .border_color(rgb(self.accent))
             .p_4()
-            .child(
-                div()
-                    .id("page")
-                    .role(Role::Status)
-                    .aria_label(title)
-                    .text_lg()
-                    .child(title),
-            )
-            .children(self.model.lines().into_iter().map(|line| div().child(line)));
+            .gap_3()
+            .children(frame.rows.into_iter().map(|line| div().child(line)));
 
-        let mut frame = h_flex()
+        let mut root = v_flex()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
             .size_full()
-            .items_stretch()
             .text_color(cx.theme().foreground)
             .text_sm()
             .p_4()
-            .gap_3();
-        if self.model.settings.opaque {
-            frame = frame.bg(cx.theme().background);
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .child("CyberSpine   /   Offline fixtures   ·   Local intents only"),
+            )
+            .child(content)
+            .child("F6  Next fixture     Tab / Shift+Tab  Navigate     Esc  Dismiss review")
+            .child("Enter / Space on Deny     Ctrl+Enter  Approve after 1s of card focus");
+        if self.opaque {
+            root = root.bg(cx.theme().background);
         }
-        frame.child(rail).child(content)
+        root
     }
 }
 
@@ -75,10 +107,10 @@ pub fn run() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(720.), px(380.)),
+                    size(px(760.), px(540.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(620.), px(320.))),
+                window_min_size: Some(size(px(660.), px(500.))),
                 window_background: if opaque {
                     WindowBackgroundAppearance::Opaque
                 } else {
@@ -91,10 +123,13 @@ pub fn run() {
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);
-                    let mut model = Dashboard::default();
-                    model.settings.opaque = opaque;
+                    cx.on_blur(&focus, window, Preview::reset_focus).detach();
+                    cx.observe_window_activation(window, Preview::reset_focus)
+                        .detach();
                     Preview {
-                        model,
+                        model: Model::new(Instant::now()),
+                        opaque,
+                        refresh_pending: false,
                         focus,
                         accent: accent_rgb(),
                     }
