@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/cyberspine-actions",
   "crates/cyberspine-agent",
+  "crates/cyberspine-resident",
   "crates/cyberspine-ipc",
   "crates/cyberspine-core",
   "crates/cyberspine-policy",

@@ -77,6 +77,7 @@ detail.
 | `cyberspine-topbrain` | [Offline provider projection, wire formats and plan validation](top-brain-provider.md) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | [Authenticated local reads](local-ipc.md) over Unix sockets, Windows pipes unverified |
+| `cyberspine-resident` | [Portable lifecycle, work budgets and source admission](resident-lifecycle.md) |
 | `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider. Tray and scheduling planned |
 | `cyberspine-ui` | [Portable view models and standalone Windows GPUI preview](gpui-spike.md) |
 | `cyberspine-app` | single-binary entry point and role dispatch |

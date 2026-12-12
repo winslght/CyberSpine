@@ -186,6 +186,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-resident"
+version = "0.1.0"
+
+[[package]]
 name = "cyberspine-sensing"
 version = "0.1.0"
 dependencies = [
