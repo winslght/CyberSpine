@@ -44,6 +44,34 @@ cooldown, execute or write audit history. No live decision path is wired.
 When `reduced_motion` is true, skip transitions and animation. Preserve focus,
 feedback and countdown updates regardless of motion preferences.
 
+## Read-only timeline pages
+
+Use `cyberspine_ui::shell::timeline::page` for chronological display.
+The shell still chooses its audit window by ID as described above. Build a
+fixed event slice from that window with `Event::audit` and from timestamped
+sensing status with `Event::sensing`. The latter accepts the availability
+from `Health::sensing`. Keep the audit feed's availability visible separately.
+Only supply proposal, confirmation and action categories for explicit events
+of those kinds. A review alone implies no decision or execution.
+
+Supply the source privacy classification separately since `TimelineEntry`
+does not carry it. Use Restricted when unknown. Only pass pre-reviewed
+display labels in `redacted_summary`. Filtering controls, line separators
+and directional overrides and limiting labels to 120 Unicode scalar values
+cannot redact arbitrary prose. Never supply raw details. An optional numeric
+correlation ID must come from trusted metadata. Sensitive and restricted
+events keep only age, category, severity, a quiet flag and a Hidden marker.
+They carry neither text nor correlation ID. Set `resident` only from
+contemporaneous status. Group as quiet only for explicit Quiet observations.
+
+Call `page(&events, now_ms, None, limit)` and pass the returned `next` as
+the cursor until it is absent. Keep the slice, order and Unix millisecond
+reference time fixed across pages. Restart on snapshot replacement. Each
+page scans the slice with bounded scratch space and returns 1–32 rows when
+available. Newest timestamps come first with input order breaking ties.
+Render elapsed whole minutes or Future for clock skew. No exact timestamp
+is included in a row.
+
 ## Unverified Windows host work
 
 Build and run GPUI on an interactive Windows desktop. Verify IME composition,

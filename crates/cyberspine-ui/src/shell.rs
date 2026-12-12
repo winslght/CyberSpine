@@ -1,4 +1,6 @@
 //! Portable, single-session presentation state. See docs/ui-shell.md.
+pub mod timeline;
+
 use crate::confirmation::review::{ReviewModel, ReviewState, ReviewView};
 use crate::settings_confirmation::{
     ConfirmationAudit, ConfirmationHandler, DenyReason, SettingsIntent, SettingsReview,
@@ -53,7 +55,7 @@ pub struct TimelineEntry {
 
 pub const TIMELINE_CAP: usize = 32;
 
-fn timeline(rows: &[AuditInput<'_>]) -> Vec<TimelineEntry> {
+fn recent_audit(rows: &[AuditInput<'_>]) -> Vec<TimelineEntry> {
     let mut recent = BTreeMap::new();
     for row in rows {
         let kind = match row.action {
@@ -223,7 +225,7 @@ impl Shell {
         }
         self.status = Some((snapshot.sequence, snapshot.resident, snapshot.health));
         self.reduced_motion = snapshot.reduced_motion;
-        self.timeline = timeline(snapshot.audit);
+        self.timeline = recent_audit(snapshot.audit);
         let mut next = BTreeMap::new();
         for &review in snapshot.reviews {
             let id = review.identity.proposal_id;
