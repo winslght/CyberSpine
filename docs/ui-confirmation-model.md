@@ -1,8 +1,8 @@
 # Portable confirmation model
 
 `cyberspine_ui::confirmation::ConfirmationModel` describes one presentation of
-one pending action. It has no connection to the GPUI preview or the older
-`Confirmation` review card. An `Approved` outcome records local UI intent only.
+one pending action. The GPUI fixture preview uses it through the shell
+and review projection. An `Approved` outcome records local UI intent only.
 The resident agent retains responsibility for session authentication, exact
 proposal and parameter binding, policy, expiry, execution and audit.
 

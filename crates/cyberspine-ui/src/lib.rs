@@ -2,6 +2,7 @@
 use cyberspine_core::{Availability, RiskLevel, TimestampMs};
 
 pub mod confirmation;
+pub mod preview;
 pub mod shell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
