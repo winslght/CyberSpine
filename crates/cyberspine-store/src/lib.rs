@@ -222,6 +222,27 @@ impl Store {
         )
     }
 
+    /// Resident revocation is audited separately so a failed audit cannot
+    /// roll back erasure. Foreign keys and event_delete remove heads and
+    /// search entries. Markers have no source, so forget all of them.
+    pub fn purge_cached_source(&mut self, source: &str) -> Result<(), StoreError> {
+        let tx = self.connection.transaction()?;
+        tx.execute("DELETE FROM events WHERE source = ?1", [source])?;
+        tx.execute("DELETE FROM private_markers", [])?;
+        // A trigger can silently ignore a DELETE. Never acknowledge a
+        // purge that would permit those rows to resurface on reactivation.
+        if tx
+            .prepare(
+                "SELECT 1 FROM events WHERE source = ?1 UNION ALL SELECT 1 FROM private_markers",
+            )?
+            .exists([source])?
+        {
+            return Err(StoreError::Invalid("source purge incomplete".into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn clear_current_source(&mut self, source: &str) -> Result<(), StoreError> {
         self.connection
             .execute("DELETE FROM current_state WHERE source = ?1", [source])?;

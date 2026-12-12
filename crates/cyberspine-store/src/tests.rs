@@ -796,3 +796,29 @@ fn recomputed_digest_does_not_hide_broken_chain_or_malformed_database() {
         assert!(!target.exists());
     }
 }
+
+#[test]
+fn source_revocation_removes_all_versions_search_and_unattributed_markers() {
+    let mut store = Store::open_in_memory().unwrap();
+    let source = fact("first", 1);
+    let mut other = fact("other", 3);
+    other.source = "other".into();
+    let mut private = fact("private", 4);
+    private.privacy = PrivacyLevel::Sensitive;
+    for item in [&source, &fact("second", 2), &other, &private] {
+        store.append_audited_fact(item, 4).unwrap();
+    }
+    store.purge_cached_source(&source.source).unwrap();
+    assert_eq!(store.current_facts(5).unwrap(), [other.clone()]);
+    assert_eq!(store.recent_facts(5).unwrap(), [other]);
+    let counts: (i64, i64) = store
+        .connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM event_search), (SELECT count(*) FROM private_markers)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 0));
+    assert_eq!(store.verify_empty_audit_details().unwrap(), 4);
+}

@@ -83,7 +83,7 @@ impl<A: AuditSink> ResidentController<A> {
             return None;
         }
         Some(SettingsConsent {
-            epoch: self.epoch.clone(),
+            epoch: self.generations.revision.clone(),
             digest: digest(next),
             issued: clock.unix_ms,
         })
@@ -94,6 +94,7 @@ impl<A: AuditSink> ResidentController<A> {
         clock: Clock,
         next: &Settings,
         proof: Option<&SettingsConsent>,
+        widening: bool,
     ) -> Option<&'static str> {
         if !matches!(self.policy.state(), State::Running | State::Paused(_))
             || self
@@ -105,7 +106,7 @@ impl<A: AuditSink> ResidentController<A> {
             return Some("invalid_state");
         }
         if let Some(proof) = proof {
-            if !Arc::ptr_eq(&self.epoch, &proof.epoch)
+            if !Arc::ptr_eq(&self.generations.revision, &proof.epoch)
                 || clock.unix_ms < proof.issued
                 || clock.unix_ms.abs_diff(proof.issued) >= 60_000
             {
@@ -115,7 +116,7 @@ impl<A: AuditSink> ResidentController<A> {
                 return Some("snapshot_mismatch");
             }
         }
-        if widens(&self.settings, next) {
+        if widening {
             if proof.is_none() {
                 return Some("consent_required");
             }
@@ -132,15 +133,25 @@ impl<A: AuditSink> ResidentController<A> {
         None
     }
 
+    pub fn audit_degraded(&self) -> bool {
+        !self.pending.records.is_empty() || !self.pending.purges.is_empty()
+    }
+
+    /// May also be called after shutdown. Only committed entries leave the FIFO.
+    pub fn flush_revocations(&mut self) -> Result<(), Error> {
+        let mut state = self.agent.state()?;
+        self.pending.flush(&mut state.store)
+    }
+
     pub fn apply_settings(
         &mut self,
         clock: Clock,
         next: Settings,
         proof: Option<SettingsConsent>,
     ) -> Result<(), Error> {
-        let mut state = self.agent.state.lock().map_err(|_| Error::Unavailable)?;
-        if let Some(reason) = self.rejection(clock, &next, proof.as_ref()) {
-            state.store.append_audit(
+        let widening = widens(&self.settings, &next);
+        if let Some(reason) = self.rejection(clock, &next, proof.as_ref(), widening) {
+            self.agent.state()?.store.append_audit(
                 clock.unix_ms,
                 "agent",
                 "settings_rejected",
@@ -149,53 +160,67 @@ impl<A: AuditSink> ResidentController<A> {
             )?;
             return Err(Error::Rejected);
         }
-        let mut changes = Vec::new();
+        let record = Record {
+            time: clock.unix_ms,
+            action: "settings_applied",
+            subject: if proof.is_some() {
+                "confirmed"
+            } else {
+                "non_widening"
+            },
+        };
+        if widening {
+            // Mixed snapshots are atomic and require the widening gate.
+            let shared = self.agent.state.clone();
+            let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
+            self.pending.flush(&mut state.store)?;
+            if let Err(error) = record.write(&mut state.store) {
+                let _ = state.store.append_audit(
+                    clock.unix_ms,
+                    "agent",
+                    "settings_rejected",
+                    "audit_failure",
+                    serde_json::Value::Null,
+                );
+                return Err(error);
+            }
+            self.publish(&mut state, clock, next);
+            // A mixed snapshot can also revoke sources.
+            let _ = self.pending.flush(&mut state.store);
+        } else {
+            self.narrow(clock, next, record);
+        }
+        Ok(())
+    }
+
+    pub(super) fn revoke_all(&mut self, clock: Clock) {
+        let record = Record {
+            time: clock.unix_ms,
+            action: "emergency_stop",
+            subject: "resident",
+        };
+        self.narrow(clock, self.settings.revoked(), record);
+    }
+
+    fn narrow(&mut self, clock: Clock, next: Settings, record: Record) {
+        // Even a poisoned read lock must not prevent closing access. Leave
+        // the poison set so subsequent reads and widening still fail closed.
+        let shared = self.agent.state.clone();
+        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish(&mut state, clock, next);
+        self.pending.push(record);
+        let _ = self.pending.flush(&mut state.store);
+    }
+
+    fn publish(&mut self, state: &mut crate::State, clock: Clock, next: Settings) {
+        configure(&mut self.policy, &next, clock);
+        let mut disabled = false;
         for (id, source) in SOURCES {
             let enabled = next.collects(source);
             if enabled == self.settings.collects(source) {
                 continue;
             }
             let name = &self.bindings[&id];
-            // Disabled rows are invisible to every live read. Purge them
-            // before reactivation so failed preparation never changes a live view.
-            if enabled && let Err(error) = state.store.clear_current_source(name) {
-                state.store.append_audit(
-                    clock.unix_ms,
-                    "agent",
-                    "settings_rejected",
-                    "storage",
-                    serde_json::Value::Null,
-                )?;
-                return Err(error.into());
-            }
-            changes.push((id, name, enabled));
-        }
-        if let Err(error) = state.store.append_audit(
-            clock.unix_ms,
-            "agent",
-            "settings_applied",
-            if proof.is_some() {
-                "confirmed"
-            } else {
-                "non_widening"
-            },
-            serde_json::Value::Null,
-        ) {
-            // A failing ledger may refuse both writes. Never publish access.
-            state.store.append_audit(
-                clock.unix_ms,
-                "agent",
-                "settings_rejected",
-                "audit_failure",
-                serde_json::Value::Null,
-            )?;
-            return Err(error.into());
-        }
-
-        // No fallible operation, callback or observer after the ledger commit.
-        // register() owns the one-to-one binding and never removes a sensor.
-        configure(&mut self.policy, &next, clock);
-        for (id, name, enabled) in changes {
             let _ = self.policy.apply(clock, Command::SetEnabled(id, enabled));
             assert!(self.agent.registry.set_enabled(name, enabled));
             state
@@ -203,16 +228,87 @@ impl<A: AuditSink> ResidentController<A> {
                 .get_mut(name)
                 .expect("bound sensor")
                 .enabled = enabled;
+            self.generations.sources.insert(id, Arc::new(()));
             if !enabled {
-                state.memory = Default::default();
-                self.agent.cognition = cyberspine_cognition::CognitionLoop::new(
-                    Default::default(),
-                    self.agent.cooldown,
-                );
+                disabled = true;
+                self.pending.purges.insert(name.clone());
             }
         }
+        if disabled {
+            // Neither episodes nor cognition summaries carry reliable provenance.
+            state.memory = Default::default();
+            self.agent.cognition =
+                cyberspine_cognition::CognitionLoop::new(Default::default(), self.agent.cooldown);
+        }
         self.settings = next;
-        self.epoch = Arc::new(());
+        self.generations.revision = Arc::new(());
+    }
+}
+
+const CAPACITY: usize = 64;
+
+struct Record {
+    time: i64,
+    action: &'static str,
+    subject: &'static str,
+}
+
+impl Record {
+    fn write(&self, store: &mut super::Store) -> Result<(), Error> {
+        store.append_audit(
+            self.time,
+            "agent",
+            self.action,
+            self.subject,
+            serde_json::Value::Null,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pending {
+    records: std::collections::VecDeque<Record>,
+    overflow: Option<i64>,
+    purges: std::collections::BTreeSet<String>,
+}
+
+impl Pending {
+    fn push(&mut self, record: Record) {
+        if self.records.len() == CAPACITY {
+            let lost = self.records.pop_front().unwrap();
+            self.overflow.get_or_insert(lost.time);
+        }
+        self.records.push_back(record);
+    }
+
+    fn flush(&mut self, store: &mut super::Store) -> Result<(), Error> {
+        // A fault on one source must not defer erasure of the others.
+        let mut failure = None;
+        self.purges
+            .retain(|name| match store.purge_cached_source(name) {
+                Ok(()) => false,
+                Err(error) => {
+                    failure = Some(error);
+                    true
+                }
+            });
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        if let Some(time) = self.overflow {
+            Record {
+                time,
+                action: "revocation_overflow",
+                subject: "resident",
+            }
+            .write(store)?;
+            self.overflow = None;
+        }
+        while let Some(record) = self.records.front() {
+            record.write(store)?;
+            self.records.pop_front();
+        }
         Ok(())
     }
 }

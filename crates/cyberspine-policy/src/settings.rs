@@ -122,6 +122,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Emergency shutdown must never change time basis or raise a budget.
+    pub fn revoked(&self) -> Self {
+        let mut next = self.clone();
+        next.collection.clear();
+        next.top_brain = false;
+        next.limbs = false;
+        next.budget.inferences_per_minute = 0;
+        next
+    }
+
     pub fn schema_version(&self) -> u32 {
         match self.quiet.basis {
             QuietBasis::LegacyUtc => 1,

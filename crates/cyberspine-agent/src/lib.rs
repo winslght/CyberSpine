@@ -300,7 +300,7 @@ impl Agent {
         mind: &mut dyn LocalMind,
         brain: &mut dyn TopBrain,
     ) -> Result<Step, Error> {
-        self.tick_authorized(now, mind, Some(brain))
+        self.tick_authorized(now, mind, Some(brain), &|| true)
     }
 
     fn tick_authorized(
@@ -308,10 +308,12 @@ impl Agent {
         now: TimestampMs,
         mind: &mut dyn LocalMind,
         brain: Option<&mut dyn TopBrain>,
+        current: &dyn Fn() -> bool,
     ) -> Result<Step, Error> {
         let snapshot = self.state()?.snapshot(now)?;
         let mut guarded = GuardedBrain {
             state: &self.state,
+            current,
             brain,
         };
         self.cognition
@@ -326,6 +328,7 @@ impl Agent {
 
 struct GuardedBrain<'a, 'b> {
     state: &'a Mutex<State>,
+    current: &'a dyn Fn() -> bool,
     brain: Option<&'b mut dyn TopBrain>,
 }
 
@@ -340,7 +343,8 @@ impl TopBrain for GuardedBrain<'_, '_> {
             .lock()
             .map_err(|_| ModelError::ProviderUnavailable)?;
         let sensitive = state.sensitive.clone();
-        let allowed = self.brain.is_some()
+        let allowed = (self.current)()
+            && self.brain.is_some()
             && sensitive.with_gate(|gate| {
                 gate.check_text(&request.escalation.question) == Verdict::Allow
                     && request
@@ -368,7 +372,11 @@ impl TopBrain for GuardedBrain<'_, '_> {
             return Err(ModelError::Privacy);
         }
         let brain = self.brain.as_deref_mut().ok_or(ModelError::Privacy)?;
-        sensitive.during_plan(|| brain.plan(request))
+        let response = sensitive.during_plan(|| brain.plan(request))?;
+        if !(self.current)() {
+            return Err(ModelError::Privacy);
+        }
+        Ok(response)
     }
 }
 

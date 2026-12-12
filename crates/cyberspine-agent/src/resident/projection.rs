@@ -104,13 +104,16 @@ impl<A: AuditSink> ResidentController<A> {
         };
         let history = self.audited_history(clock, session, clearance)?;
         let snapshot = self.agent.state()?.snapshot_for(clock.unix_ms, clearance)?;
-        cyberspine_cognition::reflect(
+        let stamp = self.generations.capture();
+        let result = cyberspine_cognition::reflect(
             clock.unix_ms,
             &snapshot,
             &history,
-            &mut super::mind::Limited(mind, caps),
+            &mut super::mind::Limited(mind, caps, &|| self.generations.current(&stamp)),
         )
         .map(Some)
-        .map_err(Error::Cognition)
+        .map_err(Error::Cognition);
+        self.generations.check(&stamp)?;
+        result
     }
 }

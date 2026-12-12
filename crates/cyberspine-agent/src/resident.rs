@@ -1,4 +1,6 @@
 //! Synchronous host. No collector or provider can run between commands.
+mod generation;
+pub use generation::SourceCallback;
 mod jobs;
 mod mind;
 mod projection;
@@ -17,7 +19,7 @@ pub use cyberspine_scheduler::{Job, JobId, JobKind, MissedRun, Schedule};
 pub use cyberspine_sensing::{Sensor, SensorDescriptor};
 pub use jobs::JobOutcome;
 pub use projection::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
 #[derive(Debug, PartialEq, Eq)]
@@ -46,7 +48,8 @@ pub struct ResidentController<A: AuditSink> {
     bindings: BTreeMap<SourceId, String>,
     audit: A,
     settings: Settings,
-    epoch: Arc<()>,
+    generations: generation::Generations,
+    pending: settings::Pending,
 }
 
 impl<A: AuditSink> ResidentController<A> {
@@ -86,7 +89,8 @@ impl<A: AuditSink> ResidentController<A> {
         settings::configure(&mut policy, &settings, clock);
         Ok(Self {
             settings,
-            epoch: Arc::new(()),
+            generations: Default::default(),
+            pending: Default::default(),
             agent: Agent::new_at(Store::open_in_memory()?, cooldown, clock.unix_ms)?,
             policy,
             // Handlers run serially. Admit the whole batch without dropping
@@ -111,7 +115,14 @@ impl<A: AuditSink> ResidentController<A> {
 
     fn apply(&mut self, clock: Clock, command: Command) {
         // Faults remain visible via policy().recovery() until acknowledged.
+        let was_running = self.policy.state() == State::Running;
         let _ = self.policy.apply(clock, command);
+        // Pause/resume invalidates outstanding reads even at the same settings revision.
+        if was_running && self.policy.state() != State::Running {
+            for epoch in self.generations.sources.values_mut() {
+                *epoch = Default::default();
+            }
+        }
     }
 
     pub fn start(&mut self, clock: Clock) {
@@ -131,6 +142,10 @@ impl<A: AuditSink> ResidentController<A> {
     }
 
     pub fn stop(&mut self, clock: Clock) {
+        if self.policy.state() == State::Stopped {
+            return;
+        }
+        self.revoke_all(clock);
         self.apply(clock, Command::Shutdown);
         // All polls, calls and audit writes finish inline under &mut self.
         self.apply(clock, Command::DrainProgress(0));
@@ -147,8 +162,8 @@ impl<A: AuditSink> ResidentController<A> {
         Ok(())
     }
 
-    /// The adapter supplies its bound ID independently of the untrusted fact.
-    pub fn admit(&mut self, clock: Clock, id: SourceId, fact: &Fact) -> Result<bool, Error> {
+    #[cfg(test)]
+    pub(crate) fn admit(&mut self, clock: Clock, id: SourceId, fact: &Fact) -> Result<bool, Error> {
         self.apply(clock, Command::Tick);
         self.ingest(clock, Some(id), fact)
     }
@@ -178,8 +193,10 @@ impl<A: AuditSink> ResidentController<A> {
         if self.policy.state() != State::Running {
             return Ok(0);
         }
+        let stamp = self.generations.capture();
         let mut inserted = 0;
         for (name, facts) in self.agent.registry.collect_batches(clock.unix_ms) {
+            self.generations.check(&stamp)?;
             let id = self
                 .bindings
                 .iter()
@@ -236,6 +253,11 @@ impl<A: AuditSink> ResidentController<A> {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_agent(&self) -> &Agent {
+        &self.agent
+    }
+
+    #[cfg(test)]
     pub(crate) fn install_test_store(&mut self, store: Store) {
         self.agent.state().unwrap().store = store;
     }
@@ -265,7 +287,10 @@ impl<A: AuditSink> ResidentController<A> {
             return Err(Error::Rejected);
         }
         task.validate().map_err(Error::Cognition)?;
-        dispatch(task)
+        let stamp = self.generations.capture();
+        let result = dispatch(task);
+        self.generations.check(&stamp)?;
+        result
     }
 
     pub fn tick(
@@ -278,8 +303,15 @@ impl<A: AuditSink> ResidentController<A> {
             return Ok(None);
         };
         let brain = self.settings.top_brain_enabled().then_some(brain);
-        self.agent
-            .tick_authorized(clock.unix_ms, &mut mind::Limited(mind, caps), brain)
-            .map(Some)
+        let stamp = self.generations.capture();
+        let current = || self.generations.current(&stamp);
+        let result = self.agent.tick_authorized(
+            clock.unix_ms,
+            &mut mind::Limited(mind, caps, &current),
+            brain,
+            &current,
+        );
+        self.generations.check(&stamp)?;
+        result.map(Some)
     }
 }

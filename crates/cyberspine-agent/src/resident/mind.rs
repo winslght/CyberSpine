@@ -12,7 +12,7 @@ pub trait Metered {
     fn generated_tokens(&self) -> Option<u32>;
 }
 
-pub(super) struct Limited<'a, M>(pub &'a mut M, pub ModelCaps);
+pub(super) struct Limited<'a, M>(pub &'a mut M, pub ModelCaps, pub &'a dyn Fn() -> bool);
 
 impl<M: Metered> Limited<'_, M> {
     fn run(
@@ -32,6 +32,9 @@ impl<M: Metered> Limited<'_, M> {
             || Instant::now() >= deadline
         {
             return Err(Error::LimitExceeded);
+        }
+        if !(self.2)() {
+            return Err(Error::Privacy);
         }
         Ok(output)
     }

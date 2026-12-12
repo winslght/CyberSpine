@@ -238,7 +238,7 @@ fn failed_attempts_consume_the_rolling_budget_across_reconfiguration() {
 }
 
 #[test]
-fn fixed_audit_codes_and_failed_audit_commit_preserve_live_state() {
+fn failed_audit_blocks_widening_but_revokes_and_flushes_in_order() {
     let path = std::env::temp_dir().join(format!(
         "settings-{}-{}.db",
         std::process::id(),
@@ -265,16 +265,71 @@ fn fixed_audit_codes_and_failed_audit_commit_preserve_live_state() {
     db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.action='settings_applied' BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
     drop(db);
     host.install_test_store(Store::open(&path).unwrap());
-    let disabled = change(&host, "power=true", "power=false");
+    let wider = change(&host, "timeout_ms=2000", "timeout_ms=2001");
+    let proof = host.confirm_settings(at(2), &wider, Consent::Explicit);
     assert!(matches!(
-        host.apply_settings(at(2), disabled, None),
+        host.apply_settings(at(2), wider, proof),
         Err(Error::Store(_))
     ));
     assert_eq!(host.settings(), &next);
     assert_eq!(host.policy().high_water_ms(), Some(1));
-    assert_eq!(host.verify_empty_audit_details().unwrap(), 3);
     assert_eq!(host.poll(at(2)).unwrap(), 1);
+
+    let disabled = change(&host, "power=true", "power=false");
+    host.apply_settings(at(3), disabled, None).unwrap();
+    assert!(host.audit_degraded());
+    assert!(!host.policy().may_collect(Power));
+    assert_eq!(host.poll(at(3)).unwrap(), 0);
     assert_eq!(calls.get(), 1);
+    assert!(
+        host.test_agent()
+            .state()
+            .unwrap()
+            .store
+            .recent_facts(10)
+            .unwrap()
+            .is_empty()
+    );
+    let disabled = change(&host, "limbs=true", "limbs=false");
+    host.apply_settings(at(4), disabled, None).unwrap();
+    assert!(
+        host.dispatch_limb::<()>(at(4), Unlocked, &task(), |_| panic!())
+            .is_err()
+    );
+
+    // Only the second pending row fails. A fresh widening would succeed
+    // at the sink, but must wait behind that row.
+    host.install_test_store(Store::open_in_memory().unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER refuse; CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.created_at_ms=4 BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+    drop(db);
+    host.install_test_store(Store::open(&path).unwrap());
+    let proof = host.confirm_settings(at(5), &next, Consent::Explicit);
+    assert!(host.apply_settings(at(5), next.clone(), proof).is_err());
+    assert!(host.audit_degraded());
+    assert!(!host.policy().may_collect(Power));
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 5);
+
+    host.install_test_store(Store::open_in_memory().unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    drop(db);
+    host.install_test_store(Store::open(&path).unwrap());
+    let proof = host.confirm_settings(at(6), &next, Consent::Explicit);
+    host.apply_settings(at(6), next, proof).unwrap();
+    assert!(!host.audit_degraded());
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 7);
+    host.install_test_store(Store::open_in_memory().unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let times: Vec<i64> = db
+        .prepare("SELECT created_at_ms FROM audit WHERE action='settings_applied' ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(times, [1, 3, 4, 6]);
+    drop(db);
     drop(host);
     std::fs::remove_file(path).unwrap();
 }
@@ -340,4 +395,164 @@ fn extending_local_quiet_is_free_but_shifting_equal_duration_requires_consent() 
         )
         .unwrap();
     assert!(host.apply_settings(at(1), shifted, None).is_err());
+}
+
+#[test]
+fn disable_purges_rows_history_and_cognition_without_reactivation() {
+    let (mut host, _) = running(None);
+    host.poll(at(1)).unwrap();
+    host.tick(at(1), &mut Mind::default(), &mut Brain::default())
+        .unwrap();
+    assert!(host.test_agent().cognition.summary().is_some());
+    let disabled = change(&host, "power=true", "power=false");
+    host.apply_settings(at(2), disabled, None).unwrap();
+    assert!(host.test_agent().cognition.summary().is_none());
+    assert!(
+        host.audited_recall(at(2), Unlocked, PrivacyLevel::Internal, 10)
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    let state = host.test_agent().state().unwrap();
+    assert!(state.store.current_facts(2).unwrap().is_empty());
+    assert!(state.store.recent_facts(10).unwrap().is_empty());
+    assert!(state.store.search_fact_ids("power", 10).unwrap().is_empty());
+}
+
+#[test]
+fn late_callbacks_cannot_cross_revision_or_same_instant_reactivation() {
+    let (mut host, _) = running(None);
+    let first = host.begin_source(at(1), Power).unwrap();
+    configure(&mut host, 1, |s| {
+        s.replace("top_brain=true", "top_brain=false")
+    });
+    assert!(host.commit_source(at(1), first, &reading(1)).is_err());
+    let second = host.begin_source(at(1), Power).unwrap();
+    configure(&mut host, 1, |s| s.replace("power=true", "power=false"));
+    assert!(host.begin_source(at(1), Power).is_err());
+    configure(&mut host, 1, |s| s.replace("power=false", "power=true"));
+    assert!(host.commit_source(at(1), second, &reading(1)).is_err());
+    let paused = host.begin_source(at(1), Power).unwrap();
+    host.pause(at(1), Pause::Sensing);
+    host.resume(at(1));
+    assert!(host.commit_source(at(1), paused, &reading(1)).is_err());
+    assert_eq!(host.stale_results(), 3);
+    assert!(host.audited_snapshot(at(1)).unwrap().facts.is_empty());
+    let fresh = host.begin_source(at(1), Power).unwrap();
+    assert!(host.commit_source(at(1), fresh, &reading(1)).unwrap());
+}
+
+#[test]
+fn emergency_stop_survives_total_audit_failure_and_ring_overflow() {
+    let (mut host, _) = running(None);
+    configure(&mut host, 0, |s| s.replace("limbs=false", "limbs=true"));
+    let callback = host.begin_source(at(0), Power).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "stop-{}-{}.db",
+        std::process::id(),
+        now_ms().unwrap()
+    ));
+    drop(Store::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )
+    .unwrap();
+    drop(db);
+    host.install_test_store(Store::open(&path).unwrap());
+    for t in 1..=70 {
+        let next = change(
+            &host,
+            &format!("timeout_ms={}", 2001 - t),
+            &format!("timeout_ms={}", 2000 - t),
+        );
+        host.apply_settings(at(t), next, None).unwrap();
+    }
+    host.stop(at(71));
+    assert_eq!(host.policy().state(), Phase::Stopped);
+    assert!(host.audit_degraded());
+    assert_eq!(host.settings(), &host.settings().revoked());
+    assert!(host.commit_source(at(71), callback, &reading(71)).is_err());
+    assert_eq!(host.stale_results(), 1);
+    assert!(host.flush_revocations().is_err());
+    host.install_test_store(Store::open_in_memory().unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    drop(db);
+    host.install_test_store(Store::open(&path).unwrap());
+    host.flush_revocations().unwrap();
+    assert!(!host.audit_degraded());
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 65);
+    drop(host);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let edges: Vec<(i64, String)> = db
+        .prepare("SELECT created_at_ms, action FROM audit WHERE id IN (1, 2, 65) ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        edges,
+        [
+            (1, "revocation_overflow".into()),
+            (8, "settings_applied".into()),
+            (71, "emergency_stop".into())
+        ]
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn silently_refused_erasure_blocks_reactivation_until_retry() {
+    let (mut host, _) = running(None);
+    let path = std::env::temp_dir().join(format!(
+        "purge-{}-{}.db",
+        std::process::id(),
+        now_ms().unwrap()
+    ));
+    drop(Store::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE DELETE ON events BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    drop(db);
+    host.install_test_store(Store::open(&path).unwrap());
+    host.poll(at(1)).unwrap();
+    let enabled = host.settings().clone();
+    let disabled = change(&host, "power=true", "power=false");
+    host.apply_settings(at(2), disabled, None).unwrap();
+    assert!(!host.policy().may_collect(Power));
+    assert!(host.audited_snapshot(at(2)).unwrap().facts.is_empty());
+    let proof = host.confirm_settings(at(3), &enabled, Consent::Explicit);
+    assert!(host.apply_settings(at(3), enabled.clone(), proof).is_err());
+    assert!(host.audit_degraded());
+    host.install_test_store(Store::open_in_memory().unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    drop(db);
+    host.install_test_store(Store::open(&path).unwrap());
+    let proof = host.confirm_settings(at(4), &enabled, Consent::Explicit);
+    host.apply_settings(at(4), enabled, proof).unwrap();
+    assert!(!host.audit_degraded());
+    assert!(host.audited_snapshot(at(4)).unwrap().facts.is_empty());
+    drop(host);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn stale_model_work_cannot_disclose_or_return_a_plan() {
+    for stale_before_dispatch in [true, false] {
+        let (mut agent, _) = setup(Store::open_in_memory().unwrap());
+        agent.state().unwrap().admit(&reading(1), 1).unwrap();
+        let mut brain = Brain::default();
+        let current = Cell::new(!stale_before_dispatch);
+        let result = agent.tick_authorized(1, &mut Mind::default(), Some(&mut brain), &|| {
+            current.replace(false)
+        });
+        assert!(matches!(result, Err(Error::Cognition(ModelError::Privacy))));
+        assert_eq!(brain.0.len(), usize::from(!stale_before_dispatch));
+    }
 }
