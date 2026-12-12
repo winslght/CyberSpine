@@ -10,7 +10,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// V1 retains UTC endpoints on import and re-export. V2 uses local time.
+pub const SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuietBasis {
+    LegacyUtc,
+    Local,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sensor {
@@ -49,14 +56,16 @@ pub enum SettingsError {
     InvalidBoolean(&'static str),
     OutOfRange(&'static str),
     EqualQuietEndpoints,
+    QuietBasisRequiresConsent,
     CollectionRequiresConsent(Sensor),
     TopBrainRequiresConsent,
     LimbsRequireConsent,
 }
 
-/// Daily half-open interval in UTC minutes since midnight.
+/// Daily half-open interval in minutes since midnight in the specified time basis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuietHours {
+    pub basis: QuietBasis,
     pub start_minute: u32,
     pub end_minute: u32,
 }
@@ -97,6 +106,7 @@ impl Default for Settings {
         Self {
             collection: BTreeSet::new(),
             quiet: QuietHours {
+                basis: QuietBasis::Local,
                 start_minute: 1320,
                 end_minute: 420,
             },
@@ -113,7 +123,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn schema_version(&self) -> u32 {
-        SCHEMA_VERSION
+        match self.quiet.basis {
+            QuietBasis::LegacyUtc => 1,
+            QuietBasis::Local => SCHEMA_VERSION,
+        }
     }
     pub fn collects(&self, sensor: Sensor) -> bool {
         self.collection.contains(&sensor)
@@ -142,6 +155,11 @@ impl Settings {
             if next.top_brain && !self.top_brain {
                 return Err(SettingsError::TopBrainRequiresConsent);
             }
+            // No proper daily window in one basis guarantees coverage of
+            // another across all possible future offsets, even at UTC+0 now.
+            if self.quiet.basis != next.quiet.basis {
+                return Err(SettingsError::QuietBasisRequiresConsent);
+            }
             if next.limbs && !self.limbs {
                 return Err(SettingsError::LimbsRequireConsent);
             }
@@ -152,7 +170,7 @@ impl Settings {
     fn decode(input: &str) -> Result<Self, SettingsError> {
         let mut fields = Fields::parse(input)?;
         let version = fields.number("schema_version", 0, u32::MAX)?;
-        if !matches!(version, 0 | SCHEMA_VERSION) {
+        if !matches!(version, 0 | 1 | SCHEMA_VERSION) {
             return Err(SettingsError::UnsupportedVersion(version));
         }
         let mut next = Self::default();
@@ -166,8 +184,13 @@ impl Settings {
         }
         next.top_brain = fields.boolean("top_brain")?;
         next.limbs = fields.boolean("limbs")?;
-        if version == SCHEMA_VERSION {
+        if version != 0 {
             next.quiet = QuietHours {
+                basis: if version == 1 {
+                    QuietBasis::LegacyUtc
+                } else {
+                    QuietBasis::Local
+                },
                 start_minute: fields.number("quiet_start_minute", 0, 1439)?,
                 end_minute: fields.number("quiet_end_minute", 0, 1439)?,
             };
@@ -186,9 +209,9 @@ impl Settings {
         Ok(next)
     }
 
-    /// Canonical v1, with a final LF. No persisted consent.
+    /// Canonical snapshot, with a final LF. No persisted consent.
     pub fn export(&self) -> String {
-        let mut out = format!("schema_version={SCHEMA_VERSION}\n");
+        let mut out = format!("schema_version={}\n", self.schema_version());
         for &(sensor, key) in SOURCES {
             writeln!(out, "{key}={}", self.collects(sensor)).unwrap();
         }

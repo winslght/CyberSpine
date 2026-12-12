@@ -5,7 +5,7 @@ use cyberspine_policy::settings::{
 };
 
 const V0: &str = include_str!("fixtures/settings-v0.conf");
-const DEFAULT: &str = "schema_version=1
+const DEFAULT: &str = "schema_version=2
 session_lock=false
 idle_time=false
 foreground_app=false
@@ -24,7 +24,7 @@ timeout_ms=2000
 #[test]
 fn defaults_are_closed_and_canonical() {
     let current = Settings::default();
-    assert_eq!(current.schema_version(), 1);
+    assert_eq!(current.schema_version(), 2);
     assert_eq!(current.export(), DEFAULT);
     assert_eq!(current.local_model().inferences_per_minute, 0);
     assert!(!current.top_brain_enabled());
@@ -120,7 +120,7 @@ fn reject_forged_consent_unknown_fields_and_conflicting_or_identical_duplicates(
         }
         for extra in [
             "schema_version=0",
-            "schema_version=1",
+            "schema_version=2",
             "limbs=false",
             "limbs=true",
         ] {
@@ -136,10 +136,10 @@ fn reject_forged_consent_unknown_fields_and_conflicting_or_identical_duplicates(
     );
     assert_eq!(
         current.import(
-            &DEFAULT.replace("schema_version=1", "schema_version=2"),
+            &DEFAULT.replace("schema_version=2", "schema_version=3"),
             Explicit
         ),
-        Err(UnsupportedVersion(2))
+        Err(UnsupportedVersion(3))
     );
     assert_eq!(
         current.import(&DEFAULT.replace("limbs=false\n", ""), Explicit),
@@ -163,7 +163,7 @@ fn reject_overflow_signs_fractions_and_out_of_range_limits() {
         ("generated_tokens_per_call", "64", "0"),
         ("timeout_ms", "2000", "0"),
         ("timeout_ms", "2000", "5001"),
-        ("schema_version", "1", "4294967296"),
+        ("schema_version", "2", "4294967296"),
     ] {
         for bad in [
             outside,
@@ -247,4 +247,19 @@ fn consent_free_transitions_are_exactly_the_subsets() {
             }
         }
     }
+}
+
+#[test]
+fn legacy_utc_round_trips_and_basis_changes_require_consent_both_ways() {
+    let current = Settings::default();
+    let v1 = DEFAULT.replace("schema_version=2", "schema_version=1");
+    assert_eq!(current.import(&v1, Absent), Err(QuietBasisRequiresConsent));
+    let legacy = current.import(&v1, Explicit).unwrap();
+    assert_eq!(legacy.export(), v1);
+    assert_eq!(legacy.import(&v1, Absent), Ok(legacy.clone()));
+    assert_eq!(
+        legacy.import(DEFAULT, Absent),
+        Err(QuietBasisRequiresConsent)
+    );
+    assert_eq!(legacy.import(DEFAULT, Explicit), Ok(current));
 }

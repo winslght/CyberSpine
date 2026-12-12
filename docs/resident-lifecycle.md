@@ -72,7 +72,19 @@ inclusive and the end exclusive. A later start wraps over midnight. Pass
 None to disable the schedule deliberately. Treat invalid saved settings as
 corrupt. The caller supplies the actual signed offset in minutes east of UTC
 on each sample, including daylight-saving changes. Zero must be explicit.
-Rollback compares absolute time, so a repeated local hour is safe.
+Use `Clock::sample` with a `LocalOffsetProvider` for each command. A missing
+offset suppresses ordinary wakes and blocks settings changes until a known
+sample arrives. The Windows stub always returns unknown. Malformed offsets
+still trigger recovery. Rollback compares absolute time, so both occurrences
+of a repeated local minute receive the same decision. Skipped minutes generate
+no catch-up transition. A forward clock jump cannot be distinguished from
+elapsed time using these inputs alone.
+
+The controller combines its independent host window with the settings window.
+Settings v2 uses local minutes. V1 retains UTC semantics and exports as v1.
+Switching bases requires explicit import and runtime consent because future
+offsets can expose previously quiet minutes. V0 has no endpoints and inherits
+the fresh v2 defaults.
 
 For 22:00–07:00 at UTC+8, quiet begins at 14:00 UTC and ends at 23:00 UTC.
 Quiet hours, fan noise or battery power each suppress local-model bursts.

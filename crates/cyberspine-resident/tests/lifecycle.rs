@@ -292,3 +292,80 @@ fn disable_during_rollback_survives_recovery() {
     assert!(!r.may_collect(Power));
     assert_eq!(r.snapshot()[0].changed_at_ms, 5);
 }
+
+#[test]
+fn settings_follow_travel_in_both_directions_without_restarting() {
+    let mut r = running();
+    r.set_settings_hours(SettingsWindow::Local(QuietHours::new(1320, 420).unwrap()));
+    // Hold UTC at 23:00. Travel east past the end, then west before the start.
+    for (offset, quiet) in [
+        (0, true),
+        (480, false),
+        (60, true),
+        (-120, false),
+        (-60, true),
+    ] {
+        let sample = Clock::sample(1380 * 60_000, &FixedOffset(offset));
+        assert_eq!(r.apply(sample, Tick), None);
+        assert_eq!(r.quiet(), quiet);
+    }
+    assert_eq!(
+        r.apply(Clock::sample(0, &WindowsOffsetStub), Tick),
+        Some(RecoveryEvent::ClockRollback)
+    );
+    assert_eq!(r.state(), State::Paused(Pause::Full));
+}
+
+#[test]
+fn daylight_changes_use_the_offset_at_each_instant() {
+    struct Transition {
+        before: i16,
+        after: i16,
+    }
+    impl LocalOffsetProvider for Transition {
+        fn minutes_east(&self, unix_ms: i64) -> Option<i16> {
+            Some(if unix_ms < 120 * 60_000 {
+                self.before
+            } else {
+                self.after
+            })
+        }
+    }
+    for (zone, cases) in [
+        // 01:59 -> 03:00 skips the 02:30 end.
+        (
+            Transition {
+                before: 0,
+                after: 60,
+            },
+            [
+                (89, false),
+                (90, true),
+                (119, true),
+                (120, false),
+                (150, false),
+            ],
+        ),
+        // 01:59 -> 01:00 repeats the 01:30 start.
+        (
+            Transition {
+                before: 0,
+                after: -60,
+            },
+            [
+                (89, false),
+                (90, true),
+                (119, true),
+                (120, false),
+                (150, true),
+            ],
+        ),
+    ] {
+        let mut r = running();
+        r.set_settings_hours(SettingsWindow::Local(QuietHours::new(90, 150).unwrap()));
+        for (minute, quiet) in cases {
+            assert_eq!(r.apply(Clock::sample(minute * 60_000, &zone), Tick), None);
+            assert_eq!(r.quiet(), quiet);
+        }
+    }
+}

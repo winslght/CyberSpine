@@ -350,3 +350,18 @@ fn settings_caps_share_reservations_with_wakes_and_bound_burst_duration() {
     assert_eq!(wake(&mut resident, 60_000, 1), AdmitWithinBudget);
     assert!(resident.reserve_inference(clock(60_001)).is_none());
 }
+
+#[test]
+fn missing_offset_suppresses_ordinary_wakes_without_spending_or_blocking_heat_reflex() {
+    let mut r = start(Resident::new(None));
+    let unknown = Clock::sample(1, &WindowsOffsetStub);
+    assert_eq!(
+        r.request_wake(unknown, SAFE, MODEL, NonZeroU32::MIN),
+        Deny(QuietHours)
+    );
+    assert_eq!(
+        r.check_heat_reflex(unknown, Session::Unlocked, Observed(Thermal::Critical)),
+        ReflexDecision::EscalateCriticalHeat
+    );
+    assert_eq!(wake(&mut r, 2, 512), AdmitWithinBudget);
+}

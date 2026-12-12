@@ -10,7 +10,46 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
     pub unix_ms: i64,
+    /// Prefer Clock::sample. Zero means known UTC. i16::MIN is reserved for unknown.
     pub offset_minutes_east: i16,
+}
+
+/// Resolve for this instant on every command. Never reuse a previous offset.
+pub trait LocalOffsetProvider {
+    fn minutes_east(&self, unix_ms: i64) -> Option<i16>;
+}
+
+pub struct FixedOffset(pub i16);
+
+impl LocalOffsetProvider for FixedOffset {
+    fn minutes_east(&self, _: i64) -> Option<i16> {
+        Some(self.0)
+    }
+}
+
+/// Unverified Windows placeholder. No OS lookup until an adapter is validated.
+pub struct WindowsOffsetStub;
+
+impl LocalOffsetProvider for WindowsOffsetStub {
+    fn minutes_east(&self, _: i64) -> Option<i16> {
+        None
+    }
+}
+
+impl Clock {
+    // Preserve the existing integer Clock API for hosts with known offsets.
+    const UNKNOWN: i16 = i16::MIN;
+
+    pub fn sample(unix_ms: i64, provider: &dyn LocalOffsetProvider) -> Self {
+        Self {
+            unix_ms,
+            offset_minutes_east: provider.minutes_east(unix_ms).unwrap_or(Self::UNKNOWN),
+        }
+    }
+
+    pub fn valid_offset(self) -> bool {
+        (-1439..=1439).contains(&self.offset_minutes_east)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,14 +59,14 @@ pub struct QuietHours {
 }
 
 impl QuietHours {
-    /// Local minutes since midnight. Use None on the resident to disable.
+    /// Minutes since midnight. The independent host window always uses local time.
     pub fn new(start: u16, end: u16) -> Option<Self> {
         (start < 1440 && end < 1440 && start != end).then_some(Self { start, end })
     }
 
-    fn contains(self, clock: Clock) -> bool {
-        let local = (clock.unix_ms.div_euclid(60_000) + i64::from(clock.offset_minutes_east))
-            .rem_euclid(1440) as u16;
+    fn contains(self, unix_ms: i64, offset_minutes_east: i16) -> bool {
+        let local =
+            (unix_ms.div_euclid(60_000) + i64::from(offset_minutes_east)).rem_euclid(1440) as u16;
         if self.start < self.end {
             (self.start..self.end).contains(&local)
         } else {
@@ -153,13 +192,18 @@ pub enum Command {
     DrainProgress(usize),
 }
 
+pub enum SettingsWindow {
+    Local(QuietHours),
+    LegacyUtc(QuietHours),
+}
+
 pub struct Resident {
     governor: governor::Governor,
     state: State,
     recovery: Option<RecoveryEvent>,
     high_water_ms: Option<i64>,
     hours: Option<QuietHours>,
-    utc_hours: Option<QuietHours>,
+    settings_hours: Option<SettingsWindow>,
     quiet: bool,
     sources: BTreeMap<SourceId, SourceStatus>,
 }
@@ -172,16 +216,16 @@ impl Resident {
             recovery: None,
             high_water_ms: None,
             hours,
-            utc_hours: None,
+            settings_hours: None,
             quiet: true,
             sources: BTreeMap::new(),
         }
     }
 
-    /// An additional UTC window supplied by the controller. Recompute on
-    /// the next command, preserving local hours and lifecycle recovery.
-    pub fn set_utc_hours(&mut self, hours: QuietHours) {
-        self.utc_hours = Some(hours);
+    /// Preserve the independent host window. Fail closed until the next command.
+    pub fn set_settings_hours(&mut self, hours: SettingsWindow) {
+        self.settings_hours = Some(hours);
+        self.quiet = true;
     }
 
     pub fn state(&self) -> State {
@@ -314,7 +358,7 @@ impl Resident {
         } else {
             self.high_water_ms = Some(now);
         }
-        if !(-1439..=1439).contains(&clock.offset_minutes_east) {
+        if clock.offset_minutes_east != Clock::UNKNOWN && !clock.valid_offset() {
             fault.get_or_insert(RecoveryEvent::InvalidOffset);
         }
         if let Some(event) = fault {
@@ -324,13 +368,16 @@ impl Resident {
                 self.state = State::Paused(crate::Pause::Full);
             }
         } else {
-            self.quiet = self.hours.is_some_and(|hours| hours.contains(clock))
-                || self.utc_hours.is_some_and(|hours| {
-                    hours.contains(Clock {
-                        offset_minutes_east: 0,
-                        ..clock
-                    })
-                });
+            let offset = clock.offset_minutes_east;
+            self.quiet = offset == Clock::UNKNOWN
+                || self.hours.is_some_and(|hours| hours.contains(now, offset))
+                || self
+                    .settings_hours
+                    .as_ref()
+                    .is_some_and(|window| match window {
+                        SettingsWindow::Local(hours) => hours.contains(now, offset),
+                        SettingsWindow::LegacyUtc(hours) => hours.contains(now, 0),
+                    });
         }
         match (self.state, command) {
             (State::Draining, DrainProgress(0)) => self.state = State::Stopped,

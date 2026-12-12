@@ -4,8 +4,9 @@
 use super::{
     AuditSink, Clock, Command, Error, QuietHours, Resident, ResidentController, SourceId, State,
 };
-use cyberspine_policy::settings::Sensor as Source;
 pub use cyberspine_policy::settings::{Consent, Settings};
+use cyberspine_policy::settings::{QuietBasis, Sensor as Source};
+use cyberspine_resident::SettingsWindow;
 use cyberspine_resident::governor::ModelCaps;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -35,6 +36,8 @@ fn digest(settings: &Settings) -> [u8; 32] {
 fn widens(old: &Settings, next: &Settings) -> bool {
     let a = old.local_model();
     let b = next.local_model();
+    // Import rejects a basis change without consent. Within one basis
+    // comparing each minute is invariant under a common offset shift.
     old.import(&next.export(), Consent::Absent).is_err()
         || b.inferences_per_minute > a.inferences_per_minute
         || b.generated_tokens_per_call > a.generated_tokens_per_call
@@ -44,10 +47,12 @@ fn widens(old: &Settings, next: &Settings) -> bool {
 
 pub(super) fn configure(policy: &mut Resident, settings: &Settings, clock: Clock) {
     let hours = settings.quiet_hours();
-    policy.set_utc_hours(
-        QuietHours::new(hours.start_minute as u16, hours.end_minute as u16)
-            .expect("validated hours"),
-    );
+    let window = QuietHours::new(hours.start_minute as u16, hours.end_minute as u16)
+        .expect("validated hours");
+    policy.set_settings_hours(match hours.basis {
+        QuietBasis::Local => SettingsWindow::Local(window),
+        QuietBasis::LegacyUtc => SettingsWindow::LegacyUtc(window),
+    });
     let budget = settings.local_model();
     policy.set_model_caps(ModelCaps {
         calls_per_minute: budget.inferences_per_minute,
@@ -73,7 +78,7 @@ impl<A: AuditSink> ResidentController<A> {
     ) -> Option<SettingsConsent> {
         if consent != Consent::Explicit
             || clock.unix_ms < self.policy.high_water_ms()?
-            || !(-1439..=1439).contains(&clock.offset_minutes_east)
+            || !clock.valid_offset()
         {
             return None;
         }
@@ -95,7 +100,7 @@ impl<A: AuditSink> ResidentController<A> {
                 .policy
                 .high_water_ms()
                 .is_some_and(|t| clock.unix_ms < t)
-            || !(-1439..=1439).contains(&clock.offset_minutes_east)
+            || !clock.valid_offset()
         {
             return Some("invalid_state");
         }

@@ -114,7 +114,7 @@ fn digest_epoch_expiry_and_unbound_source_fail_before_any_live_change() {
 }
 
 #[test]
-fn utc_window_wraps_and_offset_does_not_move_either_boundary() {
+fn local_window_wraps_with_inclusive_start_and_exclusive_end() {
     let (mut host, _) = running(None);
     configure(&mut host, 0, |s| {
         s.replace("quiet_end_minute=1439", "quiet_end_minute=420")
@@ -129,7 +129,7 @@ fn utc_window_wraps_and_offset_does_not_move_either_boundary() {
     ] {
         let clock = Clock {
             offset_minutes_east: 180,
-            ..at(ms)
+            ..at(ms - 180 * 60_000)
         };
         let result = host.dispatch_limb(clock, Unlocked, &task(), |_| Ok(()));
         assert_eq!(result.is_err(), quiet);
@@ -277,4 +277,67 @@ fn fixed_audit_codes_and_failed_audit_commit_preserve_live_state() {
     assert_eq!(calls.get(), 1);
     drop(host);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn changing_only_the_basis_requires_bound_consent_even_at_zero_offset() {
+    use cyberspine_resident::FixedOffset;
+    let (mut host, _) = running(None);
+    let local = host.settings().clone();
+    let legacy = change(&host, "schema_version=2", "schema_version=1");
+    assert!(host.apply_settings(at(0), legacy.clone(), None).is_err());
+    let proof = host.confirm_settings(at(0), &legacy, Consent::Explicit);
+    assert!(host.apply_settings(at(0), local.clone(), proof).is_err());
+    let proof = host.confirm_settings(at(0), &legacy, Consent::Explicit);
+    host.apply_settings(at(0), legacy, proof).unwrap();
+
+    // 22:00 UTC is midnight locally, outside this fixture's 22:00–23:59.
+    let now = Clock::sample(1320 * 60_000, &FixedOffset(120));
+    host.poll(now).unwrap();
+    assert!(host.policy().quiet());
+    assert!(host.apply_settings(now, local.clone(), None).is_err());
+    let proof = host.confirm_settings(now, &local, Consent::Explicit);
+    host.apply_settings(now, local, proof).unwrap();
+    assert!(!host.policy().quiet());
+}
+
+#[test]
+fn missing_offset_blocks_work_and_settings_until_a_fresh_sample() {
+    use cyberspine_resident::WindowsOffsetStub;
+    let (mut host, _) = running(None);
+    configure(&mut host, 0, |s| s.replace("limbs=false", "limbs=true"));
+    let unknown = Clock::sample(1, &WindowsOffsetStub);
+    assert!(
+        host.confirm_settings(unknown, host.settings(), Consent::Explicit)
+            .is_none()
+    );
+    assert!(
+        host.apply_settings(unknown, host.settings().clone(), None)
+            .is_err()
+    );
+    assert!(
+        host.dispatch_limb::<()>(unknown, Unlocked, &task(), |_| panic!())
+            .is_err()
+    );
+    assert!(host.policy().quiet());
+    assert_eq!(host.policy().state(), Phase::Running);
+    host.dispatch_limb(at(2), Unlocked, &task(), |_| Ok(()))
+        .unwrap();
+}
+
+#[test]
+fn extending_local_quiet_is_free_but_shifting_equal_duration_requires_consent() {
+    let (mut host, _) = running(None);
+    let extended = change(&host, "quiet_end_minute=1439", "quiet_end_minute=420");
+    host.apply_settings(at(0), extended, None).unwrap();
+    let shifted = change(&host, "quiet_start_minute=1320", "quiet_start_minute=1321");
+    let shifted = shifted
+        .import(
+            &shifted
+                .export()
+                .replace("quiet_end_minute=420", "quiet_end_minute=421"),
+            Consent::Explicit,
+        )
+        .unwrap();
+    assert!(host.apply_settings(at(1), shifted, None).is_err());
 }
