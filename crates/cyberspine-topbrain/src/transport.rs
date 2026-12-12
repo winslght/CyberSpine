@@ -1,5 +1,5 @@
 use super::*;
-use std::hash::{BuildHasher, RandomState};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -24,6 +24,7 @@ impl Cancellation {
 pub struct TimeoutMs(pub u32);
 
 pub enum TransportError {
+    Refused,
     Transient,
     Offline,
     Timeout,
@@ -35,18 +36,61 @@ pub enum TransportError {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ProviderId(pub u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+/// Explicit effective port and an ASCII host, never a URL or authority.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub scheme: Scheme,
+    host: String,
+    pub port: std::num::NonZeroU16,
+}
+
+impl Origin {
+    pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self, Error> {
+        if host.len() > 253
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self {
+            scheme,
+            host: host.to_ascii_lowercase(),
+            port: port.try_into().map_err(|_| Error::InvalidInput)?,
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+/// Report the actual route, including any redirect even within one origin.
+#[derive(Clone, Copy)]
+pub enum Route<'a> {
+    Direct(ProviderId, &'a Origin),
+    Redirect,
+}
+
 /// The trusted host evaluates these exact bytes locally on every attempt.
 pub struct Review<'a> {
     pub provider: ProviderId,
+    pub origin: &'a Origin,
     pub api: Api,
     pub payload: &'a [u8],
     pub expires_at_ms: TimestampMs,
-}
-
-impl Review<'_> {
-    fn binding(&self, hasher: &RandomState, payload: &[u8]) -> u64 {
-        hasher.hash_one((self.provider.0, self.api, self.expires_at_ms, payload))
-    }
 }
 
 struct Budget<'a> {
@@ -66,10 +110,61 @@ impl Budget<'_> {
     }
 }
 
-struct Approval<'a> {
-    review: Review<'a>,
-    hasher: RandomState,
-    payload_hash: u64,
+struct Approval {
+    provider: ProviderId,
+    origin: Origin,
+    api: Api,
+    expires_at_ms: TimestampMs,
+    payload: Box<[u8]>,
+    binding: [u8; 32],
+}
+
+impl Approval {
+    fn seal(
+        provider: ProviderId,
+        origin: &Origin,
+        api: Api,
+        expires_at_ms: TimestampMs,
+        body: &serde_json::Value,
+        approve: &mut dyn FnMut(&Review<'_>) -> bool,
+    ) -> Result<Self, Error> {
+        let payload = serde_json::to_vec(body)
+            .map_err(|_| Error::InvalidInput)?
+            .into_boxed_slice();
+        if !approve(&Review {
+            provider,
+            origin,
+            api,
+            expires_at_ms,
+            payload: &payload,
+        }) {
+            return Err(Error::DisclosureBlocked);
+        }
+        let mut approved = Self {
+            provider,
+            origin: origin.clone(),
+            api,
+            expires_at_ms,
+            payload,
+            binding: [0; 32],
+        };
+        approved.binding = approved.digest();
+        Ok(approved)
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        // Fixed-width metadata and length-prefixed host leave only the body variable.
+        Sha256::new()
+            .chain_update(self.provider.0.to_be_bytes())
+            .chain_update([self.api as u8, self.origin.scheme as u8])
+            .chain_update(self.expires_at_ms.to_be_bytes())
+            .chain_update(self.origin.port.get().to_be_bytes())
+            .chain_update([self.origin.host.len() as u8])
+            .chain_update(self.origin.host.as_bytes())
+            .chain_update(&self.payload)
+            .finalize()
+            .into()
+    }
 }
 
 /// A synchronous, move-only capability. Only the gate below can mint one.
@@ -93,24 +188,23 @@ struct Approval<'a> {
 /// }
 /// ```
 pub struct ApprovedDispatch<'a> {
-    approval: &'a Approval<'a>,
-    payload: &'a [u8],
+    approval: Approval,
     budget: &'a Budget<'a>,
     cancel: &'a Cancellation,
     scope: &'a PlanScope,
     created_ms: TimestampMs,
 }
 
-impl<'a> ApprovedDispatch<'a> {
-    fn validate(&self, provider: ProviderId) -> Result<u64, Error> {
-        let approved = &self.approval.review;
-        if provider != approved.provider {
+impl ApprovedDispatch<'_> {
+    fn validate(&self, route: Route<'_>) -> Result<u64, Error> {
+        let approved = &self.approval;
+        let Route::Direct(provider, origin) = route else {
+            return Err(Error::ProviderMismatch);
+        };
+        if provider != approved.provider || origin != &approved.origin {
             return Err(Error::ProviderMismatch);
         }
-        // Exact equality is authoritative even in the event of a hash collision.
-        if approved.binding(&self.approval.hasher, self.payload) != self.approval.payload_hash
-            || self.payload != approved.payload
-        {
+        if approved.digest() != approved.binding {
             return Err(Error::InvalidDispatch);
         }
         if !self.scope.is_current() {
@@ -127,26 +221,23 @@ impl<'a> ApprovedDispatch<'a> {
         Ok(remaining.min(approved.expires_at_ms.abs_diff(now)))
     }
 
-    /// Recheck the actual route and deadline at the point of use.
-    pub fn open(self, provider: ProviderId) -> Result<SendRequest<'a>, Error> {
-        let remaining_ms = self.validate(provider)?;
-        Ok(SendRequest {
-            api: self.approval.review.api,
-            payload: self.payload,
+    /// Consume even on refusal. The body borrow cannot escape the one write.
+    pub fn deliver(
+        self,
+        route: Route<'_>,
+        write: impl FnOnce(Api, &[u8], u64, &Cancellation) -> Result<Vec<u8>, TransportError>,
+    ) -> Result<Vec<u8>, TransportError> {
+        let remaining_ms = self.validate(route).map_err(|_| TransportError::Refused)?;
+        write(
+            self.approval.api,
+            &self.approval.payload,
             remaining_ms,
-            cancel: self.cancel,
-        })
+            self.cancel,
+        )
     }
 }
 
-pub struct SendRequest<'a> {
-    pub api: Api,
-    pub payload: &'a [u8],
-    pub remaining_ms: u64,
-    pub cancel: &'a Cancellation,
-}
-
-/// Trusted sinks must open once with their own identity, enforce cancellation,
+/// Trusted sinks must call deliver with their final route, enforce cancellation,
 /// deadline and 32 KiB response limit, and never redirect, retry or log bytes.
 ///
 /// ```compile_fail
@@ -154,13 +245,14 @@ pub struct SendRequest<'a> {
 /// fn bypass(t: &mut impl Transport, p: &Projection<'_>) { let _ = t.send(p); }
 /// ```
 pub trait Transport {
-    fn provider_id(&self) -> ProviderId;
+    fn route(&self) -> Route<'_>;
     fn send(&mut self, dispatch: ApprovedDispatch<'_>) -> Result<Vec<u8>, TransportError>;
 }
 
 pub struct Adapter<T, C> {
     /// Selected by the host independently of the injected sink.
     pub recipient: ProviderId,
+    pub origin: Origin,
     pub api: Api,
     pub model: String,
     pub transport: T,
@@ -175,13 +267,21 @@ fn dispatch_once(
     transport: &mut impl Transport,
 ) -> Result<Vec<u8>, Error> {
     let dispatch = pending.take().ok_or(Error::Replayed)?;
-    dispatch.validate(transport.provider_id())?;
+    dispatch.validate(transport.route())?;
     transport.send(dispatch).map_err(|error| match error {
+        TransportError::Refused => Error::InvalidDispatch,
         TransportError::Transient => Error::Transient,
         TransportError::Offline => Error::Offline,
         TransportError::Timeout => Error::Timeout,
         TransportError::Cancelled => Error::Cancelled,
     })
+}
+
+/// Transport outcome only. A failure does not imply that no write occurred.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DispatchAudit {
+    ResponseReceived(TimestampMs),
+    Failed(TimestampMs),
 }
 
 /// Sole dispatch entry point. The trusted host supplies session taints and
@@ -191,6 +291,7 @@ pub struct GatedProvider<'a, T, C> {
     pub provider: &'a mut Adapter<T, C>,
     pub sensitive: &'a TaintSet,
     pub approve: &'a mut dyn FnMut(&Review<'_>) -> bool,
+    pub audit: &'a mut dyn FnMut(DispatchAudit),
     pub on_block: &'a mut dyn FnMut(TimestampMs),
 }
 
@@ -205,6 +306,7 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
             start: a.clock.elapsed_ms(),
             timeout_ms: u64::from(a.timeout.0),
         };
+        let at = request.requested_at_ms;
         let input = Projection::new(request, a.clock.now_ms())?;
         let check = || {
             if a.cancel.is_cancelled() {
@@ -218,31 +320,27 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
             Ok(now)
         };
         let body = shape_request(a.api, &a.model, &input, check()?)?;
-        let payload = serde_json::to_vec(&body).map_err(|_| Error::InvalidInput)?;
-        let review = Review {
-            provider: a.recipient,
-            api: a.api,
-            payload: &payload,
-            expires_at_ms: input.send_until_ms,
-        };
-        if !(self.approve)(&review) {
-            return Err(Error::DisclosureBlocked);
-        }
-        let hasher = RandomState::new();
-        let approval = Approval {
-            payload_hash: review.binding(&hasher, review.payload),
-            hasher,
-            review,
-        };
+        let approval = Approval::seal(
+            a.recipient,
+            &a.origin,
+            a.api,
+            input.send_until_ms,
+            &body,
+            self.approve,
+        )?;
         let mut pending = Some(ApprovedDispatch {
-            approval: &approval,
-            payload: &payload,
+            approval,
             budget: &budget,
             cancel: &a.cancel,
             scope: &input.scope,
             created_ms: input.created_ms,
         });
         let result = dispatch_once(&mut pending, &mut a.transport);
+        (self.audit)(if result.is_ok() {
+            DispatchAudit::ResponseReceived(at)
+        } else {
+            DispatchAudit::Failed(at)
+        });
         let now = check()?;
         let plan = parse_response(a.api, &result?, &input, now)?;
         if check()? >= plan.expires_at_ms {
@@ -291,20 +389,21 @@ mod tests {
         }
     }
 
-    struct Sink(ProviderId, usize);
+    struct Sink(Origin, Vec<Vec<u8>>);
     impl Transport for Sink {
-        fn provider_id(&self) -> ProviderId {
-            self.0
+        fn route(&self) -> Route<'_> {
+            Route::Direct(ProviderId(1), &self.0)
         }
         fn send(&mut self, dispatch: ApprovedDispatch<'_>) -> Result<Vec<u8>, TransportError> {
-            self.1 += 1;
-            assert_eq!(dispatch.open(self.0).unwrap().payload, b"approved");
-            Ok(vec![])
+            dispatch.deliver(Route::Direct(ProviderId(1), &self.0), |_, bytes, _, _| {
+                self.1.push(bytes.to_vec());
+                Ok(vec![])
+            })
         }
     }
 
     #[test]
-    fn only_exact_grant_reaches_sink_and_every_attempt_consumes_it() {
+    fn sealed_bytes_survive_source_mutation_and_every_attempt_burns_the_grant() {
         let budget = Budget {
             clock: &Fixed,
             start: 0,
@@ -312,43 +411,48 @@ mod tests {
         };
         let cancel = Cancellation::default();
         let scope = PlanScope::current();
-        for (provider, payload, expiry, expected) in [
-            (1, b"approved".as_slice(), 101, Ok(vec![])),
-            (2, b"approved", 101, Err(Error::ProviderMismatch)),
-            (1, b"modified", 101, Err(Error::InvalidDispatch)),
-            (1, b"approved", 102, Err(Error::InvalidDispatch)),
-        ] {
-            let mut review = Review {
-                provider: ProviderId(1),
-                api: Api::Responses,
-                expires_at_ms: 101,
-                payload: b"approved",
-            };
-            let hasher = RandomState::new();
-            let payload_hash = review.binding(&hasher, review.payload);
-            review.expires_at_ms = expiry;
-            let approval = Approval {
-                review,
-                hasher,
-                payload_hash,
-            };
+        let origin = Origin::new(Scheme::Https, "provider.test", 443).unwrap();
+        for case in ["valid", "hash", "payload", "expiry", "origin"] {
+            let mut source = serde_json::json!({"input":"approved"});
+            let mut reviewed = vec![];
+            let mut approval = Approval::seal(
+                ProviderId(1),
+                &origin,
+                Api::Responses,
+                101,
+                &source,
+                &mut |review| {
+                    reviewed.extend_from_slice(review.payload);
+                    true
+                },
+            )
+            .unwrap();
+            source["input"] = "after-approval-canary".into();
+            assert_ne!(source.to_string().as_bytes(), reviewed);
+            match case {
+                "hash" => approval.binding[0] ^= 1,
+                "payload" => approval.payload[0] ^= 1,
+                "expiry" => approval.expires_at_ms += 1,
+                "origin" => approval.origin.scheme = Scheme::Http,
+                _ => {}
+            }
+            let mut sink = Sink(approval.origin.clone(), vec![]);
             let mut pending = Some(ApprovedDispatch {
-                approval: &approval,
-                payload,
+                approval,
                 budget: &budget,
                 cancel: &cancel,
                 scope: &scope,
                 created_ms: 100,
             });
-            let mut sink = Sink(ProviderId(provider), 0);
-            assert_eq!(dispatch_once(&mut pending, &mut sink), expected);
-            assert_eq!(sink.1, usize::from(expected.is_ok()));
-            let mut replay = Sink(ProviderId(1), 0);
-            assert_eq!(
-                dispatch_once(&mut pending, &mut replay),
-                Err(Error::Replayed)
-            );
-            assert_eq!(replay.1, 0);
+            let result = dispatch_once(&mut pending, &mut sink);
+            assert_eq!(dispatch_once(&mut pending, &mut sink), Err(Error::Replayed));
+            if case == "valid" {
+                assert_eq!(result, Ok(vec![]));
+                assert_eq!(sink.1, [reviewed]);
+            } else {
+                assert_eq!(result, Err(Error::InvalidDispatch));
+                assert!(sink.1.is_empty());
+            }
         }
     }
 }

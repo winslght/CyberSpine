@@ -77,26 +77,36 @@ demo. None can call a transport or construct a grant.
 
 1. Under all active taint scopes, validate the evidence, question, kinds
    and model. Serialize the selected wire format once.
-2. The host reviews the exact bytes, API, independently selected recipient
-   and exclusive deadline (earliest fact expiry or plan ceiling). A refusal
-   maps to `Privacy`. Snapshot rejection happens earlier in cognition.
-3. Only after approval, borrow that immutable review into a private-field
-   `ApprovedDispatch`. Its process-local standard library hash covers provider,
-   API, expiry and bytes. Validation also compares the exact approved bytes.
-   The hash is a consistency check only. It provides no cryptographic
-   authentication or durable replay protection.
-4. Consume the grant before checking the sink identity, binding, scope,
-   clock, budget and cancellation. Any failure burns it. Only a valid grant
-   reaches `Transport::send` by value. The sink consumes it with `open`
-   using its own provider ID, repeating the checks before accessing bytes.
-   Compile-fail doctests cover private fields, cloning, reuse and raw
-   projection submission.
+2. The host reviews the exact bytes, API, independently selected recipient,
+   origin and exclusive deadline (earliest fact expiry or plan ceiling).
+   Origin uses an HTTP or HTTPS scheme, lowercase ASCII host labels and an
+   explicit nonzero effective port. Supply the host separately from the port.
+   URLs, userinfo, paths and IPv6 literals are outside this spike's input
+   format. A refusal maps to `Privacy`.
+3. Move the reviewed byte buffer into a private-field `ApprovedDispatch`.
+   Its SHA-256 binding covers provider, API, expiry, scheme, port, host length,
+   host and bytes. This checks consistency within the process. It provides
+   no endpoint authentication or durable replay protection.
+4. Consume the grant before checking the sink route, binding, scope, clock,
+   budget and cancellation. Any failure burns it. Only a valid grant
+   reaches `Transport::send` by value. The sink calls `deliver` with its
+   final route. This consumes the grant and repeats the checks before
+   invoking one write callback with the original byte slice. A changed
+   provider, changed origin or declared redirect (even same-origin) prevents
+   the callback from running. No reusable request or serializer is supplied.
+5. For each approved attempt the host audit callback receives only the
+   request tick and either `ResponseReceived` or `Failed`. A received
+   response still needs validation. A failure may follow a write.
+   Disclosure refusals use the separate timestamp-only block callback.
 
 The host must assign distinct stable IDs to different destinations and
 accounts, including those sharing an API. The host policy, clock, identity
 mapping and sink are trusted. Rust ownership cannot prevent arbitrary code
 from copying bytes it sees, lying about the route or doing its own I/O.
-There is no live endpoint authentication or user consent UI in this spike.
+A future client must pin the validated route through the write and disable
+automatic retries and redirects. A redirect response from a live server
+can only be handled after the original request, so the client must never
+forward the body. There is no live endpoint authentication or consent UI here.
 
 The monotonic budget (1–60,000 ms) includes review. The send budget also
 ends at evidence expiry. A synchronous transport must honor cancellation
@@ -126,3 +136,10 @@ rotation and delete on disconnect. Test same-user exposure and recovery.
    rate limits, outages and retry duplication. Check offline local ticks.
 4. Exercise one policy-scoped limb proposal, denial, cancellation, progress
    and audited result write-back before enabling real use.
+
+## Dispatch digest dependency
+
+Reuse workspace RustCrypto sha2 0.11.3 for the in-memory SHA-256 binding
+(MIT OR Apache-2.0, cached changelog records maintenance on 2026-11-30).
+The previous standard library RandomState alternative provides only a
+64-bit process-local consistency check. No new transitive packages are needed.

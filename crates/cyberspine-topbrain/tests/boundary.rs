@@ -254,30 +254,45 @@ struct Fake {
     cancel_in_flight: bool,
     body: Vec<u8>,
     id: ProviderId,
+    origin: Origin,
+    changed_origin: Option<Origin>,
+    redirect: bool,
 }
 impl Transport for Fake {
-    fn provider_id(&self) -> ProviderId {
-        self.id
+    fn route(&self) -> Route<'_> {
+        Route::Direct(self.id, &self.origin)
     }
     fn send(&mut self, dispatch: ApprovedDispatch<'_>) -> Result<Vec<u8>, TransportError> {
-        let request = dispatch.open(self.id).unwrap();
-        assert_eq!(request.api, Api::Responses);
-        let body: Value = serde_json::from_slice(request.payload).unwrap();
-        assert!(body["input"].is_string());
-        self.body = request.payload.to_vec();
-        self.budgets.push(request.remaining_ms);
-        let cancel = request.cancel;
-        self.clock.0.set(self.clock.elapsed_ms() + 10);
-        if self.cancel_in_flight {
-            cancel.cancel()
+        if let Some(origin) = self.changed_origin.take() {
+            self.origin = origin;
         }
-        self.responses.pop_front().unwrap()
+        let route = if self.redirect {
+            Route::Redirect
+        } else {
+            Route::Direct(self.id, &self.origin)
+        };
+        dispatch.deliver(route, |api, payload, remaining_ms, cancel| {
+            assert_eq!(api, Api::Responses);
+            let body: Value = serde_json::from_slice(payload).unwrap();
+            assert!(body["input"].is_string());
+            self.body.extend_from_slice(payload);
+            self.budgets.push(remaining_ms);
+            self.clock.0.set(self.clock.elapsed_ms() + 10);
+            if self.cancel_in_flight {
+                cancel.cancel()
+            }
+            self.responses.pop_front().unwrap()
+        })
     }
+}
+fn origin() -> Origin {
+    Origin::new(Scheme::Https, "provider.test", 443).unwrap()
 }
 fn adapter(responses: Vec<Result<Vec<u8>, TransportError>>) -> Adapter<Fake, FakeClock> {
     let clock = FakeClock::default();
     Adapter {
         recipient: ProviderId(1),
+        origin: origin(),
         api: Api::Responses,
         model: "test".into(),
         transport: Fake {
@@ -287,6 +302,9 @@ fn adapter(responses: Vec<Result<Vec<u8>, TransportError>>) -> Adapter<Fake, Fak
             cancel_in_flight: false,
             body: vec![],
             id: ProviderId(1),
+            origin: origin(),
+            changed_origin: None,
+            redirect: false,
         },
         clock,
         cancel: Cancellation::default(),
@@ -302,6 +320,7 @@ macro_rules! gated {
             provider: $a,
             sensitive: &cyberspine_disclosure::TaintSet::default(),
             approve: &mut |_| true,
+            audit: &mut |_| {},
             on_block: &mut |_| {},
         }
     };
@@ -334,6 +353,7 @@ fn approved_wire_bytes_reach_exactly_one_send() {
     let mut a = adapter(vec![success()]);
     let mut reviews = vec![];
     let mut approve = |review: &Review<'_>| {
+        assert!(review.origin == &origin());
         reviews.push(review.payload.to_vec());
         true
     };
@@ -342,6 +362,78 @@ fn approved_wire_bytes_reach_exactly_one_send() {
     g.plan(request(&fact(), &escalation())).unwrap();
     assert_eq!(a.transport.budgets, [50]);
     assert_eq!(reviews, [a.transport.body]);
+}
+
+#[test]
+fn origin_requires_separate_host_and_effective_port() {
+    assert!(Origin::new(Scheme::Https, "Provider.TEST", 443).unwrap() == origin());
+    for host in [
+        "",
+        "a..test",
+        "user@provider.test",
+        "provider.test:443",
+        "provider.test/path",
+        "provider.test.",
+    ] {
+        assert!(Origin::new(Scheme::Https, host, 443).is_err());
+    }
+    assert!(Origin::new(Scheme::Https, "provider.test", 0).is_err());
+}
+
+#[test]
+fn changed_route_or_redirect_at_write_releases_no_bytes() {
+    for change in [
+        Some(Origin::new(Scheme::Http, "provider.test", 443).unwrap()),
+        Some(Origin::new(Scheme::Https, "other.test", 443).unwrap()),
+        Some(Origin::new(Scheme::Https, "provider.test", 8443).unwrap()),
+        None,
+    ] {
+        let mut a = adapter(vec![]);
+        a.transport.redirect = change.is_none();
+        a.transport.changed_origin = change;
+        assert_eq!(run(&mut a), Err(LoopError::ProviderUnavailable));
+        assert!(a.transport.body.is_empty());
+        assert!(a.transport.budgets.is_empty());
+    }
+}
+
+#[test]
+fn retry_requires_fresh_review_and_audit_contains_only_outcome_and_tick() {
+    use cyberspine_cognition::TopBrain;
+    let mut a = adapter(vec![Err(TransportError::Transient), success()]);
+    let mut e = escalation();
+    e.question = "Synthetic payload canary?".into();
+    let mut events = vec![];
+    let mut reviews = 0;
+    let mut approve = |_: &Review<'_>| {
+        reviews += 1;
+        reviews != 2
+    };
+    let mut audit = |event| events.push(event);
+    let mut g = gated!(&mut a);
+    g.approve = &mut approve;
+    g.audit = &mut audit;
+    assert_eq!(
+        g.plan(request(&fact(), &e)),
+        Err(LoopError::ProviderUnavailable)
+    );
+    assert_eq!(g.plan(request(&fact(), &e)), Err(LoopError::Privacy));
+    g.plan(request(&fact(), &e)).unwrap();
+    assert_eq!(reviews, 3);
+    assert_eq!(a.transport.budgets, [50, 50]);
+    assert!(
+        std::str::from_utf8(&a.transport.body)
+            .unwrap()
+            .contains("Synthetic payload canary")
+    );
+    assert_eq!(
+        events,
+        [
+            DispatchAudit::Failed(100),
+            DispatchAudit::ResponseReceived(100)
+        ]
+    );
+    assert!(!format!("{events:?}").contains("canary"));
 }
 
 #[test]
@@ -635,6 +727,7 @@ mod escalation {
                     provider: &mut self.provider,
                     approve: &mut |_| true,
                     sensitive: &TaintSet::new(vec!["violet".into()]),
+                    audit: &mut |_| {},
                     on_block: &mut |at| self.blocked.push(at),
                 },
             )
