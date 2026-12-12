@@ -14,14 +14,23 @@ pub trait Opener {
     fn open(&mut self, directory: &Path) -> Result<(), OpenError>;
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub struct WindowsOpener;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl Opener for WindowsOpener {
     fn open(&mut self, _: &Path) -> Result<(), OpenError> {
         Err(OpenError::IdentityUnverified)
     }
+}
+
+#[test]
+fn windows_opener_refuses_unverified_identity() {
+    let opener: &mut dyn Opener = &mut WindowsOpener;
+    assert_eq!(
+        opener.open(Path::new(r"C:\fixture")),
+        Err(OpenError::IdentityUnverified)
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
