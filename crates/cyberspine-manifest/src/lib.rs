@@ -3,6 +3,9 @@
 //! value shapes before calling [`validate`]. No wire format is assumed.
 #![forbid(unsafe_code)]
 
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ID_BYTES: usize = 64;
 pub const MAX_CAPABILITIES: usize = 6;
@@ -69,7 +72,7 @@ impl Role {
 
 /// First failure only. No input text, identifiers or credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rejection {
+enum Rejection {
     UnknownField,
     DuplicateField,
     MissingField,
@@ -82,28 +85,73 @@ pub enum Rejection {
     AmbientReadWithEgress,
     RoleCapabilityMismatch,
     FloorTooLow,
-    WrongIngressSource,
 }
 
+/// A single outcome hides schema, identity, membership and provenance failures.
+/// Even a malformed presentation with no reliable label gets the maximum floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Accepted,
-    Rejected(Rejection),
+pub struct Refused;
+
+impl Refused {
+    pub const fn floor(self) -> Sensitivity {
+        Sensitivity::Restricted
+    }
 }
 
-/// Private fields keep the validated identity and role bound together.
-/// Deliberately lacks Debug. Use [`verdict`] for audit output.
+/// The host supplies a stable principal independently of the extension ID.
+#[derive(Clone, Copy)]
+pub struct Presentation<'a> {
+    pub principal: &'a str,
+    pub fields: &'a [(&'a str, Value<'a>)],
+}
+
+// Hash only schema-checked, bounded inputs. Counts and byte lengths are u64 BE.
+// Tags separate values even when their encoded contents would coincide.
+fn binding(input: Presentation<'_>) -> [u8; 32] {
+    fn part(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(b"cyberspine-manifest-v1");
+    part(&mut hash, input.principal.as_bytes());
+    hash.update((input.fields.len() as u64).to_be_bytes());
+    for (name, value) in input.fields {
+        part(&mut hash, name.as_bytes());
+        match value {
+            Value::Version(version) => {
+                hash.update([0]);
+                part(&mut hash, &version.to_be_bytes());
+            }
+            Value::Text(text) => {
+                hash.update([1]);
+                part(&mut hash, text.as_bytes());
+            }
+            Value::Capabilities(names) => {
+                hash.update([2]);
+                hash.update((names.len() as u64).to_be_bytes());
+                for name in *names {
+                    part(&mut hash, name.as_bytes());
+                }
+            }
+        }
+    }
+    hash.finalize().into()
+}
+
+/// Opaque validated snapshot. No Debug or public constructor.
+#[derive(Clone, Copy)]
 pub struct Manifest<'a> {
+    principal: &'a str,
+    digest: [u8; 32],
     id: &'a str,
     role: Role,
     declared_floor: Sensitivity,
 }
 
-pub fn verdict(result: &Result<Manifest<'_>, Rejection>) -> Verdict {
-    match result {
-        Ok(_) => Verdict::Accepted,
-        Err(kind) => Verdict::Rejected(*kind),
-    }
+pub fn validate(input: Presentation<'_>) -> Result<Manifest<'_>, Refused> {
+    parse(input).map_err(|_| Refused)
 }
 
 fn check_requests(role: Role, names: &[&str]) -> Result<(), Rejection> {
@@ -137,12 +185,12 @@ fn check_requests(role: Role, names: &[&str]) -> Result<(), Rejection> {
 }
 
 /// V1 uses an exact integer major version. Only sensors have a data_class.
-pub fn validate<'a>(fields: &[(&str, Value<'a>)]) -> Result<Manifest<'a>, Rejection> {
+fn parse(input: Presentation<'_>) -> Result<Manifest<'_>, Rejection> {
     use Rejection::*;
     use Value::*;
     let (mut version, mut id, mut role, mut class, mut floor, mut requests) =
         (None, None, None, None, None, None);
-    for &(name, value) in fields {
+    for &(name, value) in input.fields {
         let slot = match name {
             "protocol_version" => &mut version,
             "id" => &mut id,
@@ -164,13 +212,15 @@ pub fn validate<'a>(fields: &[(&str, Value<'a>)]) -> Result<Manifest<'a>, Reject
     let Text(id) = id.ok_or(MissingField)? else {
         return Err(InvalidValue);
     };
-    if id.is_empty()
-        || id.len() > MAX_ID_BYTES
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return Err(InvalidId);
+    for name in [id, input.principal] {
+        if name.is_empty()
+            || name.len() > MAX_ID_BYTES
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(InvalidId);
+        }
     }
     let role = match (role.ok_or(MissingField)?, class) {
         (Text("sensor"), Some(Text("device_health"))) => Role::Sensor(DataClass::DeviceHealth),
@@ -199,6 +249,8 @@ pub fn validate<'a>(fields: &[(&str, Value<'a>)]) -> Result<Manifest<'a>, Reject
     };
     check_requests(role, names)?;
     Ok(Manifest {
+        principal: input.principal,
+        digest: binding(input),
         id,
         role,
         declared_floor,
@@ -212,6 +264,7 @@ pub enum TrustTier {
 
 /// Core-owned ingress metadata. The ID is a validated name, not proof of identity.
 pub struct Envelope<'a> {
+    participants: BTreeMap<&'a str, Role>,
     id: &'a str,
     class: DataClass,
     floor: Sensitivity,
@@ -230,16 +283,94 @@ impl<'a> Manifest<'a> {
     pub fn declared_floor(&self) -> Sensitivity {
         self.declared_floor
     }
+}
 
-    /// The host supplies the actual ingress class independently of the extension.
-    pub fn stamp(&self, actual: DataClass, label: Sensitivity) -> Result<Envelope<'a>, Rejection> {
-        if self.role != Role::Sensor(actual) {
-            return Err(Rejection::WrongIngressSource);
+/// Complete active cohort, supplied by the trusted host. Never split by role.
+pub struct Grants<'a>(&'a [Manifest<'a>]);
+
+impl<'a> Grants<'a> {
+    pub fn new(active: &'a [Manifest<'a>]) -> Self {
+        Self(active)
+    }
+
+    fn checked(
+        &self,
+        grant: &Manifest<'_>,
+        current: Presentation<'_>,
+    ) -> Result<(&Manifest<'a>, Sensitivity), Refused> {
+        if validate(current)?.digest != grant.digest {
+            return Err(Refused);
+        }
+        let effective = self
+            .0
+            .iter()
+            .find(|m| m.digest == grant.digest)
+            .ok_or(Refused)?;
+        let mut floor = effective.declared_floor;
+        for other in self.0 {
+            if other.principal == effective.principal {
+                // Distinct V1 roles (including sensor classes) have no shared scope.
+                if other.role != effective.role {
+                    return Err(Refused);
+                }
+                floor = floor.max(other.declared_floor);
+            }
+        }
+        Ok((effective, floor))
+    }
+
+    /// Only for fresh host-classified ingress. Derived data must use relay.
+    pub fn stamp(
+        &self,
+        grant: &Manifest<'_>,
+        current: Presentation<'_>,
+        actual: DataClass,
+        label: Sensitivity,
+    ) -> Result<Envelope<'a>, Refused> {
+        let (sensor, floor) = self.checked(grant, current)?;
+        if sensor.role != Role::Sensor(actual) {
+            return Err(Refused);
         }
         Ok(Envelope {
-            id: self.id,
+            participants: BTreeMap::from([(sensor.principal, sensor.role)]),
+            id: sensor.id,
             class: actual,
-            floor: actual.minimum().max(self.declared_floor).max(label),
+            floor: actual.minimum().max(floor).max(label),
+        })
+    }
+
+    /// Preserve original provenance through every read or sealed dispatch.
+    pub fn relay<'b>(
+        &self,
+        grant: &Manifest<'_>,
+        current: Presentation<'_>,
+        operation: Capability,
+        input: &Envelope<'b>,
+        label: Sensitivity,
+    ) -> Result<Envelope<'b>, Refused>
+    where
+        'a: 'b,
+    {
+        let (actor, floor) = self.checked(grant, current)?;
+        // Remember prior roles even when the host replaces the active cohort.
+        if input
+            .participants
+            .get(actor.principal)
+            .is_some_and(|role| *role != actor.role)
+            || !matches!(
+                (actor.role, operation),
+                (Role::AuditedReader, Capability::ScopedRead)
+                    | (Role::SealedLimb, Capability::SealedDispatch)
+            )
+        {
+            return Err(Refused);
+        }
+        let mut participants = input.participants.clone();
+        participants.insert(actor.principal, actor.role);
+        Ok(Envelope {
+            participants,
+            floor: input.floor.max(floor).max(label),
+            ..*input
         })
     }
 }
