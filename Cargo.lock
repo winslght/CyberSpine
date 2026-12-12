@@ -146,6 +146,14 @@ name = "cyberspine-disclosure"
 version = "0.1.0"
 
 [[package]]
+name = "cyberspine-executor"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-actions",
+ "cyberspine-policy",
+]
+
+[[package]]
 name = "cyberspine-ipc"
 version = "0.1.0"
 dependencies = [

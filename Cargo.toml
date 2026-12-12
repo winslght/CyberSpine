@@ -7,6 +7,7 @@ members = [
   "crates/cyberspine-ipc",
   "crates/cyberspine-core",
   "crates/cyberspine-disclosure",
+  "crates/cyberspine-executor",
   "crates/cyberspine-policy",
   "crates/cyberspine-context",
   "crates/cyberspine-cognition",

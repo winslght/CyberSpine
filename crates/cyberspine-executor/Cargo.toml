@@ -1,0 +1,12 @@
+[package]
+name = "cyberspine-executor"
+description = "Portable confirmed workspace dispatch with an injected opener."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-actions = { path = "../cyberspine-actions" }
+cyberspine-policy = { path = "../cyberspine-policy" }
