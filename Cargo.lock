@@ -250,6 +250,14 @@ name = "cyberspine-secrets"
 version = "0.1.0"
 
 [[package]]
+name = "cyberspine-secrets-win"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-secrets",
+ "windows-sys",
+]
+
+[[package]]
 name = "cyberspine-sensing"
 version = "0.1.0"
 dependencies = [
