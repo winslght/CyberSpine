@@ -1,10 +1,15 @@
 //! Synchronous host. No collector or provider can run between commands.
+mod jobs;
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
+pub use cyberspine_resident::Session;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
 use cyberspine_resident::{
     Command, LifecycleSnapshot, QuietHours, Resident, RestartPolicy, Startup, State,
 };
+use cyberspine_scheduler::Scheduler;
+pub use cyberspine_scheduler::{Job, JobId, JobKind, MissedRun, Schedule};
 pub use cyberspine_sensing::{Sensor, SensorDescriptor};
+pub use jobs::JobOutcome;
 use std::{collections::BTreeMap, time::Duration};
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
@@ -29,6 +34,7 @@ impl AuditSink for Vec<DropAudit> {
 
 pub struct ResidentController<A: AuditSink> {
     agent: Agent,
+    scheduler: Scheduler,
     policy: Resident,
     bindings: BTreeMap<SourceId, String>,
     audit: A,
@@ -67,6 +73,9 @@ impl<A: AuditSink> ResidentController<A> {
         Ok(Self {
             agent: Agent::new_at(Store::open_in_memory()?, cooldown, clock.unix_ms)?,
             policy,
+            // Handlers run serially. Admit the whole batch without dropping
+            // simultaneous one-shots due to the scheduler's batch limit.
+            scheduler: Scheduler::new(std::num::NonZeroUsize::MAX, None),
             bindings: BTreeMap::new(),
             audit,
         })

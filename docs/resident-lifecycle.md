@@ -3,7 +3,7 @@
 `cyberspine-resident` is a std-only state machine for the agent host.
 A separate crate lets Linux tests cover lifecycle decisions without importing
 collectors, storage, protocols or model providers. The existing sensing registry
-still owns the collectors. No new dependency or persistence format is needed.
+still owns the collectors. The lifecycle requires no persistence format change.
 
 ## State and admission
 
@@ -145,3 +145,28 @@ pause. Reuse IPC single-instance handling and test concurrent launches and
 crash recovery. Verify suspend/resume and battery power events,
 collector shutdown, time-zone changes, persistence,
 drain failures and idle/burst power costs. Linux tests cover decisions only.
+
+## Scheduled jobs
+
+The controller uses the existing MIT workspace crate cyberspine-scheduler
+for cadence, missed ticks and overlap accounting. It is maintained in this
+repository with offline tests. Reimplementing its tick arithmetic in the
+controller would duplicate state. This internal edge adds no external package.
+
+The trusted host passes the current session observation with each job poll.
+Unknown lock state blocks admission. The resident evaluates both pause modes,
+session and local quiet hours on the same injected clock. The controller
+configures no scheduler quiet window. Job deadlines use whole Unix seconds.
+Startup, recovery, shutdown and pre-epoch samples do not advance jobs.
+
+A due job held by the resident keeps its original tick and emits one audit
+decision on first hold. Changes between blocking reasons do not reset the
+hold. Only an open poll consumes it, so the audit bound is one suppression
+per job per uninterrupted hold, even across many missed periods. A held
+occurrence gets one catch-up even for Skip, like quiet deferral. Already
+missed Skip ticks expire once per occurrence before a hold can begin.
+
+The controller processes each due batch synchronously, in ID order. Each
+handler returns a fixed outcome. Unwinding panics count as failure. All runs
+finish before the batch goes to the audit sink. Scheduling grants no local
+action permission. Jobs and holds are in memory only.

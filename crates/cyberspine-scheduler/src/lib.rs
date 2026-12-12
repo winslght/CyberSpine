@@ -66,6 +66,7 @@ pub enum Decision {
     Fired,
     Coalesced,
     SuppressedQuiet,
+    SuppressedResident,
     RefusedOverlap,
     SkippedMissed,
 }
@@ -94,22 +95,40 @@ impl AuditEvent {
     }
 }
 
+enum Deferral {
+    Until(u64),
+    Resident,
+}
+
 struct Entry {
     job: Job,
-    // Keep the original tick while quiet so deferral cannot shift the cadence.
+    // Keep the original tick while held so deferral cannot shift the cadence.
     tick: Option<u64>,
-    deferred_until: Option<u64>,
+    deferred: Option<Deferral>,
     running: Option<Run>,
 }
 
 impl Entry {
     fn next_due(&self) -> Option<u64> {
-        self.deferred_until.or(self.tick)
+        match self.deferred {
+            Some(Deferral::Until(end)) => Some(end),
+            Some(Deferral::Resident) => None,
+            None => self.tick,
+        }
     }
 
-    fn decide(&mut self, now: u64, quiet: Option<QuietHours>, full: bool) -> Option<Decision> {
+    fn decide(
+        &mut self,
+        now: u64,
+        quiet: Option<QuietHours>,
+        full: bool,
+        hold: bool,
+    ) -> Option<Decision> {
         let tick = self.tick?;
-        if now < self.deferred_until.unwrap_or(tick) {
+        if now < tick || matches!(self.deferred, Some(Deferral::Until(end)) if now < end) {
+            return None;
+        }
+        if hold && matches!(self.deferred, Some(Deferral::Resident)) {
             return None;
         }
         // Advance across arbitrary gaps in constant time. Exhaust the job if
@@ -121,14 +140,18 @@ impl Entry {
                 (latest, latest.checked_add(period.get()))
             }
         };
-        let deferred = self.deferred_until.take().is_some();
+        let deferred = self.deferred.take().is_some();
         if !deferred && self.job.missed == MissedRun::Skip && latest < now {
             self.tick = next;
             return Some(Decision::SkippedMissed);
         }
+        if hold {
+            self.deferred = Some(Deferral::Resident);
+            return Some(Decision::SuppressedResident);
+        }
         if let Some(delay) = quiet.and_then(|window| window.remaining(now)) {
-            self.deferred_until = now.checked_add(delay);
-            if self.deferred_until.is_none() {
+            self.deferred = now.checked_add(delay).map(Deferral::Until);
+            if self.deferred.is_none() {
                 self.tick = None;
             }
             return Some(Decision::SuppressedQuiet);
@@ -174,13 +197,14 @@ impl Scheduler {
         slot.insert(Entry {
             job,
             tick: job.enabled.then_some(job.first_due),
-            deferred_until: None,
+            deferred: None,
             running: None,
         });
         Ok(())
     }
 
-    /// Earliest tick to evaluate, including deferred work.
+    /// Earliest tick to evaluate, including timed deferrals. Resident holds
+    /// need an explicit poll on reopening and have no wake time.
     pub fn next_due(&self) -> Option<u64> {
         let due = self.jobs.values().filter_map(Entry::next_due).min()?;
         // A newly registered overdue job cannot run before the high-water mark.
@@ -192,13 +216,25 @@ impl Scheduler {
     /// suppression instead reserves one catch-up at the first nonquiet poll,
     /// even for Skip jobs. Neither outcome occupies a concurrency slot.
     pub fn poll(&mut self, now: u64) -> Vec<AuditEvent> {
+        self.poll_inner(now, false)
+    }
+
+    /// Hold eligible jobs without reserving slots. Already missed Skip
+    /// occurrences still expire before admission is considered. Only the
+    /// first hold per job emits an event. Call poll when admission reopens.
+    pub fn hold_due(&mut self, now: u64) -> Vec<AuditEvent> {
+        self.poll_inner(now, true)
+    }
+
+    fn poll_inner(&mut self, now: u64, hold: bool) -> Vec<AuditEvent> {
         if self.last_poll.is_some_and(|last| now < last) {
             return Vec::new();
         }
         self.last_poll = Some(now);
         let mut events = Vec::new();
         for entry in self.jobs.values_mut() {
-            let Some(decision) = entry.decide(now, self.quiet, self.active >= self.limit.get())
+            let Some(decision) =
+                entry.decide(now, self.quiet, self.active >= self.limit.get(), hold)
             else {
                 continue;
             };

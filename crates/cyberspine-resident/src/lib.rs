@@ -36,6 +36,22 @@ impl QuietHours {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session {
+    Unlocked,
+    Locked,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobAdmission {
+    Inactive,
+    Paused,
+    SessionBlocked,
+    Quiet,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
     Sensing,
     Full,
@@ -185,6 +201,18 @@ impl Resident {
 
     pub fn quiet(&self) -> bool {
         self.quiet
+    }
+
+    /// Evaluate a fresh session observation against the latest resident tick.
+    pub fn job_admission(&self, session: Session) -> JobAdmission {
+        match self.state {
+            _ if self.recovery.is_some() => JobAdmission::Inactive,
+            State::Starting | State::Draining | State::Stopped => JobAdmission::Inactive,
+            State::Paused(_) => JobAdmission::Paused,
+            State::Running if session != Session::Unlocked => JobAdmission::SessionBlocked,
+            State::Running if self.quiet => JobAdmission::Quiet,
+            State::Running => JobAdmission::Open,
+        }
     }
 
     pub fn may_collect(&self, id: SourceId) -> bool {
