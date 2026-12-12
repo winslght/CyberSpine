@@ -4,6 +4,8 @@
 //! descriptor, enable/disable semantics, health reporting, and fact-only
 //! aggregation that must remain testable without Windows.
 
+pub mod coalescing;
+
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
