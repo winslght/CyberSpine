@@ -19,3 +19,9 @@ llama-http = []
 [[example]]
 name = "score"
 test = true
+
+# Linux group teardown and nonblocking pipes. Same maintained rust-lang/libc
+# release reviewed offline in docs/limb-containment.md (MIT OR Apache-2.0).
+# Child::kill only targets the leader. Handwritten FFI duplicates the bindings.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"
