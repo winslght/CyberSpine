@@ -4,7 +4,7 @@
 //! WAL for file databases, append-only events/audit, and a SHA-256 audit hash
 //! chain. Derived context can be recomputed; raw ledger rows are not rewritten.
 
-use cyberspine_core::{Fact, TimestampMs};
+use cyberspine_core::{Fact, PrivacyLevel, TimestampMs};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +13,11 @@ use std::path::Path;
 
 pub mod approvals;
 mod backup;
+mod guard;
+mod retention;
 pub use backup::BackupReceipt;
+pub use guard::{Limit, SensitiveStorage, WriteLimits};
+pub use retention::Ttls;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Retention {
@@ -40,6 +44,7 @@ const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000
 
 pub struct Store {
     connection: Connection,
+    limits: WriteLimits,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,17 +96,25 @@ impl Store {
         if empty {
             tx.execute_batch(include_str!("v1.sql"))?;
         }
-        match schema_version(&tx)?.as_str() {
+        let version = schema_version(&tx)?;
+        match version.as_str() {
             "1" => tx.execute_batch(include_str!("v2.sql"))?,
-            "2" => (),
+            "2" | "3" => (),
             version => return Err(StoreError::UnsupportedSchema(version.into())),
         }
+        if version != "3" {
+            tx.execute_batch(include_str!("v3.sql"))?;
+        }
+        Self::check_retention_metadata(&tx)?;
         tx.commit()?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            limits: WriteLimits::default(),
+        })
     }
 
     pub fn append_fact(&mut self, fact: &Fact) -> Result<bool, StoreError> {
-        self.insert_fact(fact, None)
+        self.append_fact_with_storage(fact, None, SensitiveStorage::Marker)
     }
 
     /// Commit a new event, its head update and a payload-free audit record together.
@@ -110,39 +123,66 @@ impl Store {
         fact: &Fact,
         now: TimestampMs,
     ) -> Result<bool, StoreError> {
-        self.insert_fact(fact, Some(now))
+        self.append_fact_with_storage(fact, Some(now), SensitiveStorage::Marker)
     }
 
-    fn insert_fact(
+    /// Pass an audit time for atomic admission logging. Markers omit the
+    /// original ID, so each marker admission is a distinct observation.
+    pub fn append_fact_with_storage(
         &mut self,
         fact: &Fact,
         audit_at: Option<TimestampMs>,
+        storage: SensitiveStorage,
     ) -> Result<bool, StoreError> {
         fact.validate()
             .map_err(|error| StoreError::Invalid(error.to_string()))?;
         let payload_json = serde_json::to_string(&fact.payload)?;
         let privacy = enum_name(&fact.privacy)?;
-        let availability = enum_name(&fact.availability)?;
 
         let transaction = self.connection.transaction()?;
-        let inserted = transaction.execute(
-            "INSERT INTO events (
+        self.limits.check(&transaction)?;
+        let marker = match fact.privacy {
+            PrivacyLevel::Restricted => true,
+            PrivacyLevel::Sensitive => storage == SensitiveStorage::Marker,
+            PrivacyLevel::Public | PrivacyLevel::Internal => false,
+        };
+        let inserted = if marker {
+            // Never bind the payload, ID or dedupe key to SQLite. An older
+            // low-privacy head must not survive a newer private observation.
+            transaction.execute(
+                "DELETE FROM current_state WHERE source=?1 AND kind=?2 AND observed_at_ms <= ?3",
+                params![fact.source, fact.kind, fact.observed_at_ms],
+            )?;
+            if transaction.execute(
+                "INSERT INTO private_markers VALUES (?1, ?2, ?3)",
+                params![privacy, fact.observed_at_ms, payload_json.len().ilog2()],
+            )? != 1
+            {
+                return Err(StoreError::Invalid("marker admission failed".into()));
+            }
+            1
+        } else {
+            let availability = enum_name(&fact.availability)?;
+            transaction.execute(
+                "INSERT INTO events (
                 fact_id, source, kind, observed_at_ms, valid_until_ms,
-                privacy, availability, dedupe_key, payload_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                privacy, availability, dedupe_key, payload_json, sensitive_plaintext
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(fact_id) DO NOTHING",
-            params![
-                fact.id,
-                fact.source,
-                fact.kind,
-                fact.observed_at_ms,
-                fact.valid_until_ms,
-                privacy,
-                availability,
-                fact.dedupe_key,
-                payload_json,
-            ],
-        )?;
+                params![
+                    fact.id,
+                    fact.source,
+                    fact.kind,
+                    fact.observed_at_ms,
+                    fact.valid_until_ms,
+                    privacy,
+                    availability,
+                    fact.dedupe_key,
+                    payload_json,
+                    fact.privacy == PrivacyLevel::Sensitive,
+                ],
+            )?
+        };
 
         if inserted > 0
             && let Some(now) = audit_at
@@ -164,7 +204,7 @@ impl Store {
         self.read_facts(
             "SELECT fact_id, source, kind, observed_at_ms, valid_until_ms,
                     privacy, availability, dedupe_key, payload_json
-             FROM events ORDER BY observed_at_ms DESC, id DESC LIMIT ?1",
+             FROM admitted_events ORDER BY observed_at_ms DESC, id DESC LIMIT ?1",
             limit as i64,
         )
     }
@@ -174,7 +214,7 @@ impl Store {
         self.read_facts(
             "SELECT e.fact_id, e.source, e.kind, e.observed_at_ms, e.valid_until_ms,
                     e.privacy, e.availability, e.dedupe_key, e.payload_json
-             FROM current_state s JOIN events e ON e.id = s.event_id
+             FROM current_state s JOIN admitted_events e ON e.id = s.event_id
              WHERE e.observed_at_ms <= ?1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms > ?1)",
             now,
         )
@@ -215,17 +255,21 @@ impl Store {
                 dedupe_key,
                 payload_json,
             ) = row?;
-            facts.push(Fact {
+            let invalid = || StoreError::Invalid("invalid stored fact".into());
+            let fact = Fact {
                 id,
                 source,
                 kind,
                 observed_at_ms,
                 valid_until_ms,
-                privacy: serde_json::from_value(Value::String(privacy))?,
-                availability: serde_json::from_value(Value::String(availability))?,
+                privacy: serde_json::from_value(Value::String(privacy)).map_err(|_| invalid())?,
+                availability: serde_json::from_value(Value::String(availability))
+                    .map_err(|_| invalid())?,
                 dedupe_key,
-                payload: serde_json::from_str(&payload_json)?,
-            });
+                payload: serde_json::from_str(&payload_json).map_err(|_| invalid())?,
+            };
+            fact.validate().map_err(|_| invalid())?;
+            facts.push(fact);
         }
         Ok(facts)
     }
@@ -238,8 +282,8 @@ impl Store {
         subject: &str,
         detail: Value,
     ) -> Result<AuditEntry, StoreError> {
-        if action == approvals::ACTION {
-            return Err(StoreError::Invalid("reserved approval action".into()));
+        if action == approvals::ACTION || action == retention::ACTION {
+            return Err(StoreError::Invalid("reserved audit action".into()));
         }
         let transaction = self.connection.transaction()?;
         let entry = Self::write_audit(&transaction, created_at_ms, actor, action, subject, detail)?;
@@ -359,7 +403,7 @@ impl Store {
         Ok(self
             .connection
             .query_row(
-                "SELECT e.fact_id FROM current_state s JOIN events e ON e.id = s.event_id
+                "SELECT e.fact_id FROM current_state s JOIN admitted_events e ON e.id = s.event_id
              WHERE s.source = ?1 AND s.kind = ?2
              AND (e.valid_until_ms IS NULL OR e.valid_until_ms > ?3)",
                 params![source, kind, now_ms],
@@ -372,46 +416,11 @@ impl Store {
     pub fn search_fact_ids(&self, phrase: &str, limit: u32) -> Result<Vec<String>, StoreError> {
         let query = format!("\"{}\"", phrase.replace('"', "\"\""));
         let mut stmt = self.connection.prepare(
-            "SELECT e.fact_id FROM event_search JOIN events e ON e.id = event_search.rowid
-             WHERE event_search MATCH ?1 ORDER BY e.observed_at_ms DESC, e.id DESC LIMIT ?2",
+            "SELECT e.fact_id FROM event_search JOIN admitted_events e ON e.id = event_search.rowid
+             WHERE e.privacy IN ('public', 'internal') AND event_search MATCH ?1 ORDER BY e.observed_at_ms DESC, e.id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![query, limit], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    pub fn prune_events_before(&mut self, cutoff_ms: TimestampMs) -> Result<usize, StoreError> {
-        Ok(self
-            .connection
-            .execute("DELETE FROM events WHERE observed_at_ms < ?1", [cutoff_ms])?)
-    }
-
-    pub fn retain(&mut self, now_ms: TimestampMs, policy: Retention) -> Result<usize, StoreError> {
-        let tx = self.connection.transaction()?;
-        let mut removed = tx.execute(
-            "DELETE FROM events WHERE observed_at_ms < ?1",
-            [now_ms.saturating_sub_unsigned(policy.max_age_ms)],
-        )?;
-        for (privacy, cap) in [
-            ("public", policy.public),
-            ("internal", policy.internal),
-            ("sensitive", policy.sensitive),
-            ("restricted", policy.restricted),
-        ] {
-            removed += tx.execute(
-                "DELETE FROM events WHERE id IN (
-                    SELECT id FROM events WHERE privacy = ?1
-                    ORDER BY observed_at_ms DESC, id DESC LIMIT -1 OFFSET ?2
-                )",
-                params![privacy, cap],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM current_state WHERE event_id IN
-                    (SELECT id FROM events WHERE valid_until_ms <= ?1)",
-            [now_ms],
-        )?;
-        tx.commit()?;
-        Ok(removed)
     }
 }
 
@@ -466,6 +475,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 pub enum StoreError {
     Io(std::io::Error),
     InvalidBackup,
+    CircuitOpen(Limit),
     UnsupportedSchema(String),
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
@@ -477,10 +487,13 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "store I/O error: {error}"),
+            Self::CircuitOpen(limit) => {
+                write!(formatter, "fact admission limit reached ({limit:?})")
+            }
             Self::InvalidBackup => write!(formatter, "backup verification failed"),
             Self::UnsupportedSchema(version) => write!(
                 formatter,
-                "unsupported ledger schema {version}, expected v1 or v2, downgrade refused"
+                "unsupported ledger schema {version}, expected v1 through v3, downgrade refused"
             ),
             Self::Sqlite(error) => write!(formatter, "sqlite error: {error}"),
             Self::Json(error) => write!(formatter, "json error: {error}"),

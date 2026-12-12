@@ -27,6 +27,7 @@ impl Store {
 
     /// Capture committed state while the resident writer stays open.
     pub fn backup(&self, path: &Path) -> Result<BackupReceipt, StoreError> {
+        Self::check_retention_metadata(&self.connection)?;
         let (events, current, audit) = self.counts()?;
         let name = path
             .to_str()
@@ -52,13 +53,23 @@ impl BackupReceipt {
         }
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let integrity: String = connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if integrity != "ok"
-            || schema_version(&connection)? != "2"
-            || connection.prepare("PRAGMA foreign_key_check")?.exists([])?
-        {
+        if integrity != "ok" || connection.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(StoreError::InvalidBackup);
         }
-        let image = Store { connection };
+        match schema_version(&connection)?.as_str() {
+            "2" if !connection
+                .prepare(
+                    "SELECT 1 FROM events WHERE privacy NOT IN ('public','internal')
+                    OR typeof(observed_at_ms) <> 'integer'",
+                )?
+                .exists([])? => {}
+            "3" => Store::check_retention_metadata(&connection)?,
+            _ => return Err(StoreError::InvalidBackup),
+        }
+        let image = Store {
+            connection,
+            limits: Default::default(),
+        };
         if image.counts()? != (self.events, self.current, self.audit) {
             return Err(StoreError::InvalidBackup);
         }

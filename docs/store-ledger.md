@@ -16,13 +16,15 @@ file test checks removal and reopen. After a crash keep sidecars with the
 database for recovery. Never copy just the live main file. WAL with
 synchronous NORMAL can lose recent commits on power failure.
 
-An empty database runs v1 then v2 in one transaction. Existing v1 databases
-run only v2. The migration replaces duplicated snapshots with references,
-drops orphan snapshots left by v1 pruning, and backfills search. Event IDs,
-payloads and audit hashes survive unchanged. The last step updates
-the `schema_version` entry in `schema_meta`.
-Other version values are refused. There is no reverse migration. Keep a
-closed pre-upgrade copy if rollback is required.
+An empty database runs v1 through v3 in one transaction. Existing v1 and v2
+databases run only the remaining migrations. v2 replaces duplicated snapshots
+with references, drops orphan snapshots and backfills search. v3 adds private
+markers and records explicit Sensitive plaintext permission on individual
+events. Legacy Sensitive or Restricted events have no such permission.
+Opening refuses those databases and rolls back the migration. It does not
+silently grant permission, rewrite or delete their contents. Preserve the
+original privately for separate review. There is no automatic remediation
+or downgrade. Unknown versions are refused.
 
 - `events` stores the validated fact envelope including JSON, availability
   and the original dedupe key. First insert wins for a retained fact ID.
@@ -41,15 +43,47 @@ closed pre-upgrade copy if rollback is required.
 
 ## Retention
 
-Call `retain(now_ms, Retention::default())` periodically from the agent.
-Scheduling is outside the store. In one transaction it deletes observations
-strictly older than 24 hours, then keeps the newest rows in each class by
-observation time and descending event ID, then clears expired heads.
-The default row caps are 10,000 Public, 5,000 Internal, 500 Sensitive and
-100 Restricted. Zero removes the whole class. Expiry alone leaves historical
-events searchable within the policy. The legacy `prune_events_before` only
-applies an age cutoff. Both paths remove associated search rows and leave
-audit untouched. Logical deletion does not erase free pages, WAL or backups.
+The agent calls `retain` on startup. The store has no background timer.
+For incremental maintenance call `sweep_batch(now_ms, policy, ttls, limit)`.
+Supply a limit from 1 through 256. Each call deletes at most that many events
+and markers combined. Other limits fail before any writes. Repeat with the
+same clock until zero. The bound covers deleted observations. Metadata checks,
+counts, sorting, cascades and FTS maintenance can take additional work.
+There is no time or I/O bound.
+
+| Class in sweep order | Default TTL | Default row cap |
+| --- | ---: | ---: |
+| Restricted | 15 min | 100 |
+| Sensitive | 1 h | 500 |
+| Internal | 12 h | 5,000 |
+| Public | 24 h | 10,000 |
+
+Delete observations strictly before the saturating cutoff of now minus
+the lesser of class TTL and global max age (default 24 h). Equality survives
+unless over cap. Markers and events share the class cap. Zero cap clears
+the class. Remove oldest first, breaking equal times by events before markers,
+then ascending row ID within each table. The caller supplies trusted times.
+Future dates can delay age removal.
+
+Each affected class adds one `retention_sweep` audit row per batch with class,
+count and cutoff only. An empty sweep adds nothing. Audit write failure rolls
+back that batch, including changes to heads and search. Prior batches remain
+committed. Opening and sweeping reject invalid class, plaintext permission,
+observation type or marker bucket. These checks cannot detect valid-looking
+misclassification or deliberate database rewriting.
+
+`retain` drains batches with default TTLs and separately clears expired head
+references in batches of 256. Expiry alone leaves history intact. The legacy
+`prune_events_before` drains by strict cutoff alone and uses that cutoff as
+the audit timestamp. Both return deleted observation counts and may run many
+transactions. Audit history is never pruned here. Deletion is logical and
+does not erase free pages, WAL or backups.
+
+`set_write_limits` optionally rejects fact admission at or above a row or
+byte threshold. Defaults are unset. Rows include events, markers and audit.
+Bytes use logical database pages and main file size, excluding separate WAL
+allocation. A write can overshoot. Audit and cleanup remain writable. Deleting
+rows need not shrink the file or reopen admission.
 
 ## Privacy and search
 
@@ -57,8 +91,18 @@ Never submit window titles, typed content, clipboard contents, mouse
 coordinates, screen pixels, notification bodies, credentials or raw private
 communications. Producers must enforce this before persistence, including
 audit detail. JSON is opaque and the store cannot recognize secrets.
-Use stable class names for source and kind. The database and backups contain
-plaintext, including admitted higher-privacy facts. Restrict file access.
+Use stable class names for source and kind. Restrict database and backup
+access. Neither is encrypted.
+
+Both ordinary append methods store Sensitive and Restricted observations as
+markers containing only privacy class, observation time and floor(log2) of
+the JSON byte length. This still reveals timing, frequency and approximate
+size. Each admission creates a separate marker, even for a repeated ID.
+A marker clears a matching older or equal head and never appears in fact
+reads or search. Only an explicit per-write `SensitiveStorage::AllowPlaintext`
+can store a full Sensitive event. Restricted always uses a marker. This
+switch supplies no consent or policy evaluation itself. Callers must enforce
+those separately.
 
 The `search_terms` view feeds `event_search` at upgrade and on insert.
 Only Public and Internal source, kind and a derived keyed/unkeyed label enter
@@ -76,9 +120,10 @@ Chinese word segmentation or substring matching.
    compact image. This synchronous operation occupies the writer.
 2. Save the returned serializable `BackupReceipt` separately in trusted
    storage. It contains SHA-256 of the file and event, state and audit counts.
+   Markers are covered by the file digest and excluded from event counts.
    Use `receipt.verify(path)` before recovery. Verification checks the digest
-   before read-only SQLite open, then integrity, foreign keys, v2, counts
-   and the entire audit chain. Protect both files from replacement.
+   before read-only SQLite open, then integrity, foreign keys, compatible v2
+   or v3 metadata, counts and the entire audit chain. Protect both files from replacement.
 3. Call `receipt.restore(path, fresh_path)`. It verifies before creating
    the destination, refuses overwrite, syncs the copy and verifies again.
    Only after success use `Store::open(fresh_path)` and run retention with
@@ -88,8 +133,9 @@ Chinese word segmentation or substring matching.
 
 ## Agent integration
 
-`append_audited_fact` commits the event, trigger-maintained state and a
-`fact_admitted` audit entry in one transaction. Replays add no entry.
+`append_audited_fact` commits the event or marker, head changes and a
+`fact_admitted` audit entry in one transaction. Duplicate event IDs add no
+entry. Marker replays do.
 `current_facts` joins the heads directly and excludes future and expired
 observations. `clear_current_source` forgets live references on disable or
 an empty or failed poll. Historical events still follow retention.
