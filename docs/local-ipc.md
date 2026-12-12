@@ -15,7 +15,7 @@ packages below are already in Cargo.lock. No new protocol runtime.
   supplies Unix effective UID and safe open flags. Metadata alone cannot
   prevent following a token symlink during open.
 - Reuse the sensing adapter's windows-sys 0.61.2 (MIT OR Apache-2.0,
-  Microsoft-maintained bindings, see windows-sensing.md) for synchronous
+  Microsoft-maintained bindings, see windows-sensing.md) for nonblocking
   local pipes instead of hand-declared FFI. Signatures checked against
   cached Win32 System/Pipes and Storage/FileSystem modules.
 - IPC now uses the existing workspace cyberspine-store (MIT, maintained in
@@ -121,8 +121,8 @@ Both sides allow three seconds per incoming frame by default. The server
 starts on request read after accept and the client starts on response read
 after writing. `with_frame_timeout(Duration)` overrides the budget on each
 side. One monotonic clock spans all four length bytes and all body bytes.
-Before each read, including retries after interruption, set the kernel
-timeout to the remaining budget. Check elapsed time again on return.
+Before each read, including retries after interruption, pass the remaining
+budget to the transport. Unix sets the kernel read timeout. Check elapsed time again on return.
 A byte arriving at or after expiry fails even if it completes the frame.
 Kernel timer rounding and scheduling can delay wakeup. No late frame is
 dispatched. The server drops a failed connection before recording rejection,
@@ -144,23 +144,54 @@ frame and emits a payload-free `ipc_response_rejected` event to local stderr.
 The resident cannot observe a client-side timeout. Protect and monitor disk
 usage of the transport ledger, which has no automatic rotation.
 
-## Windows design and validation gap
+## Windows named pipes (unverified)
 
-The cfg(windows) adapter is uncompiled and unverified here. The CLI stays
-disabled on Windows. The pipe listener uses a single first instance, byte
-mode, remote rejection and a protected DACL granting only the supplied
-interactive user SID. It retains the handle across disconnects. The client
-limits impersonation to identification and requires a verification callback
-before sending an authenticated request. The legacy pipe adapter fails
-closed on frame reads until cancellable deadlines exist.
+The Windows adapter has no Windows build or runtime verification here.
+The CLI remains disabled on Windows. The trusted launcher must supply
+the interactive user's SID from a trusted process token, a private transport
+Store and two independent, persistent 32-byte OS-random tokens. Provision
+them once per installation. Protect token files and the ledger against
+reparse points and verify owner and DACL on reopen. These provisioning
+and identity checks are outside the adapter.
 
-Before enabling, derive the SID from the trusted process token, provision
-distinct UI and MCP tokens under LocalAppData, implement and test
-per-role pipe and token DACLs with appropriately isolated identities,
-reject reparse points and check owner and DACL on reopen.
-Implement the callback to verify the pipe server PID, executable and session
-against the trusted resident. A predictable pipe name alone cannot authenticate
-the server. Add cancellation and real I/O deadlines for synchronous stalls,
-including read, write and flush timeouts. Validate on Windows with two accounts,
-pipe squatting, remote rejection, competing agents, early disconnects, ACL tampering,
-restart and the full MCP audit and privacy tests.
+Use `windows::Server::bind_pipe(sid, mcp, ui, audit)` and
+`windows::Client::open_pipe(role, token, verify_server)`. The server
+rejects equal tokens and checks the audit chain before binding. The
+endpoint determines the role. The same frame, authorization and audit
+code runs on both transports.
+
+Each local name contains the role and lower-case hex SHA-256 of
+`CyberSpine/pipe/v1/`, the ASCII role, one zero byte and the raw role
+token. Rotating a token changes its endpoint. This reuses workspace
+sha2 0.11.3 (MIT OR Apache-2.0, RustCrypto, cached changelog records a
+2026-11-30 maintenance release) to avoid storing a separate random name.
+Names are enumerable. A weak token would be guessable offline. The
+client limits impersonation to identification and requires a callback
+to verify the connected server before sending bytes. Check the PID,
+executable and session against a trusted resident with a pinned process
+identity. A name or PID alone cannot establish that identity.
+
+Each role retains one first-instance handle across exchanges, rejects
+remote clients and uses a protected DACL granting the supplied SID full
+access. First-instance creation fails if the name is occupied. Both
+DACLs admit the same user across sessions. Other processes under that
+SID may connect, obstruct service or obtain tokens accessible to the user.
+Role separation relies on keeping tokens separate. Strong isolation
+requires separate security principals and corresponding token and pipe ACLs.
+
+Both ends use byte mode and PIPE_NOWAIT. The listener checks both roles
+every 10 ms when idle. Empty reads and full-buffer writes sleep up to
+1 ms per retry within the remaining read or per-write budget. The client
+retries a busy open for up to three seconds before sending anything.
+Disconnect discards pending output, so after a response the server waits
+up to three seconds for client close instead of calling an unbounded
+FlushFileBuffers. Clients must close promptly after one exchange.
+Close does not prove delivery. Scheduling, provider work, verification
+and OS calls themselves have no hard wall-clock guarantee.
+
+On an isolated Windows test account set CYBERSPINE_TEST_USER_SID to
+its numeric SID and run the ignored smoke test with an external timeout
+(`cargo test -p cyberspine-ipc first_instance_and_both_roles -- --ignored`).
+Before enabling, validate two accounts, server substitution, remote
+rejection, ACL tampering, restart, early disconnects, trickle reads,
+stalled readers, large replies, idle CPU and the MCP audit/privacy cases.
