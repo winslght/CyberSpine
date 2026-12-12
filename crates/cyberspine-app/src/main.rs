@@ -32,8 +32,13 @@ fn main() -> ExitCode {
         Some("--mcp-stdio") => {
             let result = match &args[1..] {
                 #[cfg(unix)]
-                [flag, dir] if flag == "--ipc" => {
-                    let Ok(client) = cyberspine_ipc::Client::open(dir.as_ref()) else {
+                [flag, dir] if matches!(flag.as_str(), "--ipc" | "--ipc-legacy") => {
+                    let open = if flag == "--ipc-legacy" {
+                        cyberspine_ipc::Client::open_legacy
+                    } else {
+                        cyberspine_ipc::Client::open
+                    };
+                    let Ok(client) = open(dir.as_ref()) else {
                         eprintln!("Cannot open private IPC directory or token");
                         return ExitCode::FAILURE;
                     };
@@ -106,11 +111,19 @@ fn resident(args: &[String]) -> ExitCode {
         eprintln!("{usage}");
         return ExitCode::from(2);
     };
-    if ipc != "--ipc" || store != "--store" || sensors != "--sensors" {
+    if !matches!(ipc.as_str(), "--ipc" | "--ipc-legacy")
+        || store != "--store"
+        || sensors != "--sensors"
+    {
         eprintln!("{usage}");
         return ExitCode::from(2);
     }
-    let server = match cyberspine_ipc::Server::bind(dir.as_ref()) {
+    let bind = if ipc == "--ipc-legacy" {
+        cyberspine_ipc::Server::bind_legacy
+    } else {
+        cyberspine_ipc::Server::bind
+    };
+    let server = match bind(dir.as_ref()) {
         Ok(server) => server,
         Err(err) => {
             if err.kind() == std::io::ErrorKind::AddrInUse {
@@ -143,6 +156,7 @@ fn print_help() {
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
+         --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \
          cyberspine --mcp-stdio      Read-only MCP (disconnected by default)\n  \
          cyberspine --mcp-stdio --store DB --sensors JSON   Serve audited agent reads\n  \

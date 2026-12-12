@@ -3,10 +3,12 @@
 use cyberspine_agent::AgentProvider;
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
+use cyberspine_store::Store;
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::{
     io::{self, Read, Write},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -41,18 +43,55 @@ struct Response {
 enum View {
     ContextSnapshot(ContextSnapshot),
     SensorStatus(Vec<SensorStatus>),
+    Ready,
     Unavailable,
 }
 
-fn read_frame(stream: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub trait FrameStream: Read + Write {
+    fn set_remaining(&self, remaining: Duration) -> io::Result<()>;
+}
+
+fn read_frame(
+    stream: &mut impl FrameStream,
+    limit: usize,
+    timeout: Duration,
+    now: impl Fn() -> Instant,
+) -> io::Result<Vec<u8>> {
+    let start = now();
+    let remaining = || {
+        timeout
+            .checked_sub(now().duration_since(start))
+            .filter(|d| !d.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)
+    };
+    let mut fill = |mut buf: &mut [u8]| -> io::Result<()> {
+        while !buf.is_empty() {
+            stream.set_remaining(remaining()?)?;
+            let read = stream.read(buf);
+            // Kernel timeouts can round up. Never accept even a final late byte.
+            remaining()?;
+            match read {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    };
     let mut size = [0; 4];
-    stream.read_exact(&mut size)?;
+    fill(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
     if !(1..=limit).contains(&len) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut bytes = vec![0; len];
-    stream.read_exact(&mut bytes)?;
+    fill(&mut bytes)?;
     // Serde can also decode structs from positional arrays.
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(io::ErrorKind::InvalidData.into());
@@ -89,50 +128,129 @@ fn safe_view(view: &ContextSnapshot) -> bool {
         })
 }
 
-fn handle(
-    stream: &mut (impl Read + Write),
-    token: &Token,
-    agent: &AgentProvider,
-) -> io::Result<()> {
-    let request: Request = serde_json::from_slice(&read_frame(stream, MAX_REQUEST)?)
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    if !authenticated(token, &request.token) || request.version != VERSION {
-        return Err(io::ErrorKind::PermissionDenied.into());
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Mcp,
+    Ui,
+}
+
+impl Role {
+    fn actor(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Ui => "ui",
+        }
     }
-    let result = match request.method.as_str() {
-        "context_snapshot" => agent
-            .snapshot()
-            .filter(safe_view)
-            .map(View::ContextSnapshot),
-        "sensor_status" => agent.sensors().map(View::SensorStatus),
-        _ => return Err(io::ErrorKind::InvalidData.into()),
-    };
-    write_frame(
-        stream,
-        &Response {
-            version: VERSION,
-            result: result.unwrap_or(View::Unavailable),
-        },
-        MAX_RESPONSE,
-    )
 }
 
 /// A stream is disposed after one exchange, including on framing errors.
 pub trait Listener {
-    type Stream: Read + Write;
-    fn accept(&self) -> io::Result<Self::Stream>;
+    type Stream: FrameStream;
+    fn accept(&self) -> io::Result<(Role, Self::Stream)>;
 }
 
 pub struct ReadServer<L> {
     listener: L,
     token: Token,
+    ui_token: Option<Token>,
+    timeout: Duration,
+    audit: Mutex<Store>,
+}
+
+enum Method {
+    Snapshot,
+    Sensors,
+    Probe,
 }
 
 impl<L: Listener> ReadServer<L> {
+    pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn authorize(
+        &self,
+        stream: &mut L::Stream,
+        role: Role,
+        now: impl Fn() -> Instant,
+    ) -> io::Result<Method> {
+        let bytes = read_frame(stream, MAX_REQUEST, self.timeout, now)?;
+        let request: Request =
+            serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        let expected = match role {
+            Role::Mcp => &self.token,
+            Role::Ui => self
+                .ui_token
+                .as_ref()
+                .ok_or(io::ErrorKind::PermissionDenied)?,
+        };
+        if !authenticated(expected, &request.token) || request.version != VERSION {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        match (role, request.method.as_str()) {
+            (Role::Mcp, "context_snapshot") => Ok(Method::Snapshot),
+            (Role::Mcp, "sensor_status") => Ok(Method::Sensors),
+            (Role::Ui, "probe") => Ok(Method::Probe),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    fn record(&self, role: Role, action: &'static str, subject: &'static str) -> io::Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        self.audit
+            .lock()
+            .map_err(|_| io::Error::other("IPC audit unavailable"))?
+            .append_audit(
+                now.as_millis() as i64,
+                role.actor(),
+                action,
+                subject,
+                serde_json::Value::Null,
+            )
+            .map_err(|_| io::Error::other("IPC audit failed"))?;
+        Ok(())
+    }
+
     pub fn serve_one(&self, agent: &AgentProvider) -> io::Result<()> {
-        let mut stream = self.listener.accept()?;
-        if handle(&mut stream, &self.token, agent).is_err() {
-            eprintln!("IPC exchange rejected or interrupted");
+        self.serve_one_with_clock(agent, Instant::now)
+    }
+
+    fn serve_one_with_clock(
+        &self,
+        agent: &AgentProvider,
+        now: impl Fn() -> Instant,
+    ) -> io::Result<()> {
+        let (role, mut stream) = self.listener.accept()?;
+        let method = match self.authorize(&mut stream, role, now) {
+            Ok(method) => method,
+            Err(err) => {
+                drop(stream);
+                let reason = match err.kind() {
+                    io::ErrorKind::TimedOut => "deadline",
+                    io::ErrorKind::PermissionDenied => "authentication",
+                    _ => "invalid_request",
+                };
+                return self.record(role, "ipc_rejected", reason);
+            }
+        };
+        self.record(role, "ipc_accepted", "request")?;
+        let result = match method {
+            Method::Snapshot => agent
+                .snapshot()
+                .filter(safe_view)
+                .map(View::ContextSnapshot),
+            Method::Sensors => agent.sensors().map(View::SensorStatus),
+            Method::Probe => Some(View::Ready),
+        };
+        let reply = Response {
+            version: VERSION,
+            result: result.unwrap_or(View::Unavailable),
+        };
+        if write_frame(&mut stream, &reply, MAX_RESPONSE).is_err() {
+            self.record(role, "ipc_interrupted", "response")?;
         }
         Ok(())
     }
@@ -145,17 +263,28 @@ impl<L: Listener> ReadServer<L> {
 }
 
 pub trait Connector: Send + Sync + 'static {
-    type Stream: Read + Write;
+    type Stream: FrameStream;
     fn connect(&self) -> io::Result<Self::Stream>;
 }
 
 /// Construct only after checking the token file and endpoint ownership.
 pub struct ReadClient<C> {
     endpoint: C,
+    role: Role,
+    timeout: Duration,
     token: Token,
 }
 
 impl<C: Connector> ReadClient<C> {
+    pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn probe(&self) -> bool {
+        matches!(self.request("probe"), Some(View::Ready))
+    }
+
     fn request(&self, method: &str) -> Option<View> {
         let mut stream = self.endpoint.connect().ok()?;
         let req = Request {
@@ -164,7 +293,22 @@ impl<C: Connector> ReadClient<C> {
             method: method.into(),
         };
         write_frame(&mut stream, &req, MAX_REQUEST).ok()?;
-        let bytes = read_frame(&mut stream, MAX_RESPONSE).ok()?;
+        let bytes = match read_frame(&mut stream, MAX_RESPONSE, self.timeout, Instant::now) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(stream);
+                let reason = if err.kind() == io::ErrorKind::TimedOut {
+                    "deadline"
+                } else {
+                    "invalid_frame"
+                };
+                eprintln!(
+                    "actor={} action=ipc_response_rejected subject={reason}",
+                    self.role.actor()
+                );
+                return None;
+            }
+        };
         let reply: Response = serde_json::from_slice(&bytes).ok()?;
         // Nested domain types allow extensions in storage. Refuse fields
         // that would be silently discarded or defaulted on the wire.
@@ -192,3 +336,6 @@ impl<C: Connector> Provider for ReadClient<C> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

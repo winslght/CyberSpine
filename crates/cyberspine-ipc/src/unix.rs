@@ -1,19 +1,22 @@
 use super::*;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub type Server = ReadServer<SocketListener>;
 pub type Client = ReadClient<SocketPath>;
 
 const SOCKET: &str = "agent.sock";
-const TOKEN: &str = "agent.token";
+const MCP: &str = "mcp.token";
+const UI: &str = "ui.token";
+const LEGACY: &str = "agent.token";
+const UI_SOCKET: &str = "ui.sock";
 
 fn owned(meta: &fs::Metadata) -> bool {
     // SAFETY: geteuid has no preconditions.
@@ -35,14 +38,14 @@ fn check_dir(dir: &Path) -> io::Result<()> {
     check_owner(&meta, 0o700)
 }
 
-fn open_token(dir: &Path, create: bool) -> io::Result<File> {
+fn open_token(dir: &Path, name: &str, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(create)
         .create_new(create)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .mode(0o600)
-        .open(dir.join(TOKEN))?;
+        .open(dir.join(name))?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -64,10 +67,12 @@ fn busy() -> io::Error {
     io::Error::new(io::ErrorKind::AddrInUse, "local agent already running")
 }
 
-fn acquire(dir: &Path) -> io::Result<(File, Token)> {
-    let (mut file, fresh) = match open_token(dir, true) {
+fn acquire(dir: &Path, name: &str) -> io::Result<(File, Token)> {
+    let (mut file, fresh) = match open_token(dir, name, true) {
         Ok(file) => (file, true),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (open_token(dir, false)?, false),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            (open_token(dir, name, false)?, false)
+        }
         Err(err) => return Err(err),
     };
     file.try_lock().map_err(|err| match err {
@@ -87,17 +92,74 @@ fn acquire(dir: &Path) -> io::Result<(File, Token)> {
 }
 
 pub struct SocketListener {
+    mcp: Endpoint,
+    ui: Option<Endpoint>,
+}
+
+struct Endpoint {
     socket: UnixListener,
     path: PathBuf,
     inode: u64,
     _lock: File,
 }
 
+fn open_audit(dir: &Path) -> io::Result<Mutex<Store>> {
+    let path = dir.join("ipc-audit.db");
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    check_owner(&meta, 0o600)?;
+    let store = Store::open(path).map_err(|_| io::Error::other("Cannot open IPC audit"))?;
+    store
+        .verify_audit_chain()
+        .map_err(|_| io::Error::other("Invalid IPC audit"))?;
+    Ok(Mutex::new(store))
+}
+
 impl Server {
     pub fn bind(dir: &Path) -> io::Result<Self> {
         check_dir(dir)?;
-        let (lock, token) = acquire(dir)?;
-        let path = dir.join(SOCKET);
+        let (lock, token) = acquire(dir, MCP)?;
+        let (ui_lock, ui_token) = acquire(dir, UI)?;
+        if authenticated(&token, &ui_token) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let ui = Endpoint::bind(dir.join(UI_SOCKET), ui_lock)?;
+        let mcp = Endpoint::bind(dir.join(SOCKET), lock)?;
+        Ok(Self {
+            audit: open_audit(dir)?,
+            listener: SocketListener { mcp, ui: Some(ui) },
+            token,
+            ui_token: Some(ui_token),
+            timeout: FRAME_TIMEOUT,
+        })
+    }
+
+    /// Development only. The original single token can access MCP reads only.
+    pub fn bind_legacy(dir: &Path) -> io::Result<Self> {
+        check_dir(dir)?;
+        let (lock, token) = acquire(dir, LEGACY)?;
+        let mcp = Endpoint::bind(dir.join(SOCKET), lock)?;
+        Ok(Self {
+            audit: open_audit(dir)?,
+            listener: SocketListener { mcp, ui: None },
+            token,
+            ui_token: None,
+            timeout: FRAME_TIMEOUT,
+        })
+    }
+}
+
+impl Endpoint {
+    fn bind(path: PathBuf, lock: File) -> io::Result<Self> {
         if let Ok(meta) = path.symlink_metadata() {
             if !meta.file_type().is_socket() || !owned(&meta) {
                 return Err(io::ErrorKind::AlreadyExists.into());
@@ -113,18 +175,15 @@ impl Server {
         let socket = UnixListener::bind(&path)?;
         let inode = path.symlink_metadata()?.ino();
         Ok(Self {
-            listener: SocketListener {
-                socket,
-                path,
-                inode,
-                _lock: lock,
-            },
-            token,
+            socket,
+            path,
+            inode,
+            _lock: lock,
         })
     }
 }
 
-impl Drop for SocketListener {
+impl Drop for Endpoint {
     fn drop(&mut self) {
         if self
             .path
@@ -138,27 +197,72 @@ impl Drop for SocketListener {
 
 fn bounded(stream: UnixStream) -> io::Result<UnixStream> {
     let timeout = Some(Duration::from_secs(3));
-    stream.set_read_timeout(timeout)?;
+
     stream.set_write_timeout(timeout)?;
     Ok(stream)
 }
 
-impl Listener for SocketListener {
-    type Stream = UnixStream;
-    fn accept(&self) -> io::Result<UnixStream> {
-        bounded(self.socket.accept()?.0)
+impl FrameStream for UnixStream {
+    fn set_remaining(&self, remaining: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(remaining))
     }
 }
 
-pub struct SocketPath(PathBuf);
+impl Listener for SocketListener {
+    type Stream = UnixStream;
+    fn accept(&self) -> io::Result<(Role, UnixStream)> {
+        let Some(ui) = &self.ui else {
+            return Ok((Role::Mcp, bounded(self.mcp.socket.accept()?.0)?));
+        };
+        let mut fds = [&ui.socket, &self.mcp.socket].map(|socket| libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        loop {
+            // SAFETY: both descriptors remain live and poll has exactly two entries.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            let (role, endpoint) = if fds[0].revents & libc::POLLIN != 0 {
+                (Role::Ui, ui)
+            } else if fds[1].revents & libc::POLLIN != 0 {
+                (Role::Mcp, &self.mcp)
+            } else {
+                return Err(io::Error::other("IPC listener unavailable"));
+            };
+            return Ok((role, bounded(endpoint.socket.accept()?.0)?));
+        }
+    }
+}
+
+pub struct SocketPath(PathBuf, &'static str);
 
 impl Client {
     pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_endpoint(dir, MCP, SOCKET)
+    }
+
+    pub fn open_ui(dir: &Path) -> io::Result<Self> {
+        Self::open_endpoint(dir, UI, UI_SOCKET)
+    }
+
+    pub fn open_legacy(dir: &Path) -> io::Result<Self> {
+        Self::open_endpoint(dir, LEGACY, SOCKET)
+    }
+
+    fn open_endpoint(dir: &Path, name: &str, socket: &'static str) -> io::Result<Self> {
         check_dir(dir)?;
-        let token = read_token(&open_token(dir, false)?)?;
+        let token = read_token(&open_token(dir, name, false)?)?;
         Ok(Self {
-            endpoint: SocketPath(dir.to_owned()),
+            role: if name == UI { Role::Ui } else { Role::Mcp },
+            endpoint: SocketPath(dir.to_owned(), socket),
             token,
+            timeout: FRAME_TIMEOUT,
         })
     }
 }
@@ -167,7 +271,7 @@ impl Connector for SocketPath {
     type Stream = UnixStream;
     fn connect(&self) -> io::Result<UnixStream> {
         check_dir(&self.0)?;
-        let path = self.0.join(SOCKET);
+        let path = self.0.join(self.1);
         let meta = path.symlink_metadata()?;
         if !meta.file_type().is_socket() || !owned(&meta) {
             return Err(io::ErrorKind::PermissionDenied.into());
