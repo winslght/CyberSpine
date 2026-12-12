@@ -4,6 +4,8 @@
 //! the enforcement point CyberSpine checks immediately before it executes a
 //! local action.
 
+pub mod settings;
+
 use cyberspine_core::{Approval, ApprovalDecision, Proposal, RiskLevel, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

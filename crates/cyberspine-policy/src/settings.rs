@@ -1,0 +1,253 @@
+//! Complete snapshots, never patches. One ASCII key=value per line (LF or
+//! CRLF), no comments, whitespace or aliases. Order is irrelevant on input.
+//! Fixed scalar fields need only std and allow rejecting duplicate keys before
+//! decoding values. Errors never echo untrusted keys or values.
+//!
+//! V0 has only session_lock, idle_time and the two integration flags. Migration
+//! disables all new sources and uses the same budgets and quiet hours as a
+//! fresh install. Consent comes exclusively from the caller for one transition.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sensor {
+    SessionLock,
+    IdleTime,
+    ForegroundApp,
+    Power,
+    CpuLoad,
+    MemoryLoad,
+}
+
+// Never-collect data has no representation, even with explicit consent.
+const SOURCES: &[(Sensor, &str)] = &[
+    (Sensor::SessionLock, "session_lock"),
+    (Sensor::IdleTime, "idle_time"),
+    (Sensor::ForegroundApp, "foreground_app"),
+    (Sensor::Power, "power"),
+    (Sensor::CpuLoad, "cpu_load"),
+    (Sensor::MemoryLoad, "memory_load"),
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Consent {
+    #[default]
+    Absent,
+    Explicit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsError {
+    Malformed,
+    DuplicateKey,
+    UnknownField,
+    Missing(&'static str),
+    UnsupportedVersion(u32),
+    InvalidBoolean(&'static str),
+    OutOfRange(&'static str),
+    EqualQuietEndpoints,
+    CollectionRequiresConsent(Sensor),
+    TopBrainRequiresConsent,
+    LimbsRequireConsent,
+}
+
+/// Daily half-open interval in UTC minutes since midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuietHours {
+    pub start_minute: u32,
+    pub end_minute: u32,
+}
+
+impl QuietHours {
+    pub fn contains(&self, minute: u32) -> bool {
+        if minute >= 1440 {
+            return false;
+        }
+        if self.start_minute < self.end_minute {
+            (self.start_minute..self.end_minute).contains(&minute)
+        } else {
+            minute >= self.start_minute || minute < self.end_minute
+        }
+    }
+}
+
+/// Zero inferences disables local inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalModelBudget {
+    pub inferences_per_minute: u32,
+    pub generated_tokens_per_call: u32,
+    pub timeout_ms: u32,
+}
+
+/// Only default construction and validated imports produce active settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    collection: BTreeSet<Sensor>,
+    quiet: QuietHours,
+    budget: LocalModelBudget,
+    top_brain: bool,
+    limbs: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            collection: BTreeSet::new(),
+            quiet: QuietHours {
+                start_minute: 1320,
+                end_minute: 420,
+            },
+            budget: LocalModelBudget {
+                inferences_per_minute: 0,
+                generated_tokens_per_call: 64,
+                timeout_ms: 2000,
+            },
+            top_brain: false,
+            limbs: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn schema_version(&self) -> u32 {
+        SCHEMA_VERSION
+    }
+    pub fn collects(&self, sensor: Sensor) -> bool {
+        self.collection.contains(&sensor)
+    }
+    pub fn quiet_hours(&self) -> QuietHours {
+        self.quiet
+    }
+    pub fn local_model(&self) -> LocalModelBudget {
+        self.budget
+    }
+    pub fn top_brain_enabled(&self) -> bool {
+        self.top_brain
+    }
+    pub fn limbs_enabled(&self) -> bool {
+        self.limbs
+    }
+
+    /// Compare the final migrated snapshot against the trusted current state.
+    /// Use the default as baseline when there is no trusted previous state.
+    pub fn import(&self, input: &str, consent: Consent) -> Result<Self, SettingsError> {
+        let next = Self::decode(input)?;
+        if consent == Consent::Absent {
+            if let Some(&sensor) = next.collection.difference(&self.collection).next() {
+                return Err(SettingsError::CollectionRequiresConsent(sensor));
+            }
+            if next.top_brain && !self.top_brain {
+                return Err(SettingsError::TopBrainRequiresConsent);
+            }
+            if next.limbs && !self.limbs {
+                return Err(SettingsError::LimbsRequireConsent);
+            }
+        }
+        Ok(next)
+    }
+
+    fn decode(input: &str) -> Result<Self, SettingsError> {
+        let mut fields = Fields::parse(input)?;
+        let version = fields.number("schema_version", 0, u32::MAX)?;
+        if !matches!(version, 0 | SCHEMA_VERSION) {
+            return Err(SettingsError::UnsupportedVersion(version));
+        }
+        let mut next = Self::default();
+        for &(sensor, key) in SOURCES {
+            if version == 0 && !matches!(sensor, Sensor::SessionLock | Sensor::IdleTime) {
+                continue;
+            }
+            if fields.boolean(key)? {
+                next.collection.insert(sensor);
+            }
+        }
+        next.top_brain = fields.boolean("top_brain")?;
+        next.limbs = fields.boolean("limbs")?;
+        if version == SCHEMA_VERSION {
+            next.quiet = QuietHours {
+                start_minute: fields.number("quiet_start_minute", 0, 1439)?,
+                end_minute: fields.number("quiet_end_minute", 0, 1439)?,
+            };
+            if next.quiet.start_minute == next.quiet.end_minute {
+                return Err(SettingsError::EqualQuietEndpoints);
+            }
+            next.budget = LocalModelBudget {
+                inferences_per_minute: fields.number("inferences_per_minute", 0, 6)?,
+                generated_tokens_per_call: fields.number("generated_tokens_per_call", 1, 64)?,
+                timeout_ms: fields.number("timeout_ms", 1, 5000)?,
+            };
+        }
+        if !fields.0.is_empty() {
+            return Err(SettingsError::UnknownField);
+        }
+        Ok(next)
+    }
+
+    /// Canonical v1, with a final LF. No persisted consent.
+    pub fn export(&self) -> String {
+        let mut out = format!("schema_version={SCHEMA_VERSION}\n");
+        for &(sensor, key) in SOURCES {
+            writeln!(out, "{key}={}", self.collects(sensor)).unwrap();
+        }
+        writeln!(out, "top_brain={}", self.top_brain).unwrap();
+        writeln!(out, "limbs={}", self.limbs).unwrap();
+        writeln!(out, "quiet_start_minute={}", self.quiet.start_minute).unwrap();
+        writeln!(out, "quiet_end_minute={}", self.quiet.end_minute).unwrap();
+        writeln!(
+            out,
+            "inferences_per_minute={}",
+            self.budget.inferences_per_minute
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "generated_tokens_per_call={}",
+            self.budget.generated_tokens_per_call
+        )
+        .unwrap();
+        writeln!(out, "timeout_ms={}", self.budget.timeout_ms).unwrap();
+        out
+    }
+}
+
+struct Fields<'a>(BTreeMap<&'a str, &'a str>);
+
+impl<'a> Fields<'a> {
+    fn parse(input: &'a str) -> Result<Self, SettingsError> {
+        if input.len() > 4096 {
+            return Err(SettingsError::Malformed);
+        }
+        let mut fields = BTreeMap::new();
+        for line in input.lines() {
+            let (key, value) = line.split_once('=').ok_or(SettingsError::Malformed)?;
+            if fields.insert(key, value).is_some() {
+                return Err(SettingsError::DuplicateKey);
+            }
+        }
+        Ok(Self(fields))
+    }
+
+    fn take(&mut self, key: &'static str) -> Result<&'a str, SettingsError> {
+        self.0.remove(key).ok_or(SettingsError::Missing(key))
+    }
+
+    fn boolean(&mut self, key: &'static str) -> Result<bool, SettingsError> {
+        self.take(key)?
+            .parse()
+            .map_err(|_| SettingsError::InvalidBoolean(key))
+    }
+
+    fn number(&mut self, key: &'static str, min: u32, max: u32) -> Result<u32, SettingsError> {
+        let raw = self.take(key)?;
+        if !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SettingsError::OutOfRange(key));
+        }
+        raw.parse()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or(SettingsError::OutOfRange(key))
+    }
+}
