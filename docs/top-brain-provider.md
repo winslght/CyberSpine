@@ -67,6 +67,20 @@ is discarded. Only defined fields can survive into a plan.
   exact proposal binding, confirmation, cancellation, execution and audit.
   No recommendation grants permission or sends a message.
 
+For an injected fake `Provider`, pass `GatedProvider` as the brain to
+`CognitionLoop::step`. Supply the session taint set, a clock and an
+`on_block` callback. The bridge checks the cited evidence at projection
+time under all active disclosure scopes. Only a successful projection
+reaches the provider, once per admitted attempt. A privacy refusal within
+the bridge reports only the requesting tick timestamp to the callback.
+The host owns audit persistence. Snapshot rejection happens earlier in
+cognition, before this callback. The resident's existing preflight audit
+still applies when using the agent.
+
+The fake-provider replay checks the exact projected readings and restored
+citations, suppression of repeated evidence, and retries after one and two
+seconds of loop backoff. No transport retries run in that replay.
+
 `Adapter` implements cognition's `TopBrain` directly. `Plan` aliases
 `TopBrainResponse`. A fixed local summary accompanies typed claims and
 recommendations. Wire advice produces no limb tasks. The fake-clock loop
