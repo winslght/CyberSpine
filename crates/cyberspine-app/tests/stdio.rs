@@ -163,9 +163,15 @@ fn ambiguous_consent_fails_before_serving() {
 }
 
 fn exchange(stateless: bool, fixture: Option<&Fixture>) {
+    run_bridge(stateless, fixture, false)
+}
+
+fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
     command.arg("--mcp-stdio");
-    if let Some(fixture) = fixture {
+    if ipc {
+        command.arg("--ipc").arg(&fixture.unwrap().dir);
+    } else if let Some(fixture) = fixture {
         command
             .arg("--store")
             .arg(fixture.dir.join("state.db"))
@@ -299,4 +305,61 @@ fn exchange(stateless: bool, fixture: Option<&Fixture>) {
     assert!(rx.recv_timeout(Duration::from_secs(10)) == Err(mpsc::RecvTimeoutError::Disconnected));
     reader.join().unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_resident_serves_both_stdio_revisions() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Resident(std::process::Child);
+    impl Drop for Resident {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = Fixture::seeded();
+    let dir = &fixture.dir;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut launch = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
+    launch
+        .args(["--agent", "--ipc"])
+        .arg(dir)
+        .arg("--store")
+        .arg(dir.join("state.db"))
+        .arg("--sensors")
+        .arg(dir.join("sensors.json"));
+    let mut resident = Resident(launch.spawn().unwrap());
+    let start = std::time::Instant::now();
+    while !dir.join("agent.sock").exists() {
+        assert!(resident.0.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let other = launch.output().unwrap();
+    assert!(!other.status.success());
+    assert_eq!(
+        String::from_utf8(other.stderr).unwrap().trim(),
+        "Local agent already running"
+    );
+    for stateless in [false, true] {
+        run_bridge(stateless, Some(&fixture), true);
+    }
+    drop(resident);
+    let store = Store::open(dir.join("state.db")).unwrap();
+    assert_eq!(store.verify_audit_chain().unwrap(), 4);
+    drop(store);
+    let subjects: String = fixture
+        .connection()
+        .query_row(
+            "SELECT group_concat(subject, ',') FROM
+        (SELECT subject FROM audit WHERE action='context_read' AND detail_json='null' ORDER BY id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        subjects,
+        "context_snapshot,sensor_status,context_snapshot,sensor_status"
+    );
 }

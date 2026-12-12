@@ -1,6 +1,12 @@
 # Read-only MCP over stdio
 
-## Serve stored agent state
+## Connect to the resident on Unix
+
+Use `cyberspine --mcp-stdio --ipc DIR` with the [private directory and
+resident launch command](local-ipc.md). The bridge opens only the token
+and local socket. Both stdio revisions use the same audited read path.
+
+## Serve stored agent state directly
 
 ```sh
 cyberspine --mcp-stdio --store state.db --sensors sensors.json
@@ -100,6 +106,5 @@ that expired in transit.
 
 `cyberspine --agent` polls an empty registry once, reads both views, verifies
 the in-memory audit chain, prints counts and exits. It collects no OS data.
-A separate bridge connecting to an already running agent still needs
-authenticated IPC. A persistent loop also needs a session
+The resident still needs a session
 lifecycle, tray controls for consent and shutdown, and scheduled retention.

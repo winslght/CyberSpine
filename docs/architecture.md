@@ -6,6 +6,8 @@ CyberSpine is one Windows binary with multiple roles:
 
 ```text
 cyberspine --agent       in-memory smoke check, then exit
+cyberspine --agent --ipc DIR --store DB --sensors JSON   resident reads (Unix)
+cyberspine --mcp-stdio --ipc DIR   bridge to resident (Unix)
 cyberspine --ui          GPUI native interface
 cyberspine --mcp-stdio   disconnected MCP transport check
 cyberspine --mcp-stdio --store DB --sensors JSON   in-process agent reads
@@ -69,12 +71,12 @@ detail.
 | `cyberspine-sensing-win` | [Win32 polling spike](windows-sensing.md) |
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
-| `cyberspine-mcp` | [Read-only rmcp stdio bridge](mcp-stdio.md) over an optional in-process agent provider |
+| `cyberspine-mcp` | [Read-only rmcp stdio bridge](mcp-stdio.md) over a local or IPC provider |
 | `cyberspine-cognition` | [In-memory local-mind loop, top-brain boundary and limb proposals](cognition.md) |
 | `cyberspine-localmodel` | [Synthetic replay, fake and opt-in loopback adapter](local-mind-replay.md) |
 | `cyberspine-topbrain` | [Offline provider projection, wire formats and plan validation](top-brain-provider.md) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
-| `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
+| `cyberspine-ipc` | [Authenticated local reads](local-ipc.md) over Unix sockets, Windows pipes unverified |
 | `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider. Tray and scheduling planned |
 | `cyberspine-ui` | [Portable view models and standalone Windows GPUI preview](gpui-spike.md) |
 | `cyberspine-app` | single-binary entry point and role dispatch |

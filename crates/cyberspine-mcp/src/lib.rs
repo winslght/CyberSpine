@@ -17,6 +17,8 @@ use std::{
 };
 
 /// Only stable identifiers and state. Raw collector errors stay local.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SensorStatus {
     pub sensor_id: String,
     pub enabled: bool,
@@ -62,7 +64,7 @@ fn tools() -> Vec<Tool> {
 
 // Refuse the entire view before rmcp generates either representation. Partial
 // removal could leave derived statements or references to hidden evidence.
-fn shareable(view: &ContextSnapshot, now: i64) -> bool {
+pub fn shareable(view: &ContextSnapshot, now: i64) -> bool {
     let mut ids = BTreeSet::new();
     view.generated_at_ms <= now
         && now < view.valid_until_ms

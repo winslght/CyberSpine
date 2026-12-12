@@ -97,6 +97,7 @@ dependencies = [
  "cyberspine-agent",
  "cyberspine-context",
  "cyberspine-core",
+ "cyberspine-ipc",
  "cyberspine-mcp",
  "cyberspine-store",
  "rusqlite",
@@ -128,6 +129,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-ipc"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-agent",
+ "cyberspine-core",
+ "cyberspine-mcp",
+ "cyberspine-store",
+ "getrandom",
+ "libc",
+ "serde",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "cyberspine-localmodel"
 version = "0.1.0"
 dependencies = [
@@ -143,6 +159,7 @@ version = "0.1.0"
 dependencies = [
  "cyberspine-core",
  "rmcp",
+ "serde",
  "serde_json",
  "tokio",
 ]
