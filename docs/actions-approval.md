@@ -55,7 +55,7 @@ The original approval remains subject to its deadline and current policy.
 Only one proposal per pair can be live. Rejection blocks that pair across all
 sources until rejection time plus the configured positive cooldown, saturating
 at the timestamp maximum. Terminal entries leave the active map. Proposal IDs
-and challenge nonces remain reserved for the session, including after expiry.
+and challenge nonces remain reserved for the ledger lifetime, including after expiry.
 The agent must supply fresh unpredictable nonzero 128-bit nonces and enforce
 a short lifetime. Deterministic test values are unsuitable for production.
 
@@ -75,19 +75,74 @@ binding. Hashes detect changes. Authority comes from private handles and
 agent-owned state. Consumption checks the binding, exact snapshot, live
 approved state and policy before removing the entry.
 
-Drain events after every command, including errors that detected expiry.
-Each transition emits only state, proposal ID, proposal hash, actor kind and
-timestamp. No nonce, target IDs or free text enter the event. Treat hashes
-as linkable metadata and restrict access and retention.
+## Durability and recovery
+
+Use `ApprovalBook::open(path, registry, cooldown_ms)` for durable operation.
+`ApprovalBook::new` uses the same transitions in an ephemeral SQLite database.
+The trusted agent owns the book and the low-level ledger API. No runtime
+bridge opens either one. Use a dedicated local ledger path while the resident
+holds its normal exclusive Store connection. Approval handles use WAL with
+normal locking and FULL synchronization so independent connections to the
+same file can serialize writes.
+
+The existing v2 audit chain is the source of truth. No schema migration is
+needed. The reserved action `workspace_approval_v1` uses a decimal u128
+proposal ID as subject. Each row carries the injected time, actor, state
+and canonical proposal hash. Additional metadata depends on the transition.
+
+| Transition | Additional metadata |
+|---|---|
+| Proposed | Source kind, exclusive expiry and SHA-256 of the workspace/opener pair |
+| Pending | SHA-256 of the nonce bytes and SHA-256 of the binding hex string |
+| Rejected | Absolute cooldown deadline fixed at rejection |
+| Approved, consumed, expired | None |
+
+The scope input is ASCII `workspace/v1`, a zero byte, workspace ID, a zero
+byte and opener ID. Scope hashes link sources and may be guessable. Keep the
+ledger private. No raw nonce, target ID, path, prompt or decision text enters
+these rows. The existing schema_meta key space holds `approval_checkpoint_v1`
+with the last injected time and latest approval audit hash. This preserves
+clock rollback checks even after a command with no transition and detects a
+missing approval tail. Fact retention leaves approval history intact.
+`drain_events` returns local notifications of committed changes only.
+
+Each mutation takes BEGIN IMMEDIATE before verifying the chain and replaying
+history in audit ID order. Expirations, any successful transition and the
+checkpoint commit together. A refused command can still commit expirations.
+A second writer must observe the first commit or fail closed on contention.
+Storage failures withhold the result. No clock is sampled internally.
+Call `advance(now)` after opening to record outstanding expirations promptly.
+Every mutation, including recovery, checks time independently.
+
+A trusted controller can call `recover_approval(snapshot, nonce, now)` for a
+live approved entry. It must supply the original snapshot and nonce from
+outside the ledger. Losing either leaves the grant unusable. Recovery checks
+registration and binding. Consumption rechecks the candidate, registration,
+live state, deadline and current policy. A lost pending challenge can expire
+without a decision. Keep registry mappings stable across reopen.
+
+## Crash windows
+
+- Before commit, SQLite can roll back the command. No success has been
+  returned. An earlier approved state may remain live until its deadline.
+- During an ambiguous commit, withhold success and consult the recovered
+  ledger. Never infer success from a missing reply.
+- After commit, even before the caller receives a reply, consumed is final.
+  The record wins across process exit, stale handles and retries. This
+  guarantees one consumption record. It makes no execution guarantee.
 
 ## Deferred and unverified
 
-Linux tests exercise in-memory logic only. Restart loses replay history,
-cooldowns and undrained audit events. Never restore grants from these hashes.
-Before deployment, address durable atomic consumption and audit, restart
-handling, bounded session storage and rate limits, trusted clock and nonce
-generation, native Windows confirmation, path identity validation, bounded
-execution and result write-back. No transport, UI or executor is connected.
+Linux tests cover file reopen, competing connections and process exit.
+Power-loss behavior on physical storage remains unverified. The chain and
+checkpoint assume trusted local storage. Replacing the whole database with
+an older backup can rewind both. Never resume grants from a rolled-back
+image. Full replay costs time and memory proportional to history. Address
+bounded retention without losing replay protection, rate limits, trusted
+clock and nonce provisioning, registry revisions and backup rollback before
+deployment. Native confirmation, Windows path and opener identity resolution,
+a bounded executor and ActionResult write-back remain unverified and
+disconnected.
 
 ## Dependency review (offline)
 
@@ -99,3 +154,7 @@ cryptography. The existing workspace serde_json 1.0.157 (MIT OR Apache-2.0
 per cached manifest, maintained upstream, current release status unchecked
 offline) constructs the core Proposal parameters required by policy. The
 alternative is a new typed policy interface. JSON is outside the hash format.
+
+The durable book reuses cyberspine-store (MIT, maintained in this workspace)
+for SQLite transactions and chained audit writes. A separate file journal
+would duplicate recovery, locking and integrity checks. No new external crate.
