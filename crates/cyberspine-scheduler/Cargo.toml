@@ -1,0 +1,8 @@
+[package]
+name = "cyberspine-scheduler"
+description = "Deterministic scheduling decisions for local CyberSpine jobs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
