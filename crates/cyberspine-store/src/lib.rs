@@ -16,10 +16,12 @@ mod backup;
 mod export;
 mod guard;
 mod retention;
+mod revocations;
 pub use backup::BackupReceipt;
 pub use export::{SummaryCategory, SummaryRow};
 pub use guard::{Limit, SensitiveStorage, WriteLimits};
 pub use retention::Ttls;
+pub use revocations::{REVOCATION_CAPACITY, RevocationOutcome};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Retention {
@@ -101,11 +103,14 @@ impl Store {
         let version = schema_version(&tx)?;
         match version.as_str() {
             "1" => tx.execute_batch(include_str!("v2.sql"))?,
-            "2" | "3" => (),
+            "2" | "3" | "4" => (),
             version => return Err(StoreError::UnsupportedSchema(version.into())),
         }
-        if version != "3" {
+        if matches!(version.as_str(), "1" | "2") {
             tx.execute_batch(include_str!("v3.sql"))?;
+        }
+        if version != "4" {
+            tx.execute_batch(include_str!("v4.sql"))?;
         }
         Self::check_retention_metadata(&tx)?;
         tx.commit()?;
@@ -530,7 +535,7 @@ impl std::fmt::Display for StoreError {
             Self::InvalidBackup => write!(formatter, "backup verification failed"),
             Self::UnsupportedSchema(version) => write!(
                 formatter,
-                "unsupported ledger schema {version}, expected v1 through v3, downgrade refused"
+                "unsupported ledger schema {version}, expected v1 through v4, downgrade refused"
             ),
             Self::Sqlite(error) => write!(formatter, "sqlite error: {error}"),
             Self::Json(error) => write!(formatter, "json error: {error}"),
