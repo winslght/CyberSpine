@@ -199,3 +199,20 @@ fn time_boundaries_and_cross_label_order() {
     let backwards = l.pass(Public, 1, 0, 2).unwrap();
     assert_eq!(l.compact(backwards), Err(Error::ClockRegression));
 }
+
+#[test]
+fn due_requires_a_full_aged_batch_or_a_deadline_and_is_read_only() {
+    let mut l = Ledger::default();
+    let due = |l: &Ledger, now| l.due(l.pass(Internal, now, 10, 2).unwrap());
+    assert_eq!(due(&l, 100), Ok(false));
+    add(&mut l, Internal, 1, 50);
+    assert_eq!(due(&l, 49), Ok(false));
+    assert_eq!(due(&l, 50), Ok(true));
+    add(&mut l, Internal, 5, 60);
+    assert_eq!(due(&l, 4), Err(Error::ClockRegression));
+    assert_eq!(due(&l, 14), Ok(false));
+    assert_eq!(due(&l, 15), Ok(true));
+    assert_eq!(run(&mut l, Internal, 15, 2).folded, 2);
+    assert_eq!(due(&l, 49), Ok(false));
+    assert_eq!(due(&l, 50), Ok(true));
+}

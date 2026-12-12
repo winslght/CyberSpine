@@ -12,12 +12,14 @@ cyberspine-disclosure = { path = "../cyberspine-disclosure" }
 cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-context = { path = "../cyberspine-context" }
 cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-memory = { path = "../cyberspine-memory" }
 cyberspine-mcp = { path = "../cyberspine-mcp" }
 cyberspine-resident = { path = "../cyberspine-resident" }
 cyberspine-scheduler = { path = "../cyberspine-scheduler" }
 cyberspine-sensing = { path = "../cyberspine-sensing" }
 cyberspine-store = { path = "../cyberspine-store" }
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

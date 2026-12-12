@@ -1,3 +1,5 @@
+mod memory_adapter;
+
 use super::*;
 use crate::resident::DropAudit;
 use cyberspine_cognition::{Claim, Error as ModelError, Escalation};

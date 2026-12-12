@@ -226,6 +226,25 @@ impl Ledger {
         })
     }
 
+    /// Read-only scheduling hint for a fresh pass. Admission timestamps
+    /// follow ID order, so only the last member of the first batch needs
+    /// an age check. At most MAX_FOLD indexed IDs and one deadline are read.
+    pub fn due(&self, pass: Pass) -> Result<bool, Error> {
+        let Some(p) = self.partitions.get(&pass.label) else {
+            return Ok(false);
+        };
+        if pass.now_ms < p.clock_ms {
+            return Err(Error::ClockRegression);
+        }
+        Ok(p.deadlines
+            .first()
+            .is_some_and(|&(at, _)| at <= pass.now_ms)
+            || p.episodes
+                .iter()
+                .nth(pass.batch - 1)
+                .is_some_and(|id| pass.now_ms - p.live[id].at_ms >= pass.min_age_ms))
+    }
+
     /// First retire due records, then fold exactly one full batch of oldest
     /// eligible originals. Summaries expire at the earliest input deadline.
     pub fn compact(&mut self, pass: Pass) -> Result<Report, Error> {

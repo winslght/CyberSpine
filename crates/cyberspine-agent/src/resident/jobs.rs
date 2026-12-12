@@ -30,7 +30,7 @@ impl<A: AuditSink> ResidentController<A> {
         let Ok(now) = u64::try_from(clock.unix_ms) else {
             return 0;
         };
-        let now = now / 1000;
+
         let hold = match self.policy.job_admission(session) {
             JobAdmission::Inactive => return 0,
             JobAdmission::Paused => Some("paused"),
@@ -38,6 +38,14 @@ impl<A: AuditSink> ResidentController<A> {
             JobAdmission::Quiet => Some("quiet"),
             JobAdmission::Open => None,
         };
+        // Maintenance shares the fresh session gate and single-owner poll.
+        // It consumes no job slots and cannot change handler outcomes.
+        if hold.is_none()
+            && let Ok(mut state) = self.agent.state()
+        {
+            state.memory.maintain(now);
+        }
+        let now = now / 1000;
         let events = if hold.is_some() {
             self.scheduler.hold_due(now)
         } else {

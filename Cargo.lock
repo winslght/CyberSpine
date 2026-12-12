@@ -97,12 +97,14 @@ dependencies = [
  "cyberspine-core",
  "cyberspine-disclosure",
  "cyberspine-mcp",
+ "cyberspine-memory",
  "cyberspine-resident",
  "cyberspine-scheduler",
  "cyberspine-sensing",
  "cyberspine-store",
  "rusqlite",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

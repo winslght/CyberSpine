@@ -210,6 +210,31 @@ impl<A: AuditSink> ResidentController<A> {
             .ok_or(Error::Unavailable)
     }
 
+    /// Local snapshot companion only. Caller supplies trusted clearance.
+    /// Never treat history as live facts or forward it to MCP or a model.
+    pub fn audited_recall(
+        &mut self,
+        clock: Clock,
+        session: Session,
+        clearance: cyberspine_core::PrivacyLevel,
+        limit: usize,
+    ) -> Result<super::memory::MemoryView, Error> {
+        self.apply(clock, Command::Tick);
+        if self.policy.job_admission(session) != cyberspine_resident::JobAdmission::Open {
+            return Err(Error::Rejected);
+        }
+        let now = u64::try_from(clock.unix_ms).map_err(|_| Error::Unavailable)?;
+        let mut state = self.agent.state()?;
+        state.store.append_audit(
+            clock.unix_ms,
+            "agent",
+            "context_read",
+            "memory",
+            serde_json::Value::Null,
+        )?;
+        Ok(state.memory.view(now, clearance, limit))
+    }
+
     pub fn verify_audit(&self) -> Result<usize, Error> {
         self.agent.verify_audit()
     }

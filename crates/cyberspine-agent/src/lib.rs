@@ -14,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub mod memory;
 pub mod resident;
 
 pub use resident::ResidentController;
@@ -67,6 +68,7 @@ impl Registration {
 }
 
 struct State {
+    memory: memory::Memory,
     sensitive: TaintSet,
     store: Store,
     registrations: BTreeMap<String, Registration>,
@@ -83,7 +85,11 @@ impl State {
         if !self.accepts(fact) || fact.observed_at_ms > now || fact.is_expired_at(now) {
             return Err(Error::Rejected);
         }
-        Ok(self.store.append_audited_fact(fact, now)?)
+        let fresh = self.store.append_audited_fact(fact, now)?;
+        if fresh {
+            self.memory.admitted(now, fact.privacy);
+        }
+        Ok(fresh)
     }
 
     fn live(&self, now: TimestampMs) -> Result<Vec<Fact>, Error> {
@@ -149,6 +155,7 @@ impl Agent {
         Ok(Self {
             registry: SensorRegistry::new(),
             state: Arc::new(Mutex::new(State {
+                memory: memory::Memory::default(),
                 store,
                 sensitive: TaintSet::default(),
                 registrations: BTreeMap::new(),
@@ -235,6 +242,9 @@ impl Agent {
             .ok_or(Error::Rejected)?
             .enabled = enabled;
         if !enabled {
+            // Episodes deliberately have no source IDs. Forget all windows
+            // on revocation so they cannot reappear after re-enabling.
+            state.memory = memory::Memory::default();
             state.store.clear_current_source(id)?;
         }
         Ok(())
