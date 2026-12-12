@@ -7,7 +7,8 @@ CyberSpine is one Windows binary with multiple roles:
 ```text
 cyberspine --agent       in-memory smoke check, then exit
 cyberspine --ui          GPUI native interface
-cyberspine --mcp-stdio   MCP bridge for top-level agents
+cyberspine --mcp-stdio   disconnected MCP transport check
+cyberspine --mcp-stdio --store DB --sensors JSON   in-process agent reads
 cyberspine --diagnose    redacted local diagnostics
 ```
 
@@ -68,7 +69,7 @@ detail.
 | `cyberspine-sensing-win` | [Win32 polling spike](windows-sensing.md) |
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
-| `cyberspine-mcp` | [Read-only rmcp stdio spike](mcp-stdio.md), disconnected until agent IPC |
+| `cyberspine-mcp` | [Read-only rmcp stdio bridge](mcp-stdio.md) over an optional in-process agent provider |
 | `cyberspine-cognition` | [In-memory local-mind loop, top-brain boundary and limb proposals](cognition.md) |
 | `cyberspine-topbrain` | [Offline provider projection, wire formats and plan validation](top-brain-provider.md) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |

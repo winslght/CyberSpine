@@ -17,3 +17,7 @@ serde_json.workspace = true
 [[bin]]
 name = "cyberspine"
 path = "src/main.rs"
+
+[dev-dependencies]
+cyberspine-store = { path = "../cyberspine-store" }
+rusqlite.workspace = true

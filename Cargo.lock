@@ -98,6 +98,8 @@ dependencies = [
  "cyberspine-context",
  "cyberspine-core",
  "cyberspine-mcp",
+ "cyberspine-store",
+ "rusqlite",
  "serde_json",
 ]
 
