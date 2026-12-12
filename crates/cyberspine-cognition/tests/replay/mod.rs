@@ -149,14 +149,31 @@ impl Metrics {
     }
 }
 
-pub fn replay(mind: &mut dyn LocalMind, ticks: &[corpus::Tick], metrics: &mut Metrics) {
-    let mut state = CognitionLoop::new(Limits::default(), Duration::from_secs(1));
-    let mut brain = Brain::default();
-    for &(now, token, label) in ticks {
+pub struct Timeline {
+    state: CognitionLoop,
+    brain: Brain,
+}
+
+impl Timeline {
+    pub fn new() -> Self {
+        Self {
+            state: CognitionLoop::new(Limits::default(), Duration::from_secs(1)),
+            brain: Brain::default(),
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        mind: &mut dyn LocalMind,
+        (now, token, label): corpus::Tick,
+        metrics: &mut Metrics,
+    ) -> Result<Outcome, Error> {
+        let state = &mut self.state;
+        let brain = &mut self.brain;
         let before = state.clone();
         let calls = brain.calls;
         let result = state
-            .step(now, &snapshot(now, token), mind, &mut brain)
+            .step(now, &snapshot(now, token), mind, brain)
             .map(|step| step.outcome);
         if result.is_err() {
             assert_eq!(state.summary(), before.summary());
@@ -166,5 +183,13 @@ pub fn replay(mind: &mut dyn LocalMind, ticks: &[corpus::Tick], metrics: &mut Me
             usize::from(matches!(result, Ok(Outcome::Escalated(_))))
         );
         metrics.record(label, &result);
+        result
+    }
+}
+
+pub fn replay(mind: &mut dyn LocalMind, ticks: &[corpus::Tick], metrics: &mut Metrics) {
+    let mut timeline = Timeline::new();
+    for &tick in ticks {
+        let _ = timeline.step(mind, tick, metrics);
     }
 }

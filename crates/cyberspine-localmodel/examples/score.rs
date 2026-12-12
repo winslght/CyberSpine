@@ -1,6 +1,9 @@
 #[path = "../../cyberspine-cognition/tests/replay/mod.rs"]
 mod shared;
 
+#[cfg(feature = "llama-http")]
+mod runner;
+
 use cyberspine_cognition::LocalMind;
 use cyberspine_localmodel::{Config, Fake, Harness, Provider};
 use serde_json::{Value, json};
@@ -84,11 +87,8 @@ fn main() {
     match args.as_slice() {
         [] => println!("{}", baselines()),
         #[cfg(feature = "llama-http")]
-        [flag] if flag == "--llama" => {
-            let mut report = baselines();
-            report["llama"] = experiment(cyberspine_localmodel::llama::Llama);
-            println!("{report}");
-        }
+        args => runner::main(args),
+        #[cfg(not(feature = "llama-http"))]
         _ => std::process::exit(2),
     }
 }

@@ -213,6 +213,7 @@ pub struct Harness {
     noise: VecDeque<TimestampMs>,
     usage: Usage,
     fixture_latency_ms: Option<u64>,
+    deadline: Option<Instant>,
     stalled: Option<mpsc::Receiver<Result<Inference, Error>>>,
 }
 
@@ -225,8 +226,14 @@ impl Harness {
             calls: VecDeque::new(),
             noise: VecDeque::new(),
             usage: Usage::default(),
+            deadline: None,
             stalled: None,
         }
+    }
+
+    /// Further cap dispatch by an absolute deadline until the caller updates it.
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
     }
 
     fn admit(&mut self, now: TimestampMs) -> Result<(), Error> {
@@ -271,7 +278,11 @@ impl Harness {
     fn run(&mut self, request: Request) -> Result<Response, Error> {
         let start = Instant::now();
         let timeout = self.config.timeout.min(MAX_TIMEOUT);
-        let result = self.dispatch(request, start + timeout);
+        let deadline = self
+            .deadline
+            .unwrap_or(start + timeout)
+            .min(start + timeout);
+        let result = self.dispatch(request, deadline);
         let elapsed = start.elapsed();
         let latency = self
             .fixture_latency_ms
@@ -280,7 +291,7 @@ impl Harness {
         usage.attempts += 1;
         usage.latency_ms += latency;
         usage.max_latency_ms = usage.max_latency_ms.max(latency);
-        let late = elapsed >= timeout
+        let late = elapsed >= deadline.saturating_duration_since(start)
             || self
                 .fixture_latency_ms
                 .is_some_and(|ms| Duration::from_millis(ms) > timeout);
