@@ -61,7 +61,18 @@ impl<A: AuditSink> ResidentController<A> {
         cooldown: Duration,
         audit: A,
     ) -> Result<Self, Error> {
-        Self::build(clock, Resident::new(hours), cooldown, audit)
+        Self::new_with_store(clock, hours, cooldown, audit, Store::open_in_memory()?)
+    }
+
+    /// Supply the resident ledger to recover revocations across launches.
+    pub fn new_with_store(
+        clock: Clock,
+        hours: Option<QuietHours>,
+        cooldown: Duration,
+        audit: A,
+        store: Store,
+    ) -> Result<Self, Error> {
+        Self::build(clock, Resident::new(hours), cooldown, audit, store)
     }
 
     pub fn restart(
@@ -72,11 +83,33 @@ impl<A: AuditSink> ResidentController<A> {
         saved: LifecycleSnapshot,
         policy: RestartPolicy,
     ) -> Result<Self, Error> {
+        Self::restart_with_store(
+            clock,
+            hours,
+            cooldown,
+            audit,
+            saved,
+            policy,
+            Store::open_in_memory()?,
+        )
+    }
+
+    /// Reopen the same ledger independently of lifecycle recovery policy.
+    pub fn restart_with_store(
+        clock: Clock,
+        hours: Option<QuietHours>,
+        cooldown: Duration,
+        audit: A,
+        saved: LifecycleSnapshot,
+        policy: RestartPolicy,
+        store: Store,
+    ) -> Result<Self, Error> {
         Self::build(
             clock,
             Resident::restart(hours, clock, saved, policy),
             cooldown,
             audit,
+            store,
         )
     }
 
@@ -85,21 +118,26 @@ impl<A: AuditSink> ResidentController<A> {
         mut policy: Resident,
         cooldown: Duration,
         audit: A,
+        store: Store,
     ) -> Result<Self, Error> {
         let settings = Settings::default();
         settings::configure(&mut policy, &settings, clock);
-        Ok(Self {
+        let mut host = Self {
             settings,
             generations: generation::Generations::new(),
             pending: Default::default(),
-            agent: Agent::new_at(Store::open_in_memory()?, cooldown, clock.unix_ms)?,
+            agent: Agent::new_at(store, cooldown, clock.unix_ms)?,
             policy,
             // Handlers run serially. Admit the whole batch without dropping
             // simultaneous one-shots due to the scheduler's batch limit.
             scheduler: Scheduler::new(std::num::NonZeroUsize::MAX, None),
             bindings: BTreeMap::new(),
             audit,
-        })
+        };
+        // A stalled audit must leave emergency stop and narrowing available.
+        // Every widening retries the drain under the same state lock.
+        let _ = host.flush_revocations();
+        Ok(host)
     }
 
     pub fn set_sensitive(&mut self, values: Vec<String>) -> Result<(), Error> {

@@ -1,0 +1,250 @@
+use super::*;
+use cyberspine_store::RevocationOutcome;
+
+struct Ledger(std::path::PathBuf);
+
+impl Ledger {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("revocations-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ledger = Self(dir.join("ledger.db"));
+        drop(ledger.open());
+        ledger
+    }
+
+    fn open(&self) -> Store {
+        Store::open(&self.0).unwrap()
+    }
+
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(&self.0)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    fn audit(&self) -> Vec<String> {
+        let db = rusqlite::Connection::open(&self.0).unwrap();
+        db.prepare("SELECT created_at_ms || '/' || action || '/' || subject FROM audit ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn launch(&self) -> Controller {
+        Controller::new_with_store(at(0), None, Duration::ZERO, vec![], self.open()).unwrap()
+    }
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
+    }
+}
+
+fn pending(host: &Controller) -> usize {
+    host.test_agent()
+        .state()
+        .unwrap()
+        .store
+        .pending_revocation_count()
+        .unwrap()
+}
+
+fn reduce_timeout(host: &mut Controller, t: i64) {
+    let next = host
+        .settings()
+        .import(
+            &host.settings().export().replace(
+                &format!("timeout_ms={}", 2001 - t),
+                &format!("timeout_ms={}", 2000 - t),
+            ),
+            Consent::Absent,
+        )
+        .unwrap();
+    host.apply_settings(at(t), next, None).unwrap();
+}
+
+#[test]
+fn startup_and_restart_drain_before_any_settings_request() {
+    let ledger = Ledger::new("restart");
+    ledger
+        .open()
+        .enqueue_revocation(0, RevocationOutcome::EmergencyStop)
+        .unwrap();
+    let mut host = ledger.launch();
+    assert_eq!(pending(&host), 0);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 1);
+    host.start(at(0));
+    let saved = host.policy().lifecycle_snapshot().unwrap();
+    drop(host);
+
+    ledger.sql(
+        "CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.subject='non_widening'
+                BEGIN SELECT RAISE(ABORT,'full'); END;",
+    );
+    let restart = |time| {
+        Controller::restart_with_store(
+            at(time),
+            None,
+            Duration::ZERO,
+            vec![],
+            saved,
+            RestartPolicy::ResumeRunning,
+            ledger.open(),
+        )
+        .unwrap()
+    };
+    let mut host = restart(1);
+    reduce_timeout(&mut host, 1);
+    assert_eq!(pending(&host), 1);
+    drop(host);
+
+    let mut host = restart(2);
+    assert!(host.audit_degraded());
+    let wider = host
+        .settings()
+        .import(
+            &host
+                .settings()
+                .export()
+                .replace("limbs=false", "limbs=true"),
+            Consent::Explicit,
+        )
+        .unwrap();
+    let proof = host.simulate_review(at(2), &wider).unwrap();
+    assert!(matches!(
+        host.apply_settings(at(2), wider, Some(proof)),
+        Err(Error::Store(_))
+    ));
+    assert_eq!(pending(&host), 1);
+    assert_eq!(host.settings(), &crate::resident::Settings::default());
+    host.stop(at(3));
+    assert_eq!(pending(&host), 2);
+    drop(host);
+
+    ledger.sql("DROP TRIGGER refuse");
+    let host = restart(4);
+    assert!(!host.audit_degraded());
+    assert_eq!(pending(&host), 0);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 3);
+    drop(host);
+    assert_eq!(
+        ledger.audit(),
+        [
+            "0/emergency_stop/resident",
+            "1/settings_applied/non_widening",
+            "3/emergency_stop/resident"
+        ]
+    );
+}
+
+#[test]
+fn failed_enqueue_keeps_fifo_behind_durable_prefix_and_blocks_grants() {
+    let ledger = Ledger::new("fallback");
+    ledger.sql("CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.subject='non_widening'
+                BEGIN SELECT RAISE(ABORT,'full'); END;
+                CREATE TRIGGER fail_once BEFORE INSERT ON pending_revocations WHEN NEW.created_at_ms=2
+                BEGIN SELECT RAISE(IGNORE); END;");
+    let mut host = ledger.launch();
+    host.start(at(0));
+    for t in 1..=3 {
+        reduce_timeout(&mut host, t);
+    }
+    assert_eq!(pending(&host), 1);
+    assert!(host.audit_degraded());
+    host.install_test_store(Store::open_in_memory().unwrap());
+    ledger.sql("DROP TRIGGER refuse;
+                CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.created_at_ms=2 AND NEW.subject='non_widening'
+                BEGIN SELECT RAISE(ABORT,'full'); END;");
+    host.install_test_store(ledger.open());
+    let wider = crate::resident::Settings::default();
+    let proof = host.simulate_review(at(4), &wider).unwrap();
+    assert!(matches!(
+        host.apply_settings(at(4), wider.clone(), Some(proof)),
+        Err(Error::Store(_))
+    ));
+    assert_eq!(pending(&host), 0);
+    assert!(host.audit_degraded());
+    assert_eq!(host.settings().local_model().timeout_ms, 1997);
+    host.install_test_store(Store::open_in_memory().unwrap());
+    ledger.sql("DROP TRIGGER refuse");
+    host.install_test_store(ledger.open());
+    let proof = host.simulate_review(at(5), &wider).unwrap();
+    host.apply_settings(at(5), wider, Some(proof)).unwrap();
+    assert!(!host.audit_degraded());
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 5);
+    drop(host);
+    assert_eq!(
+        ledger.audit(),
+        [
+            "1/settings_applied/non_widening",
+            "2/revocation_overflow/resident",
+            "2/settings_applied/non_widening",
+            "3/settings_applied/non_widening",
+            "5/settings_applied/confirmed",
+        ]
+    );
+}
+
+#[test]
+fn standalone_agent_drains_pending_stop_on_open() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .enqueue_revocation(7, RevocationOutcome::EmergencyStop)
+        .unwrap();
+    let agent = Agent::new(store, Duration::ZERO).unwrap();
+    let state = agent.state().unwrap();
+    assert_eq!(state.store.pending_revocation_count().unwrap(), 0);
+    assert_eq!(state.store.verify_empty_audit_details().unwrap(), 1);
+}
+
+#[test]
+fn fallback_is_bounded_and_retries_after_shutdown() {
+    let ledger = Ledger::new("overflow");
+    ledger.sql("CREATE TRIGGER refuse BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'full'); END;
+                CREATE TRIGGER offline BEFORE INSERT ON pending_revocations BEGIN SELECT RAISE(ABORT,'full'); END;");
+    let mut host = ledger.launch();
+    host.start(at(0));
+    for time in 1..=65 {
+        reduce_timeout(&mut host, time);
+    }
+    host.stop(at(66));
+    assert_eq!(host.policy().state(), Phase::Stopped);
+    assert!(host.audit_degraded());
+    assert_eq!(pending(&host), 0);
+    host.install_test_store(Store::open_in_memory().unwrap());
+    ledger.sql("DROP TRIGGER refuse");
+    host.install_test_store(ledger.open());
+    host.flush_revocations().unwrap();
+    assert!(!host.audit_degraded());
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 65);
+    drop(host);
+    let audit = ledger.audit();
+    assert_eq!(audit[0], "1/revocation_overflow/resident");
+    assert_eq!(audit[1], "3/settings_applied/non_widening");
+    assert_eq!(audit[64], "66/emergency_stop/resident");
+}
+
+#[test]
+fn healthy_audit_flushes_each_narrowing_and_stop_inline() {
+    let ledger = Ledger::new("inline");
+    let mut host = ledger.launch();
+    host.start(at(0));
+    reduce_timeout(&mut host, 1);
+    assert_eq!(pending(&host), 0);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 1);
+    host.stop(at(2));
+    assert_eq!(pending(&host), 0);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 2);
+    drop(host);
+    assert_eq!(
+        ledger.audit(),
+        [
+            "1/settings_applied/non_widening",
+            "2/emergency_stop/resident"
+        ]
+    );
+}
