@@ -1,6 +1,7 @@
 //! Deterministic resident policy. The host supplies time and performs all I/O.
 #![forbid(unsafe_code)]
 
+pub mod governor;
 mod restart;
 pub use restart::{LifecycleSnapshot, RestartPolicy};
 use std::collections::BTreeMap;
@@ -153,6 +154,7 @@ pub enum Command {
 }
 
 pub struct Resident {
+    governor: governor::Governor,
     state: State,
     recovery: Option<RecoveryEvent>,
     high_water_ms: Option<i64>,
@@ -164,6 +166,7 @@ pub struct Resident {
 impl Resident {
     pub fn new(hours: Option<QuietHours>) -> Self {
         Self {
+            governor: governor::Governor::default(),
             state: State::Starting,
             recovery: None,
             high_water_ms: None,
@@ -282,6 +285,11 @@ impl Resident {
                 }
                 Startup::Unknown => fault = Some(RecoveryEvent::UnknownState),
                 Startup::Corrupt => fault = Some(RecoveryEvent::CorruptState),
+            }
+            if input != Startup::FirstLaunch {
+                let now = clock.unix_ms;
+                self.governor
+                    .on_restart(self.high_water_ms.map_or(now, |prior| prior.max(now)));
             }
         }
 
