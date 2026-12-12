@@ -69,7 +69,7 @@ detail.
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
 | `cyberspine-actions` | bounded executors for approved structured actions (planned) |
 | `cyberspine-mcp` | [Read-only rmcp stdio spike](mcp-stdio.md), disconnected until agent IPC |
-| `cyberspine-cognition` | local-mind loop, top-brain provider boundary, limb task contracts (planned) |
+| `cyberspine-cognition` | [In-memory local-mind loop, top-brain boundary and limb proposals](cognition.md) |
 | `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
 | `cyberspine-ipc` | authenticated named-pipe protocol between agent, UI, and bridges (planned) |
 | `cyberspine-agent` | resident process assembly, tray, lifecycle, scheduling (planned) |

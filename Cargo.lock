@@ -80,6 +80,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-cognition"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-core",
+]
+
+[[package]]
 name = "cyberspine-context"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,11 @@
+[package]
+name = "cyberspine-cognition"
+description = "Advisory cognition contracts and in-memory escalation loop."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cyberspine-core = { path = "../cyberspine-core" }
