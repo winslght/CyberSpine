@@ -11,6 +11,30 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+mod backup;
+pub use backup::BackupReceipt;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Retention {
+    pub max_age_ms: u64,
+    pub public: u32,
+    pub internal: u32,
+    pub sensitive: u32,
+    pub restricted: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            max_age_ms: 86_400_000,
+            public: 10_000,
+            internal: 5_000,
+            sensitive: 500,
+            restricted: 100,
+        }
+    }
+}
+
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 pub struct Store {
@@ -32,76 +56,37 @@ pub struct AuditEntry {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
-        let mut store = Self { connection };
-        store.configure_file_database()?;
-        store.migrate()?;
-        Ok(store)
+        connection.busy_timeout(std::time::Duration::from_millis(250))?;
+        connection.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")?;
+        let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        if mode != "wal" {
+            return Err(StoreError::Invalid("WAL unavailable".into()));
+        }
+        connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        Self::initialize(connection)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let connection = Connection::open_in_memory()?;
-        let mut store = Self { connection };
-        store.migrate()?;
-        Ok(store)
+        Self::initialize(Connection::open_in_memory()?)
     }
 
-    fn configure_file_database(&mut self) -> Result<(), StoreError> {
-        self.connection.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        Ok(())
-    }
-
-    fn migrate(&mut self) -> Result<(), StoreError> {
-        self.connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS current_state (
-                source TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                fact_id TEXT NOT NULL,
-                observed_at_ms INTEGER NOT NULL,
-                valid_until_ms INTEGER,
-                privacy TEXT NOT NULL,
-                availability TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                PRIMARY KEY (source, kind)
-             );
-             CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                fact_id TEXT NOT NULL UNIQUE,
-                source TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                observed_at_ms INTEGER NOT NULL,
-                valid_until_ms INTEGER,
-                privacy TEXT NOT NULL,
-                availability TEXT NOT NULL,
-                dedupe_key TEXT,
-                payload_json TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS events_observed_idx
-                ON events (observed_at_ms DESC);
-             CREATE INDEX IF NOT EXISTS events_source_kind_idx
-                ON events (source, kind, observed_at_ms DESC);
-             CREATE TABLE IF NOT EXISTS audit (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at_ms INTEGER NOT NULL,
-                actor TEXT NOT NULL,
-                action TEXT NOT NULL,
-                subject TEXT NOT NULL,
-                detail_json TEXT NOT NULL,
-                previous_hash TEXT NOT NULL,
-                hash TEXT NOT NULL UNIQUE
-             );
-             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1')
-                ON CONFLICT(key) DO NOTHING;",
-        )?;
-        Ok(())
+    fn initialize(mut connection: Connection) -> Result<Self, StoreError> {
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let empty: bool =
+            tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                r.get(0)
+            })?;
+        if empty {
+            tx.execute_batch(include_str!("v1.sql"))?;
+        }
+        match schema_version(&tx)?.as_str() {
+            "1" => tx.execute_batch(include_str!("v2.sql"))?,
+            "2" => (),
+            version => return Err(StoreError::UnsupportedSchema(version.into())),
+        }
+        tx.commit()?;
+        Ok(Self { connection })
     }
 
     pub fn append_fact(&mut self, fact: &Fact) -> Result<bool, StoreError> {
@@ -131,32 +116,6 @@ impl Store {
             ],
         )?;
 
-        if inserted > 0 {
-            transaction.execute(
-                "INSERT INTO current_state (
-                    source, kind, fact_id, observed_at_ms, valid_until_ms,
-                    privacy, availability, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(source, kind) DO UPDATE SET
-                    fact_id = excluded.fact_id,
-                    observed_at_ms = excluded.observed_at_ms,
-                    valid_until_ms = excluded.valid_until_ms,
-                    privacy = excluded.privacy,
-                    availability = excluded.availability,
-                    payload_json = excluded.payload_json
-                 WHERE excluded.observed_at_ms >= current_state.observed_at_ms",
-                params![
-                    fact.source,
-                    fact.kind,
-                    fact.id,
-                    fact.observed_at_ms,
-                    fact.valid_until_ms,
-                    privacy,
-                    availability,
-                    payload_json,
-                ],
-            )?;
-        }
         transaction.commit()?;
         Ok(inserted > 0)
     }
@@ -309,12 +268,78 @@ impl Store {
         Ok(count)
     }
 
-    pub fn prune_events_before(&mut self, cutoff_ms: TimestampMs) -> Result<usize, StoreError> {
-        Ok(self.connection.execute(
-            "DELETE FROM events WHERE observed_at_ms < ?1",
-            params![cutoff_ms],
-        )?)
+    /// No fallback to an older observation when the latest expires.
+    pub fn current_fact_id(
+        &self,
+        source: &str,
+        kind: &str,
+        now_ms: TimestampMs,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT e.fact_id FROM current_state s JOIN events e ON e.id = s.event_id
+             WHERE s.source = ?1 AND s.kind = ?2
+             AND (e.valid_until_ms IS NULL OR e.valid_until_ms > ?3)",
+                params![source, kind, now_ms],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
+
+    /// Search a literal phrase in retained low-privacy metadata.
+    pub fn search_fact_ids(&self, phrase: &str, limit: u32) -> Result<Vec<String>, StoreError> {
+        let query = format!("\"{}\"", phrase.replace('"', "\"\""));
+        let mut stmt = self.connection.prepare(
+            "SELECT e.fact_id FROM event_search JOIN events e ON e.id = event_search.rowid
+             WHERE event_search MATCH ?1 ORDER BY e.observed_at_ms DESC, e.id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![query, limit], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn prune_events_before(&mut self, cutoff_ms: TimestampMs) -> Result<usize, StoreError> {
+        Ok(self
+            .connection
+            .execute("DELETE FROM events WHERE observed_at_ms < ?1", [cutoff_ms])?)
+    }
+
+    pub fn retain(&mut self, now_ms: TimestampMs, policy: Retention) -> Result<usize, StoreError> {
+        let tx = self.connection.transaction()?;
+        let mut removed = tx.execute(
+            "DELETE FROM events WHERE observed_at_ms < ?1",
+            [now_ms.saturating_sub_unsigned(policy.max_age_ms)],
+        )?;
+        for (privacy, cap) in [
+            ("public", policy.public),
+            ("internal", policy.internal),
+            ("sensitive", policy.sensitive),
+            ("restricted", policy.restricted),
+        ] {
+            removed += tx.execute(
+                "DELETE FROM events WHERE id IN (
+                    SELECT id FROM events WHERE privacy = ?1
+                    ORDER BY observed_at_ms DESC, id DESC LIMIT -1 OFFSET ?2
+                )",
+                params![privacy, cap],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM current_state WHERE event_id IN
+                    (SELECT id FROM events WHERE valid_until_ms <= ?1)",
+            [now_ms],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+}
+
+fn schema_version(connection: &Connection) -> Result<String, StoreError> {
+    Ok(connection.query_row(
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 fn enum_name<T: Serialize>(value: &T) -> Result<String, StoreError> {
@@ -358,6 +383,9 @@ fn hex_digest(bytes: &[u8]) -> String {
 
 #[derive(Debug)]
 pub enum StoreError {
+    Io(std::io::Error),
+    InvalidBackup,
+    UnsupportedSchema(String),
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
     Invalid(String),
@@ -367,6 +395,12 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Io(error) => write!(formatter, "store I/O error: {error}"),
+            Self::InvalidBackup => write!(formatter, "backup verification failed"),
+            Self::UnsupportedSchema(version) => write!(
+                formatter,
+                "unsupported ledger schema {version}, expected v1 or v2, downgrade refused"
+            ),
             Self::Sqlite(error) => write!(formatter, "sqlite error: {error}"),
             Self::Json(error) => write!(formatter, "json error: {error}"),
             Self::Invalid(message) => write!(formatter, "invalid store input: {message}"),
@@ -390,67 +424,4 @@ impl From<serde_json::Error> for StoreError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cyberspine_core::{Availability, PrivacyLevel};
-    use serde_json::json;
-
-    fn fact(id: &str, observed_at_ms: i64) -> Fact {
-        Fact {
-            id: id.into(),
-            source: "peripheral.window.foreground".into(),
-            kind: "foreground_app".into(),
-            observed_at_ms,
-            valid_until_ms: Some(observed_at_ms + 10_000),
-            privacy: PrivacyLevel::Internal,
-            availability: Availability::Observed,
-            dedupe_key: Some("Code.exe".into()),
-            payload: json!({"app": "Code.exe"}),
-        }
-    }
-
-    #[test]
-    fn append_fact_is_idempotent_and_recent_first() {
-        let mut store = Store::open_in_memory().unwrap();
-        assert!(store.append_fact(&fact("fact-1", 100)).unwrap());
-        assert!(!store.append_fact(&fact("fact-1", 100)).unwrap());
-        assert!(store.append_fact(&fact("fact-2", 200)).unwrap());
-
-        let recent = store.recent_facts(10).unwrap();
-        assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].id, "fact-2");
-    }
-
-    #[test]
-    fn audit_chain_verifies() {
-        let mut store = Store::open_in_memory().unwrap();
-        store
-            .append_audit(
-                100,
-                "codex",
-                "context.read",
-                "snapshot",
-                json!({"facts": 2}),
-            )
-            .unwrap();
-        store
-            .append_audit(
-                200,
-                "user",
-                "proposal.approved",
-                "proposal-1",
-                json!({"decision": "approved"}),
-            )
-            .unwrap();
-        assert_eq!(store.verify_audit_chain().unwrap(), 2);
-    }
-
-    #[test]
-    fn prune_removes_old_events_only() {
-        let mut store = Store::open_in_memory().unwrap();
-        store.append_fact(&fact("fact-1", 100)).unwrap();
-        store.append_fact(&fact("fact-2", 200)).unwrap();
-        assert_eq!(store.prune_events_before(150).unwrap(), 1);
-        assert_eq!(store.recent_facts(10).unwrap()[0].id, "fact-2");
-    }
-}
+mod tests;
