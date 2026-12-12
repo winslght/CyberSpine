@@ -13,6 +13,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub mod resident;
+
+pub use resident::ResidentController;
+
 #[derive(Debug)]
 pub enum Error {
     Unavailable,
@@ -133,9 +137,13 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(mut store: Store, cooldown: Duration) -> Result<Self, Error> {
+    pub fn new(store: Store, cooldown: Duration) -> Result<Self, Error> {
+        Self::new_at(store, cooldown, now_ms()?)
+    }
+
+    fn new_at(mut store: Store, cooldown: Duration, now: TimestampMs) -> Result<Self, Error> {
         store.verify_audit_chain()?;
-        store.retain(now_ms()?, Retention::default())?;
+        store.retain(now, Retention::default())?;
         Ok(Self {
             registry: SensorRegistry::new(),
             state: Arc::new(Mutex::new(State {
@@ -252,7 +260,15 @@ impl Agent {
         mind: &mut dyn LocalMind,
         brain: &mut dyn TopBrain,
     ) -> Result<Step, Error> {
-        let now = now_ms()?;
+        self.tick_at(now_ms()?, mind, brain)
+    }
+
+    fn tick_at(
+        &mut self,
+        now: TimestampMs,
+        mind: &mut dyn LocalMind,
+        brain: &mut dyn TopBrain,
+    ) -> Result<Step, Error> {
         let snapshot = self.state()?.snapshot(now)?;
         self.cognition
             .step(now, &snapshot, mind, brain)

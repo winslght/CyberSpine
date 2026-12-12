@@ -1,0 +1,264 @@
+use super::*;
+use crate::resident::DropAudit;
+use cyberspine_cognition::{Claim, Error as ModelError, Escalation};
+use cyberspine_resident::{
+    Clock, Pause, QuietHours, RecoveryEvent, RestartPolicy, SourceId::*, State as Phase,
+};
+
+fn at(unix_ms: i64) -> Clock {
+    Clock {
+        unix_ms,
+        offset_minutes_east: 0,
+    }
+}
+
+type Controller = ResidentController<Vec<DropAudit>>;
+
+fn running(hours: Option<QuietHours>) -> (Controller, Rc<Cell<usize>>) {
+    let mut host = Controller::new(at(0), hours, Duration::ZERO, vec![]).unwrap();
+    let calls = Rc::new(Cell::new(0));
+    host.register(Power, Box::new(probe(calls.clone())))
+        .unwrap();
+    host.start(at(0));
+    host.set_enabled(at(0), Power, true).unwrap();
+    (host, calls)
+}
+
+#[derive(Default)]
+struct Mind(usize);
+impl LocalMind for Mind {
+    fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, ModelError> {
+        self.0 += 1;
+        assert!(input.prior_summary.is_none());
+        let escalation = input.snapshot.facts.first().map(|fact| Escalation {
+            question: "Check power?".into(),
+            evidence_fact_ids: vec![fact.id.clone()],
+            confidence_milli: 800,
+        });
+        Ok(LocalMindOutput {
+            summary: "checked".into(),
+            hypotheses: vec![],
+            escalation,
+            intent: Intent::NoActionAuthority,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Brain(Vec<i64>);
+impl TopBrain for Brain {
+    fn plan(&mut self, request: TopBrainRequest<'_>) -> Result<TopBrainResponse, ModelError> {
+        self.0.push(request.requested_at_ms);
+        assert_eq!(request.evidence[0].source, "test.power");
+        Ok(TopBrainResponse {
+            expires_at_ms: request.requested_at_ms + 1000,
+            claims: vec![Claim {
+                availability: Availability::Observed,
+                evidence_fact_ids: request.escalation.evidence_fact_ids.clone(),
+            }],
+            recommendations: vec![],
+            plan: "Review".into(),
+            proposals: vec![],
+            intent: Intent::NoActionAuthority,
+        })
+    }
+}
+
+#[test]
+fn both_pauses_block_poll_push_and_providers_until_resume() {
+    let (mut host, calls) = running(None);
+    let (mut mind, mut brain) = (Mind::default(), Brain::default());
+    assert!(host.admit(at(1), Power, &reading(1)).unwrap());
+    for mode in [Pause::Sensing, Pause::Full] {
+        host.pause(at(2), mode);
+        host.start(at(2));
+        assert_eq!(host.poll(at(2)).unwrap(), 0);
+        assert!(matches!(
+            host.admit(at(2), Power, &reading(2)),
+            Err(Error::Rejected)
+        ));
+        assert!(host.tick(at(2), &mut mind, &mut brain).unwrap().is_none());
+    }
+    assert_eq!(host.audit().len(), 2);
+    assert_eq!((calls.get(), mind.0, brain.0.len()), (0, 0, 0));
+    host.resume(at(3));
+    assert!(host.tick(at(3), &mut mind, &mut brain).unwrap().is_some());
+    assert_eq!((mind.0, brain.0), (1, vec![3]));
+}
+
+#[test]
+fn quiet_entry_and_exit_use_tick_clock_and_keep_sensing() {
+    let (mut host, calls) = running(QuietHours::new(1, 2));
+    let (mut mind, mut brain) = (Mind::default(), Brain::default());
+    assert!(!host.policy().quiet());
+    assert!(
+        host.tick(at(60_000), &mut mind, &mut brain)
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.policy().quiet());
+    assert_eq!(host.poll(at(119_999)).unwrap(), 1);
+    assert!(
+        host.tick(at(119_999), &mut mind, &mut brain)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!((calls.get(), mind.0, brain.0.len()), (1, 0, 0));
+    host.tick(at(120_000), &mut mind, &mut brain).unwrap();
+    assert_eq!((mind.0, brain.0), (1, vec![120_000]));
+}
+
+#[test]
+fn revocation_clears_context_and_audits_without_untrusted_fields() {
+    let (mut host, calls) = running(None);
+    let (mut mind, mut brain) = (Mind::default(), Brain::default());
+    assert_eq!(host.poll(at(1)).unwrap(), 1);
+    host.tick(at(1), &mut mind, &mut brain).unwrap();
+    let mut forged = reading(2);
+    forged.source = "private".into();
+    forged.id = "secret".into();
+    forged.payload = json!({"title":"hidden"});
+    assert!(host.admit(at(2), Power, &forged).is_err());
+    assert!(host.admit(at(2), CpuLoad, &reading(2)).is_err());
+    host.set_enabled(at(2), Power, false).unwrap();
+    assert_eq!(host.poll(at(2)).unwrap(), 0);
+    assert_eq!(calls.get(), 1);
+    let mut late = reading(2);
+    late.id = "late".into();
+    assert!(matches!(
+        host.admit(at(2), Power, &late),
+        Err(Error::Rejected)
+    ));
+    assert_eq!(host.audit().len(), 3);
+    for entry in host.audit() {
+        assert_eq!(
+            *entry,
+            DropAudit {
+                created_at_ms: 2,
+                actor: "agent",
+                action: "fact_dropped",
+                subject: "sensor",
+                detail: Value::Null
+            }
+        );
+    }
+    host.set_enabled(at(3), Power, true).unwrap();
+    host.tick(at(3), &mut mind, &mut brain).unwrap();
+    assert_eq!((mind.0, brain.0), (2, vec![1]));
+}
+
+#[test]
+fn crash_defaults_to_pause_and_never_restores_source_grants() {
+    let (host, _) = running(None);
+    let saved = host.policy().lifecycle_snapshot().unwrap();
+    let restart =
+        |policy| Controller::restart(at(1), None, Duration::ZERO, vec![], saved, policy).unwrap();
+    let mut paused = restart(RestartPolicy::default());
+    paused.start(at(1));
+    assert_eq!(paused.policy().state(), Phase::Paused(Pause::Full));
+    paused.resume(at(2));
+    assert_eq!(paused.policy().state(), Phase::Running);
+    assert!(!paused.policy().may_collect(Power));
+    let opted_in = restart(RestartPolicy::ResumeRunning);
+    assert_eq!(opted_in.policy().state(), Phase::Running);
+    assert!(!opted_in.policy().may_collect(Power));
+}
+
+#[test]
+fn rollback_and_bad_version_latch_recovery_even_with_opt_in() {
+    let (mut host, _) = running(None);
+    host.start(at(10));
+    let mut saved = host.policy().lifecycle_snapshot().unwrap();
+    let restart = |time, record| {
+        Controller::restart(
+            at(time),
+            None,
+            Duration::ZERO,
+            vec![],
+            record,
+            RestartPolicy::ResumeRunning,
+        )
+        .unwrap()
+    };
+    let faulted = restart(9, saved);
+    assert_eq!(
+        faulted.policy().recovery(),
+        Some(RecoveryEvent::ClockRollback)
+    );
+    let mut again = restart(10, faulted.policy().lifecycle_snapshot().unwrap());
+    again.resume(at(10));
+    assert_eq!(again.policy().state(), Phase::Paused(Pause::Full));
+    again.acknowledge_recovery(at(10));
+    again.resume(at(10));
+    assert_eq!(again.policy().state(), Phase::Running);
+    saved.version += 1;
+    let corrupt = restart(11, saved);
+    assert_eq!(
+        corrupt.policy().recovery(),
+        Some(RecoveryEvent::CorruptState)
+    );
+    assert_eq!(corrupt.policy().state(), Phase::Paused(Pause::Full));
+}
+
+#[test]
+fn repeated_start_and_stop_preserve_grants_then_close_permanently() {
+    let (mut host, calls) = running(None);
+    host.start(at(1));
+    assert!(host.policy().may_collect(Power));
+    host.stop(at(2));
+    host.stop(at(3));
+    host.start(at(4));
+    assert_eq!(host.policy().state(), Phase::Stopped);
+    assert_eq!(host.poll(at(5)).unwrap(), 0);
+    assert_eq!(calls.get(), 0);
+    assert!(
+        host.tick(at(5), &mut Mind::default(), &mut Brain::default())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn poll_cannot_claim_another_enabled_collectors_identity() {
+    let (mut host, power_calls) = running(None);
+    let other_calls = Rc::new(Cell::new(0));
+    let mut other = probe(other_calls.clone());
+    // Probe always emits test.power, even with a different descriptor.
+    other.0.id = "test.cpu".into();
+    host.register(CpuLoad, Box::new(other)).unwrap();
+    host.set_enabled(at(0), CpuLoad, true).unwrap();
+    assert_eq!(host.poll(at(1)).unwrap(), 1);
+    assert_eq!((power_calls.get(), other_calls.get()), (1, 1));
+    assert_eq!(host.audit().len(), 1);
+    host.set_enabled(at(2), CpuLoad, false).unwrap();
+    host.poll(at(2)).unwrap();
+    assert_eq!((power_calls.get(), other_calls.get()), (2, 1));
+}
+
+#[test]
+fn quiet_exit_does_not_override_a_saved_pause() {
+    let hours = QuietHours::new(1, 2);
+    let (mut host, _) = running(hours);
+    host.pause(at(60_000), Pause::Sensing);
+    let saved = host.policy().lifecycle_snapshot().unwrap();
+    let mut restored = Controller::restart(
+        at(119_999),
+        hours,
+        Duration::ZERO,
+        vec![],
+        saved,
+        RestartPolicy::ResumeRunning,
+    )
+    .unwrap();
+    assert!(restored.policy().quiet());
+    let (mut mind, mut brain) = (Mind::default(), Brain::default());
+    assert!(
+        restored
+            .tick(at(120_000), &mut mind, &mut brain)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!restored.policy().quiet());
+    assert_eq!(restored.policy().state(), Phase::Paused(Pause::Sensing));
+    assert_eq!((mind.0, brain.0.len()), (0, 0));
+}

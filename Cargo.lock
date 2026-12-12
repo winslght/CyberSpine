@@ -96,6 +96,7 @@ dependencies = [
  "cyberspine-context",
  "cyberspine-core",
  "cyberspine-mcp",
+ "cyberspine-resident",
  "cyberspine-sensing",
  "cyberspine-store",
  "rusqlite",
