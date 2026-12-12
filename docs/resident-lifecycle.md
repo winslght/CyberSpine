@@ -1,6 +1,6 @@
 # Resident lifecycle
 
-`cyberspine-resident` is a std-only state machine for the future agent host.
+`cyberspine-resident` is a std-only state machine for the agent host.
 A separate crate lets Linux tests cover lifecycle decisions without importing
 collectors, storage, protocols or model providers. The existing sensing registry
 still owns the collectors. No new dependency or persistence format is needed.
@@ -22,7 +22,8 @@ Draining -- DrainProgress(0) -----------------> Stopped
 
 The host supplies a fresh clock with every command, including a Tick before
 each admission decision. Queries reflect the most recent command. Only Running
-permits collection. Sensing pause allows processing of already gated data.
+permits collection. Sensing pause retains an idle budget for already gated data. The controller
+blocks cognition in both pause modes.
 Full pause, startup, draining and stopped give both work budgets zero.
 The host closes admission before counting outstanding work, finishes or
 cancels bounded operations and includes audit writes in the count. Only the
@@ -79,10 +80,68 @@ The supplied idle tick allowance and source settings stay unchanged. The
 host should also consult quiet() before proactive interruptions. Budgets
 are duration limits per tick and burst. No model, timer or power API runs here.
 
+## In-process controller
+
+`cyberspine-agent` adds a path dependency on `cyberspine-resident` for lifecycle
+and source decisions. It is an MIT workspace crate maintained and tested on
+this branch, with only std dependencies. Putting the controller in resident
+would pull the agent's ledger and provider dependencies into portable policy
+and risk a reverse dependency. Duplicating policy would split enforcement.
+
+```text
+host Clock + command -> ResidentController -> Resident (state, quiet, grants)
+trusted SourceId + pushed fact  ─┐
+enabled registry poll + batch   ─┴-> source binding + may_collect
+                                      -> Agent descriptor and freshness checks
+                                         -> in-memory ledger -> SensoryGate
+                                            -> CognitionLoop -> local mind
+                                               -> eligible question -> top brain
+rejected fact -> AuditSink (in memory)
+```
+
+| Controller state | Poll and accept bound, enabled sources | Call providers | Exit |
+|---|---|---|---|
+| Starting | No | No | First launch via start |
+| Running outside quiet hours | Yes | On tick, subject to cognition gates | Pause, fault, stop or quiet entry |
+| Running during quiet hours | Yes | No | Schedule end, pause, fault or stop |
+| Paused, sensing or full | No | No | Resume or stop |
+| Paused with recovery latched | No | No | Acknowledge then resume, or stop |
+| Draining / Stopped | No | No | Drain to zero / terminal |
+
+Every operation that checks time uses the caller's Clock. Quiet hours are an
+overlay, recomputed even on skipped ticks. Leaving quiet hours cannot resume
+a paused host. Skipped ticks return None and queue nothing. Calls are
+synchronous under exclusive controller access, so stop can finish the drain
+immediately. Repeated start and stop leave the lifecycle intact.
+
+Register each trusted source once, initially disabled. Enabling updates the
+resident grant and agent registry. Disable stops polling, clears current
+readings for that source and resets cognition to discard derived summaries.
+Push adapters must stop upstream collection on pause or disable. Late pushes
+and mismatched source claims are rejected. Each policy or descriptor rejection
+emits the existing audit inputs (injected milliseconds, agent, fact_dropped,
+sensor, null). No fact ID, source string, payload or diagnostic crosses that
+boundary. The Vec sink is for in-memory use. Accepted facts retain the agent's
+normal ledger audit. No IPC or application entry point uses this controller yet.
+
+### Crash recovery
+
+The host saves `policy().lifecycle_snapshot()` and verifies it before restart.
+Version 1 carries state, absolute time high-water mark and unresolved recovery
+event. This plain struct defines no disk encoding. Reapply validated quiet
+hours separately. A saved Running state becomes full pause by default. Only
+the separate `RestartPolicy::ResumeRunning` opt-in can restore fault-free
+Running. Saved pauses retain their mode. Starting, interrupted drain and
+Stopped restart fully paused. Unsupported versions latch CorruptState.
+Rollback, invalid offsets and unresolved faults block resume until recovery
+is acknowledged at valid time. Every restart creates an empty in-memory
+agent with no bindings, grants, prior summary or queued work.
+
 ## Windows validation outstanding
 
 On a real Windows device, wire and verify tray pause/resume and exit, focus,
 DPI/theme, start-at-login, lock-screen privacy and lock-triggered sensing
 pause. Reuse IPC single-instance handling and test concurrent launches and
-crash recovery. Verify collector shutdown, time-zone changes, persistence,
+crash recovery. Verify suspend/resume and battery power events,
+collector shutdown, time-zone changes, persistence,
 drain failures and idle/burst power costs. Linux tests cover decisions only.

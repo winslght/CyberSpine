@@ -12,6 +12,7 @@ cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-context = { path = "../cyberspine-context" }
 cyberspine-core = { path = "../cyberspine-core" }
 cyberspine-mcp = { path = "../cyberspine-mcp" }
+cyberspine-resident = { path = "../cyberspine-resident" }
 cyberspine-sensing = { path = "../cyberspine-sensing" }
 cyberspine-store = { path = "../cyberspine-store" }
 serde_json.workspace = true

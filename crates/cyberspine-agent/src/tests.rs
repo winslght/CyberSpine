@@ -35,10 +35,8 @@ impl Sensor for Probe {
     }
 }
 
-fn setup(store: Store) -> (Agent, Rc<Cell<usize>>) {
-    let mut agent = Agent::new(store, Duration::ZERO).unwrap();
-    let calls = Rc::new(Cell::new(0));
-    let sensor = Probe(
+fn probe(calls: Rc<Cell<usize>>) -> Probe {
+    Probe(
         SensorDescriptor {
             id: "test.power".into(),
             display_name: "Power".into(),
@@ -48,8 +46,14 @@ fn setup(store: Store) -> (Agent, Rc<Cell<usize>>) {
             privacy: PrivacyLevel::Internal,
             event_driven: false,
         },
-        calls.clone(),
-    );
+        calls,
+    )
+}
+
+fn setup(store: Store) -> (Agent, Rc<Cell<usize>>) {
+    let mut agent = Agent::new(store, Duration::ZERO).unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let sensor = probe(calls.clone());
     agent.register(Box::new(sensor), true).unwrap();
     (agent, calls)
 }
@@ -264,3 +268,5 @@ fn recheck_existing_heads_and_strip_local_keys_on_every_read() {
         assert_eq!(provider.snapshot().unwrap().facts, vec![current.clone()]);
     }
 }
+
+mod controller;

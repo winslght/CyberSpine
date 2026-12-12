@@ -1,6 +1,8 @@
 //! Deterministic resident policy. The host supplies time and performs all I/O.
 #![forbid(unsafe_code)]
 
+mod restart;
+pub use restart::{LifecycleSnapshot, RestartPolicy};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -186,7 +188,11 @@ impl Resident {
     }
 
     pub fn may_collect(&self, id: SourceId) -> bool {
-        self.state == State::Running && self.sources.get(&id).is_some_and(|s| s.enabled)
+        self.state == State::Running && self.enabled(id)
+    }
+
+    pub fn enabled(&self, id: SourceId) -> bool {
+        self.sources.get(&id).is_some_and(|s| s.enabled)
     }
 
     pub fn snapshot(&self) -> Vec<SourceStatus> {
