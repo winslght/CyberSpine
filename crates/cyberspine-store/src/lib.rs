@@ -328,12 +328,9 @@ impl Store {
             return Err(StoreError::Invalid("reserved audit action".into()));
         }
         match (actor, action, subject) {
-            // Existing resident calls this after its process-local witness check.
-            ("agent", "settings_applied", "confirmed") => {
-                if !detail.is_null() {
-                    return Err(StoreError::Invalid("unexpected settings detail".into()));
-                }
-                return self.commit_settings_widening(created_at_ms, self.settings_revision()?);
+            // Only commit_settings_widening may record a new confirmed grant.
+            (_, "settings_applied", "confirmed") => {
+                return Err(StoreError::Invalid("reserved audit action".into()));
             }
             ("agent", "settings_applied", "non_widening")
             | ("agent", "emergency_stop", "resident") => self.invalidate_reviews(),

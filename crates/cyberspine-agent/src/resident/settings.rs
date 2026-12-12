@@ -8,8 +8,8 @@ pub use cyberspine_policy::settings::{Consent, Settings};
 use cyberspine_policy::settings::{QuietBasis, Sensor as Source};
 use cyberspine_resident::SettingsWindow;
 use cyberspine_resident::governor::ModelCaps;
-use cyberspine_store::{REVOCATION_CAPACITY, RevocationOutcome, Store};
-use cyberspine_ui::settings_confirmation::{ConfirmationWitness, SettingsReview, WitnessError};
+use cyberspine_store::{REVOCATION_CAPACITY, RevocationOutcome, SettingsRevision, Store};
+use cyberspine_ui::settings_confirmation::{self as ui, WitnessError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,16 +51,69 @@ pub(super) fn configure(policy: &mut Resident, settings: &Settings, clock: Clock
     let _ = policy.apply(clock, Command::Tick);
 }
 
+/// Keep the reviewed store identity inseparable from the canonical UI summary.
+pub struct SettingsReview {
+    review: ui::SettingsReview,
+    revision: SettingsRevision,
+}
+
+impl SettingsReview {
+    pub fn text(&self) -> &str {
+        self.review.text()
+    }
+
+    /// Only the synthetic owner of the process-local generation can simulate consent.
+    pub fn simulate(
+        self,
+        reviewer: &ui::SyntheticReviewer,
+        issued_ms: i64,
+    ) -> Option<ConfirmationWitness> {
+        Some(ConfirmationWitness {
+            proof: reviewer.simulate(self.review, issued_ms)?,
+            revision: self.revision,
+        })
+    }
+}
+
+/// A UI proof alone cannot authorize a resident change.
+///
+/// ```compile_fail
+/// use cyberspine_agent::resident::{Clock, DropAudit, ResidentController, Settings};
+/// use cyberspine_ui::settings_confirmation::ConfirmationWitness;
+/// fn bypass(host: &mut ResidentController<Vec<DropAudit>>, now: Clock, next: Settings, proof: ConfirmationWitness) {
+///     let _ = host.apply_settings(now, next, Some(proof));
+/// }
+/// ```
+pub struct ConfirmationWitness {
+    proof: ui::ConfirmationWitness,
+    revision: SettingsRevision,
+}
+
+impl ConfirmationWitness {
+    pub(crate) fn consume(
+        &mut self,
+        candidate: &Settings,
+        generation: &Arc<()>,
+        now_ms: i64,
+    ) -> Result<SettingsRevision, WitnessError> {
+        self.proof.consume(candidate, generation, now_ms)?;
+        Ok(self.revision)
+    }
+}
+
 impl<A: AuditSink> ResidentController<A> {
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    /// The active identity never leaves the resident except inside opaque
-    /// reviews and witnesses. These retain the allocation across controller
-    /// replacement and ABA. No identity or witness is persisted or decoded.
-    pub fn review_settings(&self, next: &Settings) -> SettingsReview {
-        SettingsReview::new(next, self.generations.revision.clone())
+    /// Capture both identities before presenting the candidate. An unavailable
+    /// revision prevents issuing a review, but narrowing needs no review.
+    pub fn review_settings(&self, next: &Settings) -> Result<SettingsReview, Error> {
+        let revision = self.agent.state()?.store.settings_revision()?;
+        Ok(SettingsReview {
+            review: ui::SettingsReview::new(next, self.generations.revision.clone()),
+            revision,
+        })
     }
 
     #[cfg(test)]
@@ -69,18 +122,17 @@ impl<A: AuditSink> ResidentController<A> {
         clock: Clock,
         next: &Settings,
     ) -> Option<ConfirmationWitness> {
-        self.generations
-            .reviewer
-            .simulate(self.review_settings(next), clock.unix_ms)
+        self.review_settings(next)
+            .ok()?
+            .simulate(&self.generations.reviewer, clock.unix_ms)
     }
 
-    fn rejection(
+    fn validate_settings(
         &self,
         clock: Clock,
         next: &Settings,
         witness: Option<ConfirmationWitness>,
-        widening: bool,
-    ) -> Option<&'static str> {
+    ) -> Result<Option<SettingsRevision>, &'static str> {
         if !matches!(self.policy.state(), State::Running | State::Paused(_))
             || self
                 .policy
@@ -88,32 +140,35 @@ impl<A: AuditSink> ResidentController<A> {
                 .is_some_and(|t| clock.unix_ms < t)
             || !clock.valid_offset()
         {
-            return Some("invalid_state");
+            return Err("invalid_state");
         }
-        if widening {
+        let reviewed = if widens(&self.settings, next) {
             let Some(mut witness) = witness else {
-                return Some("consent_required");
+                return Err("consent_required");
             };
-            if let Err(error) = witness.consume(next, &self.generations.revision, clock.unix_ms) {
-                return Some(match error {
+            let revision = witness
+                .consume(next, &self.generations.revision, clock.unix_ms)
+                .map_err(|error| match error {
                     WitnessError::Replay => "witness_replay",
                     WitnessError::RevisionMismatch => "witness_revision",
                     WitnessError::DigestMismatch => "witness_digest",
                     WitnessError::Expired => "witness_expired",
                     WitnessError::ClockRollback => "witness_rollback",
-                });
-            }
+                })?;
             if self.policy.recovery().is_some() {
-                return Some("recovery");
+                return Err("recovery");
             }
-        }
+            Some(revision)
+        } else {
+            None
+        };
         if SOURCES
             .iter()
             .any(|(id, source)| next.collects(*source) && !self.bindings.contains_key(id))
         {
-            return Some("unbound_source");
+            return Err("unbound_source");
         }
-        None
+        Ok(reviewed)
     }
 
     pub fn audit_degraded(&self) -> bool {
@@ -148,36 +203,36 @@ impl<A: AuditSink> ResidentController<A> {
         next: Settings,
         witness: Option<ConfirmationWitness>,
     ) -> Result<(), Error> {
-        let widening = widens(&self.settings, &next);
-        if let Some(reason) = self.rejection(clock, &next, witness, widening) {
-            self.agent.state()?.store.append_audit(
-                clock.unix_ms,
-                "agent",
-                "settings_rejected",
-                reason,
-                serde_json::Value::Null,
-            )?;
-            return Err(Error::Rejected);
-        }
-        if widening {
+        let reviewed = match self.validate_settings(clock, &next, witness) {
+            Ok(reviewed) => reviewed,
+            Err(reason) => {
+                self.agent.state()?.store.append_audit(
+                    clock.unix_ms,
+                    "agent",
+                    "settings_rejected",
+                    reason,
+                    serde_json::Value::Null,
+                )?;
+                return Err(Error::Rejected);
+            }
+        };
+        if let Some(revision) = reviewed {
             // Mixed snapshots are atomic and require the widening gate.
             let shared = self.agent.state.clone();
             let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
             self.pending.flush(&mut state.store)?;
-            if let Err(error) = write_audit(
-                &mut state.store,
-                clock.unix_ms,
-                "settings_applied",
-                "confirmed",
-            ) {
+            if let Err(error) = state
+                .store
+                .commit_settings_widening(clock.unix_ms, revision)
+            {
                 let _ = state.store.append_audit(
                     clock.unix_ms,
                     "agent",
                     "settings_rejected",
-                    "audit_failure",
+                    "commit_failure",
                     serde_json::Value::Null,
                 );
-                return Err(error);
+                return Err(error.into());
             }
             self.publish(&mut state, clock, next);
             // A mixed snapshot can also revoke sources.

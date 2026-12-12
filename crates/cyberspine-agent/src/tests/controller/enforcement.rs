@@ -599,12 +599,18 @@ fn restart_rejects_the_previous_controllers_witness_at_the_same_time() {
 
 #[test]
 fn simulated_foreign_reviews_cannot_grant_access_or_veto_revocation() {
-    use cyberspine_ui::settings_confirmation::{SettingsReview, SyntheticReviewer};
+    use cyberspine_ui::settings_confirmation::SyntheticReviewer;
     let (mut host, calls) = running(None);
     let next = change(&host, "limbs=false", "limbs=true");
     let foreign = SyntheticReviewer::default();
-    assert!(foreign.simulate(host.review_settings(&next), 0).is_none());
-    let forged = || foreign.simulate(SettingsReview::new(&next, foreign.revision()), 0);
+    assert!(
+        host.review_settings(&next)
+            .unwrap()
+            .simulate(&foreign, 0)
+            .is_none()
+    );
+    let (other, _) = running(None);
+    let forged = || other.simulate_review(at(0), &next);
     assert!(matches!(
         host.apply_settings(at(0), next.clone(), forged()),
         Err(Error::Rejected)
@@ -670,5 +676,98 @@ fn witness_failures_have_only_fixed_audit_codes_and_no_runtime_effect() {
         ]
     );
     drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn durable_advance_and_reopen_reject_witnesses_with_unchanged_controller() {
+    let path = std::env::temp_dir().join(format!("review-reopen-{}.db", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    let (mut host, _) = running(None);
+    host.install_test_store(Store::open(&path).unwrap());
+    let original = host.settings().clone();
+    let next = change(&host, "limbs=false", "limbs=true");
+    let revision = |host: &Controller| {
+        host.test_agent()
+            .state()
+            .unwrap()
+            .store
+            .settings_revision()
+            .unwrap()
+    };
+
+    // Advance only the store. Candidate, clock and process-local generation stay fixed.
+    let stale = host.simulate_review(at(1), &next).unwrap();
+    let before = revision(&host);
+    host.test_agent()
+        .state()
+        .unwrap()
+        .store
+        .enqueue_revocation(1, cyberspine_store::RevocationOutcome::NonWidening)
+        .unwrap();
+    let advanced = revision(&host);
+    assert_ne!(advanced, before);
+    assert!(matches!(
+        host.apply_settings(at(1), next.clone(), Some(stale)),
+        Err(Error::Store(_))
+    ));
+    assert_eq!(host.settings(), &original);
+    assert_eq!(revision(&host), advanced);
+
+    let prior = host.simulate_review(at(1), &next).unwrap();
+    host.install_test_store(Store::open_in_memory().unwrap());
+    host.install_test_store(Store::open(&path).unwrap());
+    let reopened = revision(&host);
+    assert_ne!(reopened, advanced);
+    assert!(matches!(
+        host.apply_settings(at(1), next.clone(), Some(prior)),
+        Err(Error::Store(_))
+    ));
+    assert_eq!(host.settings(), &original);
+    assert_eq!(revision(&host), reopened);
+
+    let fresh = host.simulate_review(at(1), &next).unwrap();
+    host.apply_settings(at(1), next.clone(), Some(fresh))
+        .unwrap();
+    assert_eq!(host.settings(), &next);
+    assert_ne!(revision(&host), reopened);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 4);
+    drop(host);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let confirmed: i64 = db
+        .query_row(
+            "SELECT count(*) FROM audit WHERE action='settings_applied' AND subject='confirmed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed, 1);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn missing_revision_blocks_reviews_but_allows_narrowing_and_stop() {
+    let path = std::env::temp_dir().join(format!("review-damage-{}.db", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    drop(Store::open(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM settings_revision")
+        .unwrap();
+    let (mut host, calls) = running(None);
+    host.install_test_store(Store::open(&path).unwrap());
+    let wider = change(&host, "limbs=false", "limbs=true");
+    assert!(matches!(host.review_settings(&wider), Err(Error::Store(_))));
+    let disabled = change(&host, "power=true", "power=false");
+    host.apply_settings(at(1), disabled.clone(), None).unwrap();
+    assert_eq!(host.settings(), &disabled);
+    assert_eq!(host.poll(at(1)).unwrap(), 0);
+    assert_eq!(calls.get(), 0);
+    host.stop(at(2));
+    assert_eq!(host.policy().state(), Phase::Stopped);
+    assert!(!host.audit_degraded());
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 2);
+    drop(host);
     std::fs::remove_file(path).unwrap();
 }

@@ -89,11 +89,7 @@ fn rotation_failure_rolls_back_widening_but_queue_remains_writable() {
          BEGIN SELECT RAISE(ABORT,'full'); END;",
         )
         .unwrap();
-    assert!(
-        store
-            .append_audit(1, "agent", "settings_applied", "confirmed", Value::Null)
-            .is_err()
-    );
+    assert!(store.commit_settings_widening(1, original).is_err());
     assert_eq!(store.settings_revision().unwrap(), original);
     assert_eq!(store.verify_audit_chain().unwrap(), 0);
     store
@@ -176,4 +172,17 @@ fn v4_migration_seeds_once_and_shared_ledger_does_not_rotate() {
     assert_eq!(revision.counter, 2);
     assert_eq!(store.flush_revocations().unwrap(), 1);
     assert_eq!(store.settings_revision().unwrap(), revision);
+}
+
+#[test]
+fn generic_audit_cannot_confirm_even_with_a_healthy_revision() {
+    let mut store = Store::open_in_memory().unwrap();
+    let original = store.settings_revision().unwrap();
+    assert!(
+        store
+            .append_audit(1, "agent", "settings_applied", "confirmed", Value::Null)
+            .is_err()
+    );
+    assert_eq!(store.settings_revision().unwrap(), original);
+    assert_eq!(store.verify_audit_chain().unwrap(), 0);
 }

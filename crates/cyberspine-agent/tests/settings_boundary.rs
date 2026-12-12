@@ -6,7 +6,7 @@ use cyberspine_agent::{
         synthetic::{self, CLOCK},
     },
 };
-use cyberspine_ui::settings_confirmation::{SettingsReview, SyntheticReviewer};
+use cyberspine_ui::settings_confirmation::SyntheticReviewer;
 use std::time::Duration;
 
 #[test]
@@ -35,15 +35,13 @@ fn demo_authority_cannot_be_recovered_or_transferred() {
     let reviewer = SyntheticReviewer::default();
     for (host, candidate) in [(&mut demo, enabled), (&mut fresh, limbs)] {
         let before = host.settings().clone();
-        assert!(
-            reviewer
-                .simulate(host.review_settings(&candidate), CLOCK.unix_ms)
-                .is_none()
-        );
-        let copy = SettingsReview::new(&candidate, reviewer.revision());
-        let witness = reviewer.simulate(copy, CLOCK.unix_ms).unwrap();
+        let witness = host
+            .review_settings(&candidate)
+            .unwrap()
+            .simulate(&reviewer, CLOCK.unix_ms);
+        assert!(witness.is_none());
         assert!(matches!(
-            host.apply_settings(CLOCK, candidate, Some(witness)),
+            host.apply_settings(CLOCK, candidate, witness),
             Err(Error::Rejected)
         ));
         assert_eq!(host.settings(), &before);

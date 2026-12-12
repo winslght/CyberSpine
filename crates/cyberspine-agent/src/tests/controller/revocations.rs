@@ -172,10 +172,19 @@ fn failed_enqueue_keeps_fifo_behind_durable_prefix_and_blocks_grants() {
     host.install_test_store(Store::open_in_memory().unwrap());
     ledger.sql("DROP TRIGGER refuse");
     host.install_test_store(ledger.open());
+    // Replaying the volatile narrowings advances the revision during apply.
+    // The earlier review cannot authorize a grant against the new revision.
+    let stale = host.simulate_review(at(5), &wider).unwrap();
+    assert!(matches!(
+        host.apply_settings(at(5), wider.clone(), Some(stale)),
+        Err(Error::Store(_))
+    ));
+    assert_eq!(host.settings().local_model().timeout_ms, 1997);
+    assert!(!host.audit_degraded());
     let proof = host.simulate_review(at(5), &wider).unwrap();
     host.apply_settings(at(5), wider, Some(proof)).unwrap();
     assert!(!host.audit_degraded());
-    assert_eq!(host.verify_empty_audit_details().unwrap(), 5);
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 6);
     drop(host);
     assert_eq!(
         ledger.audit(),
@@ -184,6 +193,7 @@ fn failed_enqueue_keeps_fifo_behind_durable_prefix_and_blocks_grants() {
             "2/revocation_overflow/resident",
             "2/settings_applied/non_widening",
             "3/settings_applied/non_widening",
+            "5/settings_rejected/commit_failure",
             "5/settings_applied/confirmed",
         ]
     );

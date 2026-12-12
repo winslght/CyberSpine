@@ -6,7 +6,7 @@ mod mind;
 mod projection;
 mod settings;
 pub use mind::Metered;
-pub use settings::{Consent, Settings};
+pub use settings::{ConfirmationWitness, Consent, Settings, SettingsReview};
 pub mod synthetic;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};

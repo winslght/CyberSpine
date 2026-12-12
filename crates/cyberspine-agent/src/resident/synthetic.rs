@@ -96,7 +96,9 @@ pub fn start_at(
         .map_err(|_| Error::Rejected)?;
     let reviewer = cyberspine_ui::settings_confirmation::SyntheticReviewer::default();
     host.generations.revision = reviewer.revision();
-    let proof = reviewer.simulate(host.review_settings(&next), clock.unix_ms);
+    let proof = host
+        .review_settings(&next)?
+        .simulate(&reviewer, clock.unix_ms);
     host.apply_settings(clock, next, proof)?;
     Ok(host)
 }
