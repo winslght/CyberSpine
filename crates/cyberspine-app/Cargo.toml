@@ -22,3 +22,9 @@ path = "src/main.rs"
 [dev-dependencies]
 cyberspine-store = { path = "../cyberspine-store" }
 rusqlite.workspace = true
+cyberspine-actions = { path = "../cyberspine-actions" }
+cyberspine-cognition = { path = "../cyberspine-cognition" }
+cyberspine-executor = { path = "../cyberspine-executor" }
+cyberspine-policy = { path = "../cyberspine-policy" }
+cyberspine-topbrain = { path = "../cyberspine-topbrain" }
+cyberspine-ui = { path = "../cyberspine-ui" }

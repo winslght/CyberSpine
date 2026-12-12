@@ -29,6 +29,29 @@ fn append_fact_is_idempotent_and_recent_first() {
 }
 
 #[test]
+fn null_detail_check_rejects_even_a_valid_chain_with_one_payload() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .append_audit(1, "agent", "first", "sensor", json!(null))
+        .unwrap();
+    assert_eq!(store.verify_empty_audit_details().unwrap(), 1);
+    store
+        .append_audit(
+            2,
+            "agent",
+            "second",
+            "sensor",
+            json!({"value": "private-canary"}),
+        )
+        .unwrap();
+    store
+        .append_audit(3, "agent", "third", "sensor", json!(null))
+        .unwrap();
+    assert_eq!(store.verify_audit_chain().unwrap(), 3);
+    assert!(store.verify_empty_audit_details().is_err());
+}
+
+#[test]
 fn audit_chain_verifies() {
     let mut store = Store::open_in_memory().unwrap();
     store
