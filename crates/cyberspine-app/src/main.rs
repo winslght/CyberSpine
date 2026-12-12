@@ -1,4 +1,5 @@
 mod composition;
+mod synthetic;
 
 use cyberspine_context::{GateConfig, SensoryGate};
 use cyberspine_core::{Availability, Fact, PrivacyLevel};

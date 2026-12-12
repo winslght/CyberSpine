@@ -108,12 +108,18 @@ dependencies = [
 name = "cyberspine-app"
 version = "0.1.0"
 dependencies = [
+ "cyberspine-actions",
  "cyberspine-agent",
+ "cyberspine-cognition",
  "cyberspine-context",
  "cyberspine-core",
+ "cyberspine-executor",
  "cyberspine-ipc",
  "cyberspine-mcp",
+ "cyberspine-policy",
  "cyberspine-store",
+ "cyberspine-topbrain",
+ "cyberspine-ui",
  "rusqlite",
  "serde_json",
 ]

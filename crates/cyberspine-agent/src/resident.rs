@@ -205,6 +205,11 @@ impl<A: AuditSink> ResidentController<A> {
         self.agent.verify_audit()
     }
 
+    /// Verify the chain and require null detail on every resident audit row.
+    pub fn verify_empty_audit_details(&self) -> Result<usize, Error> {
+        Ok(self.agent.state()?.store.verify_empty_audit_details()?)
+    }
+
     pub fn tick(
         &mut self,
         clock: Clock,

@@ -348,10 +348,19 @@ impl Store {
     }
 
     pub fn verify_audit_chain(&self) -> Result<usize, StoreError> {
-        Self::verify_chain(&self.connection)
+        Self::verify_chain(&self.connection).map(|(count, _)| count)
     }
 
-    fn verify_chain(connection: &Connection) -> Result<usize, StoreError> {
+    /// Check a metadata-only ledger without exposing its contents to the caller.
+    pub fn verify_empty_audit_details(&self) -> Result<usize, StoreError> {
+        let (count, empty) = Self::verify_chain(&self.connection)?;
+        if !empty {
+            return Err(StoreError::Invalid("unexpected audit detail".into()));
+        }
+        Ok(count)
+    }
+
+    fn verify_chain(connection: &Connection) -> Result<(usize, bool), StoreError> {
         let mut statement = connection.prepare(
             "SELECT created_at_ms, actor, action, subject, detail_json,
                     previous_hash, hash
@@ -369,6 +378,7 @@ impl Store {
             ))
         })?;
 
+        let mut empty = true;
         let mut expected_previous = GENESIS_HASH.to_owned();
         let mut count = 0;
         for row in rows {
@@ -387,10 +397,11 @@ impl Store {
             if hash != expected_hash {
                 return Err(StoreError::AuditChainBroken);
             }
+            empty &= detail_json == "null";
             expected_previous = hash;
             count += 1;
         }
-        Ok(count)
+        Ok((count, empty))
     }
 
     /// No fallback to an older observation when the latest expires.
