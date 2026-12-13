@@ -2,7 +2,10 @@
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 use cyberspine_sensing::{Sensor, SensorDescriptor, SensorHealth, SensorRegistry};
 use serde_json::Value;
-use std::{cell::Cell, rc::Rc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(any(windows, test))]
 mod normalize;
@@ -67,19 +70,21 @@ impl Kind {
 
 #[derive(Default)]
 struct Session {
-    unlocked: Cell<bool>,
+    unlocked: AtomicBool,
     // Poll time and cumulative idle, kernel and user times.
-    baseline: Cell<Option<(TimestampMs, [u64; 3])>>,
+    baseline: Mutex<Option<(TimestampMs, [u64; 3])>>,
 }
 
 impl Session {
     fn admit(&self, kind: Kind, sample: impl FnOnce() -> Option<Value>) -> Option<Value> {
         if kind == Kind::Lock {
             let result = sample();
-            self.unlocked
-                .set(result.as_ref().and_then(|v| v["locked"].as_bool()) == Some(false));
+            self.unlocked.store(
+                result.as_ref().and_then(|v| v["locked"].as_bool()) == Some(false),
+                Ordering::SeqCst,
+            );
             result
-        } else if self.unlocked.get() {
+        } else if self.unlocked.load(Ordering::SeqCst) {
             sample()
         } else {
             None
@@ -90,14 +95,14 @@ impl Session {
 /// Own the registry so a disabled or failed lock poll can never reuse an old unlock.
 pub struct WindowsSensors {
     registry: SensorRegistry,
-    session: Rc<Session>,
+    session: Arc<Session>,
     descriptors: Vec<SensorDescriptor>,
 }
 
 impl Default for WindowsSensors {
     fn default() -> Self {
         let mut registry = SensorRegistry::new();
-        let session = Rc::new(Session::default());
+        let session = Arc::new(Session::default());
         let mut descriptors = Vec::new();
         // SensorRegistry polls in registration order.
         for kind in [
@@ -145,16 +150,24 @@ impl WindowsSensors {
 
     /// Call on suspend/resume to discard counters across the gap.
     pub fn reset(&mut self) {
-        self.session.unlocked.set(false);
-        self.session.baseline.set(None);
+        self.session.unlocked.store(false, Ordering::SeqCst);
+        self.session
+            .baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     /// Supply a distinct timestamp per batch.
     pub fn collect_all(&mut self, now_ms: TimestampMs) -> Vec<Fact> {
-        self.session.unlocked.set(false);
+        self.session.unlocked.store(false, Ordering::SeqCst);
         let facts = self.registry.collect_all(now_ms);
-        if !self.session.unlocked.get() {
-            self.session.baseline.set(None);
+        if !self.session.unlocked.load(Ordering::SeqCst) {
+            self.session
+                .baseline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
         }
         facts
     }
@@ -163,7 +176,7 @@ impl WindowsSensors {
 struct Poll {
     kind: Kind,
     descriptor: SensorDescriptor,
-    session: Rc<Session>,
+    session: Arc<Session>,
 }
 
 impl Sensor for Poll {

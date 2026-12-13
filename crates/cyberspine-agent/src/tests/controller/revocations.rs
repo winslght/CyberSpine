@@ -278,7 +278,7 @@ fn crash_boundaries_keep_access_closed_and_retry_erasure_before_grant() {
             ledger.sql("CREATE TRIGGER block_delete BEFORE DELETE ON events BEGIN SELECT RAISE(IGNORE); END;");
         }
         let mut host = ledger.launch();
-        host.register(Power, Box::new(probe(Rc::default())))
+        host.register(Power, Box::new(probe(Arc::default())))
             .unwrap();
         host.start(at(0));
         fixture_settings(&mut host);
@@ -307,7 +307,7 @@ fn crash_boundaries_keep_access_closed_and_retry_erasure_before_grant() {
         drop(host);
 
         let mut host = ledger.launch();
-        host.register(Power, Box::new(probe(Rc::default())))
+        host.register(Power, Box::new(probe(Arc::default())))
             .unwrap();
         host.start(at(0));
         assert!(host.audit_degraded());

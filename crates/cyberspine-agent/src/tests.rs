@@ -3,7 +3,8 @@ use cyberspine_cognition::{
     Intent, LocalMindInput, LocalMindOutput, TopBrainRequest, TopBrainResponse,
 };
 use serde_json::json;
-use std::{cell::Cell, rc::Rc};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn reading(now: i64) -> Fact {
     Fact {
@@ -19,14 +20,13 @@ fn reading(now: i64) -> Fact {
     }
 }
 
-struct Probe(SensorDescriptor, Rc<Cell<usize>>);
+struct Probe(SensorDescriptor, Arc<AtomicUsize>);
 impl Sensor for Probe {
     fn descriptor(&self) -> &SensorDescriptor {
         &self.0
     }
     fn collect(&mut self, now: i64) -> Result<Vec<Fact>, String> {
-        let count = self.1.get();
-        self.1.set(count + 1);
+        let count = self.1.fetch_add(1, Ordering::SeqCst);
         if count == 0 {
             Ok(vec![reading(now)])
         } else {
@@ -35,7 +35,7 @@ impl Sensor for Probe {
     }
 }
 
-fn probe(calls: Rc<Cell<usize>>) -> Probe {
+fn probe(calls: Arc<AtomicUsize>) -> Probe {
     Probe(
         SensorDescriptor {
             id: "test.power".into(),
@@ -50,9 +50,9 @@ fn probe(calls: Rc<Cell<usize>>) -> Probe {
     )
 }
 
-fn setup(store: Store) -> (Agent, Rc<Cell<usize>>) {
+fn setup(store: Store) -> (Agent, Arc<AtomicUsize>) {
     let mut agent = Agent::new(store, Duration::ZERO).unwrap();
-    let calls = Rc::new(Cell::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     let sensor = probe(calls.clone());
     agent.register(Box::new(sensor), true).unwrap();
     (agent, calls)
@@ -199,7 +199,7 @@ fn disable_stops_both_paths_and_clears_live_state() {
     agent.poll().unwrap();
     agent.set_enabled("test.power", false).unwrap();
     assert_eq!(agent.poll().unwrap(), 0);
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         agent.admit(&reading(now_ms().unwrap())),
         Err(Error::Rejected)

@@ -29,7 +29,7 @@ fn defaults_deny_even_at_noon_and_import_is_not_runtime_consent() {
     let now = at(43_200_000);
     let mut host = Controller::new(now, None, Duration::ZERO, vec![]).unwrap();
     host.start(now);
-    let calls = Rc::new(Cell::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     host.register(Power, Box::new(probe(calls.clone())))
         .unwrap();
     for (from, to) in [
@@ -46,7 +46,7 @@ fn defaults_deny_even_at_noon_and_import_is_not_runtime_consent() {
     }
     assert_eq!(host.verify_empty_audit_details().unwrap(), 6);
     assert_eq!(host.poll(now).unwrap(), 0);
-    assert_eq!(calls.get(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(host.admit(now, Power, &reading(now.unix_ms)).is_err());
     let mut mind = Mind::default();
     assert!(
@@ -95,7 +95,7 @@ fn digest_epoch_expiry_and_unbound_source_fail_before_any_live_change() {
     assert_eq!(host.settings(), &old);
     assert_eq!(host.policy().high_water_ms(), Some(0));
     assert_eq!(host.poll(at(1)).unwrap(), 1);
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let stale = host.simulate_review(at(1), &next);
     let proof = host.simulate_review(at(1), &next);
     host.apply_settings(at(1), next.clone(), proof).unwrap();
@@ -280,7 +280,7 @@ fn failed_audit_blocks_widening_but_revokes_and_flushes_in_order() {
     assert!(host.audit_degraded());
     assert!(!host.policy().may_collect(Power));
     assert_eq!(host.poll(at(3)).unwrap(), 0);
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         host.test_agent()
             .state()
@@ -620,7 +620,7 @@ fn simulated_foreign_reviews_cannot_grant_access_or_veto_revocation() {
         .unwrap();
     assert_eq!(host.settings(), &disabled);
     assert_eq!(host.poll(at(60_000)).unwrap(), 0);
-    assert_eq!(calls.get(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -763,7 +763,7 @@ fn missing_revision_blocks_reviews_but_allows_narrowing_and_stop() {
     host.apply_settings(at(1), disabled.clone(), None).unwrap();
     assert_eq!(host.settings(), &disabled);
     assert_eq!(host.poll(at(1)).unwrap(), 0);
-    assert_eq!(calls.get(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     host.stop(at(2));
     assert_eq!(host.policy().state(), Phase::Stopped);
     assert!(!host.audit_degraded());

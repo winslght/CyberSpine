@@ -7,7 +7,7 @@ use cyberspine_cognition::{HistoricalEvidence, HistoricalMind};
 
 fn fixture() -> Controller {
     let mut host = Controller::new(at(0), None, Duration::ZERO, vec![]).unwrap();
-    let mut sensor = probe(Rc::new(Cell::new(0)));
+    let mut sensor = probe(Arc::new(AtomicUsize::new(0)));
     sensor.0.privacy = Public;
     host.register(Power, Box::new(sensor)).unwrap();
     host.start(at(0));

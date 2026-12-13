@@ -8,7 +8,7 @@ fn foreground_fact_contains_only_basename_even_for_unc_and_mixed_paths() {
     let poll = Poll {
         kind,
         descriptor: kind.descriptor(),
-        session: Rc::default(),
+        session: Arc::default(),
     };
     for path in [
         r"C:\Users\PRIVATE\Editor.exe",
@@ -77,7 +77,7 @@ fn cpu_requires_consecutive_valid_deltas_and_resets_on_disable() {
     assert_eq!(cpu(session, 9500, None), None);
     assert_eq!(cpu(session, 10000, Some([25, 45, 30])), None);
     sensors.set_enabled("win.cpu_load", false);
-    assert_eq!(sensors.session.baseline.get(), None);
+    assert_eq!(*sensors.session.baseline.lock().unwrap(), None);
 }
 
 #[test]
@@ -93,14 +93,22 @@ fn locked_unknown_and_disabled_sessions_never_call_other_samplers() {
             None
         );
     }
-    sensors.session.unlocked.set(true);
-    sensors.session.baseline.set(Some((0, [1, 2, 3])));
+    sensors
+        .session
+        .unlocked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *sensors.session.baseline.lock().unwrap() = Some((0, [1, 2, 3]));
     sensors.set_enabled("win.cpu_load", true);
     let facts = sensors.collect_all(1);
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].payload, json!({}));
-    assert_eq!(sensors.session.baseline.get(), None);
-    assert!(!sensors.session.unlocked.get());
+    assert_eq!(*sensors.session.baseline.lock().unwrap(), None);
+    assert!(
+        !sensors
+            .session
+            .unlocked
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
 }
 
 #[test]

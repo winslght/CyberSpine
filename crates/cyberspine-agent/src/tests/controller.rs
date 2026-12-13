@@ -52,9 +52,9 @@ fn at(unix_ms: i64) -> Clock {
 
 type Controller = ResidentController<Vec<DropAudit>>;
 
-fn running(hours: Option<QuietHours>) -> (Controller, Rc<Cell<usize>>) {
+fn running(hours: Option<QuietHours>) -> (Controller, Arc<AtomicUsize>) {
     let mut host = Controller::new(at(0), hours, Duration::ZERO, vec![]).unwrap();
-    let calls = Rc::new(Cell::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     host.register(Power, Box::new(probe(calls.clone())))
         .unwrap();
     host.start(at(0));
@@ -118,7 +118,10 @@ fn both_pauses_block_poll_push_and_providers_until_resume() {
         assert!(host.tick(at(2), &mut mind, &mut brain).unwrap().is_none());
     }
     assert_eq!(host.audit().len(), 2);
-    assert_eq!((calls.get(), mind.0, brain.0.len()), (0, 0, 0));
+    assert_eq!(
+        (calls.load(Ordering::SeqCst), mind.0, brain.0.len()),
+        (0, 0, 0)
+    );
     host.resume(at(3));
     assert!(host.tick(at(3), &mut mind, &mut brain).unwrap().is_some());
     assert_eq!((mind.0, brain.0), (1, vec![3]));
@@ -141,7 +144,10 @@ fn quiet_entry_and_exit_use_tick_clock_and_keep_sensing() {
             .unwrap()
             .is_none()
     );
-    assert_eq!((calls.get(), mind.0, brain.0.len()), (1, 0, 0));
+    assert_eq!(
+        (calls.load(Ordering::SeqCst), mind.0, brain.0.len()),
+        (1, 0, 0)
+    );
     host.tick(at(120_000), &mut mind, &mut brain).unwrap();
     assert_eq!((mind.0, brain.0), (1, vec![120_000]));
 }
@@ -173,7 +179,7 @@ fn revocation_clears_context_and_audits_without_untrusted_fields() {
     )
     .unwrap();
     assert_eq!(host.poll(at(2)).unwrap(), 0);
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let mut late = reading(2);
     late.id = "late".into();
     assert!(matches!(
@@ -261,7 +267,7 @@ fn repeated_start_and_stop_preserve_grants_then_close_permanently() {
     host.start(at(4));
     assert_eq!(host.policy().state(), Phase::Stopped);
     assert_eq!(host.poll(at(5)).unwrap(), 0);
-    assert_eq!(calls.get(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(
         host.tick(at(5), &mut Mind::default(), &mut Brain::default())
             .unwrap()
@@ -272,7 +278,7 @@ fn repeated_start_and_stop_preserve_grants_then_close_permanently() {
 #[test]
 fn poll_cannot_claim_another_enabled_collectors_identity() {
     let (mut host, power_calls) = running(None);
-    let other_calls = Rc::new(Cell::new(0));
+    let other_calls = Arc::new(AtomicUsize::new(0));
     let mut other = probe(other_calls.clone());
     // Probe always emits test.power, even with a different descriptor.
     other.0.id = "test.cpu".into();
@@ -281,13 +287,25 @@ fn poll_cannot_claim_another_enabled_collectors_identity() {
         s.replace("cpu_load=false", "cpu_load=true")
     });
     assert_eq!(host.poll(at(1)).unwrap(), 1);
-    assert_eq!((power_calls.get(), other_calls.get()), (1, 1));
+    assert_eq!(
+        (
+            power_calls.load(Ordering::SeqCst),
+            other_calls.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
     assert_eq!(host.audit().len(), 1);
     configure(&mut host, 2, |s| {
         s.replace("cpu_load=true", "cpu_load=false")
     });
     host.poll(at(2)).unwrap();
-    assert_eq!((power_calls.get(), other_calls.get()), (2, 1));
+    assert_eq!(
+        (
+            power_calls.load(Ordering::SeqCst),
+            other_calls.load(Ordering::SeqCst)
+        ),
+        (2, 1)
+    );
 }
 
 #[test]
@@ -385,5 +403,5 @@ fn status_excludes_settings_sources_and_audit_payloads() {
     ] {
         assert!(!wire.to_string().contains(marker));
     }
-    assert_eq!(calls.get(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

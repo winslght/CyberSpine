@@ -45,7 +45,10 @@ pub fn batch_availability<'a>(facts: impl Iterator<Item = &'a Fact>) -> Availabi
         .unwrap_or(Availability::TemporarilyUnavailable)
 }
 
-pub trait Sensor {
+/// `Send` so the resident can sit behind a mutex shared between the
+/// polling loop and IPC serving; sensors are only ever collected under
+/// that lock, never concurrently.
+pub trait Sensor: Send {
     fn descriptor(&self) -> &SensorDescriptor;
     /// An empty batch means no observation. Report measured absence with
     /// an explicit Observed fact using the capability's absence value.

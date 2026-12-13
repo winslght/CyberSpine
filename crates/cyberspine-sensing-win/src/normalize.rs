@@ -40,7 +40,10 @@ pub(super) fn memory(percent: u32) -> Option<Value> {
 }
 
 pub(super) fn cpu(session: &Session, now: TimestampMs, times: Option<[u64; 3]>) -> Option<Value> {
-    let (previous, old) = session.baseline.replace(times.map(|t| (now, t)))?;
+    let (previous, old) = std::mem::replace(
+        &mut *session.baseline.lock().unwrap_or_else(|e| e.into_inner()),
+        times.map(|t| (now, t)),
+    )?;
     let [idle, kernel, user] = times?;
     if !(1..=5_000).contains(&now.checked_sub(previous)?) {
         return None;
