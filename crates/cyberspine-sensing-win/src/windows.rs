@@ -38,11 +38,7 @@ pub(super) fn sample(kind: Kind, session: &Session, now: TimestampMs) -> Option<
             }
         }
         Kind::Power => {
-            let mut status = SYSTEM_POWER_STATUS::default();
-            // SAFETY: status is writable and only consumed on success.
-            if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
-                return None;
-            }
+            let status = power_status()?;
             normalize::power(
                 status.ACLineStatus,
                 status.BatteryFlag,
@@ -62,6 +58,15 @@ pub(super) fn sample(kind: Kind, session: &Session, now: TimestampMs) -> Option<
         }
         Kind::Cpu => normalize::cpu(session, now, times()),
     }
+}
+
+pub(super) fn power_status() -> Option<SYSTEM_POWER_STATUS> {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: status is writable through the synchronous call.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    Some(status)
 }
 
 fn times() -> Option<[u64; 3]> {
