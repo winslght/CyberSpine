@@ -25,6 +25,15 @@ impl Activity {
     }
 }
 
+/// The caller's coarse session-lock observation. Missing observations are unknown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SessionLock {
+    Locked,
+    Unlocked,
+    #[default]
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Connectivity {
     Online,
@@ -45,6 +54,7 @@ pub enum Power {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CoarseContext {
     pub activity: Activity,
+    pub session_lock: SessionLock,
     pub connectivity: Connectivity,
     pub power: Power,
 }
@@ -60,9 +70,8 @@ pub enum CoarseDecision {
 
 impl CoarseContext {
     /// Decide from current coarse observations and the candidate's confidence (0–1,000).
-    /// Urgency comes from trusted caller policy. Offline takes precedence over
-    /// activity and power. Urgency bypasses activity suppression only.
-    /// The reason is a fixed label and carries no observation values.
+    /// A known lock always suppresses. Trusted urgency bypasses long-idle suppression.
+    /// An unknown session reports its own reason when the other checks allow escalation.
     #[must_use]
     pub fn decide_escalation(
         self,
@@ -73,13 +82,17 @@ impl CoarseContext {
 
         match self {
             Self {
+                session_lock: SessionLock::Locked,
+                ..
+            }
+            | Self {
+                activity: Activity::Locked,
+                ..
+            } => (Suppress, WakeReason::LockedSuppressed),
+            Self {
                 connectivity: Connectivity::Offline,
                 ..
             } => (Defer, WakeReason::OfflineDeferred),
-            Self {
-                activity: Activity::Locked,
-                ..
-            } if !urgent => (Suppress, WakeReason::LockedSuppressed),
             Self {
                 activity: Activity::Idle { long: true },
                 ..
@@ -90,22 +103,23 @@ impl CoarseContext {
             } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => {
                 (Suppress, WakeReason::BatteryThreshold)
             }
+            Self {
+                session_lock: SessionLock::Unknown,
+                ..
+            } => (AllowEscalation, WakeReason::SessionLockUnknown),
             _ => (AllowEscalation, WakeReason::CoarseContextClear),
         }
     }
 
-    pub(crate) fn escalation_hold(
+    pub(crate) fn escalation_check(
         self,
         urgent: bool,
         confidence_milli: u16,
-    ) -> Option<WakeExplanation> {
+    ) -> (CoarseDecision, Option<WakeExplanation>) {
         let (decision, reason) = self.decide_escalation(urgent, confidence_milli);
-        match decision {
-            CoarseDecision::AllowEscalation => None,
-            CoarseDecision::Suppress | CoarseDecision::Defer => {
-                Some(WakeExplanation::new(reason, 0))
-            }
-        }
+        let explanation =
+            (reason != WakeReason::CoarseContextClear).then(|| WakeExplanation::new(reason, 0));
+        (decision, explanation)
     }
 }
 
@@ -118,7 +132,7 @@ mod tests {
     fn context_uses_known_facts_and_fixed_reasons() {
         let unknown = CoarseContext::default();
         let locked = CoarseContext {
-            activity: Activity::Locked,
+            session_lock: SessionLock::Locked,
             ..unknown
         };
         let short_idle = CoarseContext {
@@ -135,34 +149,38 @@ mod tests {
         };
         let ac = CoarseContext {
             activity: Activity::Active,
+            session_lock: SessionLock::Unlocked,
             connectivity: Connectivity::Online,
             power: Power::Ac,
         };
         let offline = CoarseContext {
             connectivity: Connectivity::Offline,
-            ..locked
+            ..unknown
         };
 
         for (context, urgent, confidence, code) in [
-            (unknown, false, 0, None),
+            (unknown, false, 0, Some("session_lock_unknown")),
             (ac, false, 0, None),
             (locked, false, 1_000, Some("locked_suppressed")),
-            (locked, true, 0, None),
-            (short_idle, false, 0, None),
+            (locked, true, 0, Some("locked_suppressed")),
+            (short_idle, false, 0, Some("session_lock_unknown")),
             (long_idle, false, 1_000, Some("long_idle_suppressed")),
-            (long_idle, true, 0, None),
+            (long_idle, true, 0, Some("session_lock_unknown")),
             (battery, false, 99, Some("battery_threshold")),
-            (battery, false, 100, None),
+            (battery, false, 100, Some("session_lock_unknown")),
             (offline, false, 1_000, Some("offline_deferred")),
             (offline, true, 1_000, Some("offline_deferred")),
         ] {
-            let hold = context.escalation_hold(urgent, confidence);
-            assert_eq!(hold.map(|explanation| explanation.reason().code()), code);
-            if let Some((hold, code)) = hold.zip(code) {
-                assert!(hold.line().starts_with(&format!("[{code}] ")));
+            let (_, explanation) = context.escalation_check(urgent, confidence);
+            assert_eq!(
+                explanation.map(|explanation| explanation.reason().code()),
+                code
+            );
+            if let Some((explanation, code)) = explanation.zip(code) {
+                assert!(explanation.line().starts_with(&format!("[{code}] ")));
                 assert_eq!(
                     WakeExplanation::from_code(code, CoalescedCount::SixOrMore),
-                    hold
+                    explanation
                 );
             }
         }
