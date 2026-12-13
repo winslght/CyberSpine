@@ -51,9 +51,9 @@ fn project<'a>(f: &'a Fact, e: &'a Escalation) -> Result<Projection<'a>, Error> 
     )
 }
 fn draft() -> Value {
-    json!({"authority":"no_execution_authority","expires_at_ms":300,"future_metadata":true,
-    "claims":[{"availability":"temporarily_unavailable","evidence":[0],"extra":0}],
-    "proposals":[{"action":"ask_user","evidence":[0],"version":2}]})
+    json!({"authority":"no_execution_authority","expires_at_ms":300,
+    "claims":[{"availability":"temporarily_unavailable","evidence":[0]}],
+    "proposals":[{"action":"ask_user","evidence":[0]}]})
 }
 fn envelope(api: Api, d: Value) -> Value {
     match api {
@@ -135,7 +135,7 @@ fn reject_before_shaping_even_uncited_private_facts() {
 }
 
 #[test]
-fn both_shapes_disclose_only_projection_and_accept_new_metadata() {
+fn both_shapes_disclose_only_projection_and_accept_envelope_metadata() {
     let (f, e) = (fact(), escalation());
     let input = project(&f, &e).unwrap();
     for api in [Api::ChatCompletions, Api::Responses] {
@@ -154,6 +154,7 @@ fn both_shapes_disclose_only_projection_and_accept_new_metadata() {
         let bytes = envelope(api, draft()).to_string();
         let plan = parse_response(api, bytes.as_bytes(), &input, 100).unwrap();
         assert_eq!(plan.intent, cyberspine_cognition::Intent::NoActionAuthority);
+        assert!(plan.proposals.is_empty());
         assert_eq!(plan.recommendations[0].action, Advice::AskUser);
         assert_eq!(plan.claims[0].evidence_fact_ids, ["local-id"]);
         assert_eq!(
@@ -165,6 +166,11 @@ fn both_shapes_disclose_only_projection_and_accept_new_metadata() {
 
 #[test]
 fn reject_invalid_plans_and_unsubstantiated_claims() {
+    for path in ["", "/claims/0", "/proposals/0"] {
+        let mut d = draft();
+        d.pointer_mut(path).unwrap()["unexpected"] = Value::Null;
+        assert_eq!(parse(d), Err(Error::InvalidPlan));
+    }
     for key in ["authority", "expires_at_ms", "claims", "proposals"] {
         let mut d = draft();
         d.as_object_mut().unwrap().remove(key);
@@ -199,6 +205,7 @@ fn reject_execution_and_incomplete_envelopes() {
         "credential_access",
         "collect_sensitive",
         "powershell",
+        "open_workspace",
         "unknown",
     ] {
         let mut d = draft();

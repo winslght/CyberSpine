@@ -9,7 +9,7 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.lines().count(), 1);
+    assert_eq!(stdout.lines().count(), 2);
     assert!(stdout.starts_with(
         "wifi=unavailable(denied) power=Unavailable(denied) decision=allow-escalation coarse-reason=coarse_context_clear "
     ));
@@ -22,7 +22,7 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     assert!(stdout.contains(
         " | brief_sent=Unknown | plan_received=Unknown | action_proposed=Unknown | approval=Unknown | executed=NotRun@"
     ));
-    assert!(stdout.ends_with(" | result=Unknown]\n"));
+    assert!(stdout.ends_with(" | result=Unknown]\ndecision=allow-escalation stage=local-gate\n"));
 }
 
 #[cfg(not(windows))]
@@ -63,7 +63,7 @@ fn wifi_opt_in_respects_registry_and_is_independent_of_power() {
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(stdout.lines().count(), 1);
+        assert_eq!(stdout.lines().count(), 2);
         assert!(
             stdout.starts_with(&format!("wifi={wifi} power={power} ")),
             "{stdout}"

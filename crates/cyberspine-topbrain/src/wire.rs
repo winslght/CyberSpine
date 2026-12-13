@@ -1,6 +1,7 @@
 use super::*;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_BRIEF_REQUEST_BYTES: usize = 4 * 1024;
@@ -98,14 +99,15 @@ pub struct BriefPlan {
 #[serde(deny_unknown_fields)]
 struct BriefDraft {
     authority: String,
-    recommendations: Vec<BriefAdvice>,
+    recommendations: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum BriefAdvice {
-    ReviewEvidence,
-    AskUser,
+fn advisory_kind(kind: &str) -> Result<Advice, Error> {
+    match kind {
+        "review_evidence" => Ok(Advice::ReviewEvidence),
+        "ask_user" => Ok(Advice::AskUser),
+        _ => Err(Error::ForbiddenAction),
+    }
 }
 
 pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<BriefPlan, Error> {
@@ -113,6 +115,10 @@ pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<Br
         return Err(Error::TooLarge);
     }
     let text = extract(Api::ChatCompletions, bytes)?;
+    // Serde also accepts positional arrays for a derived struct.
+    if !text.trim_start().starts_with('{') {
+        return Err(Error::InvalidPlan);
+    }
     let draft: BriefDraft = serde_json::from_str(&text).map_err(|_| Error::InvalidPlan)?;
     if draft.authority != "no_execution_authority" {
         return Err(Error::ForbiddenAction);
@@ -122,10 +128,7 @@ pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<Br
     }
     let mut recommendations = Vec::new();
     for item in draft.recommendations {
-        let advice = match item {
-            BriefAdvice::ReviewEvidence => Advice::ReviewEvidence,
-            BriefAdvice::AskUser => Advice::AskUser,
-        };
+        let advice = advisory_kind(&item)?;
         if recommendations.contains(&advice) {
             return Err(Error::InvalidPlan);
         }
@@ -226,24 +229,31 @@ fn extract(api: Api, bytes: &[u8]) -> Result<String, Error> {
     }
 }
 
-// Reserve instruction fields at every plan level. Recommendation.action
-// is consumed by its own allowlist before serde flattens the remaining keys.
-#[derive(Deserialize)]
-struct Extensions {
-    #[serde(
-        alias = "action",
-        alias = "actions",
-        alias = "execute",
-        alias = "tool_calls",
-        alias = "function_call",
-        alias = "instructions",
-        alias = "parameters",
-        alias = "arguments",
-        alias = "shell",
-        alias = "credential_access",
-        alias = "sensitive_collection"
-    )]
-    command: Option<IgnoredAny>,
+// Reject every extra field. Keep the execution-attempt category for command fields.
+fn check_extra(extra: &BTreeMap<String, IgnoredAny>) -> Result<(), Error> {
+    if extra.keys().any(|field| {
+        matches!(
+            field.as_str(),
+            "action"
+                | "actions"
+                | "command"
+                | "execute"
+                | "tool_calls"
+                | "function_call"
+                | "instructions"
+                | "parameters"
+                | "arguments"
+                | "shell"
+                | "credential_access"
+                | "sensitive_collection"
+        )
+    }) {
+        return Err(Error::ForbiddenAction);
+    }
+    if !extra.is_empty() {
+        return Err(Error::InvalidPlan);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -253,21 +263,21 @@ struct Draft {
     claims: Vec<Statement>,
     proposals: Vec<Recommendation>,
     #[serde(flatten)]
-    extra: Extensions,
+    extra: BTreeMap<String, IgnoredAny>,
 }
 #[derive(Deserialize)]
 struct Statement {
     availability: Availability,
     evidence: Vec<usize>,
     #[serde(flatten)]
-    extra: Extensions,
+    extra: BTreeMap<String, IgnoredAny>,
 }
 #[derive(Deserialize)]
 struct Recommendation {
     action: String,
     evidence: Vec<usize>,
     #[serde(flatten)]
-    extra: Extensions,
+    extra: BTreeMap<String, IgnoredAny>,
 }
 
 fn cite(
@@ -308,9 +318,10 @@ pub fn parse_response(
         other => other,
     })?;
     let draft: Draft = serde_json::from_str(&text).map_err(|_| Error::InvalidPlan)?;
-    if draft.authority != "no_execution_authority" || draft.extra.command.is_some() {
+    if draft.authority != "no_execution_authority" {
         return Err(Error::ForbiddenAction);
     }
+    check_extra(&draft.extra)?;
     if draft.expires_at_ms <= now {
         return Err(Error::Expired);
     }
@@ -322,10 +333,7 @@ pub fn parse_response(
     }
     let mut claims = Vec::new();
     for c in draft.claims {
-        if c.extra.command.is_some() {
-            return Err(Error::ForbiddenAction);
-        }
-
+        check_extra(&c.extra)?;
         claims.push(Claim {
             availability: c.availability,
             evidence_fact_ids: cite(input, &c.evidence, Some(c.availability))?,
@@ -333,15 +341,8 @@ pub fn parse_response(
     }
     let mut proposals = Vec::new();
     for p in draft.proposals {
-        if p.extra.command.is_some() {
-            return Err(Error::ForbiddenAction);
-        }
-        let action = match p.action.as_str() {
-            "review_evidence" => Advice::ReviewEvidence,
-            "ask_user" => Advice::AskUser,
-            _ => return Err(Error::ForbiddenAction),
-        };
-
+        check_extra(&p.extra)?;
+        let action = advisory_kind(&p.action)?;
         proposals.push(cyberspine_cognition::Recommendation {
             action,
             evidence_fact_ids: cite(input, &p.evidence, None)?,

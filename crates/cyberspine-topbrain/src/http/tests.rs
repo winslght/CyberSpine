@@ -128,8 +128,22 @@ fn accepts_only_a_complete_allowlisted_advisory_plan() {
     assert!(!format!("{refusal:?}").contains(KEY));
     assert_eq!(refusal, Err(Error::ProviderRefusal));
 
+    for kind in ["run_shell", "open_workspace"] {
+        let content = json!({
+            "authority": "no_execution_authority",
+            "recommendations": ["ask_user", kind]
+        });
+        assert_eq!(
+            wire::parse_brief(&completion(&content.to_string(), Value::Null), 10_000),
+            Err(Error::ForbiddenAction)
+        );
+    }
+
     for content in [
-        r#"{"authority":"no_execution_authority","recommendations":["ask_user","run_shell"]}"#,
+        r#"{"authority":"no_execution_authority"}"#,
+        r#"{"recommendations":["ask_user"]}"#,
+        r#"["no_execution_authority",["ask_user"]]"#,
+        r#"{"authority":"no_execution_authority","recommendations":null}"#,
         r#"{"authority":"no_execution_authority","recommendations":["ask_user","ask_user"]}"#,
         r#"{"authority":"no_execution_authority","recommendations":[],"instructions":"private"}"#,
         r#"{"authority":"no_execution_authority","recommendations":[],"recommendations":[]}"#,
