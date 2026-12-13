@@ -1,15 +1,14 @@
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use cyberspine_ui::confirmation::card::{CardInput, ConfirmationCard};
-use cyberspine_ui::confirmation::review::ReviewState;
+use cyberspine_ui::confirmation::card::feed::{ReviewDismissal, ReviewFeedCard};
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
-use cyberspine_ui::resident_status::ResidentState;
-use cyberspine_ui::shell::{Decision, DecisionIntent, Health, Resident, Shell, Snapshot};
+use cyberspine_ui::resident_status::ResidentStatusCard;
+use cyberspine_ui::shell::DismissalStatus;
 use cyberspine_ui::status_poller::StatusPoller;
-use cyberspine_ui::status_window::{StatusWindowCard, StatusWindowInput, StatusWindowSource};
+use cyberspine_ui::status_window::StatusWindowSource;
 use gpui_kit::component::button::Button;
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
@@ -48,11 +47,9 @@ fn text(style: TypeStyle, value: &'static str) -> Div {
         .child(value)
 }
 
-fn render_card(card: StatusWindowCard, tokens: FluentTokens, dismiss: Option<Button>) -> Div {
+fn card_surface(tokens: FluentTokens) -> Div {
     let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
-    let typography = tokens.typography;
-    let title = card.title();
-    let surface = div()
+    div()
         .flex()
         .flex_col()
         .bg(color(tokens.colors.card))
@@ -60,85 +57,82 @@ fn render_card(card: StatusWindowCard, tokens: FluentTokens, dismiss: Option<But
         .border_color(color(tokens.colors.stroke))
         .rounded(px(f32::from(tokens.corners.overlay_px)))
         .p(spacing[4])
-        .gap(spacing[2]);
+        .gap(spacing[2])
+}
 
-    let (heading, surface) = match card {
-        StatusWindowCard::Resident(card) => {
-            let [status, pending, latest] = card.lines;
-            (
-                typography.title,
-                surface
-                    .id("resident-status")
-                    .role(Role::Status)
-                    .aria_label(title)
-                    .child(text(typography.body_strong, status))
-                    .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
-                    .child(text(typography.caption, latest).text_color(color(card.colors.muted))),
-            )
-        }
-        StatusWindowCard::Confirmation(card) => (
-            typography.subtitle,
-            surface
-                .id("pending-confirmation")
-                .role(Role::Status)
-                .aria_label(title)
-                .children(
-                    card.kind
-                        .map(|kind| text(typography.body_strong, kind.description_zh_cn())),
-                )
-                .child(
-                    text(typography.body, card.status.label_zh_cn())
-                        .text_color(color(tokens.colors.text_secondary)),
-                ),
-        ),
-    };
-
+fn render_resident(card: ResidentStatusCard, tokens: FluentTokens) -> Div {
+    let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
+    let typography = tokens.typography;
+    let [status, pending, latest] = card.lines;
     div()
         .flex()
         .flex_col()
         .gap(spacing[2])
-        .child(text(heading, title))
-        .child(surface)
+        .child(text(typography.title, card.title))
+        .child(
+            card_surface(tokens)
+                .id("resident-status")
+                .role(Role::Status)
+                .aria_label(card.title)
+                .child(text(typography.body_strong, status))
+                .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
+                .child(text(typography.caption, latest).text_color(color(card.colors.muted))),
+        )
+}
+
+fn render_review(card: &ReviewFeedCard, tokens: FluentTokens, dismiss: Option<Button>) -> Div {
+    card_surface(tokens)
+        .child(text(
+            tokens.typography.body_strong,
+            card.description_zh_cn(),
+        ))
+        .child(
+            text(tokens.typography.caption, card.remaining().label_zh_cn())
+                .text_color(color(tokens.colors.text_secondary)),
+        )
         .children(dismiss)
 }
 
-type StatusReader = Box<dyn FnMut() -> Option<StatusWindowInput> + Send>;
-
-// Keep only the newest completion if the UI has yet to process a redraw.
+// Keep the newest snapshot and carry a dismissal result through any coalesced poll.
 #[derive(Default)]
 struct StatusUpdates {
     latest: Option<StatusWindowSource>,
+    dismissal: Option<DismissalStatus>,
     waker: Option<Waker>,
 }
 
 struct StatusPolling {
     // Drop the GPUI task before joining the worker during view teardown.
     _updates: Task<()>,
-    _poller: StatusPoller,
+    poller: StatusPoller,
 }
 
 impl StatusPolling {
-    fn start(read: StatusReader, cx: &mut Context<StatusWindow>) -> std::io::Result<Self> {
+    fn start(cx: &mut Context<StatusWindow>) -> std::io::Result<Self> {
         let updates = Arc::new(Mutex::new(StatusUpdates::default()));
-        let poller = StatusPoller::start(read, {
-            let updates = Arc::clone(&updates);
-            move |source| {
-                let waker = {
-                    let mut updates = updates.lock().unwrap();
-                    updates.latest = Some(source);
-                    updates.waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
+        let poller =
+            StatusPoller::start(crate::resident::read_status, crate::resident::dismiss, {
+                let updates = Arc::clone(&updates);
+                move |update| {
+                    let waker = {
+                        let mut updates = updates.lock().unwrap();
+                        updates.latest = Some(update.source);
+                        if let Some(dismissal) = update.dismissal {
+                            updates.dismissal = Some(dismissal);
+                        }
+                        updates.waker.take()
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
                 }
-            }
-        })?;
+            })?;
         let task = cx.spawn(async move |view, cx| {
             loop {
-                let source = poll_fn(|cx| {
+                let (source, dismissal) = poll_fn(|cx| {
                     let mut updates = updates.lock().unwrap();
                     if let Some(source) = updates.latest.take() {
-                        Poll::Ready(source)
+                        Poll::Ready((source, updates.dismissal.take()))
                     } else {
                         updates.waker = Some(cx.waker().clone());
                         Poll::Pending
@@ -146,10 +140,12 @@ impl StatusPolling {
                 })
                 .await;
                 let updated = view.update(cx, |view, cx| {
-                    if view.source != source {
-                        view.apply_status(source);
-                        cx.notify();
+                    view.source = source;
+                    if let Some(dismissal) = dismissal {
+                        view.dismissal_in_flight = false;
+                        view.dismissal_status = Some(dismissal);
                     }
+                    cx.notify();
                 });
                 if updated.is_err() {
                     break;
@@ -158,7 +154,7 @@ impl StatusPolling {
         });
         Ok(Self {
             _updates: task,
-            _poller: poller,
+            poller,
         })
     }
 }
@@ -166,60 +162,26 @@ impl StatusPolling {
 struct StatusWindow {
     opaque: bool,
     source: StatusWindowSource,
-    shell: Shell,
-    sequence: u64,
+    dismissal_in_flight: bool,
+    dismissal_status: Option<DismissalStatus>,
     expiry: Option<(Instant, Task<()>)>,
-    _polling: Option<StatusPolling>,
+    polling: Option<StatusPolling>,
 }
 
 impl StatusWindow {
-    fn apply_status(&mut self, source: StatusWindowSource) {
-        self.source = source;
-        let StatusWindowSource::Snapshot { input, received_at } = source else {
-            self.shell.clear_reviews();
-            return;
-        };
-        let resident = match input.status.state {
-            ResidentState::Running => Resident::Running,
-            ResidentState::Paused => Resident::Paused,
-        };
-        self.sequence += 1;
-        self.shell.apply(
-            Snapshot {
-                sequence: self.sequence,
-                resident,
-                health: Health::UNKNOWN,
-                reviews: input.review.as_slice(),
-                audit: &[],
-                reduced_motion: false,
-            },
-            received_at,
-        );
-    }
-
-    fn dismiss(&mut self, intent: DecisionIntent, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        if self.source.fresh_until(now).is_none() {
+    fn dismiss(&mut self, item: ReviewDismissal, cx: &mut Context<Self>) {
+        if self.dismissal_in_flight || !self.source.can_dismiss(item, Instant::now()) {
             return;
         }
-        let timestamp_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(elapsed) => elapsed.as_millis() as i64,
-            Err(before_epoch) => -(before_epoch.duration().as_millis() as i64),
+        self.dismissal_in_flight = self
+            .polling
+            .as_ref()
+            .is_some_and(|polling| polling.poller.dismiss(item));
+        self.dismissal_status = if self.dismissal_in_flight {
+            None
+        } else {
+            Some(DismissalStatus::NotDelivered)
         };
-        let Some(submission) = self.shell.begin_dismissal(intent, timestamp_ms, now) else {
-            return;
-        };
-        let call = cx
-            .background_executor()
-            .spawn(async move { submission.send(crate::resident::dismiss) });
-        cx.spawn(async move |view, cx| {
-            let completion = call.await;
-            let _ = view.update(cx, |view, cx| {
-                view.shell.finish_dismissal(completion);
-                cx.notify();
-            });
-        })
-        .detach();
         cx.notify();
     }
 }
@@ -227,18 +189,7 @@ impl StatusWindow {
 impl Render for StatusWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let mut expires_at = self.source.fresh_until(now);
-        let view = self.shell.view(now);
-        let review = view.as_ref().and_then(|view| {
-            expires_at?;
-            view.cards.first()
-        });
-        if let Some(review) = review
-            && let ReviewState::Pending(pending) = &review.state
-            && let Some(deadline) = now.checked_add(pending.remaining)
-        {
-            expires_at = expires_at.map(|expiry| expiry.min(deadline));
-        }
+        let expires_at = self.source.fresh_until(now);
         if self.expiry.as_ref().map(|(deadline, _)| *deadline) != expires_at {
             // Keep one redraw scheduled for the current deadline. Replacing the
             // task cancels the previous redraw when the source changes.
@@ -258,46 +209,49 @@ impl Render for StatusWindow {
         };
         let tokens = FluentTokens::for_theme(theme);
         let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
-        let [resident, mut confirmation] = StatusWindowCard::project(self.source, now, theme);
-        let dismiss_in_flight = view.as_ref().is_some_and(|view| view.dismissal_in_flight);
-        let dismiss = review.and_then(|review| {
-            let card = ConfirmationCard::project(CardInput::Review {
-                review,
-                workspace_display_name: None,
-            });
-            let identity = review.identity;
-            confirmation = StatusWindowCard::Confirmation(card);
-            (card.affordances.dismiss_enabled && !dismiss_in_flight).then(|| {
-                Button::new("dismiss-review")
-                    .label("忽略")
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.dismiss(
-                            DecisionIntent {
-                                identity,
-                                decision: Decision::Dismiss,
-                            },
-                            cx,
-                        );
-                    }))
-            })
+        let resident = self.source.resident(now, theme);
+        let reviews = self.source.reviews(now);
+        let cards = reviews.cards().iter().map(|card| {
+            let dismiss = card
+                .dismissal()
+                .filter(|_| !self.dismissal_in_flight)
+                .map(|item| {
+                    Button::new(SharedString::from(format!("dismiss-review-{}", item.id.0)))
+                        .label("忽略")
+                        .on_click(cx.listener(move |view, _, _, cx| view.dismiss(item, cx)))
+                });
+            render_review(card, tokens, dismiss)
         });
-        let dismissal_line = if dismiss_in_flight {
+        let confirmation = div()
+            .flex()
+            .flex_col()
+            .gap(spacing[2])
+            .child(text(tokens.typography.subtitle, "待确认动作"))
+            .children(reviews.cards().is_empty().then(|| {
+                card_surface(tokens)
+                    .id("pending-confirmation")
+                    .role(Role::Status)
+                    .child(text(tokens.typography.body, reviews.status().label_zh_cn()))
+            }))
+            .children(cards);
+        let dismissal_line = if self.dismissal_in_flight {
             Some("正在提交忽略请求")
         } else {
-            view.and_then(|view| view.dismissal_status)
-                .map(|status| status.label_zh_cn())
+            self.dismissal_status.map(DismissalStatus::label_zh_cn)
         };
 
         let mut root = div()
+            .id("status-window")
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .p(spacing[6])
             .gap(spacing[4])
             .font_family(tokens.typography.font_family)
             .text_color(color(tokens.colors.text_primary))
-            .child(render_card(resident, tokens, None))
-            .child(render_card(confirmation, tokens, dismiss))
+            .child(render_resident(resident, tokens))
+            .child(confirmation)
             .children(dismissal_line.map(|line| {
                 text(tokens.typography.body, line)
                     .id("dismissal-status")
@@ -310,7 +264,7 @@ impl Render for StatusWindow {
     }
 }
 
-pub fn run(read_status: Option<StatusReader>) {
+pub fn run() {
     let force_opaque = std::env::args_os().any(|arg| arg == "--opaque");
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -334,20 +288,20 @@ pub fn run(read_status: Option<StatusReader>) {
             cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
-                let polling = read_status.and_then(|read| match StatusPolling::start(read, cx) {
+                let polling = match StatusPolling::start(cx) {
                     Ok(polling) => Some(polling),
                     Err(error) => {
                         eprintln!("Could not start resident status worker: {error}");
                         None
                     }
-                });
+                };
                 StatusWindow {
                     opaque,
                     source: StatusWindowSource::default(),
-                    shell: Shell::default(),
-                    sequence: 0,
+                    dismissal_in_flight: false,
+                    dismissal_status: None,
                     expiry: None,
-                    _polling: polling,
+                    polling,
                 }
             })
         })

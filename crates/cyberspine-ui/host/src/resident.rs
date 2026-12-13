@@ -1,13 +1,18 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{
     DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind,
-    PendingProposalCountBucket, ResidentState, Role,
+    PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role,
 };
 use cyberspine_ui::confirmation::ActionKind;
+use cyberspine_ui::confirmation::card::feed::{
+    ReviewDismissal, ReviewFeedItem, ReviewItemId, ReviewRemainingBucket,
+};
 use cyberspine_ui::resident_status::{
     LastEpisodeKind, PendingProposalBucket, ResidentState as UiResidentState, ResidentStatusInput,
 };
-use cyberspine_ui::shell::{DismissalStatus, DismissalSubmission};
+use cyberspine_ui::shell::DismissalStatus;
 use cyberspine_ui::status_window::StatusWindowInput;
 
 fn ui_client() -> Option<Client> {
@@ -21,13 +26,17 @@ fn ui_client() -> Option<Client> {
     Some(Client::open_pipe(Role::Ui, token, verify))
 }
 
-pub(crate) fn dismiss(submission: &DismissalSubmission) -> DismissalStatus {
+pub(crate) fn dismiss(item: ReviewDismissal) -> DismissalStatus {
+    let timestamp_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_millis() as i64,
+        Err(before_epoch) => -(before_epoch.duration().as_millis() as i64),
+    };
     let request = DismissalRequest {
-        proposal_id: submission.proposal_id(),
-        action_kind: match submission.action() {
+        proposal_id: item.id.0,
+        action_kind: match item.kind {
             ActionKind::OpenWorkspace => DismissalActionKind::OpenWorkspace,
         },
-        timestamp_ms: submission.timestamp_ms(),
+        timestamp_ms,
     };
     match ui_client().and_then(|client| client.dismiss(request)) {
         Some(DismissalReply::Ack) => DismissalStatus::Acknowledged,
@@ -39,30 +48,45 @@ pub(crate) fn dismiss(submission: &DismissalSubmission) -> DismissalStatus {
     }
 }
 
-pub(crate) fn read_status() -> Option<StatusWindowInput> {
-    let status = ui_client()?.coarse_resident_status()?;
-    let status = ResidentStatusInput {
-        state: match status.state {
-            ResidentState::Running => UiResidentState::Running,
-            ResidentState::Paused => UiResidentState::Paused,
-        },
-        pending_proposals: match status.pending_proposal_count_bucket {
-            PendingProposalCountBucket::Zero => PendingProposalBucket::Zero,
-            PendingProposalCountBucket::One => PendingProposalBucket::One,
-            PendingProposalCountBucket::TwoOrMore => PendingProposalBucket::TwoOrMore,
-        },
-        last_episode: match status.last_episode_kind {
-            Some(EpisodeKind::Fact) => LastEpisodeKind::Fact,
-            Some(EpisodeKind::Hypothesis) => LastEpisodeKind::Hypothesis,
-            Some(EpisodeKind::Proposal) => LastEpisodeKind::Proposal,
-            Some(EpisodeKind::Approval) => LastEpisodeKind::Approval,
-            Some(EpisodeKind::ActionResult) => LastEpisodeKind::ActionResult,
-            None => LastEpisodeKind::None,
-        },
+pub(crate) fn read_status() -> StatusWindowInput {
+    let Some(client) = ui_client() else {
+        return StatusWindowInput::default();
     };
-    Some(StatusWindowInput {
-        status,
-        // Coarse status carries a count bucket. An exact review requires a trusted feed.
-        review: None,
-    })
+    let status = client
+        .coarse_resident_status()
+        .map(|status| ResidentStatusInput {
+            state: match status.state {
+                ResidentState::Running => UiResidentState::Running,
+                ResidentState::Paused => UiResidentState::Paused,
+            },
+            pending_proposals: match status.pending_proposal_count_bucket {
+                PendingProposalCountBucket::Zero => PendingProposalBucket::Zero,
+                PendingProposalCountBucket::One => PendingProposalBucket::One,
+                PendingProposalCountBucket::TwoOrMore => PendingProposalBucket::TwoOrMore,
+            },
+            last_episode: match status.last_episode_kind {
+                Some(EpisodeKind::Fact) => LastEpisodeKind::Fact,
+                Some(EpisodeKind::Hypothesis) => LastEpisodeKind::Hypothesis,
+                Some(EpisodeKind::Proposal) => LastEpisodeKind::Proposal,
+                Some(EpisodeKind::Approval) => LastEpisodeKind::Approval,
+                Some(EpisodeKind::ActionResult) => LastEpisodeKind::ActionResult,
+                None => LastEpisodeKind::None,
+            },
+        });
+    let reviews = client.pending_reviews().map(|items| {
+        items
+            .into_iter()
+            .map(|item| ReviewFeedItem {
+                id: ReviewItemId(item.proposal_id),
+                kind: Some(match item.action_kind {
+                    DismissalActionKind::OpenWorkspace => ActionKind::OpenWorkspace,
+                }),
+                remaining: match item.expiry_bucket {
+                    ReviewExpiryBucket::OneMinuteOrLess => ReviewRemainingBucket::OneMinuteOrLess,
+                    ReviewExpiryBucket::OverOneMinute => ReviewRemainingBucket::OverOneMinute,
+                },
+            })
+            .collect()
+    });
+    StatusWindowInput { status, reviews }
 }
