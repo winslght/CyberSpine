@@ -151,6 +151,12 @@ impl Coalescer {
         self.ready.pop_front()
     }
 
+    /// Forget retained samples and their comparison state at a collection gap.
+    pub(crate) fn clear_samples(&mut self) {
+        self.entries.clear();
+        self.ready.clear();
+    }
+
     pub fn counts(&self) -> Counts {
         Counts {
             suppressed: self.events.coalesced(),
