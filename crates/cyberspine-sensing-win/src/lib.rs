@@ -1,6 +1,6 @@
 //! Poll-only sensors for the resident agent. No collection until enabled.
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
-pub use cyberspine_sensing::desktop::{SessionLock, poll_session_lock};
+pub use cyberspine_sensing::desktop::{IdleBucket, SessionLock, poll_idle, poll_session_lock};
 use cyberspine_sensing::{Sensor, SensorDescriptor, SensorHealth, SensorRegistry};
 use serde_json::Value;
 use std::sync::{
@@ -52,7 +52,7 @@ impl Kind {
         let (kind, name, fields): (_, _, &[&str]) = match self {
             Self::Lock => ("session_lock", "Session lock", &["locked"]),
             Self::Foreground => ("foreground_app", "Foreground application", &["app"]),
-            Self::Idle => ("idle_time", "Session idle time", &["idle_ms"]),
+            Self::Idle => ("idle", "Session idle time", &["bucket"]),
             Self::Power => (
                 "power",
                 "Power supply",
@@ -226,7 +226,13 @@ impl Poll {
                 Availability::Unavailable
             },
             dedupe_key: None,
-            payload: payload.unwrap_or_else(|| serde_json::json!({})),
+            payload: payload.unwrap_or_else(|| {
+                if self.kind == Kind::Idle {
+                    serde_json::json!({"bucket": IdleBucket::Unknown.as_str()})
+                } else {
+                    serde_json::json!({})
+                }
+            }),
         }
     }
 }

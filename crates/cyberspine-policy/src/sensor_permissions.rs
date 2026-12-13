@@ -4,6 +4,7 @@ use cyberspine_core::{PrivacyLevel, TimestampMs};
 use std::collections::BTreeMap;
 
 pub const SESSION_SENSOR_ID: &str = "win.session";
+pub const IDLE_SENSOR_ID: &str = "win.idle";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SensorDeclaration {
@@ -31,9 +32,9 @@ const DECLARATIONS: &[SensorDeclaration] = &[
         fact_fields: &["locked"],
     },
     SensorDeclaration {
-        id: "win.idle_time",
+        id: IDLE_SENSOR_ID,
         privacy_tier: PrivacyLevel::Internal,
-        fact_fields: &["idle_ms"],
+        fact_fields: &["bucket"],
     },
     SensorDeclaration {
         id: "win.foreground_app",
@@ -142,6 +143,12 @@ impl SensorPermissionRegistry {
     /// `None` means permission was absent. The poll supplies its own result.
     pub fn poll_session<T>(&self, poll: impl FnOnce() -> T) -> Option<T> {
         self.is_enabled(SESSION_SENSOR_ID).then(poll)
+    }
+
+    /// Run the coarse idle poll only with an active opt-in for `win.idle`.
+    /// `None` means permission was absent. The poll supplies its own result.
+    pub fn poll_idle<T>(&self, poll: impl FnOnce() -> T) -> Option<T> {
+        self.is_enabled(IDLE_SENSOR_ID).then(poll)
     }
 
     pub fn enable(&mut self, opt_in: SensorOptIn) {

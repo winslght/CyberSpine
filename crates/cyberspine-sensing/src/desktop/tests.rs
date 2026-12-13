@@ -1,4 +1,31 @@
 use super::*;
+
+#[test]
+fn idle_bucket_boundaries_and_tick_wrap() {
+    use IdleBucket::*;
+
+    for (elapsed_ms, expected) in [
+        (0, Active),
+        (59_999, Active),
+        (60_000, OneToFiveMinutes),
+        (299_999, OneToFiveMinutes),
+        (300_000, FiveToThirtyMinutes),
+        (1_799_999, FiveToThirtyMinutes),
+        (1_800_000, ThirtyMinutesOrMore),
+        (i32::MAX as u32, ThirtyMinutesOrMore),
+    ] {
+        // Use a starting tick near the rollover to exercise wraparound as well.
+        let last = u32::MAX - 10;
+        let seconds = elapsed_idle_seconds(last.wrapping_add(elapsed_ms), last).unwrap();
+        assert_eq!(IdleBucket::from_seconds(seconds), expected, "{elapsed_ms}");
+    }
+    for (now, last) in [(9, 10), (0x8000_0000, 0)] {
+        assert_eq!(
+            elapsed_idle_seconds(now, last),
+            Err(PollUnavailable::TemporarilyUnavailable)
+        );
+    }
+}
 use std::collections::VecDeque;
 
 #[derive(Default)]

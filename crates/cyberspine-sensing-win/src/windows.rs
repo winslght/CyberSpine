@@ -1,19 +1,16 @@
-use super::{Kind, Session, TimestampMs, normalize};
+use super::{Kind, Session, TimestampMs, normalize, poll_idle};
 use serde_json::Value;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
     System::{
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-        SystemInformation::{GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{
             GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         },
     },
-    UI::{
-        Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
-        WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
-    },
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 pub(super) fn sample(kind: Kind, session: &Session, now: TimestampMs) -> Option<Value> {
@@ -24,19 +21,7 @@ pub(super) fn sample(kind: Kind, session: &Session, now: TimestampMs) -> Option<
         #[cfg(not(windows))]
         Kind::Lock => None,
         Kind::Foreground => foreground(),
-        Kind::Idle => {
-            let mut info = LASTINPUTINFO {
-                cbSize: size_of::<LASTINPUTINFO>() as u32,
-                dwTime: 0,
-            };
-            // SAFETY: sized, writable output valid through the synchronous call.
-            unsafe {
-                if GetLastInputInfo(&mut info) == 0 {
-                    return None;
-                }
-                normalize::idle(GetTickCount(), info.dwTime)
-            }
-        }
+        Kind::Idle => normalize::idle(poll_idle()),
         Kind::Power => {
             let status = power_status()?;
             normalize::power(
