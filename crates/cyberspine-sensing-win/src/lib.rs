@@ -12,6 +12,8 @@ pub use connectivity_power::{
     BatteryLevelBucket, ConnectivityPowerSnapshot, PowerSource, poll_connectivity_power,
     poll_power, poll_wifi_connected,
 };
+mod wifi;
+pub use wifi::{WifiConnectivity, WifiUnknownReason, poll_wifi_connectivity};
 
 #[cfg(any(windows, test))]
 mod normalize;

@@ -15,6 +15,7 @@ serde_json.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -27,6 +28,7 @@ windows-sys = { version = "=0.61.2", features = [
 [target.'cfg(not(windows))'.dev-dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
