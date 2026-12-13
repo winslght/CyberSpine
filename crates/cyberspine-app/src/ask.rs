@@ -379,8 +379,7 @@ pub fn ask_resident_shared<P: AskProvider, A: AuditSink>(
 
 /// IPC Ui-role adapter: transport auth/caps live in cyberspine-ipc;
 /// admission, gating, single-flight and audit live here and in the
-/// resident. Not yet wired into the `--agent --ipc` serve mode, which
-/// still opens a read-only Agent without a ResidentController.
+/// resident.
 pub struct ResidentAskHandler<P: AskProvider, A: AuditSink> {
     service: AskService<P>,
     host: Arc<Mutex<ResidentController<A>>>,

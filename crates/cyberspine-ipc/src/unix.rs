@@ -212,6 +212,123 @@ impl FrameStream for UnixStream {
     }
 }
 
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    use super::*;
+    use std::{
+        cell::Cell,
+        io::{PipeReader, PipeWriter, pipe},
+    };
+
+    pub struct PipeStream {
+        input: PipeReader,
+        output: PipeWriter,
+        remaining: Cell<Duration>,
+    }
+
+    impl Read for PipeStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let millis = self.remaining.get().as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut fd = libc::pollfd {
+                fd: self.input.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd is one live descriptor valid for the call.
+            match unsafe { libc::poll(&mut fd, 1, millis) } {
+                -1 => Err(io::Error::last_os_error()),
+                0 => Err(io::ErrorKind::TimedOut.into()),
+                _ => self.input.read(buffer),
+            }
+        }
+    }
+
+    impl Write for PipeStream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.output.write(buffer)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    impl FrameStream for PipeStream {
+        fn set_remaining(&self, remaining: Duration) -> io::Result<()> {
+            self.remaining.set(remaining);
+            Ok(())
+        }
+    }
+
+    pub struct PairedStream(Role, Mutex<Option<PipeStream>>);
+
+    impl Connector for PairedStream {
+        type Stream = PipeStream;
+
+        fn connect(&self) -> io::Result<PipeStream> {
+            self.1
+                .lock()
+                .map_err(|_| io::Error::other("Paired stream lock unavailable"))?
+                .take()
+                .ok_or_else(|| io::ErrorKind::NotConnected.into())
+        }
+    }
+
+    impl Listener for PairedStream {
+        type Stream = PipeStream;
+
+        fn accept(&self) -> io::Result<(Role, PipeStream)> {
+            Ok((self.0, self.connect()?))
+        }
+
+        fn identity(&self, _: &PipeStream) -> PeerIdentity {
+            PeerIdentity {
+                boundary: admission::Boundary::UnixSocket,
+                ..PeerIdentity::default()
+            }
+        }
+    }
+
+    /// Exercise one framed exchange over two real anonymous Unix pipes.
+    /// Filesystem endpoint and token provisioning are outside this fixture.
+    pub fn pair(role: Role) -> io::Result<(ReadServer<PairedStream>, ReadClient<PairedStream>)> {
+        let (server_input, client_output) = pipe()?;
+        let (client_input, server_output) = pipe()?;
+        let endpoint = |input, output| {
+            PairedStream(
+                role,
+                Mutex::new(Some(PipeStream {
+                    input,
+                    output,
+                    remaining: Cell::new(FRAME_TIMEOUT),
+                })),
+            )
+        };
+        let mcp_token = [1; 32];
+        let ui_token = [2; 32];
+        Ok((
+            ReadServer {
+                listener: endpoint(server_input, server_output),
+                token: mcp_token,
+                ui_token: Some(ui_token),
+                timeout: FRAME_TIMEOUT,
+                audit: Mutex::new(Store::open_in_memory().map_err(io::Error::other)?),
+                ask: None,
+                seen_asks: Mutex::new(Default::default()),
+            },
+            ReadClient {
+                endpoint: endpoint(client_input, client_output),
+                role,
+                timeout: FRAME_TIMEOUT,
+                token: match role {
+                    Role::Mcp => mcp_token,
+                    Role::Ui => ui_token,
+                },
+            },
+        ))
+    }
+}
+
 impl Listener for SocketListener {
     type Stream = UnixStream;
 

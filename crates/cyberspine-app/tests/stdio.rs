@@ -309,17 +309,19 @@ fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
 }
 
 #[cfg(unix)]
-#[test]
-fn separate_resident_serves_both_stdio_revisions() {
-    use std::os::unix::fs::PermissionsExt;
-    struct Resident(std::process::Child);
-    impl Drop for Resident {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+struct Resident(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Resident {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    let fixture = Fixture::seeded();
+}
+
+#[cfg(unix)]
+fn launch_resident(fixture: &Fixture) -> (Resident, Command) {
+    use std::os::unix::fs::PermissionsExt;
     let dir = &fixture.dir;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut launch = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
@@ -337,6 +339,49 @@ fn separate_resident_serves_both_stdio_revisions() {
         assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(10));
     }
+    (resident, launch)
+}
+
+#[cfg(unix)]
+#[test]
+fn resident_cli_serves_ask_only_on_ui_endpoint() {
+    use cyberspine_ipc::{AskReply, Client};
+
+    let fixture = Fixture::seeded();
+    let (resident, _) = launch_resident(&fixture);
+    let mcp = Client::open(&fixture.dir).unwrap();
+    let ui = Client::open_ui(&fixture.dir).unwrap();
+    let deadline = Duration::from_secs(3);
+
+    assert_eq!(mcp.ask("test query", false, deadline), None);
+    assert_eq!(ui.ask("   ", true, deadline), Some(AskReply::Denied));
+    assert_eq!(
+        ui.ask("test query", true, deadline),
+        Some(AskReply::Answered {
+            text: "synthetic answer".into(),
+            context_used: false,
+            fields_dropped: 0,
+        })
+    );
+    drop(resident);
+
+    let audit = rusqlite::Connection::open(fixture.dir.join("ipc-audit.db")).unwrap();
+    let events: String = audit
+        .query_row(
+            "SELECT group_concat(actor || '/' || action, ',') FROM (SELECT * FROM audit ORDER BY id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(events, "mcp/ipc_rejected,ui/ipc_accepted,ui/ipc_accepted");
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_resident_serves_both_stdio_revisions() {
+    let fixture = Fixture::seeded();
+    let (resident, mut launch) = launch_resident(&fixture);
+    let dir = &fixture.dir;
     let other = launch.output().unwrap();
     assert!(!other.status.success());
     assert_eq!(

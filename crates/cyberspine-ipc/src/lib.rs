@@ -15,6 +15,8 @@ mod admission;
 pub use admission::PeerIdentity;
 #[cfg(unix)]
 mod unix;
+#[cfg(all(unix, feature = "test-support"))]
+pub use unix::test_support;
 #[cfg(unix)]
 pub use unix::{Client, Server};
 #[cfg(any(windows, test))]

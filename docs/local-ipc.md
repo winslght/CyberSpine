@@ -1,4 +1,4 @@
-# Local read IPC
+# Local IPC
 
 ## Dependency decision
 
@@ -46,8 +46,9 @@ cyberspine --agent --ipc "$HOME/.cyberspine-ipc" --store state.db --sensors sens
 cyberspine --mcp-stdio --ipc "$HOME/.cyberspine-ipc"
 ```
 
-The resident owns the existing ledger and uses the [same allowlist](mcp-stdio.md)
-as direct mode. It serves stored reads only. No collector or periodic retention
+The agent owns the existing ledger and uses the [same allowlist](mcp-stdio.md)
+as direct mode for MCP stored reads. It also hosts a collector-free Ask
+resident with an in-memory audit ledger. No collector or periodic retention
 runs. Terminate the foreground process to stop it. SQLite recovery and stale
 socket recovery run on restart. Bridges never fall back to opening a database.
 A missing or unsafe token fails bridge startup. Connection and protocol failures
@@ -58,13 +59,29 @@ return unavailable for that call.
 | Channel | Endpoint | Credential | Rust client | Allowed methods |
 |---|---|---|---|---|
 | MCP | agent.sock | mcp.token | Client::open | context_snapshot, sensor_status |
-| UI | ui.sock | ui.token | Client::open_ui | probe |
+| UI | ui.sock | ui.token | Client::open_ui | probe, ask |
 | Legacy MCP, explicit dev mode | agent.sock | agent.token | Client::open_legacy | context_snapshot, sensor_status |
 
 The accepted socket determines the role. A client cannot submit a role field
 or use one credential on the other endpoint. The UI probe returns `"ready"`
 and exercises authentication only. No confirmation, proposal, or execution
 is wired. A probe grants no authority for a subsequent connection.
+
+### Fake UI Ask
+
+Use `Client::open_ui` and `Client::ask(query, include_context, deadline)`.
+The built-in fake provider returns the fixed text `synthetic answer`. Ask
+uses the resident's query gate before an optional audited snapshot and
+checks the answer before release. The Ask resident has no registered
+sources, so `include_context` yields an empty snapshot and
+`context_used: false`. Stored MCP facts stay in `--store`. Ask outcome
+rows contain only fixed audit fields with null detail, and the in-memory
+Ask ledger ends with the process. The transport audit persists separately.
+
+The Unix fake uses a synthetic unlocked session. The handler rechecks
+the session epoch, pause and taint at completion. Linux pipe tests
+inject those changes during provider work. The CLI has no OS session
+adapter, pause control or taint configuration endpoint.
 
 **Legacy warning** — Replace `--ipc DIR` with `--ipc-legacy DIR` on both
 commands only for old single-token development deployments. The Rust server
@@ -97,14 +114,23 @@ locks and can leave stale sockets.
 ## Version 1
 
 One exchange per byte stream. Each frame begins with a four-byte unsigned
-big-endian JSON byte count. Requests allow 1–1024 bytes and responses
-1–1048576 bytes. The UTF-8 object has exactly three request fields.
+big-endian JSON byte count. Requests allow 1–2048 bytes and responses
+1–1048576 bytes. The UTF-8 object has three common request fields.
 
 | Field | Value |
 |---|---|
 | version | 1 |
 | token | Array of 32 byte integers in file order |
-| method | `context_snapshot`, `sensor_status` or UI-only `probe` |
+| method | `context_snapshot`, `sensor_status`, UI-only `probe` or UI-only `ask` |
+
+Ask also carries a required `query` (1–1024 UTF-8 bytes within the JSON
+frame limit), optional `include_context` (default `false`), optional
+`deadline_ms` (1–30000, default 10000), and required nonzero `request_id`.
+The server rejects IDs still in its replay window of 1,024 recently
+admitted Ask IDs. Ask replies include `ask_answered` with `text`,
+`context_used` and `fields_dropped`, or the string `ask_denied`,
+`ask_busy`, `ask_timed_out` or `unavailable`. Answers are capped at 8192
+UTF-8 bytes and checked for unsafe content by the handler.
 
 Compare all 32 bytes with accumulated XOR differences before dispatch.
 Reject missing or wrong tokens, malformed requests, extensions and unknown
@@ -135,6 +161,13 @@ both are ready. This bounds a single slow sender's impact on request intake.
 It does not bound queueing, connect, provider work, audit latency, floods or
 total response write time. Writes retain a three-second per-operation limit.
 
+The serve loop handles one connection at a time. An Ask delays later
+connections while the handler waits for the provider. The requested
+budget is capped at 30 seconds and starts at handler entry. Frame I/O,
+resident and audit work, and scheduling can add time.
+The client waits for the Ask response frame for the requested deadline
+plus five seconds after writing the request.
+
 The resident IPC server verifies the hash chain in private `ipc-audit.db`
 at startup. It writes `ipc_accepted` before dispatch, `ipc_rejected` for
 `deadline`, `authentication` or `invalid_request`, and `ipc_interrupted`
@@ -148,18 +181,19 @@ fields there are null and the Unix role token rules remain unchanged.
 The last two fields are reserved for a numeric ID and a 32-byte digest.
 Neither adapter collects paths, command lines or integrity levels.
 No tokens, request bytes, untrusted methods or error strings are recorded.
-Only successful MCP authorization can reach the separate application
-ledger's existing `context_read` path. The client drops a failed response
-frame and emits a payload-free `ipc_response_rejected` event to local stderr.
+MCP authorization is required to reach the stored application ledger's
+`context_read` path. UI Ask uses its separate resident ledger. The client
+drops a failed response frame and emits a payload-free
+`ipc_response_rejected` event to local stderr.
 The resident cannot observe a client-side timeout. Protect and monitor disk
 usage of the transport ledger, which has no automatic rotation.
 
 ## Windows named pipes (unverified)
 
 **Windows compile and runtime UNVERIFIED** in this Linux environment.
-The CLI remains disabled on Windows. The trusted launcher must supply
-the interactive user's SID from a trusted process token, a private transport
-Store and two independent, persistent 32-byte OS-random tokens. Provision
+The resident IPC CLI remains disabled on Windows, including Ask. The trusted
+launcher must supply the interactive user's SID from a trusted process token,
+a private transport Store and two independent, persistent 32-byte OS-random tokens. Provision
 them once per installation. Protect token files and the ledger against
 reparse points and verify owner and DACL on reopen. These provisioning
 and identity checks are outside the adapter.
