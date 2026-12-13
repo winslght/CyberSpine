@@ -3,6 +3,7 @@
 //! Operating-system calls live behind platform-specific modules. The common
 //! sensor contracts, polling policy and fact aggregation are portable.
 
+pub mod activity;
 pub mod coalescing;
 pub mod desktop;
 pub mod measurement;
