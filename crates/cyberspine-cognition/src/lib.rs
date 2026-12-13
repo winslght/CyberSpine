@@ -3,6 +3,7 @@ mod history;
 pub use history::{HistoricalEvidence, HistoricalMind, reflect};
 mod cognition_loop;
 pub use cognition_loop::{CognitionLoop, Outcome, Step};
+pub mod wake_gate;
 
 use cyberspine_core::{Availability, ContextSnapshot, Fact, Hypothesis, PrivacyLevel, TimestampMs};
 use std::collections::BTreeSet;
