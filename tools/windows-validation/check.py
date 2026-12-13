@@ -74,6 +74,9 @@ def main():
         source = (KIT / f"{name}.ps1").read_text()
         if "[switch]$Execute" not in source or f"Invoke-Validation '{name}' -Execute:$Execute" not in source:
             raise SystemExit(f"{name} lacks explicit execution switch")
+    evidence = (KIT / "Evidence.ps1").read_text()
+    if "[switch]$Execute" not in evidence or "if (-not $Execute)" not in evidence:
+        raise SystemExit("Evidence lacks explicit execution switch")
     for path in scripts:
         try:
             lint(path.read_text())
