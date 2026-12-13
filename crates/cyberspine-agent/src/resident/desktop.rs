@@ -458,7 +458,7 @@ impl<A: AuditSink> ResidentController<A> {
         clock: Clock,
         monotonic_ms: i64,
         session: Session,
-        signals: SituationSignals,
+        signals: Option<SituationSignals>,
     ) -> Result<usize, Error> {
         let selection = self.desktop_selection();
         let Some(desktop) = &mut self.desktop else {
@@ -491,6 +491,7 @@ impl<A: AuditSink> ResidentController<A> {
                         session_lock,
                         ..CoarseContext::default()
                     },
+                    false,
                     false,
                 );
                 if let Some(event) = event {
@@ -578,20 +579,25 @@ impl<A: AuditSink> ResidentController<A> {
             if selection.idle {
                 // A successful selected poll samples idle even when the adapter
                 // emits no transition. Do not use this baseline between polls.
+                let readings = signals.unwrap_or_default();
                 let context = CoarseContext {
                     activity: desktop.activity(),
                     session_lock: SessionLock::Unlocked,
-                    connectivity: signals.connectivity,
-                    power: signals.power,
+                    connectivity: readings.connectivity,
+                    power: readings.power,
                 };
                 let cooldown = context.connectivity == Connectivity::Offline
                     && !self
                         .agent
                         .cognition
                         .allows_proposal(ACTION_OPEN_WORKSPACE, clock.unix_ms);
-                let event = desktop
-                    .perception
-                    .observe(monotonic_ms, clock, context, cooldown);
+                let event = desktop.perception.observe(
+                    monotonic_ms,
+                    clock,
+                    context,
+                    signals.is_some(),
+                    cooldown,
+                );
                 self.record_work_session(clock, event)?;
             }
         }
@@ -665,6 +671,123 @@ mod tests {
         connectivity: Connectivity::Offline,
         power: Power::Ac,
     };
+    const ONLINE: SituationSignals = SituationSignals {
+        connectivity: Connectivity::Online,
+        ..OFFLINE
+    };
+
+    #[test]
+    fn situation_is_empty_before_coarse_readings_are_supplied() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        host.poll_with_session(noon(0), 0, Session::Unlocked)
+            .unwrap();
+        assert_eq!(
+            host.desktop_status().situation,
+            Some(SituationAssessment {
+                decision: Unjudged,
+                reason: EmptyTelemetry,
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_reading_is_unavailable_and_breaks_the_adverse_run() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 4].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        let unavailable = SituationSignals {
+            power: Power::Unknown,
+            ..OFFLINE
+        };
+        for (ms, signals, decision, reason) in [
+            (0, OFFLINE, Watch, OfflineObserved),
+            (1_000, OFFLINE, Watch, OfflineObserved),
+            (2_000, unavailable, Unjudged, UnavailableTelemetry),
+            (3_000, OFFLINE, Watch, OfflineObserved),
+        ] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
+                .unwrap();
+            assert_eq!(
+                host.desktop_status().situation,
+                Some(SituationAssessment { decision, reason })
+            );
+        }
+    }
+
+    #[test]
+    fn situation_expires_at_the_live_deadline() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 4].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        let last = LIVE_MS - 1;
+        for (ms, decision, reason) in [
+            (0, Watch, OfflineObserved),
+            (last, Watch, OfflineObserved),
+            (last + LIVE_MS, Unjudged, StaleTelemetry),
+            (last + LIVE_MS + 1_000, Watch, OfflineObserved),
+        ] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
+                .unwrap();
+            assert_eq!(
+                host.desktop_status().situation,
+                Some(SituationAssessment { decision, reason })
+            );
+        }
+    }
+
+    #[test]
+    fn situation_requires_fresh_recovery_readings_after_a_gap() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 7].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        let gap = 3_000 + LIVE_MS;
+        for (ms, signals, decision, reason) in [
+            (0, OFFLINE, Watch, OfflineObserved),
+            (1_000, OFFLINE, Watch, OfflineObserved),
+            (2_000, OFFLINE, Escalate, OfflineSustained),
+            (3_000, ONLINE, Watch, Recovering),
+            (gap, ONLINE, Unjudged, StaleTelemetry),
+            (gap + 1_000, ONLINE, Watch, Recovering),
+            (gap + 2_000, ONLINE, Quiet, ContextClear),
+        ] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
+                .unwrap();
+            assert_eq!(
+                host.desktop_status().situation,
+                Some(SituationAssessment { decision, reason })
+            );
+        }
+    }
 
     #[test]
     fn current_coarse_samples_drive_situation_hysteresis() {
@@ -678,29 +801,30 @@ mod tests {
             IDLE_ONLY,
         )
         .unwrap();
-        let online = SituationSignals {
-            connectivity: Connectivity::Online,
-            ..OFFLINE
-        };
         let missing_power = SituationSignals {
             power: Power::Unknown,
             ..OFFLINE
         };
         for (tick, (session, signals, decision, reason)) in [
-            (Session::Unlocked, online, Quiet, ContextClear),
+            (Session::Unlocked, ONLINE, Quiet, ContextClear),
             (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
             (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
             (Session::Locked, OFFLINE, Quiet, Locked),
-            (Session::Unknown, OFFLINE, Unjudged, UnknownContext),
-            (Session::Unlocked, missing_power, Unjudged, UnknownContext),
+            (Session::Unknown, OFFLINE, Unjudged, UnavailableTelemetry),
+            (
+                Session::Unlocked,
+                missing_power,
+                Unjudged,
+                UnavailableTelemetry,
+            ),
             (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
             (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
             (Session::Unlocked, OFFLINE, Escalate, OfflineSustained),
             (Session::Unlocked, OFFLINE, Watch, AlreadyEscalated),
             (Session::Unlocked, OFFLINE, Watch, AlreadyEscalated),
             (Session::Unlocked, OFFLINE, Quiet, LongIdle),
-            (Session::Unlocked, online, Watch, Recovering),
-            (Session::Unlocked, online, Quiet, ContextClear),
+            (Session::Unlocked, ONLINE, Watch, Recovering),
+            (Session::Unlocked, ONLINE, Quiet, ContextClear),
             (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
             (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
         ]
