@@ -14,6 +14,9 @@ cyberspine-mcp = { path = "../cyberspine-mcp" }
 cyberspine-context = { path = "../cyberspine-context" }
 cyberspine-core = { path = "../cyberspine-core" }
 cyberspine-disclosure = { path = "../cyberspine-disclosure" }
+cyberspine-journal = { path = "../cyberspine-journal" }
+cyberspine-policy = { path = "../cyberspine-policy" }
+cyberspine-sensing-win = { path = "../cyberspine-sensing-win" }
 serde_json.workspace = true
 
 [[bin]]
@@ -27,6 +30,5 @@ rusqlite.workspace = true
 cyberspine-actions = { path = "../cyberspine-actions" }
 cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-executor = { path = "../cyberspine-executor" }
-cyberspine-policy = { path = "../cyberspine-policy" }
 cyberspine-topbrain = { path = "../cyberspine-topbrain" }
 cyberspine-ui = { path = "../cyberspine-ui" }

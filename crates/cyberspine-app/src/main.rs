@@ -2,6 +2,7 @@ mod ask;
 mod composition;
 #[cfg(windows)]
 mod desktop_resident;
+mod loop_once;
 #[cfg(unix)]
 mod resident_ipc;
 mod synthetic;
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--status") => print_status(&args[1..]),
+        Some("--loop-once") => loop_once::run(&args[1..]),
         Some("--diagnose") => {
             println!(
                 "{}",
@@ -247,6 +249,7 @@ fn print_help() {
          Usage:\n  \
          cyberspine --status         Print a one-line local status summary\n  \
          cyberspine --status --ipc DIR   Check the resident connection (Unix)\n  \
+         cyberspine --loop-once [--sense-power]   Run one local pass, with optional power sensing\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
