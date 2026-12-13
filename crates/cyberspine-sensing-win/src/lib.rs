@@ -7,6 +7,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+mod connectivity_power;
+pub use connectivity_power::{
+    BatteryLevelBucket, ConnectivityPowerSnapshot, PowerSource, poll_connectivity_power,
+    poll_power, poll_wifi_connected,
+};
+
 #[cfg(any(windows, test))]
 mod normalize;
 #[cfg(any(windows, test))]
