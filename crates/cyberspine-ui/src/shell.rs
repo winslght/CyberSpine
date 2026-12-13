@@ -329,6 +329,10 @@ impl Shell {
         );
     }
 
+    pub(crate) fn focused(&self) -> Focus {
+        self.focused
+    }
+
     /// Report the exact focused control. Unavailable controls fall back to Status.
     pub fn set_focus(&mut self, requested: Focus, now: Instant) {
         let locked = matches!(self.status, Some((_, Resident::Locked, _)));

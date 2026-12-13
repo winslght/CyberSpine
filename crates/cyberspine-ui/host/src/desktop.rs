@@ -65,9 +65,9 @@ impl Render for Preview {
             .detach();
         }
         let content = v_flex()
-            .id("fixture")
+            .id("preview-status")
             .role(Role::Status)
-            .aria_label("Disconnected fixture reviews")
+            .aria_label("CyberSpine preview status")
             .bg(cx.theme().background)
             .border_l_4()
             .border_color(rgb(self.accent))
@@ -83,14 +83,9 @@ impl Render for Preview {
             .text_sm()
             .p_4()
             .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .child("CyberSpine   /   Offline fixtures   ·   Local intents only"),
-            )
+            .child(div().text_lg().child("CyberSpine"))
             .child(content)
-            .child("F6  Next fixture     Tab / Shift+Tab  Navigate     Esc  Dismiss review")
-            .child("Enter / Space on Deny     Ctrl+Enter  Approve after 1s of card focus");
+            .child("Tab / Shift+Tab  Navigate");
         if self.opaque {
             root = root.bg(cx.theme().background);
         }

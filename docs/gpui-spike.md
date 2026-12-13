@@ -33,21 +33,17 @@ served 0.12.0 when checked, so reconfirm MicaBackdrop against 0.13.0 on build.
 Check whether Root paints over the material. Use --opaque if composition
 fails or contrast suffers. No global hooks or automatic activation.
 
-The [portable shell](ui-shell.md) receives deterministic fixtures through
-`cyberspine_ui::preview::Preview`. F6 cycles running, paused, quiet and
-locked. Each starts a fresh session with status focused and two synthetic
-reviews expiring after 60 and 120 seconds. Lock hides both. A one-second
-refresh runs while reviews are visible. The display uses no animations,
-even when reduced motion is off. Audit history uses fixed category labels
-only. Unavailable history cannot establish that nothing happened.
+The standalone host starts without a resident connection or snapshot. The
+[portable shell](ui-shell.md) preview shows “Not connected”, “No pending
+reviews”, and “History unavailable”. Sensing and audit are marked unavailable.
+The review label describes the empty display. Resident review and activity
+status are unknown while disconnected.
 
-This is a keyboard-only preview with one GPUI focus handle. The triangle
-marks logical focus within the shell. Tab and Shift+Tab follow shell order.
-Escape dismisses the focused review. Enter or Space on Deny requests
-denial. Ctrl+Enter within a card requests approval after one continuous
-second of card focus. A local intent removes that fixture card and leaves
-only a decision label. No agent calls, grants, execution, storage, audit
-writes or cooldown. The labels cannot identify a real workspace for consent.
+The preview uses one GPUI focus handle. The triangle marks logical focus.
+Tab and Shift+Tab cycle through Status, Audit history, and Health. Losing
+window focus or changing activation resets logical focus to Status. Review
+gestures are inactive in the disconnected window. Portable unit tests cover
+review shortcuts, focus loss, approval delay, and expiry with test fixtures.
 
 ## Run on the Windows PC
 
@@ -82,12 +78,11 @@ titles, typed text and screenshots.
    disabled. Check readable foreground and visible selected heading even
    without accent. Change accent, relaunch and compare. Test remote desktop
    or unsupported composition and record startup errors and fallback.
-2. Check [focus](https://gpui-kit.com/docs/focus/) from launch. Tab and
-   Shift+Tab should traverse the logical list in both directions. Check
-   early Ctrl+Enter, plain Enter, held keys, expiry during navigation and
-   F6 while focused. Verify Alt+Tab and minimize/restore reset focus and
-   clear eligibility. Check Alt+F4 and process exit. Test coexistence
-   with tray menus and hotkeys. This host registers neither.
+2. Check [focus](https://gpui-kit.com/docs/focus/) from launch. Verify the
+   disconnected and empty labels, then use Tab and Shift+Tab to traverse the
+   three focus stops in both directions. Check that Enter, Space, Escape,
+   Ctrl+Enter, F6, and held keys leave the display unchanged. Verify that
+   Alt+Tab and minimize/restore reset focus. Check Alt+F4 and process exit.
 3. With Narrator and Accessibility Insights inspect status text, roles,
    logical focus, change announcements and reading order using the
    [AccessKit guidance](https://gpui-kit.com/docs/accessibility/).
@@ -100,7 +95,7 @@ titles, typed text and screenshots.
 5. Time five release launches to first usable frame excluding build time.
    After 30 seconds warmup, sample CPU, GPU, private bytes, working set
    and handle count every 5 seconds for 5 minutes visible and minimized.
-   Repeat after 100 fixture changes and 20 minimize/restore cycles. Compare
+   Repeat after keyboard navigation and 20 minimize/restore cycles. Compare
    opaque and Mica medians and peaks. Investigate sustained idle rendering,
    memory growth or leaked handles before integration.
 

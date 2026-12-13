@@ -1,73 +1,11 @@
-//! Disconnected keyboard preview. Each fixture starts an independent shell session.
+//! Keyboard preview. The standalone host starts without a resident snapshot.
 use crate::confirmation::review::ReviewState;
 use crate::confirmation::{ActionKind, TargetClass};
-use crate::shell::{
-    AuditInput, AuditKind, Decision, Focus, Health, Resident, Shell, Shortcut, Snapshot,
-};
+use crate::shell::{AuditKind, Decision, Focus, Resident, Shell, Shortcut};
 use cyberspine_core::Availability;
-use cyberspine_core::review::{Identity, Requester, Status, WorkspaceReview};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const SCENES: [Resident; 4] = [
-    Resident::Running,
-    Resident::Paused,
-    Resident::Quiet,
-    Resident::Locked,
-];
-
-fn fixture(scene: usize, now: Instant) -> Shell {
-    use Availability::*;
-    let resident = SCENES[scene];
-    let (sensing, audit) = match resident {
-        Resident::Running => (Observed, Observed),
-        Resident::Paused => (Unavailable, TemporarilyUnavailable),
-        Resident::Quiet => (TemporarilyUnavailable, Observed),
-        Resident::Locked => (Unavailable, Unavailable),
-    };
-    let reviews =
-        [(1, Requester::LocalMind), (2, Requester::TopBrain)].map(|(id, requested_by)| {
-            WorkspaceReview {
-                identity: Identity {
-                    proposal_id: id,
-                    requested_by,
-                    proposal_hash: [0xab; 32],
-                },
-                status: Status::Pending {
-                    remaining: Duration::from_secs(60 * id as u64),
-                },
-            }
-        });
-    let history = [
-        AuditInput {
-            id: 1,
-            at_ms: 100,
-            action: "context_read",
-        },
-        AuditInput {
-            id: 2,
-            at_ms: 200,
-            action: "fixture_unknown",
-        },
-        AuditInput {
-            id: 3,
-            at_ms: 300,
-            action: "disclosure_blocked",
-        },
-    ];
-    let mut shell = Shell::default();
-    shell.apply(
-        Snapshot {
-            sequence: 1,
-            resident,
-            health: Health { sensing, audit },
-            reviews: &reviews,
-            audit: if audit == Observed { &history } else { &[] },
-            reduced_motion: resident != Resident::Running,
-        },
-        now,
-    );
-    shell
-}
+const DISCONNECTED_FOCUS_ORDER: [Focus; 3] = [Focus::Status, Focus::Timeline, Focus::Health];
 
 fn availability(value: Availability) -> &'static str {
     match value {
@@ -95,8 +33,11 @@ fn label(decision: Decision) -> &'static str {
     }
 }
 
+fn focus_marker(focused: Focus, row: Focus) -> &'static str {
+    if focused == row { "▶ " } else { "" }
+}
+
 pub struct Preview {
-    scene: usize,
     shell: Shell,
     last: Option<Decision>,
 }
@@ -107,10 +48,9 @@ pub struct Frame {
 }
 
 impl Preview {
-    pub fn new(now: Instant) -> Self {
+    pub fn new(_now: Instant) -> Self {
         Self {
-            scene: 0,
-            shell: fixture(0, now),
+            shell: Shell::default(),
             last: None,
         }
     }
@@ -122,16 +62,14 @@ impl Preview {
     /// The adapter excludes held keys, character input and unrelated modifiers.
     pub fn key(&mut self, key: &str, ctrl: bool, shift: bool, now: Instant) -> bool {
         let shortcut = match (key, ctrl, shift) {
-            ("f6", false, false) => {
-                self.scene = (self.scene + 1) % SCENES.len();
-                self.shell = fixture(self.scene, now);
-                self.last = None;
-                return true;
-            }
             ("tab", false, _) => {
-                let view = self.shell.view(now).expect("fixture loaded");
-                let order = view.focus_order;
-                let index = order.iter().position(|f| *f == view.focused).unwrap_or(0);
+                let disconnected_focus = self.shell.focused();
+                let view = self.shell.view(now);
+                let (focused, order) = match &view {
+                    Some(view) => (view.focused, view.focus_order.as_slice()),
+                    None => (disconnected_focus, DISCONNECTED_FOCUS_ORDER.as_slice()),
+                };
+                let index = order.iter().position(|f| *f == focused).unwrap_or(0);
                 let delta = if shift { order.len() - 1 } else { 1 };
                 self.shell
                     .set_focus(order[(index + delta) % order.len()], now);
@@ -151,8 +89,26 @@ impl Preview {
     }
 
     pub fn frame(&mut self, now: Instant) -> Frame {
-        let view = self.shell.view(now).expect("fixture loaded");
-        let marker = |focus| if view.focused == focus { "▶ " } else { "" };
+        let disconnected_focus = self.shell.focused();
+        let Some(view) = self.shell.view(now) else {
+            let marker = |focus| focus_marker(disconnected_focus, focus);
+            return Frame {
+                rows: vec![
+                    format!("{}Not connected", marker(Focus::Status)),
+                    "No pending reviews".into(),
+                    format!(
+                        "{}Audit history   /   History unavailable",
+                        marker(Focus::Timeline)
+                    ),
+                    format!(
+                        "{}Sensing unavailable   ·   Audit unavailable",
+                        marker(Focus::Health)
+                    ),
+                ],
+                ticking: false,
+            };
+        };
+        let marker = |focus| focus_marker(view.focused, focus);
         let mut rows = vec![format!(
             "{}{:?}   ·   Reduced motion {}",
             marker(Focus::Status),
@@ -162,7 +118,7 @@ impl Preview {
         if view.resident == Resident::Locked {
             rows.push("Reviews hidden while locked".into());
         } else if view.cards.is_empty() {
-            rows.push("No pending fixture reviews".into());
+            rows.push("No pending reviews".into());
         }
         for card in &view.cards {
             let ReviewState::Pending(pending) = &card.state else {
