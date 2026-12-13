@@ -272,7 +272,7 @@ pub enum EpisodeSummaries {
     Lines(Vec<String>),
 }
 
-/// Upper bound for each daily counter. This value means "99 or more".
+/// Upper bound for each daily or weekly counter. This value means "99 or more".
 pub const DAILY_EPISODE_COUNT_CAP: u8 = 99;
 
 /// Counts of explicitly recorded stages in the retained journal.
@@ -291,6 +291,53 @@ pub enum DailyEpisodeSummary {
     NoData,
     /// The day has evidence, which may all belong to stages outside the counters.
     Observed(DailyEpisodeCounts),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeeklyEpisodeSummary {
+    /// No day in the window has retained evidence.
+    NoData,
+    Observed {
+        /// Sum of the observed days, with each counter capped at 99 or more.
+        totals: DailyEpisodeCounts,
+        /// Days with retained evidence, including days with all-zero counters.
+        days_with_data: u8,
+    },
+}
+
+/// Aggregates up to seven daily summaries in oldest-to-newest order.
+/// If more are supplied, only the last seven are used. Represent days with no
+/// retained evidence as `DailyEpisodeSummary::NoData` to preserve calendar gaps.
+pub fn weekly_summary(days: &[DailyEpisodeSummary]) -> WeeklyEpisodeSummary {
+    let mut totals = DailyEpisodeCounts::default();
+    let mut days_with_data = 0;
+    for day in &days[days.len().saturating_sub(7)..] {
+        let DailyEpisodeSummary::Observed(counts) = day else {
+            continue;
+        };
+
+        days_with_data += 1;
+        totals.sensed = totals
+            .sensed
+            .saturating_add(counts.sensed)
+            .min(DAILY_EPISODE_COUNT_CAP);
+        totals.quiet = totals
+            .quiet
+            .saturating_add(counts.quiet)
+            .min(DAILY_EPISODE_COUNT_CAP);
+        totals.escalated = totals
+            .escalated
+            .saturating_add(counts.escalated)
+            .min(DAILY_EPISODE_COUNT_CAP);
+    }
+    if days_with_data == 0 {
+        WeeklyEpisodeSummary::NoData
+    } else {
+        WeeklyEpisodeSummary::Observed {
+            totals,
+            days_with_data,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -434,6 +481,9 @@ impl EpisodeJournal {
 
 #[cfg(test)]
 mod daily_tests;
+
+#[cfg(test)]
+mod weekly_tests;
 
 #[cfg(test)]
 mod tests {
