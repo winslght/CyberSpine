@@ -142,6 +142,7 @@ impl Server {
             dismissal: None,
             review_feed: None,
             daily_focus: None,
+            situation: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
@@ -162,6 +163,7 @@ impl Server {
             dismissal: None,
             review_feed: None,
             daily_focus: None,
+            situation: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
@@ -327,6 +329,7 @@ pub mod test_support {
                 dismissal: None,
                 review_feed: None,
                 daily_focus: None,
+                situation: None,
                 seen_asks: Mutex::new(Default::default()),
                 shed: Default::default(),
             },

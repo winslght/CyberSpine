@@ -108,6 +108,7 @@ mod tests {
             pending_proposals: PendingProposalBucket::One,
             last_episode: LastEpisodeKind::Fact,
         }),
+        situation: None,
         reviews: None,
         daily_focus: None,
     };

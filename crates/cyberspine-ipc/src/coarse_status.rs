@@ -1,19 +1,80 @@
 pub use cyberspine_mcp::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
 };
+pub use cyberspine_ui::situation::SituationStatus;
 use serde::{Deserialize, Serialize};
 
-// Describe the existing projection on the wire without adding a second
-// projection or requiring the MCP adapter to deserialize it.
+pub(super) const METHOD: &str = "coarse_resident_status";
+pub(super) const MAX_RESPONSE: usize = 512;
+
+/// Supplies the current resident judgment through the authenticated Ui status
+/// read. Return None when there is no current assessment to report.
+pub trait SituationProvider: Send + Sync {
+    fn situation(&self) -> Option<SituationStatus>;
+}
+
+/// Ui-only extension of the existing coarse status projection.
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "CoarseResidentStatus", deny_unknown_fields)]
-pub(super) struct Status {
+#[serde(deny_unknown_fields)]
+pub struct UiResidentStatus {
     #[serde(with = "State")]
-    state: ResidentState,
+    pub state: ResidentState,
     #[serde(with = "Bucket")]
-    pending_proposal_count_bucket: PendingProposalCountBucket,
+    pub pending_proposal_count_bucket: PendingProposalCountBucket,
     #[serde(with = "activity")]
-    last_episode_kind: Option<EpisodeKind>,
+    pub last_episode_kind: Option<EpisodeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "situation")]
+    pub situation: Option<SituationStatus>,
+}
+
+impl From<UiResidentStatus> for CoarseResidentStatus {
+    fn from(status: UiResidentStatus) -> Self {
+        Self {
+            state: status.state,
+            pending_proposal_count_bucket: status.pending_proposal_count_bucket,
+            last_episode_kind: status.last_episode_kind,
+        }
+    }
+}
+
+mod situation {
+    use super::SituationStatus;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "SituationStatus", rename_all = "snake_case")]
+    enum Status {
+        QuietContextClear,
+        QuietLocked,
+        QuietLongIdle,
+        QuietClockNotAdvanced,
+        WatchOfflineObserved,
+        WatchDismissalCooldown,
+        WatchAlreadyEscalated,
+        WatchRecovering,
+        EscalateOfflineSustained,
+        UnjudgedUnknownContext,
+        UnjudgedEmptyTelemetry,
+        UnjudgedUnavailableTelemetry,
+        UnjudgedStaleTelemetry,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Wire(#[serde(with = "Status")] SituationStatus);
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<SituationStatus>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(Wire).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SituationStatus>, D::Error> {
+        Ok(Option::<Wire>::deserialize(deserializer)?.map(|wire| wire.0))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,3 +122,6 @@ mod activity {
         Ok(Option::<Wire>::deserialize(deserializer)?.map(|wire| wire.0))
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;
