@@ -6,7 +6,7 @@ use cyberspine_agent::{
     Error, ResidentController,
     resident::{
         Clock, DropAudit, PendingReviews, Session, SourceId,
-        desktop::{POLL_INTERVAL, PollSelection},
+        desktop::{POLL_INTERVAL, PollSelection, SituationSignals},
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
@@ -381,8 +381,14 @@ where
             }
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
-                    poll(&host, start, selected, reviews.as_deref())?;
                     let signals = CoarseSignals::poll(&permissions);
+                    poll(
+                        &host,
+                        start,
+                        selected,
+                        signals.situation_signals(),
+                        reviews.as_deref(),
+                    )?;
                     let now = clock().ok_or(Error::Unavailable)?;
                     if let Some(approved) = deepseek_approval.take() {
                         top_brain::consult_once(&host, now, approved, signals.availability());
@@ -413,6 +419,7 @@ fn poll(
     host: &Mutex<Host>,
     start: Instant,
     selected: PollSelection,
+    signals: SituationSignals,
     reviews: Option<&Mutex<WorkspaceReviews>>,
 ) -> Result<(), Error> {
     let mut host = host.lock().map_err(|_| Error::Unavailable)?;
@@ -430,6 +437,7 @@ fn poll(
         clock().ok_or(Error::Unavailable)?,
         start.elapsed().as_millis() as i64,
         session,
+        signals,
         reviews.as_deref_mut(),
     )?;
     let wake = host.desktop_status().wake_decision;
@@ -451,9 +459,10 @@ fn poll_at(
     clock: Clock,
     monotonic_ms: i64,
     session: Session,
+    signals: SituationSignals,
     reviews: Option<&mut WorkspaceReviews>,
 ) -> Result<usize, Error> {
-    let admitted = host.poll_with_session(clock, monotonic_ms, session)?;
+    let admitted = host.poll_with_coarse_signals(clock, monotonic_ms, session, signals)?;
     if let Some(reviews) = reviews {
         let edge = host.take_active_foreground_review(session)?;
         reviews.observe(clock.unix_ms, edge)?;
@@ -463,7 +472,8 @@ fn poll_at(
 
 #[cfg(test)]
 mod workspace_review_tests {
-    use super::{Host, poll_at};
+    use super::{CoarseSignals, Host, SituationSignals, poll_at};
+    use crate::coarse_sensing::PowerState;
     use cyberspine_agent::resident::{
         Clock, PendingReviews, Session,
         desktop::{PollSelection, PollSource, PollUnavailable},
@@ -474,6 +484,7 @@ mod workspace_review_tests {
     };
     use cyberspine_core::review::{Identity, Outcome, Status};
     use cyberspine_mcp::Provider;
+    use cyberspine_sensing_win::WifiConnectivity;
     use cyberspine_store::approvals::{Ledger, Transition};
     use std::{
         collections::VecDeque,
@@ -531,7 +542,15 @@ mod workspace_review_tests {
                 .unwrap();
                 let mut reviews = WorkspaceReviews::open(&path.join("approvals.db"), &[]).unwrap();
                 for ms in [0, 1_000] {
-                    poll_at(&mut host, at(ms), ms, Session::Unlocked, Some(&mut reviews)).unwrap();
+                    poll_at(
+                        &mut host,
+                        at(ms),
+                        ms,
+                        Session::Unlocked,
+                        SituationSignals::default(),
+                        Some(&mut reviews),
+                    )
+                    .unwrap();
                 }
                 let card = reviews.confirmation(at(1_000).unix_ms).unwrap().unwrap();
                 Self {
@@ -564,6 +583,7 @@ mod workspace_review_tests {
                     at(ms),
                     ms,
                     Session::Unlocked,
+                    SituationSignals::default(),
                     Some(&mut self.reviews.lock().unwrap()),
                 )
                 .unwrap();
@@ -819,6 +839,62 @@ mod workspace_review_tests {
     }
 
     #[test]
+    fn desktop_poll_passes_current_coarse_readings_to_situation_judgement() {
+        use cyberspine_cognition::wake_gate::situation::{
+            SituationAssessment, SituationDecision, SituationReason,
+        };
+        let initial = Clock {
+            unix_ms: 43_200_000,
+            offset_minutes_east: 0,
+        };
+        let mut host = Host::start_with_desktop(
+            initial,
+            vec![],
+            Samples(VecDeque::new()),
+            PollSelection {
+                foreground: false,
+                idle: true,
+            },
+        )
+        .unwrap();
+        for (ms, power, decision, reason) in [
+            (
+                0,
+                Some(PowerState::Battery),
+                SituationDecision::Watch,
+                SituationReason::OfflineObserved,
+            ),
+            (
+                1_000,
+                None,
+                SituationDecision::Quiet,
+                SituationReason::UnknownContext,
+            ),
+        ] {
+            let signals = CoarseSignals {
+                wifi: Some(WifiConnectivity::NotConnected),
+                power,
+            };
+            poll_at(
+                &mut host,
+                Clock {
+                    unix_ms: initial.unix_ms + ms,
+                    ..initial
+                },
+                ms,
+                Session::Unlocked,
+                signals.situation_signals(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                host.desktop_status().situation,
+                Some(SituationAssessment { decision, reason })
+            );
+        }
+    }
+
+    #[test]
     fn gated_foreground_episodes_create_one_review_per_cooldown() {
         let initial = super::clock().unwrap();
         let scratch = Scratch::new();
@@ -870,6 +946,7 @@ mod workspace_review_tests {
                 at(ms),
                 ms,
                 Session::Unlocked,
+                SituationSignals::default(),
                 Some(&mut reviews),
             )
             .unwrap();

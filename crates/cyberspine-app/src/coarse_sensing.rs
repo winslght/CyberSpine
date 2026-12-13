@@ -1,3 +1,4 @@
+use cyberspine_agent::resident::desktop::{Connectivity, Power, SituationSignals};
 use cyberspine_core::{Availability, TimestampMs};
 use cyberspine_policy::sensor_permissions::SensorPermissionRegistry;
 use cyberspine_sensing_win::{
@@ -41,6 +42,22 @@ impl CoarseSignals {
                     PowerSource::Battery { .. } => PowerState::Battery,
                     PowerSource::Unknown => PowerState::Unknown,
                 }),
+        }
+    }
+
+    pub fn situation_signals(&self) -> SituationSignals {
+        SituationSignals {
+            // Connectivity describes the local Wi-Fi link.
+            connectivity: match self.wifi {
+                Some(WifiConnectivity::Connected) => Connectivity::Online,
+                Some(WifiConnectivity::NotConnected) => Connectivity::Offline,
+                Some(WifiConnectivity::Unknown(_)) | None => Connectivity::Unknown,
+            },
+            power: match self.power {
+                Some(PowerState::Ac) => Power::Ac,
+                Some(PowerState::Battery) => Power::Battery,
+                Some(PowerState::Unknown) | None => Power::Unknown,
+            },
         }
     }
 
@@ -197,26 +214,67 @@ mod tests {
             "wifi=unavailable(denied) power=unavailable(denied)"
         );
         let mut detector = TransitionDetector::default();
-        for ms in [0, 1_000, 2_000] {
-            CoarseSignals::read(
-                &permissions,
-                || panic!("denied Wi-Fi polled"),
-                || panic!("denied power polled"),
-            )
-            .emit_transitions(&mut detector, ms, ms, |_| panic!("denied episode emitted"));
-        }
+        let signals = CoarseSignals::read(
+            &permissions,
+            || panic!("denied Wi-Fi polled"),
+            || panic!("denied power polled"),
+        );
+        assert!(matches!(
+            signals.situation_signals(),
+            SituationSignals {
+                connectivity: Connectivity::Unknown,
+                power: Power::Unknown,
+            }
+        ));
+        signals.emit_transitions(&mut detector, 0, 0, |_| panic!("denied episode emitted"));
 
         let permissions = opt_in(&[POWER]);
-        CoarseSignals::read(
+        let signals = CoarseSignals::read(
             &permissions,
             || panic!("power opt-in enabled Wi-Fi"),
             || PowerSource::Ac,
         );
+        assert!(matches!(
+            signals.situation_signals(),
+            SituationSignals {
+                connectivity: Connectivity::Unknown,
+                power: Power::Ac,
+            }
+        ));
         let permissions = opt_in(&[WIFI]);
-        CoarseSignals::read(
+        let signals = CoarseSignals::read(
             &permissions,
             || WifiConnectivity::Connected,
             || panic!("Wi-Fi opt-in enabled power"),
         );
+        assert!(matches!(
+            signals.situation_signals(),
+            SituationSignals {
+                connectivity: Connectivity::Online,
+                power: Power::Unknown,
+            }
+        ));
+    }
+
+    #[test]
+    fn unavailable_coarse_samples_are_unknown() {
+        let permissions = opt_in(&[WIFI, POWER]);
+        for reason in [
+            WifiUnknownReason::ApiFailure,
+            WifiUnknownReason::Unsupported,
+        ] {
+            let signals = CoarseSignals::read(
+                &permissions,
+                || WifiConnectivity::Unknown(reason),
+                || PowerSource::Unknown,
+            );
+            assert!(matches!(
+                signals.situation_signals(),
+                SituationSignals {
+                    connectivity: Connectivity::Unknown,
+                    power: Power::Unknown,
+                }
+            ));
+        }
     }
 }

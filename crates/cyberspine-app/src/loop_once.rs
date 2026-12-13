@@ -166,21 +166,23 @@ fn report(
 ) -> Result<ExitCode, WriteError> {
     let now_ms = clock.now_ms();
     let bucket = MinuteBucket::from_unix_ms(now_ms as u64);
-    // Connectivity is scoped to the local Wi-Fi link for this probe.
-    let (wifi_label, connectivity) = match wifi {
-        Some(WifiConnectivity::Connected) => ("connected", Connectivity::Online),
-        Some(WifiConnectivity::NotConnected) => ("not-connected", Connectivity::Offline),
+    let signals = CoarseSignals { wifi, power };
+    let situation = signals.situation_signals();
+    let (connectivity, coarse_power) = (situation.connectivity, situation.power);
+    let wifi_label = match wifi {
+        Some(WifiConnectivity::Connected) => "connected",
+        Some(WifiConnectivity::NotConnected) => "not-connected",
         Some(WifiConnectivity::Unknown(WifiUnknownReason::Unsupported)) => {
-            ("unavailable(unsupported)", Connectivity::Unknown)
+            "unavailable(unsupported)"
         }
-        Some(WifiConnectivity::Unknown(_)) => ("unknown", Connectivity::Unknown),
-        None => ("unavailable(denied)", Connectivity::Unknown),
+        Some(WifiConnectivity::Unknown(_)) => "unknown",
+        None => "unavailable(denied)",
     };
-    let (power_label, coarse_power) = match power {
-        Some(PowerState::Ac) => ("Ac", Power::Ac),
-        Some(PowerState::Battery) => ("Battery", Power::Battery),
-        Some(PowerState::Unknown) => ("Unknown", Power::Unknown),
-        None => ("Unavailable(denied)", Power::Unknown),
+    let power_label = match power {
+        Some(PowerState::Ac) => "Ac",
+        Some(PowerState::Battery) => "Battery",
+        Some(PowerState::Unknown) => "Unknown",
+        None => "Unavailable(denied)",
     };
     let (idle_label, activity) = match idle {
         IdleStatus::Off => ("off", Activity::Unknown),
@@ -238,7 +240,7 @@ fn report(
 
     // The idle observation is local to this pass. The brief keeps its existing inputs.
     let observed = connectivity != Connectivity::Unknown || coarse_power != Power::Unknown;
-    let availability = CoarseSignals { wifi, power }.availability();
+    let availability = signals.availability();
     let mut journal = EpisodeJournal::default();
     let id = journal.start()?;
     if observed || activity != Activity::Unknown {
