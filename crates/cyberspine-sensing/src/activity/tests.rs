@@ -247,3 +247,101 @@ fn lost_coverage_and_clock_regression_close_with_unknown_duration() {
         assert_eq!(tracker.observe(loss), None);
     }
 }
+
+#[test]
+fn daily_focus_distinguishes_no_data_from_a_day_with_zero_credit() {
+    let mut tracker = WorkSessionTracker::default();
+    tracker.observe(test_transition(0, 120_000, Active));
+    let start = tracker
+        .observe(test_transition(120_000, 180_000, Active))
+        .unwrap();
+    let incomplete = tracker
+        .observe(test_transition(180_001, 240_000, Active))
+        .unwrap();
+
+    assert_eq!(summarize_daily_focus([]), DailyFocusSummary::NoData);
+    assert_eq!(summarize_daily_focus([start]), DailyFocusSummary::NoData);
+    assert_eq!(
+        summarize_daily_focus([start, incomplete]),
+        DailyFocusSummary::Summarized {
+            total_focus: None,
+            longest_stretch: None,
+            interruptions: InterruptionBucket::None,
+            has_unknown_gaps: true,
+        }
+    );
+}
+
+#[test]
+fn daily_focus_buckets_grow_with_confirmed_focus_and_interruptions() {
+    let ended = |duration_bucket, interruption_count| WorkSessionEvent::Ended {
+        duration_bucket: Some(duration_bucket),
+        interruption_count,
+    };
+    let day = [
+        ended(UnderMinute, 0),
+        ended(OneToFiveMinutes, 0),
+        ended(FiveToThirtyMinutes, 0),
+        ended(ThirtyMinutesOrMore, 1),
+        ended(ThirtyMinutesOrMore, 3),
+        ended(ThirtyMinutesOrMore, 0),
+    ];
+    let expected = [
+        (UnderMinute, UnderMinute, InterruptionBucket::None),
+        (OneToFiveMinutes, OneToFiveMinutes, InterruptionBucket::None),
+        (
+            FiveToThirtyMinutes,
+            FiveToThirtyMinutes,
+            InterruptionBucket::None,
+        ),
+        (
+            ThirtyMinutesOrMore,
+            FiveToThirtyMinutes,
+            InterruptionBucket::Few,
+        ),
+        (
+            ThirtyMinutesOrMore,
+            FiveToThirtyMinutes,
+            InterruptionBucket::Many,
+        ),
+        (
+            ThirtyMinutesOrMore,
+            ThirtyMinutesOrMore,
+            InterruptionBucket::Many,
+        ),
+    ];
+    for (index, (total, longest, interruptions)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            summarize_daily_focus(day[..=index].iter().copied()),
+            DailyFocusSummary::Summarized {
+                total_focus: Some(total),
+                longest_stretch: Some(longest),
+                interruptions,
+                has_unknown_gaps: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn daily_focus_serializes_only_buckets_and_gaps_never_extend_stretches() {
+    let known = WorkSessionEvent::Ended {
+        duration_bucket: Some(FiveToThirtyMinutes),
+        interruption_count: 0,
+    };
+    let incomplete = WorkSessionEvent::Ended {
+        duration_bucket: None,
+        interruption_count: 1,
+    };
+    let summary = summarize_daily_focus([known, known, known, incomplete, known, known, known]);
+    assert_eq!(
+        serde_json::to_value(summary).unwrap(),
+        json!({
+            "status": "summarized",
+            "total_focus": "thirty_minutes_or_more",
+            "longest_stretch": "five_to_thirty_minutes",
+            "interruptions": "few",
+            "has_unknown_gaps": true,
+        })
+    );
+}
