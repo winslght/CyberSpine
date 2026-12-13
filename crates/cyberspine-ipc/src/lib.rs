@@ -1,5 +1,5 @@
 //! One authenticated request per local connection. MCP context reads use an
-//! AgentProvider. Ui status and review reads use resident-owned projections.
+//! AgentProvider. Ui status, focus and review reads use resident-owned projections.
 use cyberspine_agent::AgentProvider;
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
@@ -22,6 +22,11 @@ pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
+};
+mod daily_focus;
+use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
+pub use daily_focus::{
+    DailyFocusProvider, DailyFocusSummary, DurationBucket, InterruptionBucket, daily_focus_input,
 };
 mod dismissal;
 use dismissal::DismissalFrame;
@@ -118,6 +123,8 @@ enum View {
     #[serde(with = "coarse_status::Status")]
     CoarseResidentStatus(CoarseResidentStatus),
     PendingReviews(Vec<PendingReviewItem>),
+    #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
+    DailyFocus(DailyFocusSummary),
     Ready,
     Unavailable,
     AskAnswered {
@@ -370,6 +377,7 @@ pub struct ReadServer<L> {
     ask: Option<Arc<dyn AskHandler>>,
     dismissal: Option<Arc<dyn DismissalHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
+    daily_focus: Option<Arc<dyn DailyFocusProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -380,6 +388,7 @@ enum Method {
     Probe,
     CoarseResidentStatus,
     PendingReviews,
+    DailyFocus,
     Ask(AskRequest),
     Dismiss(DismissalRequest),
 }
@@ -418,6 +427,12 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's provider for the authenticated Ui review feed.
     pub fn with_review_feed_provider(mut self, provider: Arc<dyn ReviewFeedProvider>) -> Self {
         self.review_feed = Some(provider);
+        self
+    }
+
+    /// Attach the resident's provider for the authenticated Ui focus read.
+    pub fn with_daily_focus_provider(mut self, provider: Arc<dyn DailyFocusProvider>) -> Self {
+        self.daily_focus = Some(provider);
         self
     }
 
@@ -467,6 +482,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, "probe") if plain => Ok(Method::Probe),
             (Role::Ui, "coarse_resident_status") if plain => Ok(Method::CoarseResidentStatus),
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
+            (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, "ask") => {
                 let query = request.query.ok_or(io::ErrorKind::InvalidData)?;
                 if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
@@ -573,6 +589,7 @@ impl<L: Listener> ReadServer<L> {
         self.record(role, &peer, "ipc_accepted", "request")?;
         let response_limit = match method {
             Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
+            Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             _ => MAX_RESPONSE,
         };
         let result = match (method, reads) {
@@ -590,6 +607,11 @@ impl<L: Listener> ReadServer<L> {
                 .and_then(|provider| provider.pending_reviews())
                 .filter(|items| items.len() <= MAX_PENDING_REVIEW_ITEMS)
                 .map(View::PendingReviews),
+            (Method::DailyFocus, _) => self
+                .daily_focus
+                .as_ref()
+                .and_then(|provider| provider.daily_focus())
+                .map(View::DailyFocus),
             (Method::Probe, _) => Some(View::Ready),
             (Method::Dismiss(request), _) => Some(match &self.dismissal {
                 Some(handler) => match handler.dismiss(request) {

@@ -157,6 +157,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         ask: None,
         dismissal: None,
         review_feed: None,
+        daily_focus: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     };
@@ -443,6 +444,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         ask: None,
         dismissal: None,
         review_feed: None,
+        daily_focus: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };
@@ -689,6 +691,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         ask: Some(handler.clone() as Arc<dyn AskHandler>),
         dismissal: None,
         review_feed: None,
+        daily_focus: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };

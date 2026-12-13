@@ -39,12 +39,12 @@ fn color(token: Rgba) -> gpui_kit::Rgba {
     ]))
 }
 
-fn text(style: TypeStyle, value: &'static str) -> Div {
+fn text(style: TypeStyle, value: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(f32::from(style.size_px)))
         .line_height(px(f32::from(style.line_height_px)))
         .font_weight(FontWeight(f32::from(style.weight)))
-        .child(value)
+        .child(value.into())
 }
 
 fn card_surface(tokens: FluentTokens) -> Div {
@@ -251,6 +251,15 @@ impl Render for StatusWindow {
             .font_family(tokens.typography.font_family)
             .text_color(color(tokens.colors.text_primary))
             .child(render_resident(resident, tokens))
+            .child(
+                card_surface(tokens)
+                    .id("daily-focus")
+                    .role(Role::Status)
+                    .child(text(
+                        tokens.typography.body,
+                        self.source.daily_focus(now).sentence(),
+                    )),
+            )
             .child(confirmation)
             .children(dismissal_line.map(|line| {
                 text(tokens.typography.body, line)

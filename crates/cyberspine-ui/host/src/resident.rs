@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{
     DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind,
-    PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role,
+    PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role, daily_focus_input,
 };
 use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::feed::{
@@ -88,5 +88,10 @@ pub(crate) fn read_status() -> StatusWindowInput {
             })
             .collect()
     });
-    StatusWindowInput { status, reviews }
+    let daily_focus = client.daily_focus().map(daily_focus_input);
+    StatusWindowInput {
+        status,
+        reviews,
+        daily_focus,
+    }
 }

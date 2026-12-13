@@ -1,10 +1,11 @@
-//! Resident status and review feed displayed by the GPUI host.
+//! Resident status, daily focus and review feed displayed by the GPUI host.
 
 use std::time::{Duration, Instant};
 
 use crate::confirmation::card::feed::{
     ReviewDismissal, ReviewFeed, ReviewFeedItem, ReviewFeedView,
 };
+use crate::daily_focus::{DailyFocusInput, DailyFocusView};
 use crate::fluent_tokens::FluentTheme;
 use crate::resident_status::{ResidentStatusCard, ResidentStatusInput};
 
@@ -16,12 +17,15 @@ pub struct StatusWindowInput {
     pub status: Option<ResidentStatusInput>,
     /// `None` includes transport and authentication failures. An empty list is a successful read.
     pub reviews: Option<Vec<ReviewFeedItem>>,
+    /// `None` is a failed read. An available resident can explicitly send `NoData`.
+    pub daily_focus: Option<DailyFocusInput>,
 }
 
 #[derive(Debug, Default)]
 pub struct StatusWindowSource {
     input: StatusWindowInput,
     received_at: Option<Instant>,
+    previous_focus: Option<DailyFocusInput>,
 }
 
 impl StatusWindowSource {
@@ -29,17 +33,36 @@ impl StatusWindowSource {
         Self {
             input,
             received_at: Some(received_at),
+            previous_focus: None,
         }
+    }
+
+    pub(crate) fn with_previous_focus(mut self, previous_focus: Option<DailyFocusInput>) -> Self {
+        self.previous_focus = previous_focus;
+        self
     }
 
     /// When a currently displayed snapshot will expire, for scheduling a redraw.
     pub fn fresh_until(&self, now: Instant) -> Option<Instant> {
-        if self.input.status.is_none() && self.input.reviews.is_none() {
+        if self.input.status.is_none()
+            && self.input.reviews.is_none()
+            && self.input.daily_focus.is_none()
+        {
             return None;
         }
         let received_at = self.received_at?;
         let expires_at = received_at.checked_add(STATUS_FRESHNESS_WINDOW)?;
         (received_at <= now && now < expires_at).then_some(expires_at)
+    }
+
+    pub fn daily_focus(&self, now: Instant) -> DailyFocusView {
+        match self.input.daily_focus {
+            Some(input) if self.fresh_until(now).is_some() => DailyFocusView::Current(input),
+            Some(input) => DailyFocusView::Stale(input),
+            None => self
+                .previous_focus
+                .map_or(DailyFocusView::Unavailable, DailyFocusView::Stale),
+        }
     }
 
     pub fn resident(&self, now: Instant, theme: FluentTheme) -> ResidentStatusCard {
@@ -87,6 +110,7 @@ mod tests {
             StatusWindowInput {
                 status: None,
                 reviews: Some(Vec::new()),
+                daily_focus: None,
             },
             received_at,
         );
@@ -94,6 +118,7 @@ mod tests {
             StatusWindowInput {
                 status: Some(STATUS),
                 reviews: None,
+                daily_focus: None,
             },
             received_at,
         );
@@ -126,6 +151,46 @@ mod tests {
     }
 
     #[test]
+    fn focus_no_data_expires_and_is_distinct_from_unavailable() {
+        let now = Instant::now();
+        let deadline = now + STATUS_FRESHNESS_WINDOW;
+        let empty = StatusWindowSource::received(
+            StatusWindowInput {
+                daily_focus: Some(DailyFocusInput::NoData),
+                ..StatusWindowInput::default()
+            },
+            now,
+        );
+        let unavailable = StatusWindowSource::received(
+            StatusWindowInput {
+                status: Some(STATUS),
+                ..StatusWindowInput::default()
+            },
+            now,
+        );
+
+        assert_eq!(empty.fresh_until(now), Some(deadline));
+        assert_eq!(empty.fresh_until(deadline), None);
+        assert_eq!(
+            empty.daily_focus(now).sentence(),
+            "今天的专注情况暂无数据。"
+        );
+        assert_eq!(unavailable.daily_focus(now), DailyFocusView::Unavailable);
+        assert_eq!(
+            unavailable.daily_focus(now).sentence(),
+            "暂时无法读取今天的专注摘要。"
+        );
+        assert_eq!(
+            empty.daily_focus(deadline),
+            DailyFocusView::Stale(DailyFocusInput::NoData)
+        );
+        assert_eq!(
+            empty.daily_focus(deadline).sentence(),
+            "专注摘要已过期，上次读到的是“今天的专注情况暂无数据”。"
+        );
+    }
+
+    #[test]
     fn dismissal_requires_the_selected_item_in_a_fresh_feed() {
         let received_at = Instant::now();
         let item = ReviewFeedItem {
@@ -137,6 +202,7 @@ mod tests {
             StatusWindowInput {
                 status: Some(STATUS),
                 reviews: Some(vec![item]),
+                daily_focus: None,
             },
             received_at,
         );

@@ -72,6 +72,7 @@ fn server() -> ReadServer<QueuedPairs> {
         ask: Some(Arc::new(Answer)),
         dismissal: None,
         review_feed: None,
+        daily_focus: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     }

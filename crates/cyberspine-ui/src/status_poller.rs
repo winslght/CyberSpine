@@ -50,6 +50,7 @@ impl StatusPoller {
             .name("resident-status".into())
             .spawn(move || {
                 let mut wait = Duration::ZERO;
+                let mut last_focus = None;
                 loop {
                     let dismissal = match requests.recv_timeout(wait) {
                         Ok(Command::Dismiss(item)) => Some(dismiss(item)),
@@ -60,10 +61,11 @@ impl StatusPoller {
                     // arrive after the post-dismissal feed.
                     let input = read();
                     let received_at = Instant::now();
-                    publish(StatusUpdate {
-                        source: StatusWindowSource::received(input, received_at),
-                        dismissal,
-                    });
+                    let daily_focus = input.daily_focus;
+                    let source = StatusWindowSource::received(input, received_at)
+                        .with_previous_focus(last_focus);
+                    last_focus = daily_focus.or(last_focus);
+                    publish(StatusUpdate { source, dismissal });
                     wait = interval.saturating_sub(received_at.elapsed());
                 }
             })?;
@@ -107,6 +109,7 @@ mod tests {
             last_episode: LastEpisodeKind::Fact,
         }),
         reviews: None,
+        daily_focus: None,
     };
 
     fn unexpected_dismissal(_: ReviewDismissal) -> DismissalStatus {
@@ -190,6 +193,59 @@ mod tests {
             assert_eq!(reviews.cards()[0].dismissal().unwrap().id, FIRST.id);
         }
         assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn a_failed_focus_read_retains_the_previous_sentence_as_stale_until_recovery() {
+        use crate::daily_focus::{
+            DailyFocusInput, DailyFocusView, FocusDurationBucket, FocusInterruptionBucket,
+        };
+
+        let observed = DailyFocusInput::Summarized {
+            total_focus: Some(FocusDurationBucket::FiveToThirtyMinutes),
+            longest_stretch: None,
+            interruptions: FocusInterruptionBucket::None,
+            has_unknown_gaps: true,
+        };
+        let mut reads = [
+            Some(observed),
+            None,
+            None,
+            Some(DailyFocusInput::NoData),
+            None,
+        ]
+        .into_iter();
+        let (published, updates) = mpsc::channel();
+        let _poller = StatusPoller::spawn(
+            move || StatusWindowInput {
+                daily_focus: reads.next().flatten(),
+                ..RUNNING
+            },
+            unexpected_dismissal,
+            move |update| {
+                let _ = published.send(update);
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap();
+
+        for expected in [
+            DailyFocusView::Current(observed),
+            DailyFocusView::Stale(observed),
+            DailyFocusView::Stale(observed),
+            DailyFocusView::Current(DailyFocusInput::NoData),
+            DailyFocusView::Stale(DailyFocusInput::NoData),
+        ] {
+            let update = updates.recv_timeout(Duration::from_secs(1)).unwrap();
+            let focus = update.source.daily_focus(Instant::now());
+            assert_eq!(focus, expected);
+            if focus == DailyFocusView::Stale(observed) {
+                assert_eq!(
+                    focus.sentence(),
+                    "专注摘要已过期，上次读到的是“今天的累计专注时间至少有5分钟，未记录到中断，但记录覆盖不完整”。"
+                );
+            }
+        }
     }
 
     #[test]
