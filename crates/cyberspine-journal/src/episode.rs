@@ -95,6 +95,26 @@ impl Code {
             Self::Succeeded | Self::Failed | Self::Stopped | Self::Indeterminate => Stage::Result,
         }
     }
+
+    fn summary_label(self) -> &'static str {
+        match self {
+            Self::Sensed => "sensed",
+            Self::WakeEscalate => "wake escalated",
+            Self::WakeQuiet => "wake quiet",
+            Self::WakeDeferred => "wake deferred",
+            Self::BriefSent => "brief sent",
+            Self::PlanReceived => "plan received",
+            Self::ActionProposed => "action proposed",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::ApprovalExpired => "approval expired",
+            Self::Executed => "execution recorded",
+            Self::Succeeded => "result succeeded",
+            Self::Failed => "result failed",
+            Self::Stopped => "result stopped",
+            Self::Indeterminate => "result indeterminate",
+        }
+    }
 }
 
 /// Closed, payload-free outcomes for the limb stage.
@@ -104,6 +124,17 @@ pub enum LimbOutcome {
     Failed,
     Unknown,
     NotRun,
+}
+
+impl LimbOutcome {
+    fn summary_label(self) -> &'static str {
+        match self {
+            Self::Completed => "limb completed",
+            Self::Failed => "limb failed",
+            Self::Unknown => "limb outcome unknown",
+            Self::NotRun => "limb not run",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +184,59 @@ impl EpisodeRow {
             Completeness::Complete
         }
     }
+
+    fn summary_line(&self, now: MinuteBucket) -> String {
+        let furthest_stage = self.stages[..Stage::Result as usize]
+            .iter()
+            .rev()
+            .find_map(|state| match *state {
+                StageState::Observed { code, .. } => Some(code),
+                _ => None,
+            });
+        let kind = match (furthest_stage.map(Code::stage), self.limb_outcome) {
+            (_, Some(_)) | (Some(Stage::ActionProposed | Stage::Approval | Stage::Executed), _) => {
+                "Action"
+            }
+            (Some(_), None) => "Activity",
+            (None, None) => "Episode",
+        };
+        let receipt = self
+            .limb_outcome
+            .map(|(_, outcome)| outcome.summary_label());
+        let age = self.summary_age(now);
+        match (self.stage(Stage::Result), receipt) {
+            (StageState::Observed { code, .. }, Some(receipt)) => {
+                format!("{kind} | {}, {receipt} | {age}", code.summary_label())
+            }
+            (StageState::Observed { code, .. }, None) => {
+                format!("{kind} | {} | {age}", code.summary_label())
+            }
+            (_, Some(receipt)) => format!("{kind} | {receipt} | {age}"),
+            _ => {
+                let stage = furthest_stage.map_or("stage unknown", Code::summary_label);
+                format!("{kind} | {stage} | {age}")
+            }
+        }
+    }
+
+    fn summary_age(&self, now: MinuteBucket) -> &'static str {
+        let latest_minute = self
+            .stages
+            .iter()
+            .filter_map(|state| match *state {
+                StageState::Observed { bucket, .. } => Some(bucket.unix_minute()),
+                _ => None,
+            })
+            .chain(self.limb_outcome.map(|(bucket, _)| bucket.unix_minute()))
+            .max();
+        match latest_minute.and_then(|minute| now.unix_minute().checked_sub(minute)) {
+            Some(0..=4) => "under 5 min ago",
+            Some(5..=59) => "5–59 min ago",
+            Some(60..=1439) => "1–23 hr ago",
+            Some(_) => "1+ days ago",
+            None => "age unknown",
+        }
+    }
 }
 
 impl fmt::Display for EpisodeRow {
@@ -179,6 +263,13 @@ pub enum WriteError {
     IdExhausted,
     UnknownEpisode,
     ConflictingObservation,
+}
+
+/// Display-ready episode lines, or an explicit empty state for the caller to render.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EpisodeSummaries {
+    Empty,
+    Lines(Vec<String>),
 }
 
 #[derive(Default)]
@@ -254,6 +345,21 @@ impl EpisodeJournal {
         self.episodes.iter().map(|(_, row)| row)
     }
 
+    /// Returns one line per retained episode (at most [`MAX_EPISODES`]), newest
+    /// by creation order first. Proposal, approval, execution, or limb receipt
+    /// evidence yields `Action`. Earlier stages yield `Activity`, with `Episode`
+    /// as the fallback. A line shows the furthest recorded stage or outcome,
+    /// with the limb receipt visible alongside any recorded result. Age uses the
+    /// latest recorded evidence minute and is unknown if evidence is absent or
+    /// from the future relative to `now`.
+    pub fn summaries(&self, now: MinuteBucket) -> EpisodeSummaries {
+        if self.episodes.is_empty() {
+            EpisodeSummaries::Empty
+        } else {
+            EpisodeSummaries::Lines(self.rows().rev().map(|row| row.summary_line(now)).collect())
+        }
+    }
+
     fn row_mut(&mut self, id: EpisodeId) -> Result<&mut EpisodeRow, WriteError> {
         self.episodes
             .iter_mut()
@@ -266,6 +372,109 @@ impl EpisodeJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_distinguish_an_empty_journal_from_a_started_episode() {
+        let mut journal = EpisodeJournal::default();
+        let now = MinuteBucket::from_unix_ms(0);
+        assert_eq!(journal.summaries(now), EpisodeSummaries::Empty);
+
+        journal.start().unwrap();
+        assert_eq!(
+            journal.summaries(now),
+            EpisodeSummaries::Lines(vec!["Episode | stage unknown | age unknown".into()])
+        );
+    }
+
+    #[test]
+    fn summaries_keep_the_receipt_visible_alongside_the_result() {
+        for (outcome, label) in [
+            (LimbOutcome::Completed, "limb completed"),
+            (LimbOutcome::Failed, "limb failed"),
+            (LimbOutcome::Unknown, "limb outcome unknown"),
+            (LimbOutcome::NotRun, "limb not run"),
+        ] {
+            let mut journal = EpisodeJournal::default();
+            let id = journal.start().unwrap();
+            let result_time = MinuteBucket::from_unix_ms(120_000_000);
+            let receipt_time = MinuteBucket::from_unix_ms(123_600_000);
+            journal.record(id, result_time, Code::Stopped).unwrap();
+            assert_eq!(
+                journal.summaries(receipt_time),
+                EpisodeSummaries::Lines(vec!["Episode | result stopped | 1–23 hr ago".into()])
+            );
+
+            journal
+                .record_limb_receipt(id, receipt_time, outcome)
+                .unwrap();
+            assert_eq!(
+                journal.summaries(receipt_time),
+                EpisodeSummaries::Lines(vec![format!(
+                    "Action | result stopped, {label} | under 5 min ago"
+                )])
+            );
+        }
+    }
+
+    #[test]
+    fn summary_age_has_fixed_buckets_and_does_not_treat_future_evidence_as_recent() {
+        let mut journal = EpisodeJournal::default();
+        let id = journal.start().unwrap();
+        journal
+            .record(id, MinuteBucket(10_000), Code::Rejected)
+            .unwrap();
+        for (now, label) in [
+            (9_999, "age unknown"),
+            (10_000, "under 5 min ago"),
+            (10_004, "under 5 min ago"),
+            (10_005, "5–59 min ago"),
+            (10_059, "5–59 min ago"),
+            (10_060, "1–23 hr ago"),
+            (11_439, "1–23 hr ago"),
+            (11_440, "1+ days ago"),
+            (u64::MAX, "1+ days ago"),
+        ] {
+            assert_eq!(
+                journal.summaries(MinuteBucket(now)),
+                EpisodeSummaries::Lines(vec![format!("Action | rejected | {label}")])
+            );
+        }
+    }
+
+    #[test]
+    fn summaries_are_bounded_and_ordered_by_creation_even_with_late_evidence() {
+        let mut journal = EpisodeJournal::default();
+        let evicted = journal.start().unwrap();
+        let oldest_retained = journal.start().unwrap();
+        for _ in 2..MAX_EPISODES {
+            journal.start().unwrap();
+        }
+        journal
+            .record(evicted, MinuteBucket(200), Code::Sensed)
+            .unwrap();
+        let newest = journal.start().unwrap();
+        journal
+            .record_limb_receipt(newest, MinuteBucket(100), LimbOutcome::Failed)
+            .unwrap();
+        journal
+            .record(oldest_retained, MinuteBucket(200), Code::WakeQuiet)
+            .unwrap();
+
+        let EpisodeSummaries::Lines(lines) = journal.summaries(MinuteBucket(200)) else {
+            panic!("retained episodes must have summary lines");
+        };
+        assert_eq!(lines.len(), MAX_EPISODES);
+        assert_eq!(lines[0], "Action | limb failed | 1–23 hr ago");
+        assert_eq!(
+            lines[MAX_EPISODES - 1],
+            "Activity | wake quiet | under 5 min ago"
+        );
+        assert!(
+            lines[1..MAX_EPISODES - 1]
+                .iter()
+                .all(|line| line == "Episode | stage unknown | age unknown")
+        );
+    }
 
     #[test]
     fn a_result_leaves_every_unobserved_stage_unknown() {
