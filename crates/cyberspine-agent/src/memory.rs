@@ -62,6 +62,23 @@ fn label(privacy: PrivacyLevel) -> Label {
 }
 
 impl Memory {
+    /// The current resident records only fresh fact admissions. Use the
+    /// latest admission in each visible window, even if recall folded it.
+    pub(super) fn latest_episode_kind(
+        &self,
+        now: u64,
+        clearance: PrivacyLevel,
+    ) -> Result<Option<Kind>, super::Error> {
+        let mut has_episode = false;
+        for (_, w) in self.0.range(..=clearance) {
+            if w.degraded || now < w.last_admission || w.last_pass.is_some_and(|last| now < last) {
+                return Err(super::Error::Unavailable);
+            }
+            has_episode |= w.sequence != 0 && now - w.last_admission < TTL_MS;
+        }
+        Ok(has_episode.then_some(Kind::Fact))
+    }
+
     // Called only after a fresh fact_admitted transaction commits. A chain
     // hash or global row ID would let hidden admissions perturb public output.
     pub(super) fn admitted(&mut self, at: i64, privacy: PrivacyLevel) {

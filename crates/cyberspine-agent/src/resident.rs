@@ -1,4 +1,5 @@
 //! Synchronous host. No collector or provider can run between commands.
+mod coarse_status;
 pub mod desktop;
 mod generation;
 pub use generation::SourceCallback;
