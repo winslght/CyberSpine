@@ -1,6 +1,6 @@
 //! Native tray adapter for a host that already runs a Windows message loop.
 
-use tray_icon::menu::{self, Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::menu::{self, CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::{TrayAdapter, TrayIntent, TrayMenu};
@@ -24,10 +24,11 @@ impl WindowsTray {
     }
 
     /// Resolve a host-delivered event against the current menu's IDs.
-    pub fn intent_for(&self, event: &MenuEvent) -> Option<TrayIntent> {
+    pub fn intent_for(&self, event: &MenuEvent) -> TrayIntent {
         self.intents
             .iter()
             .find_map(|(id, intent)| (id == &event.id).then_some(*intent))
+            .unwrap_or(TrayIntent::None)
     }
 }
 
@@ -46,10 +47,15 @@ fn build_menu(model: TrayMenu) -> menu::Result<(Menu, Vec<(MenuId, TrayIntent)>)
     let menu = Menu::new();
     let mut intents = Vec::new();
     for entry in model.entries() {
-        let item = MenuItem::new(entry.label, entry.intent.is_some(), None);
-        menu.append(&item)?;
-        if let Some(intent) = entry.intent {
-            intents.push((item.id().clone(), intent));
+        if let Some(checked) = entry.checked {
+            let item = CheckMenuItem::new(entry.label, entry.enabled(), checked, None);
+            menu.append(&item)?;
+        } else {
+            let item = MenuItem::new(entry.label, entry.enabled(), None);
+            menu.append(&item)?;
+            if entry.enabled() {
+                intents.push((item.id().clone(), entry.intent()));
+            }
         }
     }
     Ok((menu, intents))
