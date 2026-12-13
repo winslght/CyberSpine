@@ -1,12 +1,14 @@
-//! In-memory Ask presentation. The host owns dispatch and supplies monotonic times.
+//! In-memory Ask client session. The host owns dispatch and monotonic time.
 
 use std::fmt;
+use std::num::NonZeroU128;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_QUERY_BYTES: usize = 1024;
 pub const MAX_DEADLINE_MS: u64 = 30_000;
 pub const MAX_ANSWER_BYTES: usize = 8192;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AskQuery {
     pub text: String,
     pub include_context: bool,
@@ -21,11 +23,44 @@ impl fmt::Debug for AskQuery {
     }
 }
 
+static LAST_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Local identity for one connection to a resident epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AskConnectionId {
+    incarnation: NonZeroU128,
+    generation: u64,
+}
+
+/// Locally correlates a dispatch with its callbacks. The transport owns any
+/// mapping to its wire request IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AskRequestId {
+    connection: AskConnectionId,
+    sequence: u64,
+}
+
+impl AskRequestId {
+    pub fn connection(self) -> AskConnectionId {
+        self.connection
+    }
+}
+
+/// Send intent for the current connection.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct AskSubmission {
-    pub request_id: u64,
+    pub request_id: AskRequestId,
     pub query: AskQuery,
     pub deadline_ms: u64,
+}
+
+/// Retire this dispatch on its original connection. If it has already
+/// closed, the transport may discard the intent.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct AskCancel {
+    pub request_id: AskRequestId,
 }
 
 /// An answer supplied by the host. Display it only through `AskPhase::Answered`,
@@ -63,8 +98,9 @@ pub enum AskPhase {
     Idle,
     Composing(AskQuery),
     Submitting {
-        request_id: u64,
+        request_id: AskRequestId,
         expires_at_ms: u64,
+        draft: AskQuery,
     },
     Answered(AskAnswer),
     Denied,
@@ -75,10 +111,11 @@ pub enum AskPhase {
     Unavailable,
     Stale,
     CancelledLocally,
-    /// The matching reply arrived but its answer failed display checks.
-    /// Terminal: the server sends one reply per request, so staying in
-    /// `Submitting` would wait for a second reply that never comes.
-    InvalidAnswer,
+    /// The request is complete and its answer failed display checks. The
+    /// draft remains editable, and submitting it creates a fresh request.
+    InvalidAnswer {
+        draft: AskQuery,
+    },
 }
 
 impl AskPhase {
@@ -96,7 +133,7 @@ impl AskPhase {
             Self::Unavailable => "Ask unavailable",
             Self::Stale => "Ask is stale",
             Self::CancelledLocally => "Stopped waiting. The request may still finish.",
-            Self::InvalidAnswer => "The answer could not be displayed",
+            Self::InvalidAnswer { .. } => "The answer could not be displayed",
         }
     }
 }
@@ -107,19 +144,64 @@ pub enum AskError {
     EmptyQuery,
     QueryTooLong,
     InvalidDeadline,
-    InvalidRequestId,
+    Disconnected,
+    IdentityExhausted,
     ReplyDiscarded,
     InvalidAnswer,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct AskState {
     phase: AskPhase,
-    last_request_id: u64,
+    incarnation: NonZeroU128,
+    connection: Option<AskConnectionId>,
+    last_sequence: u64,
     discarded_replies: u64,
 }
 
 impl AskState {
+    /// Start disconnected. The host supplies a public, never-reissued client
+    /// process incarnation, shared by models in that process. It must come
+    /// from a namespace that remains unique across client process restarts.
+    pub fn new(incarnation: NonZeroU128) -> Self {
+        Self {
+            phase: AskPhase::Idle,
+            incarnation,
+            connection: None,
+            last_sequence: 0,
+            discarded_replies: 0,
+        }
+    }
+
+    /// Install a ready connection, including when a new resident epoch is
+    /// detected. An authoritative connection change supersedes pending work.
+    /// Dispatch any returned cancellation against the old connection.
+    pub fn connect(&mut self) -> Result<(AskConnectionId, Option<AskCancel>), AskError> {
+        let previous = LAST_CONNECTION_GENERATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| AskError::IdentityExhausted)?;
+        let connection = AskConnectionId {
+            incarnation: self.incarnation,
+            generation: previous + 1,
+        };
+        let cancel = self.retire_pending(AskPhase::Stale);
+        self.connection = Some(connection);
+        self.last_sequence = 0;
+        Ok((connection, cancel))
+    }
+
+    /// Report transport loss or send failure for a particular connection.
+    /// Old connection callbacks leave the current connection untouched.
+    pub fn disconnect(&mut self, connection: AskConnectionId) -> Option<AskCancel> {
+        if self.connection != Some(connection) {
+            return None;
+        }
+        self.connection = None;
+        self.retire_pending(AskPhase::Unavailable)
+    }
+
     pub fn phase(&self) -> &AskPhase {
         &self.phase
     }
@@ -133,6 +215,12 @@ impl AskState {
         match &mut self.phase {
             AskPhase::Submitting { .. } => return Err(AskError::InvalidPhase),
             AskPhase::Composing(query) => query.text = text,
+            AskPhase::InvalidAnswer { draft } => {
+                self.phase = AskPhase::Composing(AskQuery {
+                    text,
+                    include_context: draft.include_context,
+                });
+            }
             _ => {
                 self.phase = AskPhase::Composing(AskQuery {
                     text,
@@ -144,22 +232,20 @@ impl AskState {
     }
 
     pub fn set_include_context(&mut self, include_context: bool) -> Result<(), AskError> {
-        let AskPhase::Composing(query) = &mut self.phase else {
+        let (AskPhase::Composing(query) | AskPhase::InvalidAnswer { draft: query }) =
+            &mut self.phase
+        else {
             return Err(AskError::InvalidPhase);
         };
         query.include_context = include_context;
         Ok(())
     }
 
-    /// Submit the draft with a strictly increasing, nonzero host request ID.
-    /// IDs must stay unique for as long as old callbacks can reach this model.
-    pub fn submit(
-        &mut self,
-        request_id: u64,
-        deadline_ms: u64,
-        now_ms: u64,
-    ) -> Result<AskSubmission, AskError> {
-        let AskPhase::Composing(query) = &mut self.phase else {
+    /// Submit a draft or retry a refused answer with a fresh local request ID.
+    pub fn submit(&mut self, deadline_ms: u64, now_ms: u64) -> Result<AskSubmission, AskError> {
+        let (AskPhase::Composing(query) | AskPhase::InvalidAnswer { draft: query }) =
+            &mut self.phase
+        else {
             return Err(AskError::InvalidPhase);
         };
         if query.text.len() > MAX_QUERY_BYTES {
@@ -174,32 +260,41 @@ impl AskState {
         let expires_at_ms = now_ms
             .checked_add(deadline_ms)
             .ok_or(AskError::InvalidDeadline)?;
-        if request_id <= self.last_request_id {
-            return Err(AskError::InvalidRequestId);
-        }
+        let connection = self.connection.ok_or(AskError::Disconnected)?;
+        let sequence = self
+            .last_sequence
+            .checked_add(1)
+            .ok_or(AskError::IdentityExhausted)?;
+        let request_id = AskRequestId {
+            connection,
+            sequence,
+        };
         let submission = AskSubmission {
             request_id,
-            query: AskQuery {
-                text: std::mem::take(&mut query.text),
-                include_context: query.include_context,
-            },
+            query: query.clone(),
             deadline_ms,
         };
         self.phase = AskPhase::Submitting {
             request_id,
             expires_at_ms,
+            draft: std::mem::take(query),
         };
-        self.last_request_id = request_id;
+        self.last_sequence = sequence;
         Ok(submission)
     }
 
-    /// Abandon local display of the in-flight request. The host can still receive a reply.
-    pub fn cancel(&mut self) -> Result<(), AskError> {
-        if !matches!(self.phase, AskPhase::Submitting { .. }) {
-            return Err(AskError::InvalidPhase);
-        }
-        self.phase = AskPhase::CancelledLocally;
-        Ok(())
+    /// Stop waiting immediately and ask the host to retire the dispatch.
+    pub fn cancel(&mut self) -> Result<AskCancel, AskError> {
+        self.retire_pending(AskPhase::CancelledLocally)
+            .ok_or(AskError::InvalidPhase)
+    }
+
+    fn retire_pending(&mut self, phase: AskPhase) -> Option<AskCancel> {
+        let AskPhase::Submitting { request_id, .. } = self.phase else {
+            return None;
+        };
+        self.phase = phase;
+        Some(AskCancel { request_id })
     }
 
     /// Remaining local budget. Zero means the deadline has been reached.
@@ -212,29 +307,36 @@ impl AskState {
         }
     }
 
-    pub fn expire(&mut self, now_ms: u64) -> Option<()> {
+    pub fn expire(&mut self, now_ms: u64) -> Option<AskCancel> {
         if self.remaining_ms(now_ms) != Some(0) {
             return None;
         }
-        self.phase = AskPhase::TimedOut { local: true };
-        Some(())
+        self.retire_pending(AskPhase::TimedOut { local: true })
     }
 
     /// Discard replies for inactive IDs and replies at or past the local deadline.
-    /// The host calls `expire` to record local expiry, including when no reply arrives.
+    /// A matching terminal reply also closes a request whose timer ran late.
+    /// The host calls `expire` to resolve deadlines when no reply arrives.
     pub fn receive_reply(
         &mut self,
-        request_id: u64,
+        request_id: AskRequestId,
         reply: AskReply,
         now_ms: u64,
     ) -> Result<(), AskError> {
-        if !matches!(self.phase, AskPhase::Submitting {
+        let AskPhase::Submitting {
             request_id: current_id,
             expires_at_ms,
-        } if request_id == current_id && now_ms < expires_at_ms)
-        {
-            self.discarded_replies = self.discarded_replies.saturating_add(1);
-            return Err(AskError::ReplyDiscarded);
+            draft,
+        } = &mut self.phase
+        else {
+            return self.discard_reply();
+        };
+        if request_id != *current_id {
+            return self.discard_reply();
+        }
+        if now_ms >= *expires_at_ms {
+            self.phase = AskPhase::TimedOut { local: true };
+            return self.discard_reply();
         }
 
         self.phase = match reply {
@@ -252,7 +354,9 @@ impl AskState {
                             )
                     })
                 {
-                    self.phase = AskPhase::InvalidAnswer;
+                    self.phase = AskPhase::InvalidAnswer {
+                        draft: std::mem::take(draft),
+                    };
                     return Err(AskError::InvalidAnswer);
                 }
                 AskPhase::Answered(answer)
@@ -264,6 +368,11 @@ impl AskState {
             AskReply::Stale => AskPhase::Stale,
         };
         Ok(())
+    }
+
+    fn discard_reply(&mut self) -> Result<(), AskError> {
+        self.discarded_replies = self.discarded_replies.saturating_add(1);
+        Err(AskError::ReplyDiscarded)
     }
 }
 
