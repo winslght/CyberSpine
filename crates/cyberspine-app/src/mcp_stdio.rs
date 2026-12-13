@@ -37,7 +37,7 @@ fn connect<F: Fn() -> Option<(Clock, Session)> + Send + Sync + 'static>(
     Ok((host, provider))
 }
 
-fn clock() -> Option<Clock> {
+pub(crate) fn clock() -> Option<Clock> {
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?
@@ -50,7 +50,7 @@ fn clock() -> Option<Clock> {
     })
 }
 
-fn session() -> Session {
+pub(crate) fn session() -> Session {
     #[cfg(windows)]
     match cyberspine_agent::resident::desktop::session_locked() {
         Some(false) => return Session::Unlocked,

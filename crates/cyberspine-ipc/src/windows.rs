@@ -70,6 +70,12 @@ fn session(pid: u32) -> Option<u32> {
 }
 
 impl Server {
+    /// Use an in-memory transport audit for an in-memory desktop resident.
+    pub fn bind_desktop_pipe(sid: &str, mcp: Token, ui: Token) -> Result<Self, BindPipeError> {
+        let audit = Store::open_in_memory().map_err(io::Error::other)?;
+        Self::bind_pipe(sid, mcp, ui, audit)
+    }
+
     /// Supply a trusted user SID and two independent 32-byte random tokens
     /// persisted by the launcher. Both endpoints grant access to the same SID.
     /// If a role's first instance cannot be claimed due to an ownership
@@ -199,16 +205,21 @@ impl Listener for PipeListener {
     }
 
     fn accept(&self) -> io::Result<(Role, Connection)> {
-        self.accept_with_priority(Role::Ui)
+        self.accept_for_serve(Role::Ui)
     }
 
     fn accept_for_serve(&self, preferred: Role) -> io::Result<(Role, Connection)> {
-        self.accept_with_priority(preferred)
+        self.accept_until(preferred, &|| false)?
+            .ok_or_else(|| io::ErrorKind::Interrupted.into())
     }
 }
 
-impl PipeListener {
-    fn accept_with_priority(&self, preferred: Role) -> io::Result<(Role, Connection)> {
+impl StoppableListener for PipeListener {
+    fn accept_until(
+        &self,
+        preferred: Role,
+        stopping: &dyn Fn() -> bool,
+    ) -> io::Result<Option<(Role, Connection)>> {
         let endpoints = self
             .endpoints
             .lock()
@@ -218,7 +229,7 @@ impl PipeListener {
             Role::Ui => [ui, mcp],
             Role::Mcp => [mcp, ui],
         };
-        loop {
+        while !stopping() {
             for (role, file) in endpoints {
                 // Only the listener can issue a new reference. A live exchange
                 // owns the instance until Drop has disconnected it.
@@ -237,7 +248,7 @@ impl PipeListener {
                             "pipe accept role={} win32={ERROR_PIPE_CONNECTED}",
                             role.actor()
                         );
-                        return Ok((*role, Connection::new(file.clone(), true)));
+                        return Ok(Some((*role, Connection::new(file.clone(), true))));
                     }
                     Some(ERROR_PIPE_LISTENING) => continue,
                     Some(ERROR_NO_DATA) => {
@@ -250,6 +261,7 @@ impl PipeListener {
             }
             sleep(Duration::from_millis(10));
         }
+        Ok(None)
     }
 }
 

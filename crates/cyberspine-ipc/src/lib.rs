@@ -1,5 +1,5 @@
-//! One authenticated request per local connection. Only an AgentProvider
-//! can serve reads. The client implements the existing MCP provider contract.
+//! One authenticated request per local connection. MCP context reads use an
+//! AgentProvider. The Ui status read uses the resident's audited projection.
 use cyberspine_agent::AgentProvider;
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
@@ -19,6 +19,14 @@ mod admission;
 pub use admission::PeerIdentity;
 mod ask_ui;
 pub use ask_ui::AskCompletion;
+mod coarse_status;
+pub use coarse_status::{
+    CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
+};
+#[cfg(any(unix, windows))]
+mod shutdown;
+#[cfg(any(unix, windows))]
+pub use shutdown::ConsoleShutdown;
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "test-support"))]
@@ -88,6 +96,8 @@ struct Response {
 enum View {
     ContextSnapshot(ContextSnapshot),
     SensorStatus(Vec<SensorStatus>),
+    #[serde(with = "coarse_status::Status")]
+    CoarseResidentStatus(CoarseResidentStatus),
     Ready,
     Unavailable,
     AskAnswered {
@@ -320,6 +330,15 @@ pub trait Listener {
     }
 }
 
+pub trait StoppableListener: Listener {
+    /// Return None when stopping, even if no client has connected.
+    fn accept_until(
+        &self,
+        preferred: Role,
+        stopping: &dyn Fn() -> bool,
+    ) -> io::Result<Option<(Role, Self::Stream)>>;
+}
+
 pub struct ReadServer<L> {
     listener: L,
     token: Token,
@@ -335,7 +354,14 @@ enum Method {
     Snapshot,
     Sensors,
     Probe,
+    CoarseResidentStatus,
     Ask(AskRequest),
+}
+
+#[derive(Clone, Copy)]
+enum Reads<'a> {
+    Agent(&'a AgentProvider),
+    CoarseStatus(&'a dyn Provider),
 }
 
 impl<L: Listener> ReadServer<L> {
@@ -387,6 +413,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Mcp, "context_snapshot") if plain => Ok(Method::Snapshot),
             (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
             (Role::Ui, "probe") if plain => Ok(Method::Probe),
+            (Role::Ui, "coarse_resident_status") if plain => Ok(Method::CoarseResidentStatus),
             (Role::Ui, "ask") => {
                 let query = request.query.ok_or(io::ErrorKind::InvalidData)?;
                 if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
@@ -466,7 +493,7 @@ impl<L: Listener> ReadServer<L> {
     ) -> io::Result<()> {
         let (role, stream) = self.listener.accept()?;
         let peer = self.listener.identity(&stream);
-        self.handle(role, stream, peer, agent, self.timeout, now)
+        self.handle(role, stream, peer, Reads::Agent(agent), self.timeout, now)
     }
 
     fn handle(
@@ -474,7 +501,7 @@ impl<L: Listener> ReadServer<L> {
         role: Role,
         mut stream: L::Stream,
         peer: PeerIdentity,
-        agent: &AgentProvider,
+        reads: Reads<'_>,
         timeout: Duration,
         now: impl Fn() -> Instant,
     ) -> io::Result<()> {
@@ -491,14 +518,17 @@ impl<L: Listener> ReadServer<L> {
             }
         };
         self.record(role, &peer, "ipc_accepted", "request")?;
-        let result = match method {
-            Method::Snapshot => agent
+        let result = match (method, reads) {
+            (Method::Snapshot, Reads::Agent(agent)) => agent
                 .snapshot()
                 .filter(safe_view)
                 .map(View::ContextSnapshot),
-            Method::Sensors => agent.sensors().map(View::SensorStatus),
-            Method::Probe => Some(View::Ready),
-            Method::Ask(request) => Some(match &self.ask {
+            (Method::Sensors, Reads::Agent(agent)) => agent.sensors().map(View::SensorStatus),
+            (Method::CoarseResidentStatus, Reads::CoarseStatus(provider)) => provider
+                .coarse_resident_status()
+                .map(View::CoarseResidentStatus),
+            (Method::Probe, _) => Some(View::Ready),
+            (Method::Ask(request), _) => Some(match &self.ask {
                 None => View::Unavailable,
                 Some(handler) => {
                     // Withhold the answer when the handler unwinds.
@@ -520,6 +550,7 @@ impl<L: Listener> ReadServer<L> {
                     }
                 }
             }),
+            _ => None,
         };
         let reply = Response {
             version: VERSION,
@@ -539,7 +570,9 @@ impl<L: Listener> ReadServer<L> {
         L: Sync,
         L::Stream: Send,
     {
-        self.serve_inner(agent, None)
+        self.serve_inner(Reads::Agent(agent), None, |role| {
+            self.listener.accept_for_serve(role).map(Some)
+        })
     }
 
     /// Like `serve`, but returns after accepting `count` connections, including
@@ -549,10 +582,32 @@ impl<L: Listener> ReadServer<L> {
         L: Sync,
         L::Stream: Send,
     {
-        self.serve_inner(agent, Some(count))
+        self.serve_inner(Reads::Agent(agent), Some(count), |role| {
+            self.listener.accept_for_serve(role).map(Some)
+        })
     }
 
-    fn serve_inner(&self, agent: &AgentProvider, count: Option<usize>) -> io::Result<()>
+    /// Serve the resident's coarse status and drain bounded workers on shutdown.
+    pub fn serve_coarse_until(
+        &self,
+        provider: &impl Provider,
+        stopping: impl Fn() -> bool,
+    ) -> io::Result<()>
+    where
+        L: StoppableListener + Sync,
+        L::Stream: Send,
+    {
+        self.serve_inner(Reads::CoarseStatus(provider), None, |role| {
+            self.listener.accept_until(role, &stopping)
+        })
+    }
+
+    fn serve_inner(
+        &self,
+        reads: Reads<'_>,
+        count: Option<usize>,
+        accept: impl Fn(Role) -> io::Result<Option<(Role, L::Stream)>>,
+    ) -> io::Result<()>
     where
         L: Sync,
         L::Stream: Send,
@@ -577,7 +632,9 @@ impl<L: Listener> ReadServer<L> {
                 }
                 // The single-endpoint legacy server still queues at capacity.
                 let legacy_permit = (!dual_role).then(|| permits[Role::Mcp as usize].acquire());
-                let (role, stream) = self.listener.accept_for_serve(preferred)?;
+                let Some((role, stream)) = accept(preferred)? else {
+                    break;
+                };
                 accepted += 1;
                 preferred = role.other();
                 let Some(permit) = legacy_permit.or_else(|| permits[role as usize].try_acquire())
@@ -590,7 +647,7 @@ impl<L: Listener> ReadServer<L> {
                     let _permit = permit;
                     let result = catch_unwind(AssertUnwindSafe(move || {
                         let peer = self.listener.identity(&stream);
-                        self.handle(role, stream, peer, agent, timeout, Instant::now)
+                        self.handle(role, stream, peer, reads, timeout, Instant::now)
                     }));
                     if !matches!(result, Ok(Ok(()))) {
                         let _ = writeln!(
@@ -663,6 +720,14 @@ impl<C: Connector> ReadClient<C> {
 
     pub fn probe(&self) -> bool {
         matches!(self.request("probe"), Some(View::Ready))
+    }
+
+    /// Ui-role read. None means the resident supplied no valid coarse status.
+    pub fn coarse_resident_status(&self) -> Option<CoarseResidentStatus> {
+        match self.request("coarse_resident_status")? {
+            View::CoarseResidentStatus(status) => Some(status),
+            _ => None,
+        }
     }
 
     /// Ui-role Ask. The frame deadline for the reply is the Ask deadline
