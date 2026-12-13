@@ -39,6 +39,21 @@ const RETENTION_INTERVAL_MS: i64 = 60_000;
 const ESCALATION_CAPACITY: usize = 16;
 const DEFAULT_FOCUS_DAY_OFFSET_MINUTES: i16 = 480; // Beijing (UTC+08:00).
 
+/// Coarse elapsed time since the desktop collector last completed a poll.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PerceptionTickAge {
+    UnderOneSecond,
+    OneToUnderFiveSeconds,
+    FiveSecondsOrMore,
+}
+
+impl PerceptionTickAge {
+    /// The last poll has reached the desktop telemetry expiry threshold.
+    pub const fn is_stale(self) -> bool {
+        matches!(self, Self::FiveSecondsOrMore)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopStatus {
     /// The last situation judgement from the idle-enabled poll, if one ran.
@@ -383,6 +398,22 @@ impl<A: AuditSink> ResidentController<A> {
         Ok(host)
     }
 
+    /// Read the perception heartbeat with the same monotonic clock as the poll
+    /// loop. None means no desktop poll has completed or the clock regressed.
+    /// A recent poll may still have yielded unavailable readings.
+    pub fn perception_tick_age(&self, monotonic_ms: i64) -> Option<PerceptionTickAge> {
+        let (last_tick, _) = self.desktop.as_ref()?.last_poll?;
+        let age = monotonic_ms.saturating_sub(last_tick);
+        if age < 0 {
+            return None;
+        }
+        Some(match age {
+            0..1_000 => PerceptionTickAge::UnderOneSecond,
+            1_000..LIVE_MS => PerceptionTickAge::OneToUnderFiveSeconds,
+            _ => PerceptionTickAge::FiveSecondsOrMore,
+        })
+    }
+
     /// Local status for the trusted desktop host.
     pub fn desktop_status(&self) -> DesktopStatus {
         let Some(desktop) = &self.desktop else {
@@ -563,7 +594,6 @@ impl<A: AuditSink> ResidentController<A> {
                 desktop.clear_observations();
             }
         }
-        desktop.last_poll = Some((monotonic_ms, clock.unix_ms));
         let batch = desktop.adapter.poll(monotonic_ms, clock.unix_ms, selection);
         let Ok(batch) = batch else {
             desktop.clear_observations();
@@ -571,6 +601,7 @@ impl<A: AuditSink> ResidentController<A> {
             self.record_work_session(clock, event)?;
             return Err(Error::Unavailable);
         };
+        desktop.last_poll = Some((monotonic_ms, clock.unix_ms));
         let mut inserted = 0;
         let mut idle = None;
         let mut foreground = None;
@@ -713,6 +744,77 @@ mod tests {
         connectivity: Connectivity::Online,
         ..OFFLINE
     };
+
+    #[test]
+    fn perception_tick_age_is_unknown_before_collection() {
+        let mut host =
+            ResidentController::start_with_desktop(noon(0), vec![], Samples::default(), IDLE_ONLY)
+                .unwrap();
+        assert_eq!(host.perception_tick_age(0), None);
+        host.audited_status(noon(1), Session::Unlocked).unwrap();
+        host.poll_with_session(noon(2), 2, Session::Locked).unwrap();
+        assert_eq!(host.perception_tick_age(2), None);
+    }
+
+    #[test]
+    fn perception_tick_age_is_fresh_until_the_telemetry_deadline() {
+        use PerceptionTickAge::*;
+
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        host.poll_with_coarse_signals(noon(1), 1, Session::Unlocked, ONLINE)
+            .unwrap();
+        assert_eq!(host.perception_tick_age(0), None);
+        for (age_ms, expected) in [
+            (0, UnderOneSecond),
+            (999, UnderOneSecond),
+            (1_000, OneToUnderFiveSeconds),
+            (LIVE_MS - 1, OneToUnderFiveSeconds),
+        ] {
+            let age = host.perception_tick_age(1 + age_ms);
+            assert_eq!(age, Some(expected));
+            assert!(!age.unwrap().is_stale());
+        }
+    }
+
+    #[test]
+    fn perception_tick_age_stays_stale_until_collection_resumes() {
+        use PerceptionTickAge::*;
+
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 2].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        host.poll_with_session(noon(0), 0, Session::Unlocked)
+            .unwrap();
+        // A cadence-limited call and a locked poll both skip the collector.
+        host.poll_with_session(noon(999), 999, Session::Unlocked)
+            .unwrap();
+        host.poll_with_session(noon(LIVE_MS), LIVE_MS, Session::Locked)
+            .unwrap();
+        for now in [LIVE_MS, i64::MAX] {
+            let age = host.perception_tick_age(now);
+            assert_eq!(age, Some(FiveSecondsOrMore));
+            assert!(age.unwrap().is_stale());
+        }
+        host.poll_with_session(noon(LIVE_MS + 1), LIVE_MS + 1, Session::Unlocked)
+            .unwrap();
+        assert_eq!(host.perception_tick_age(LIVE_MS + 1), Some(UnderOneSecond));
+    }
 
     #[test]
     fn situation_is_empty_before_coarse_readings_are_supplied() {
