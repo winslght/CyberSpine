@@ -33,6 +33,40 @@ pub enum ResidentStatus {
     Available,
 }
 
+/// A payload-free projection authorized by the resident.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct CoarseResidentStatus {
+    pub state: ResidentState,
+    pub pending_proposal_count_bucket: PendingProposalCountBucket,
+    /// None means the resident confirmed there is no episode.
+    pub last_episode_kind: Option<EpisodeKind>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidentState {
+    Running,
+    Paused,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingProposalCountBucket {
+    Zero,
+    One,
+    TwoOrMore,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeKind {
+    Fact,
+    Hypothesis,
+    Proposal,
+    Approval,
+    ActionResult,
+}
+
 /// Projected admissions only. Raw memory never crosses this boundary.
 #[derive(serde::Serialize)]
 pub struct HistoryItem {
@@ -58,6 +92,12 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     fn resident_status(&self) -> Option<ResidentStatus> {
+        None
+    }
+
+    /// Supply a fresh, authorized and audited projection. Return None for
+    /// missing wiring, denied access, or any unknown field or failed audit.
+    fn coarse_resident_status(&self) -> Option<CoarseResidentStatus> {
         None
     }
 
@@ -94,6 +134,7 @@ impl Provider for Disconnected {
 const SNAPSHOT: &str = "context_snapshot";
 const STATUS: &str = "sensor_status";
 const RESIDENT_STATUS: &str = "resident_status";
+const COARSE_RESIDENT_STATUS: &str = "coarse_resident_status";
 const HISTORY: &str = "context_history";
 const ASK: &str = "ask_resident";
 const MAX_QUESTION_CHARS: usize = 512;
@@ -137,6 +178,11 @@ fn tools(provider: &impl Provider) -> Vec<Tool> {
         (
             STATUS,
             "Read sensor enablement and availability from the agent.",
+        ),
+        (
+            COARSE_RESIDENT_STATUS,
+            "Read the resident's running or paused state, pending proposal count bucket, \
+             and last episode kind when an authorized view is available.",
         ),
     ]
     .into_iter()
@@ -234,10 +280,14 @@ impl<P: Provider> Bridge<P> {
         if request.name == ASK {
             return self.ask(request);
         }
-        if request.arguments.is_some_and(|args| !args.is_empty()) {
+        if request.arguments.is_some_and(|args| !args.is_empty())
+            || request.input_responses.is_some()
+            || request.request_state.is_some()
+        {
             return Err(ErrorData::invalid_params("No arguments accepted", None));
         }
         let result = match request.name.as_ref() {
+            COARSE_RESIDENT_STATUS => self.0.coarse_resident_status().map(|status| json!(status)),
             SNAPSHOT => self.0.snapshot().and_then(|mut snapshot| {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -454,6 +504,278 @@ mod tests {
                 })
             );
         }
+    }
+
+    struct CoarseStatusFixture {
+        status: Option<CoarseResidentStatus>,
+        calls: AtomicUsize,
+    }
+
+    impl Provider for CoarseStatusFixture {
+        fn coarse_resident_status(&self) -> Option<CoarseResidentStatus> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.status
+        }
+
+        fn resident_status(&self) -> Option<ResidentStatus> {
+            panic!("coarse status must not read legacy health")
+        }
+
+        fn snapshot(&self) -> Option<ContextSnapshot> {
+            panic!("coarse status must not read context")
+        }
+
+        fn sensors(&self) -> Option<Vec<SensorStatus>> {
+            panic!("coarse status must not read sensors")
+        }
+
+        fn history(&self) -> Option<Vec<HistoryItem>> {
+            panic!("coarse status must not read history")
+        }
+
+        fn ask(&self, _question: &str, _include_context: bool) -> Option<AskAnswer> {
+            panic!("coarse status must not invoke ask")
+        }
+    }
+
+    #[test]
+    fn coarse_status_covers_all_variants_and_leaks_no_content() {
+        let cases = [
+            (
+                ResidentState::Running,
+                PendingProposalCountBucket::Zero,
+                None,
+                "running",
+                "zero",
+                json!(null),
+            ),
+            (
+                ResidentState::Running,
+                PendingProposalCountBucket::One,
+                Some(EpisodeKind::Fact),
+                "running",
+                "one",
+                json!("fact"),
+            ),
+            (
+                ResidentState::Paused,
+                PendingProposalCountBucket::One,
+                Some(EpisodeKind::Hypothesis),
+                "paused",
+                "one",
+                json!("hypothesis"),
+            ),
+            (
+                ResidentState::Running,
+                PendingProposalCountBucket::TwoOrMore,
+                Some(EpisodeKind::Proposal),
+                "running",
+                "two_or_more",
+                json!("proposal"),
+            ),
+            (
+                ResidentState::Paused,
+                PendingProposalCountBucket::TwoOrMore,
+                Some(EpisodeKind::Approval),
+                "paused",
+                "two_or_more",
+                json!("approval"),
+            ),
+            (
+                ResidentState::Running,
+                PendingProposalCountBucket::TwoOrMore,
+                Some(EpisodeKind::ActionResult),
+                "running",
+                "two_or_more",
+                json!("action_result"),
+            ),
+        ];
+
+        struct RichButIsolatedProvider(Option<CoarseResidentStatus>);
+        impl Provider for RichButIsolatedProvider {
+            fn coarse_resident_status(&self) -> Option<CoarseResidentStatus> {
+                self.0
+            }
+            fn snapshot(&self) -> Option<ContextSnapshot> {
+                let mut snap = view();
+                snap.facts[0].payload = json!({
+                    "title": "Secret Window Title",
+                    "path": "C:\\Users\\alice\\secret.txt",
+                    "content": "ghp_secret_marker alice@example.invalid"
+                });
+                Some(snap)
+            }
+            fn sensors(&self) -> Option<Vec<SensorStatus>> {
+                Some(vec![SensorStatus {
+                    sensor_id: "Secret Window Title".into(),
+                    enabled: true,
+                    availability: Availability::Observed,
+                }])
+            }
+            fn history(&self) -> Option<Vec<HistoryItem>> {
+                Some(vec![HistoryItem {
+                    kind: "episode",
+                    text: "/home/alice/.ssh/id_rsa".into(),
+                }])
+            }
+            fn ask(&self, _: &str, _: bool) -> Option<AskAnswer> {
+                Some(AskAnswer {
+                    answer: "Secret Window Title".into(),
+                    context_included: false,
+                    as_of_ms: None,
+                })
+            }
+        }
+
+        let listed_disconnected =
+            serde_json::to_vec(&ListToolsResult::with_all_items(tools(&Disconnected))).unwrap();
+        for (state, bucket, kind, expected_state, expected_bucket, expected_kind) in cases {
+            let status = CoarseResidentStatus {
+                state,
+                pending_proposal_count_bucket: bucket,
+                last_episode_kind: kind,
+            };
+            let bridge = Bridge(RichButIsolatedProvider(Some(status)));
+            assert_eq!(
+                serde_json::to_vec(&ListToolsResult::with_all_items(tools(&bridge.0))).unwrap(),
+                listed_disconnected
+            );
+            let result = bridge
+                .invoke(CallToolRequestParams::new(COARSE_RESIDENT_STATUS))
+                .unwrap();
+            assert_eq!(result.is_error, Some(false));
+            let expected = json!({
+                "state": expected_state,
+                "pending_proposal_count_bucket": expected_bucket,
+                "last_episode_kind": expected_kind,
+            });
+            assert_eq!(result.structured_content.as_ref(), Some(&expected));
+            assert_eq!(
+                result
+                    .structured_content
+                    .as_ref()
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            let wire = json!(result).to_string();
+            for forbidden in [
+                "Secret Window Title",
+                "C:\\Users\\alice\\secret.txt",
+                "/home/alice/.ssh/id_rsa",
+                "ghp_secret_marker",
+                "alice@example.invalid",
+            ] {
+                assert!(!wire.contains(forbidden));
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_status_is_listed_and_returns_only_the_typed_projection() {
+        for (state, bucket, kind, expected) in [
+            (
+                ResidentState::Running,
+                PendingProposalCountBucket::TwoOrMore,
+                Some(EpisodeKind::ActionResult),
+                json!({
+                    "state": "running",
+                    "pending_proposal_count_bucket": "two_or_more",
+                    "last_episode_kind": "action_result"
+                }),
+            ),
+            (
+                ResidentState::Paused,
+                PendingProposalCountBucket::Zero,
+                None,
+                json!({
+                    "state": "paused",
+                    "pending_proposal_count_bucket": "zero",
+                    "last_episode_kind": null
+                }),
+            ),
+        ] {
+            let bridge = Bridge(CoarseStatusFixture {
+                status: Some(CoarseResidentStatus {
+                    state,
+                    pending_proposal_count_bucket: bucket,
+                    last_episode_kind: kind,
+                }),
+                calls: AtomicUsize::new(0),
+            });
+            let tool = json!(bridge.get_tool(COARSE_RESIDENT_STATUS).unwrap());
+            assert_eq!(
+                tool,
+                json!(
+                    Bridge(Disconnected)
+                        .get_tool(COARSE_RESIDENT_STATUS)
+                        .unwrap()
+                )
+            );
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["openWorldHint"], false);
+            assert_eq!(
+                tool["inputSchema"],
+                json!({"type":"object","properties":{},"additionalProperties":false})
+            );
+            assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 0);
+            let request = CallToolRequestParams::new(COARSE_RESIDENT_STATUS)
+                .with_arguments(Default::default());
+            let result = bridge.invoke(request).unwrap();
+            assert_eq!(result.is_error, Some(false));
+            assert_eq!(result.structured_content.as_ref(), Some(&expected));
+            let content = json!(result)["content"].clone();
+            assert_eq!(
+                content,
+                json!([{"type":"text","text":expected.to_string()}])
+            );
+            assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn coarse_status_rejects_payloads_and_collapses_missing_views() {
+        let request = || CallToolRequestParams::new(COARSE_RESIDENT_STATUS);
+        let bridge = Bridge(CoarseStatusFixture {
+            status: None,
+            calls: AtomicUsize::new(0),
+        });
+        for forged in [
+            request().with_arguments(
+                json!({"session":"unlocked","title":"private title","path":"private path"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            request().with_request_state("private continuation"),
+            request().with_input_responses(Default::default()),
+        ] {
+            assert_eq!(
+                json!(bridge.invoke(forged).unwrap_err()),
+                json!({"code":-32602,"message":"No arguments accepted"})
+            );
+        }
+        assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 0);
+
+        // Denial and unknown state are both absent projections at this boundary.
+        let unavailable = json!({"availability":"unavailable"});
+        let refused = json!(bridge.invoke(request()).unwrap());
+        assert_eq!(
+            refused,
+            json!({
+                "resultType":"complete",
+                "isError":true,
+                "structuredContent":unavailable,
+                "content":[{"type":"text","text":unavailable.to_string()}]
+            })
+        );
+        assert_eq!(
+            json!(Bridge(Disconnected).invoke(request()).unwrap()),
+            refused
+        );
+        assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
