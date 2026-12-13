@@ -26,7 +26,7 @@ libc = "0.2.191"
 sha2.workspace = true
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
-    "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop",
+    "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RemoteDesktop",
 ] }
 
 [dev-dependencies]

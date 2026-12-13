@@ -351,43 +351,74 @@ impl Listener for SocketListener {
     }
 
     fn accept(&self) -> io::Result<(Role, UnixStream)> {
-        self.accept_with_priority(Role::Ui)
+        self.accept_for_serve(Role::Ui)
     }
 
     fn accept_for_serve(&self, preferred: Role) -> io::Result<(Role, UnixStream)> {
-        self.accept_with_priority(preferred)
+        self.accept_with_priority(preferred, None)?
+            .ok_or_else(|| io::ErrorKind::Interrupted.into())
+    }
+}
+
+impl StoppableListener for SocketListener {
+    fn accept_until(
+        &self,
+        preferred: Role,
+        stopping: &dyn Fn() -> bool,
+    ) -> io::Result<Option<(Role, UnixStream)>> {
+        self.accept_with_priority(preferred, Some(stopping))
     }
 }
 
 impl SocketListener {
-    fn accept_with_priority(&self, preferred: Role) -> io::Result<(Role, UnixStream)> {
-        let Some(ui) = &self.ui else {
-            return Ok((Role::Mcp, bounded(self.mcp.socket.accept()?.0)?));
-        };
-        let mut endpoints = [(Role::Ui, ui), (Role::Mcp, &self.mcp)];
+    fn accept_with_priority(
+        &self,
+        preferred: Role,
+        stopping: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<Option<(Role, UnixStream)>> {
+        let mut endpoints = [(Role::Ui, self.ui.as_ref()), (Role::Mcp, Some(&self.mcp))];
         if preferred == Role::Mcp {
             endpoints.swap(0, 1);
         }
         let mut fds = endpoints.map(|(_, endpoint)| libc::pollfd {
-            fd: endpoint.socket.as_raw_fd(),
+            fd: endpoint.map_or(-1, |endpoint| endpoint.socket.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         });
         loop {
+            if stopping.is_some_and(|stop| stop()) {
+                return Ok(None);
+            }
+            let timeout_ms = if stopping.is_some() { 1_000 } else { -1 };
             // SAFETY: both descriptors remain live and poll has exactly two entries.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            if ready < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(err);
             }
+            if ready == 0 {
+                continue;
+            }
+            if stopping.is_some_and(|stop| stop()) {
+                return Ok(None);
+            }
             let (role, endpoint) = fds
                 .iter()
                 .zip(endpoints)
-                .find_map(|(fd, endpoint)| (fd.revents & libc::POLLIN != 0).then_some(endpoint))
+                .find_map(|(fd, (role, endpoint))| {
+                    endpoint
+                        .filter(|_| fd.revents & libc::POLLIN != 0)
+                        .map(|endpoint| (role, endpoint))
+                })
                 .ok_or_else(|| io::Error::other("IPC listener unavailable"))?;
-            return Ok((role, bounded(endpoint.socket.accept()?.0)?));
+            match endpoint.socket.accept() {
+                Ok((stream, _)) => return Ok(Some((role, bounded(stream)?))),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
         }
     }
 }

@@ -1,6 +1,12 @@
 #![cfg(unix)]
 
-use cyberspine_agent::Agent;
+use cyberspine_agent::{
+    Agent, ResidentController,
+    resident::{
+        Clock, Pause, Session,
+        desktop::{PollSelection, PollSource, PollUnavailable},
+    },
+};
 use cyberspine_core::{Availability, Fact, PrivacyLevel};
 use cyberspine_ipc::{Client, Server};
 use cyberspine_mcp::Provider;
@@ -15,6 +21,10 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, TryRecvError},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -39,7 +49,10 @@ impl Dir {
         self.0.join("agent.sock")
     }
     fn exchange(&self, size: u32, body: &[u8]) -> Vec<u8> {
-        let mut stream = UnixStream::connect(self.socket()).unwrap();
+        self.exchange_at("agent.sock", size, body)
+    }
+    fn exchange_at(&self, socket: &str, size: u32, body: &[u8]) -> Vec<u8> {
+        let mut stream = UnixStream::connect(self.0.join(socket)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -55,6 +68,109 @@ impl Drop for Dir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn coarse_status_is_an_authenticated_payload_free_ui_read() {
+    struct DesktopSample;
+    impl PollSource for DesktopSample {
+        fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+            Ok("private-app-canary.exe".into())
+        }
+        fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+            Ok(35)
+        }
+    }
+
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0).unwrap();
+    let clock = Clock {
+        unix_ms: 12_345,
+        offset_minutes_east: 0,
+    };
+    let mut host = ResidentController::start_with_desktop(
+        clock,
+        vec![],
+        DesktopSample,
+        PollSelection {
+            foreground: true,
+            idle: true,
+        },
+    )
+    .unwrap();
+    assert!(host.poll_with_session(clock, 0, Session::Unlocked).unwrap() > 0);
+    host.pause(clock, Pause::Full);
+    let audit_before = host.verify_empty_audit_details().unwrap();
+    let host = Arc::new(Mutex::new(host));
+    let count = Arc::new(Mutex::new(Some(7)));
+    let provider = ResidentController::coarse_status_provider(&host, {
+        let count = Arc::clone(&count);
+        move || Some((clock, Session::Unlocked, *count.lock().unwrap()))
+    });
+    let client = Client::open_ui(&dir.0).unwrap();
+    let ui_token: Vec<u8> = fs::read(dir.0.join("ui.token")).unwrap();
+    let request = |socket, token: &[u8]| {
+        let body = json!({"version":1,"method":"coarse_resident_status","token":token}).to_string();
+        dir.exchange_at(socket, body.len() as u32, body.as_bytes())
+    };
+    let expected = json!({
+        "state": "paused",
+        "pending_proposal_count_bucket": "two_or_more",
+        "last_episode_kind": "fact"
+    });
+    // Keep each group within the two-worker per-role admission limit.
+    let exchange_group = |test: &dyn Fn()| {
+        let (stop, watch_stop) = mpsc::channel::<()>();
+        let server = &server;
+        let provider = &provider;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                server
+                    .serve_coarse_until(provider, || {
+                        watch_stop.try_recv() == Err(TryRecvError::Disconnected)
+                    })
+                    .unwrap();
+            });
+            let _stop_on_exit = stop;
+            test();
+        });
+    };
+    exchange_group(&|| {
+        let frame = request("ui.sock", &ui_token);
+        assert_eq!(frame[..4], ((frame.len() - 4) as u32).to_be_bytes());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame[4..]).unwrap(),
+            json!({"version": 1, "result": {"coarse_resident_status": expected}})
+        );
+        assert_eq!(json!(client.coarse_resident_status().unwrap()), expected);
+    });
+    exchange_group(&|| {
+        assert!(request("agent.sock", &dir.token()).is_empty());
+        assert!(request("ui.sock", &dir.token()).is_empty());
+        let missing_token = br#"{"version":1,"method":"coarse_resident_status"}"#;
+        assert!(
+            dir.exchange_at("ui.sock", missing_token.len() as u32, missing_token)
+                .is_empty()
+        );
+    });
+    exchange_group(&|| {
+        *count.lock().unwrap() = Some(0);
+        assert_eq!(
+            json!(client.coarse_resident_status().unwrap())["pending_proposal_count_bucket"],
+            "zero"
+        );
+        *count.lock().unwrap() = None;
+        assert!(client.coarse_resident_status().is_none());
+    });
+    assert_eq!(server.shed_connections(cyberspine_ipc::Role::Ui), 0);
+    assert_eq!(server.shed_connections(cyberspine_ipc::Role::Mcp), 0);
+    drop(server);
+    assert!(!dir.0.join("ui.sock").exists());
+    assert_eq!(
+        host.lock().unwrap().verify_empty_audit_details().unwrap() - audit_before,
+        4,
+        "only authenticated Ui reads reach the resident"
+    );
 }
 
 #[test]
