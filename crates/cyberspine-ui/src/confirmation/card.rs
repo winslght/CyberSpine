@@ -134,4 +134,5 @@ fn display_label(name: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
+#[path = "card/tests.rs"]
 mod tests;

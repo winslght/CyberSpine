@@ -1,8 +1,9 @@
 //! Exercise the portable modules without adding Cargo edges to the approval crate.
+#[path = "../../cyberspine-ui/src/confirmation.rs"]
+pub mod confirmation;
 #[path = "../../cyberspine-executor/src/lib.rs"]
 pub mod executor;
-#[path = "../../cyberspine-ui/src/confirmation.rs"]
-pub mod ui;
+pub use confirmation as ui;
 
 use cyberspine_actions::{
     ApprovalBook, Error, IdentityDigests, OpenWorkspace, ProposalId, Registry, Source, State,
