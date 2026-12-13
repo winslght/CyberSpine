@@ -45,8 +45,8 @@ impl DurationBucket {
     fn from_millis(duration_ms: u64) -> Self {
         match duration_ms {
             ..Self::ONE_MINUTE_MS => Self::UnderMinute,
-            ..Self::FIVE_MINUTES_MS => Self::OneToFiveMinutes,
-            ..Self::THIRTY_MINUTES_MS => Self::FiveToThirtyMinutes,
+            Self::ONE_MINUTE_MS..Self::FIVE_MINUTES_MS => Self::OneToFiveMinutes,
+            Self::FIVE_MINUTES_MS..Self::THIRTY_MINUTES_MS => Self::FiveToThirtyMinutes,
             _ => Self::ThirtyMinutesOrMore,
         }
     }
