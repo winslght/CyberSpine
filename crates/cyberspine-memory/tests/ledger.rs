@@ -53,6 +53,9 @@ fn full_old_batch_preserves_order_counts_and_bidirectional_provenance() {
     assert_eq!(run(&mut l, Internal, 14, 2).folded, 0);
     assert_eq!(run(&mut l, Internal, 50, 2).expired, 1);
     assert_eq!(l.tombstone(Internal, summary), Some(Tombstone::Expired));
+    let rows = l.recall(13, Internal, 10);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, c);
     assert_eq!(
         l.tombstone(Internal, a),
         Some(Tombstone::FoldedInto(summary))
@@ -192,12 +195,29 @@ fn time_boundaries_and_cross_label_order() {
     let new = add(&mut l, Public, 2, 50);
     assert_eq!(l.recall(2, Restricted, 1)[0].id, new);
     assert_eq!(l.recall(1, Restricted, 1)[0].id, old);
+    assert!(l.recall(1, Restricted, 0).is_empty());
     assert_eq!(
         l.append(2, 2, Public, User, Kind::Fact, DigestRef([0; 32])),
         Err(Error::AlreadyExpired)
     );
     let backwards = l.pass(Public, 1, 0, 2).unwrap();
     assert_eq!(l.compact(backwards), Err(Error::ClockRegression));
+}
+
+#[test]
+fn future_timestamps_tie_with_now_by_stable_id() {
+    let mut l = Ledger::default();
+    let far = add(&mut l, Public, u64::MAX - 1, u64::MAX);
+    let near = add(&mut l, Internal, 11, 50);
+    let older_id = add(&mut l, Restricted, 10, 50);
+    let newer_id = add(&mut l, Restricted, 10, 50);
+    let rows = l.recall(10, Restricted, 4);
+    assert_eq!(
+        rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [newer_id, older_id, near, far]
+    );
+    assert_eq!(l.recall(10, Restricted, 4), rows);
+    assert_eq!(l.recall(10, Restricted, 2), rows[..2]);
 }
 
 #[test]
