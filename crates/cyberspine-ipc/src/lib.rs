@@ -21,9 +21,10 @@ mod ask_ui;
 pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
-    CoarseResidentStatus, DraftAbsenceReason, DraftAbsenceReasonProvider, EpisodeKind,
-    PendingProposalCountBucket, PerceptionFreshness, PerceptionHeartbeatProvider, ResidentState,
-    SituationProvider, SituationStatus, UiResidentStatus,
+    CoarseResidentStatus, DailyCount, DailyCountsBucket, DailyCountsProvider, DraftAbsenceReason,
+    DraftAbsenceReasonProvider, EpisodeKind, PendingProposalCountBucket, PerceptionFreshness,
+    PerceptionHeartbeatProvider, ResidentState, SituationProvider, SituationStatus,
+    UiResidentStatus,
 };
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
@@ -388,6 +389,7 @@ pub struct ReadServer<L> {
     escalation_draft: Option<Arc<dyn EscalationDraftProvider>>,
     perception_heartbeat: Option<Arc<dyn PerceptionHeartbeatProvider>>,
     draft_absence_reason: Option<Arc<dyn DraftAbsenceReasonProvider>>,
+    daily_counts: Option<Arc<dyn DailyCountsProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -476,6 +478,12 @@ impl<L: Listener> ReadServer<L> {
         provider: Arc<dyn DraftAbsenceReasonProvider>,
     ) -> Self {
         self.draft_absence_reason = Some(provider);
+        self
+    }
+
+    /// Attach the resident's daily counts provider for the authenticated Ui status read.
+    pub fn with_daily_counts_provider(mut self, provider: Arc<dyn DailyCountsProvider>) -> Self {
+        self.daily_counts = Some(provider);
         self
     }
 
@@ -668,6 +676,13 @@ impl<L: Listener> ReadServer<L> {
                             .as_deref()
                             .map(|provider| {
                                 coarse_status::read_draft_absence_reason(provider, timeout, &now)
+                            })
+                            .unwrap_or_default(),
+                        daily_counts: self
+                            .daily_counts
+                            .as_deref()
+                            .map(|provider| {
+                                coarse_status::read_daily_counts(provider, timeout, &now)
                             })
                             .unwrap_or_default(),
                     })
@@ -891,7 +906,7 @@ impl<C: Connector> ReadClient<C> {
         self.ui_resident_status().map(Into::into)
     }
 
-    /// Ui-role status read with the resident's judgment, draft status, and perception freshness.
+    /// Ui-role read of the resident's status, including today's activity counts.
     pub fn ui_resident_status(&self) -> Option<UiResidentStatus> {
         if self.role != Role::Ui {
             return None;

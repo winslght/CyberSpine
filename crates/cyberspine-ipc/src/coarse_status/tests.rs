@@ -405,6 +405,159 @@ fn wire_draft_absence_reason_round_trips_only_coarse_codes() {
     }
 }
 
+struct DailyCounts(Option<DailyCountsBucket>);
+
+impl DailyCountsProvider for DailyCounts {
+    fn daily_counts(&self) -> Option<DailyCountsBucket> {
+        self.0
+    }
+}
+
+fn daily_counts_sample() -> DailyCountsBucket {
+    DailyCountsBucket::Counts {
+        rounds: DailyCount::from_capped_count(99).unwrap(),
+        quiet: DailyCount::from_capped_count(0).unwrap(),
+        escalated: DailyCount::from_capped_count(99).unwrap(),
+    }
+}
+
+#[test]
+fn ui_status_distinguishes_recorded_counts_no_data_and_unknown() {
+    use DailyCountsBucket::{NoData, Unknown};
+    let counts = daily_counts_sample();
+    for (provider, expected) in [
+        (None, Unknown {}),
+        (Some(DailyCounts(None)), Unknown {}),
+        (Some(DailyCounts(Some(Unknown {}))), Unknown {}),
+        (Some(DailyCounts(Some(NoData {}))), NoData {}),
+        (Some(DailyCounts(Some(counts))), counts),
+    ] {
+        let (mut server, client) = pair(Role::Ui).unwrap();
+        if let Some(provider) = provider {
+            server = server.with_daily_counts_provider(Arc::new(provider));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (role, stream) = server.listener.accept().unwrap();
+                let peer = server.listener.identity(&stream);
+                server
+                    .handle(
+                        role,
+                        stream,
+                        peer,
+                        Reads::CoarseStatus(&Resident),
+                        server.timeout,
+                        Instant::now,
+                    )
+                    .unwrap();
+            });
+            assert_eq!(client.ui_resident_status().unwrap().daily_counts, expected);
+        });
+    }
+}
+
+#[test]
+fn failed_daily_counts_reads_use_unknown() {
+    struct Panicking;
+
+    impl DailyCountsProvider for Panicking {
+        fn daily_counts(&self) -> Option<DailyCountsBucket> {
+            panic!("test provider panicked");
+        }
+    }
+
+    let timeout = Duration::from_millis(10);
+    assert_eq!(
+        read_daily_counts(&Panicking, timeout, &Instant::now),
+        DailyCountsBucket::Unknown {},
+    );
+
+    let simulated_time = Cell::new(Instant::now());
+    let now = || {
+        let time = simulated_time.get();
+        simulated_time.set(time + timeout);
+        time
+    };
+    assert_eq!(
+        read_daily_counts(&DailyCounts(Some(daily_counts_sample())), timeout, &now),
+        DailyCountsBucket::Unknown {},
+    );
+}
+
+#[test]
+fn wire_daily_counts_preserves_independent_cap_flags_and_fits_status_frame() {
+    let mut reply = json!({
+        "version": VERSION,
+        "result": { METHOD: {
+            "state": "running",
+            "pending_proposal_count_bucket": "two_or_more",
+            "last_episode_kind": "action_result",
+            "situation": "unjudged_unavailable_telemetry",
+            "escalation_draft": {
+                "category": "escalate",
+                "reason": "offline_sustained",
+                "duration": "one_minute_or_more",
+            },
+            "perception_freshness": "recent",
+            "draft_absence_reason": "unreadable",
+        }},
+    });
+    let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
+    let View::CoarseResidentStatus(status) = decoded.result else {
+        panic!("expected coarse status");
+    };
+    assert_eq!(status.daily_counts, DailyCountsBucket::Unknown {});
+
+    let counts = daily_counts_sample();
+    let counts_json = json!({
+        "status": "counts",
+        "rounds": {"count": 99, "capped": true},
+        "quiet": {"count": 0, "capped": false},
+        "escalated": {"count": 99, "capped": true},
+    });
+    for (wire, expected) in [
+        (json!({"status": "no_data"}), DailyCountsBucket::NoData {}),
+        (counts_json, counts),
+    ] {
+        reply["result"][METHOD]["daily_counts"] = wire;
+        let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
+        let View::CoarseResidentStatus(status) = &decoded.result else {
+            panic!("expected coarse status");
+        };
+        assert_eq!(status.daily_counts, expected);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
+        assert!(serde_json::to_vec(&decoded).unwrap().len() <= MAX_RESPONSE);
+    }
+
+    let DailyCountsBucket::Counts { rounds, quiet, .. } = counts else {
+        panic!("expected counts");
+    };
+    assert_eq!((rounds.count(), rounds.is_capped()), (99, true));
+    assert_eq!((quiet.count(), quiet.is_capped()), (0, false));
+}
+
+#[test]
+fn wire_daily_counts_rejects_invalid_counts_flags_and_extra_detail() {
+    for invalid in [
+        json!({"count": 100, "capped": true}),
+        json!({"count": 99, "capped": false}),
+        json!({"count": 98, "capped": true}),
+        json!({"count": 98}),
+        json!({"count": 98, "capped": false, "timestamp": 12}),
+    ] {
+        let mut counts = serde_json::to_value(daily_counts_sample()).unwrap();
+        counts["rounds"] = invalid;
+        assert!(serde_json::from_value::<DailyCountsBucket>(counts).is_err());
+    }
+    for invalid in [
+        json!({"status": "no_data", "timestamp": 12}),
+        json!({"status": "unknown", "content": "text"}),
+        json!({"status": "counts", "rounds": {"count": 1, "capped": false}}),
+    ] {
+        assert!(serde_json::from_value::<DailyCountsBucket>(invalid).is_err());
+    }
+}
+
 #[test]
 fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
     struct MustNotRun;
@@ -439,15 +592,27 @@ fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
         }
     }
 
+    #[derive(Default)]
+    struct DailyCountsSpy(AtomicBool);
+
+    impl DailyCountsProvider for DailyCountsSpy {
+        fn daily_counts(&self) -> Option<DailyCountsBucket> {
+            self.0.store(true, Ordering::Relaxed);
+            Some(DailyCountsBucket::NoData {})
+        }
+    }
+
     for role in [Role::Mcp, Role::Ui] {
         let (server, mut client) = pair(role).unwrap();
         let heartbeat = Arc::new(HeartbeatSpy::default());
         let draft_absence = Arc::new(DraftAbsenceSpy::default());
+        let daily_counts = Arc::new(DailyCountsSpy::default());
         let server = server
             .with_situation_provider(Arc::new(MustNotRun))
             .with_escalation_draft_provider(Arc::new(MustNotRun))
             .with_perception_heartbeat_provider(heartbeat.clone())
-            .with_draft_absence_reason_provider(draft_absence.clone());
+            .with_draft_absence_reason_provider(draft_absence.clone())
+            .with_daily_counts_provider(daily_counts.clone());
         client.token = [1; 32]; // Valid MCP token only.
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -469,5 +634,6 @@ fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
         });
         assert!(!heartbeat.0.load(Ordering::Relaxed));
         assert!(!draft_absence.0.load(Ordering::Relaxed));
+        assert!(!daily_counts.0.load(Ordering::Relaxed));
     }
 }

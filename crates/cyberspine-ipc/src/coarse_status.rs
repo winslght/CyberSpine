@@ -12,7 +12,8 @@ use std::{
 use crate::escalation_draft::{self, EscalationDraftSummary};
 
 pub(super) const METHOD: &str = "coarse_resident_status";
-pub(super) const MAX_RESPONSE: usize = 512;
+// Keep the existing status budget and allow up to 160 more bytes for the counts projection.
+pub(super) const MAX_RESPONSE: usize = 512 + 160;
 
 /// Supplies the current resident judgment through the authenticated Ui status
 /// read. Return None when there is no current assessment to report.
@@ -32,20 +33,7 @@ pub(super) fn read_perception_freshness(
     timeout: Duration,
     now: &impl Fn() -> Instant,
 ) -> PerceptionFreshness {
-    let start = now();
-    match catch_unwind(AssertUnwindSafe(|| provider.perception_freshness())) {
-        Ok(freshness) if now().saturating_duration_since(start) < timeout => {
-            freshness.unwrap_or_default()
-        }
-        Ok(_) => PerceptionFreshness::Unknown,
-        Err(payload) => {
-            // A custom panic payload may itself panic when dropped.
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                std::mem::forget(payload);
-            }
-            PerceptionFreshness::Unknown
-        }
-    }
+    read_cached_projection(|| provider.perception_freshness(), timeout, now)
 }
 
 /// Supplies the resident's current draft absence reason for the authenticated
@@ -60,19 +48,110 @@ pub(super) fn read_draft_absence_reason(
     timeout: Duration,
     now: &impl Fn() -> Instant,
 ) -> DraftAbsenceReason {
+    read_cached_projection(|| provider.draft_absence_reason(), timeout, now)
+}
+
+/// Supplies today's coarse counts for the authenticated Ui status read.
+/// Read a cached projection without blocking. Return NoData only when
+/// today's records were checked and there were none. Return None if unreadable.
+pub trait DailyCountsProvider: Send + Sync {
+    fn daily_counts(&self) -> Option<DailyCountsBucket>;
+}
+
+pub(super) fn read_daily_counts(
+    provider: &dyn DailyCountsProvider,
+    timeout: Duration,
+    now: &impl Fn() -> Instant,
+) -> DailyCountsBucket {
+    read_cached_projection(|| provider.daily_counts(), timeout, now)
+}
+
+fn read_cached_projection<T: Default>(
+    read: impl FnOnce() -> Option<T>,
+    timeout: Duration,
+    now: &impl Fn() -> Instant,
+) -> T {
     let start = now();
-    match catch_unwind(AssertUnwindSafe(|| provider.draft_absence_reason())) {
-        Ok(reason) if now().saturating_duration_since(start) < timeout => {
-            reason.unwrap_or_default()
-        }
-        Ok(_) => DraftAbsenceReason::Unknown,
+    match catch_unwind(AssertUnwindSafe(read)) {
+        Ok(value) if now().saturating_duration_since(start) < timeout => value.unwrap_or_default(),
+        Ok(_) => T::default(),
         Err(payload) => {
             // A custom panic payload may itself panic when dropped.
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
                 std::mem::forget(payload);
             }
-            DraftAbsenceReason::Unknown
+            T::default()
         }
+    }
+}
+
+/// Evidence available for today's activity counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DailyCountsBucket {
+    Unknown {},
+    NoData {},
+    Counts {
+        rounds: DailyCount,
+        quiet: DailyCount,
+        escalated: DailyCount,
+    },
+}
+
+impl Default for DailyCountsBucket {
+    fn default() -> Self {
+        Self::Unknown {}
+    }
+}
+
+impl DailyCountsBucket {
+    fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown {})
+    }
+}
+
+/// An exact count below 99, or a capped count representing 99 or more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DailyCountWire")]
+pub struct DailyCount {
+    count: u8,
+    capped: bool,
+}
+
+impl DailyCount {
+    const CAP: u8 = 99;
+
+    /// Accept a source count already capped at 99, where 99 means 99 or more.
+    pub fn from_capped_count(count: u8) -> Option<Self> {
+        (count <= Self::CAP).then_some(Self {
+            count,
+            capped: count == Self::CAP,
+        })
+    }
+
+    pub fn count(self) -> u8 {
+        self.count
+    }
+
+    pub fn is_capped(self) -> bool {
+        self.capped
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DailyCountWire {
+    count: u8,
+    capped: bool,
+}
+
+impl TryFrom<DailyCountWire> for DailyCount {
+    type Error = &'static str;
+
+    fn try_from(wire: DailyCountWire) -> Result<Self, Self::Error> {
+        Self::from_capped_count(wire.count)
+            .filter(|count| count.is_capped() == wire.capped)
+            .ok_or("invalid daily count or cap flag")
     }
 }
 
@@ -108,6 +187,9 @@ pub struct UiResidentStatus {
         with = "DraftAbsence"
     )]
     pub draft_absence_reason: DraftAbsenceReason,
+    /// Responses without a daily counts projection decode as unknown.
+    #[serde(default, skip_serializing_if = "DailyCountsBucket::is_unknown")]
+    pub daily_counts: DailyCountsBucket,
 }
 
 fn perception_is_unknown(value: &PerceptionFreshness) -> bool {
