@@ -1,7 +1,7 @@
 use super::{WakeExplanation, WakeReason};
 use std::time::Duration;
 
-const LONG_IDLE: Duration = Duration::from_secs(5 * 60);
+const LONG_IDLE: Duration = Duration::from_secs(30 * 60);
 // The regular loop has no minimum confidence. One notch is 100 thousandths.
 const BATTERY_MIN_CONFIDENCE_MILLI: u16 = 100;
 
@@ -14,9 +14,21 @@ pub enum Activity {
     Locked,
     #[default]
     Unknown,
+    /// The caller supplied an unknown or unrecognized idle bucket.
+    IdleBucketUnknown,
 }
 
 impl Activity {
+    /// Convert the caller's current coarse idle fact value.
+    pub fn from_idle_bucket(bucket: &str) -> Self {
+        match bucket {
+            "active" => Self::Active,
+            "1-5m" | "5-30m" => Self::Idle { long: false },
+            "30m+" => Self::Idle { long: true },
+            _ => Self::IdleBucketUnknown,
+        }
+    }
+
     /// Bucket a known idle duration without retaining the duration.
     pub fn idle_for(duration: Duration) -> Self {
         Self::Idle {
@@ -72,6 +84,7 @@ impl CoarseContext {
     /// Decide from current coarse observations and the candidate's confidence (0–1,000).
     /// A known lock always suppresses. Trusted urgency bypasses long-idle suppression.
     /// An unknown session reports its own reason when the other checks allow escalation.
+    /// An unknown idle bucket preserves the fallback decision and explains any suppression.
     #[must_use]
     pub fn decide_escalation(
         self,
@@ -90,25 +103,36 @@ impl CoarseContext {
                 ..
             } => (Suppress, WakeReason::LockedSuppressed),
             Self {
-                connectivity: Connectivity::Offline,
-                ..
-            } => (Defer, WakeReason::OfflineDeferred),
-            Self {
                 activity: Activity::Idle { long: true },
                 ..
             } if !urgent => (Suppress, WakeReason::LongIdleSuppressed),
             Self {
+                connectivity: Connectivity::Offline,
+                ..
+            } => (
+                Defer,
+                self.idle_fallback_reason()
+                    .unwrap_or(WakeReason::OfflineDeferred),
+            ),
+            Self {
                 power: Power::Battery,
                 ..
-            } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => {
-                (Suppress, WakeReason::BatteryThreshold)
-            }
+            } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => (
+                Suppress,
+                self.idle_fallback_reason()
+                    .unwrap_or(WakeReason::BatteryThreshold),
+            ),
             Self {
                 session_lock: SessionLock::Unknown,
                 ..
             } => (AllowEscalation, WakeReason::SessionLockUnknown),
             _ => (AllowEscalation, WakeReason::CoarseContextClear),
         }
+    }
+
+    pub(crate) fn idle_fallback_reason(self) -> Option<WakeReason> {
+        (self.activity == Activity::IdleBucketUnknown && self.session_lock != SessionLock::Locked)
+            .then_some(WakeReason::IdleBucketUnknown)
     }
 
     pub(crate) fn escalation_check(

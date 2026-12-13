@@ -102,7 +102,7 @@ impl CognitionLoop {
     }
 
     /// Caller supplies time. Only validated results advance the summary.
-    /// Use `step_with_context` to supply a session lock observation and receive the gate reason.
+    /// Use `step_with_context` to supply coarse observations and receive the gate reason.
     pub fn step(
         &mut self,
         now: TimestampMs,
@@ -201,6 +201,11 @@ impl CognitionLoop {
                 }
             }
         };
+        if matches!(outcome, Outcome::Suppressed) && explanation.is_none() {
+            explanation = context
+                .idle_fallback_reason()
+                .map(|reason| WakeExplanation::new(reason, 0));
+        }
         self.summary = Some(local.summary.clone());
         Ok((Step { local, outcome }, explanation))
     }
