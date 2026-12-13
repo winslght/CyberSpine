@@ -1,5 +1,7 @@
+use std::time::Instant;
+
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
-use cyberspine_ui::status_window::StatusWindowCard;
+use cyberspine_ui::status_window::{StatusWindowCard, StatusWindowSource};
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -88,10 +90,28 @@ fn render_card(card: StatusWindowCard, tokens: FluentTokens) -> Div {
 
 struct StatusWindow {
     opaque: bool,
+    // Replace on each resident update or disconnect, then notify the view.
+    source: StatusWindowSource,
+    expiry: Option<(Instant, Task<()>)>,
 }
 
 impl Render for StatusWindow {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let expires_at = self.source.fresh_until(now);
+        if self.expiry.as_ref().map(|(deadline, _)| *deadline) != expires_at {
+            // Keep one redraw scheduled for the current deadline. Replacing the
+            // task cancels the previous redraw when the source changes.
+            self.expiry = expires_at.map(|deadline| {
+                let timer = cx.background_executor().timer(deadline.duration_since(now));
+                let task = cx.spawn(async move |view, cx| {
+                    timer.await;
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+                (deadline, task)
+            });
+        }
+
         let theme = match window.appearance() {
             WindowAppearance::Light | WindowAppearance::VibrantLight => FluentTheme::Light,
             WindowAppearance::Dark | WindowAppearance::VibrantDark => FluentTheme::Dark,
@@ -108,7 +128,7 @@ impl Render for StatusWindow {
             .font_family(tokens.typography.font_family)
             .text_color(color(tokens.colors.text_primary))
             .children(
-                StatusWindowCard::startup(theme)
+                StatusWindowCard::project(self.source, now, theme)
                     .into_iter()
                     .map(|card| render_card(card, tokens)),
             );
@@ -142,7 +162,11 @@ pub fn run() {
             cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
-                StatusWindow { opaque }
+                StatusWindow {
+                    opaque,
+                    source: StatusWindowSource::default(),
+                    expiry: None,
+                }
             })
         })
         .detach_and_log_err(cx);
