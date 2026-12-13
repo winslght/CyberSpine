@@ -1211,7 +1211,12 @@ mod tests {
 
     #[test]
     fn gated_foreground_episodes_create_one_review_per_cooldown() {
-        let initial = super::clock().unwrap();
+        // Fixed midday UTC: a real clock falls inside default quiet hours
+        // in the evening and suppresses the review this test expects.
+        let initial = Clock {
+            unix_ms: 1_797_249_600_000,
+            offset_minutes_east: 0,
+        };
         let scratch = Scratch::new();
         let path = scratch.0.join("approval.db");
         let mut reviews = WorkspaceReviews::open(&path, &[]).unwrap();
