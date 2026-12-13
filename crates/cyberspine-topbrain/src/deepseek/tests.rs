@@ -4,6 +4,9 @@ use cyberspine_core::Availability;
 use cyberspine_disclosure::TaintSet;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+mod curl;
+
 fn brief() -> EscalationBrief {
     EscalationBrief::for_current_context(Availability::Observed, Judgment::Prioritize, 0, 100)
         .unwrap()
@@ -142,6 +145,25 @@ fn absent_or_empty_environment_key_skips_request_construction() {
         assert!(reviewed.is_empty());
         assert!(audits.is_empty());
     }
+}
+
+#[test]
+fn built_in_adapter_is_unconfigured_without_a_key() {
+    let mut adapter = adapter(
+        ProviderId(1),
+        FixedClock(0),
+        Cancellation::default(),
+        TimeoutMs(1_000),
+    );
+    let result = GatedProvider {
+        provider: &mut adapter,
+        sensitive: &TaintSet::default(),
+        approve: &mut |_| panic!("review requested without a key"),
+        audit: &mut |_| panic!("dispatch audited without a key"),
+        on_block: &mut |_| panic!("disclosure checked without a key"),
+    }
+    .plan_deepseek_brief_with_env(&brief(), |_| None);
+    assert_eq!(result, Ok(Outcome::NotConfigured));
 }
 
 #[test]
