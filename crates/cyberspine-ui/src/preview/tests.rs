@@ -1,5 +1,6 @@
 use super::*;
 use crate::confirmation::MIN_FOCUSED_AGE;
+use crate::shell::episode::{Episode, StageState};
 use crate::shell::{AuditInput, Health, Snapshot};
 use cyberspine_core::review::{Identity, Requester, Status, WorkspaceReview};
 use std::time::Duration;
@@ -53,9 +54,116 @@ fn default_preview_shows_only_disconnected_and_empty_rows() {
             "No pending reviews",
             "Audit history   /   History unavailable",
             "Sensing unavailable   ·   Audit unavailable",
+            "Latest episode · No data (not connected)",
         ]
     );
     assert!(!frame.ticking);
+}
+
+fn apply_episode(
+    preview: &mut Preview,
+    sequence: u64,
+    episode: LatestEpisode,
+    now: Instant,
+) -> bool {
+    preview.shell.apply_with_episode(
+        Snapshot {
+            sequence,
+            resident: Resident::Running,
+            health: Health {
+                sensing: Availability::Observed,
+                audit: Availability::Observed,
+            },
+            reviews: &[],
+            audit: &[],
+            reduced_motion: false,
+        },
+        None,
+        None,
+        episode,
+        now,
+    )
+}
+
+#[test]
+fn connected_preview_distinguishes_missing_data_from_explicitly_not_run() {
+    let now = Instant::now();
+    let mut preview = Preview::new(now);
+    assert!(apply_episode(&mut preview, 1, LatestEpisode::NoData, now));
+    assert_eq!(preview.frame(now).rows[4..], ["Latest episode · No data"]);
+    assert!(apply_episode(&mut preview, 2, LatestEpisode::NotRun, now));
+    assert_eq!(
+        preview.frame(now).rows[4..],
+        ["Latest episode · Loop not run yet"]
+    );
+}
+
+#[test]
+fn complete_episode_renders_the_observed_stages_in_order() {
+    use StageState::*;
+
+    let now = Instant::now();
+    let mut preview = Preview::new(now);
+    let latest = LatestEpisode::Recorded(Episode {
+        sensed: Done,
+        wake_decision: Escalated,
+        brief_sent: Done,
+        plan_received: Done,
+        action_proposed: Done,
+        approval: Done,
+        executed: Done,
+        result: Done,
+    });
+    assert!(apply_episode(&mut preview, 2, latest, now));
+    assert!(!apply_episode(&mut preview, 1, LatestEpisode::NotRun, now));
+    assert_eq!(
+        preview.frame(now).rows[4..],
+        [
+            "Latest episode · Complete",
+            "Sensing · Done",
+            "Wake decision · Escalated",
+            "Escalation brief · Done",
+            "Plan received · Done",
+            "Action proposed · Done",
+            "Approval · Done",
+            "Execution · Done",
+            "Journal result · Done",
+        ]
+    );
+    assert!(apply_episode(&mut preview, 3, LatestEpisode::NoData, now));
+    assert_eq!(preview.frame(now).rows[4..], ["Latest episode · No data"]);
+}
+
+#[test]
+fn incomplete_episode_preserves_denial_and_unobserved_stages() {
+    use StageState::*;
+
+    let now = Instant::now();
+    let mut preview = Preview::new(now);
+    let latest = LatestEpisode::Recorded(Episode {
+        sensed: Done,
+        wake_decision: Escalated,
+        brief_sent: Done,
+        plan_received: Done,
+        action_proposed: Done,
+        approval: Denied,
+        ..Episode::default()
+    });
+    assert!(apply_episode(&mut preview, 1, latest, now));
+    assert_eq!(
+        preview.frame(now).rows[4..],
+        [
+            "Latest episode · Incomplete",
+            "Sensing · Done",
+            "Wake decision · Escalated",
+            "Escalation brief · Done",
+            "Plan received · Done",
+            "Action proposed · Done",
+            "Approval · Denied",
+            "Execution · Unknown",
+            "Journal result · Unknown",
+        ]
+    );
 }
 
 #[test]

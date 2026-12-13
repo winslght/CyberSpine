@@ -1,6 +1,7 @@
 //! Keyboard preview. The standalone host starts without a resident snapshot.
 use crate::confirmation::review::ReviewState;
 use crate::confirmation::{ActionKind, TargetClass};
+use crate::shell::episode::LatestEpisode;
 use crate::shell::{AuditKind, Decision, Focus, Resident, Shell, Shortcut};
 use cyberspine_core::Availability;
 use std::time::Instant;
@@ -93,7 +94,7 @@ impl Preview {
         let Some(view) = self.shell.view(now) else {
             let marker = |focus| focus_marker(disconnected_focus, focus);
             return Frame {
-                rows: vec![
+                rows: [
                     format!("{}Not connected", marker(Focus::Status)),
                     "No pending reviews".into(),
                     format!(
@@ -104,7 +105,10 @@ impl Preview {
                         "{}Sensing unavailable   ·   Audit unavailable",
                         marker(Focus::Health)
                     ),
-                ],
+                ]
+                .into_iter()
+                .chain(LatestEpisode::NotConnected.lines())
+                .collect(),
                 ticking: false,
             };
         };
@@ -171,6 +175,7 @@ impl Preview {
                 label(decision)
             ));
         }
+        rows.extend(view.latest_episode.lines());
         Frame {
             rows,
             ticking: !view.cards.is_empty(),

@@ -1,4 +1,5 @@
 //! Portable, single-session presentation state. See docs/ui-shell.md.
+pub mod episode;
 pub mod timeline;
 
 use crate::confirmation::review::{ReviewModel, ReviewState, ReviewView};
@@ -7,6 +8,7 @@ use crate::settings_confirmation::{
 };
 use cyberspine_core::review::{Identity, WorkspaceReview};
 use cyberspine_core::{Availability, TimestampMs};
+use episode::LatestEpisode;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -188,6 +190,7 @@ pub struct ShellView<'a> {
     pub wake_reason_code: Option<&'static str>,
     pub wake_line: &'a str,
     pub pending_escalations_line: &'static str,
+    pub latest_episode: LatestEpisode,
     pub cards: Vec<ReviewView>,
     pub timeline: &'a [TimelineEntry],
     pub focused: Focus,
@@ -229,6 +232,7 @@ pub struct Shell {
     status: Option<(u64, Resident, Health)>,
     wake_explanation: Option<(&'static str, String)>,
     pending_escalations_line: Option<&'static str>,
+    latest_episode: LatestEpisode,
     cards: BTreeMap<u128, Card>,
     focused: Focus,
     timeline: Vec<TimelineEntry>,
@@ -290,6 +294,24 @@ impl Shell {
         pending_escalations: Option<usize>,
         now: Instant,
     ) -> bool {
+        self.apply_with_episode(
+            snapshot,
+            wake_explanation,
+            pending_escalations,
+            LatestEpisode::NoData,
+            now,
+        )
+    }
+
+    /// Replace the current episode along with the rest of the snapshot.
+    pub fn apply_with_episode(
+        &mut self,
+        snapshot: Snapshot<'_>,
+        wake_explanation: Option<WakeExplanationInput<'_>>,
+        pending_escalations: Option<usize>,
+        latest_episode: LatestEpisode,
+        now: Instant,
+    ) -> bool {
         if self
             .status
             .is_some_and(|(seq, ..)| seq >= snapshot.sequence)
@@ -299,6 +321,7 @@ impl Shell {
         self.status = Some((snapshot.sequence, snapshot.resident, snapshot.health));
         self.wake_explanation = wake_explanation.and_then(WakeExplanationInput::project);
         self.pending_escalations_line = pending_escalations.map(pending_escalations_line);
+        self.latest_episode = latest_episode;
         self.reduced_motion = snapshot.reduced_motion;
         self.timeline = recent_audit(snapshot.audit);
         let mut next = BTreeMap::new();
@@ -451,6 +474,7 @@ impl Shell {
             pending_escalations_line: self
                 .pending_escalations_line
                 .unwrap_or("Pending escalations · unknown"),
+            latest_episode: self.latest_episode,
             cards,
             timeline: &self.timeline,
             focused: self.focused,
