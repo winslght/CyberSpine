@@ -1,5 +1,9 @@
 use super::*;
-use crate::{Listener, Reads, Response, Role, VERSION, View, unix::test_support::pair};
+use crate::{
+    EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
+    EscalationDurationBucket, Listener, Reads, Response, Role, VERSION, View,
+    unix::test_support::pair,
+};
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus};
 use serde_json::json;
@@ -33,20 +37,47 @@ impl SituationProvider for Situation {
     }
 }
 
+const DRAFT: EscalationDraftSummary = EscalationDraftSummary {
+    category: EscalationDraftCategory::Escalate,
+    reason: EscalationDraftReason::OfflineSustained,
+    duration: EscalationDurationBucket::UnderOneMinute,
+};
+
+struct Draft(Option<EscalationDraftSummary>);
+
+impl EscalationDraftProvider for Draft {
+    fn escalation_draft(&self) -> Option<EscalationDraftSummary> {
+        self.0
+    }
+}
+
 #[test]
-fn ui_status_preserves_resident_judgments_and_absence() {
+fn ui_status_preserves_resident_judgments_drafts_and_absence() {
     use SituationStatus::*;
-    for (attach_provider, expected) in [
-        (false, None),
-        (true, None),
-        (true, Some(QuietContextClear)),
-        (true, Some(UnjudgedEmptyTelemetry)),
-        (true, Some(UnjudgedUnavailableTelemetry)),
-        (true, Some(UnjudgedStaleTelemetry)),
+    for (situation, draft) in [
+        (None, None),
+        (Some(None), Some(Draft(None))),
+        (Some(Some(QuietContextClear)), None),
+        (Some(Some(UnjudgedEmptyTelemetry)), None),
+        (Some(Some(UnjudgedUnavailableTelemetry)), None),
+        (Some(Some(UnjudgedStaleTelemetry)), None),
+        (Some(Some(EscalateOfflineSustained)), None),
+        (Some(Some(WatchAlreadyEscalated)), Some(Draft(Some(DRAFT)))),
+        (
+            None,
+            Some(Draft(Some(EscalationDraftSummary {
+                duration: EscalationDurationBucket::OneMinuteOrMore,
+                ..DRAFT
+            }))),
+        ),
     ] {
         let (mut server, client) = pair(Role::Ui).unwrap();
-        if attach_provider {
-            server = server.with_situation_provider(Arc::new(Situation(expected)));
+        if let Some(situation) = situation {
+            server = server.with_situation_provider(Arc::new(Situation(situation)));
+        }
+        let expected_draft = draft.as_ref().and_then(|draft| draft.0);
+        if let Some(draft) = draft {
+            server = server.with_escalation_draft_provider(Arc::new(draft));
         }
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -65,7 +96,8 @@ fn ui_status_preserves_resident_judgments_and_absence() {
             });
             let status = client.ui_resident_status().unwrap();
             assert!(matches!(status.state, ResidentState::Running));
-            assert_eq!(status.situation, expected);
+            assert_eq!(status.situation, situation.flatten());
+            assert_eq!(status.escalation_draft, expected_draft);
         });
     }
 }
@@ -86,6 +118,7 @@ fn wire_status_omits_an_absent_assessment_and_accepts_only_coarse_codes() {
         panic!("expected an existing coarse status response");
     };
     assert_eq!(status.situation, None);
+    assert_eq!(status.escalation_draft, None);
     status.situation = Some(SituationStatus::UnjudgedStaleTelemetry);
     reply["result"][METHOD]["situation"] = json!("unjudged_stale_telemetry");
     assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
@@ -95,17 +128,65 @@ fn wire_status_omits_an_absent_assessment_and_accepts_only_coarse_codes() {
 }
 
 #[test]
-fn mcp_and_wrong_ui_tokens_cannot_read_the_situation() {
+fn wire_draft_accepts_only_fixed_category_reason_and_duration_bucket() {
+    let draft = json!({
+        "category": "escalate",
+        "reason": "offline_sustained",
+        "duration": "under_one_minute",
+    });
+    let reply = json!({
+        "version": VERSION,
+        "result": { METHOD: {
+            "state": "running",
+            "pending_proposal_count_bucket": "zero",
+            "last_episode_kind": null,
+            "escalation_draft": draft,
+        }},
+    });
+    let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
+    let View::CoarseResidentStatus(status) = &decoded.result else {
+        panic!("expected coarse status");
+    };
+    assert_eq!(status.escalation_draft, Some(DRAFT));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
+    assert!(serde_json::to_vec(&decoded).unwrap().len() <= MAX_RESPONSE);
+
+    for (field, injected) in [
+        ("category", json!("action")),
+        ("reason", json!("model-generated explanation")),
+        ("duration", json!(59321)),
+        ("offline_since_ms", json!(1721234)),
+        ("text", json!("model-generated explanation")),
+        ("telemetry", json!({"offline_samples": 3})),
+    ] {
+        let mut invalid = reply.clone();
+        invalid["result"][METHOD]["escalation_draft"][field] = injected;
+        assert!(
+            serde_json::from_value::<Response>(invalid).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn mcp_and_wrong_ui_tokens_cannot_read_the_situation_or_draft() {
     struct MustNotRun;
     impl SituationProvider for MustNotRun {
         fn situation(&self) -> Option<SituationStatus> {
             panic!("unauthorized request reached the situation provider");
         }
     }
+    impl EscalationDraftProvider for MustNotRun {
+        fn escalation_draft(&self) -> Option<EscalationDraftSummary> {
+            panic!("unauthorized request reached the draft provider");
+        }
+    }
 
     for role in [Role::Mcp, Role::Ui] {
         let (server, mut client) = pair(role).unwrap();
-        let server = server.with_situation_provider(Arc::new(MustNotRun));
+        let server = server
+            .with_situation_provider(Arc::new(MustNotRun))
+            .with_escalation_draft_provider(Arc::new(MustNotRun));
         client.token = [1; 32]; // Valid MCP token only.
         std::thread::scope(|scope| {
             scope.spawn(|| {

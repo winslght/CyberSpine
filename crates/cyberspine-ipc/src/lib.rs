@@ -34,6 +34,11 @@ use dismissal::DismissalFrame;
 pub use dismissal::{
     DismissalActionKind, DismissalHandler, DismissalRejectReason, DismissalReply, DismissalRequest,
 };
+mod escalation_draft;
+pub use escalation_draft::{
+    EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
+    EscalationDraftSummary, EscalationDurationBucket,
+};
 mod review_feed;
 pub use review_feed::{
     MAX_PENDING_REVIEW_ITEMS, PendingReviewItem, ReviewExpiryBucket, ReviewFeedProvider,
@@ -379,6 +384,7 @@ pub struct ReadServer<L> {
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
     situation: Option<Arc<dyn SituationProvider>>,
+    escalation_draft: Option<Arc<dyn EscalationDraftProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -440,6 +446,15 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's judgment provider for the authenticated Ui status read.
     pub fn with_situation_provider(mut self, provider: Arc<dyn SituationProvider>) -> Self {
         self.situation = Some(provider);
+        self
+    }
+
+    /// Attach the resident's draft provider for the authenticated Ui status read.
+    pub fn with_escalation_draft_provider(
+        mut self,
+        provider: Arc<dyn EscalationDraftProvider>,
+    ) -> Self {
+        self.escalation_draft = Some(provider);
         self
     }
 
@@ -616,6 +631,10 @@ impl<L: Listener> ReadServer<L> {
                             .situation
                             .as_ref()
                             .and_then(|provider| provider.situation()),
+                        escalation_draft: self
+                            .escalation_draft
+                            .as_ref()
+                            .and_then(|provider| provider.escalation_draft()),
                     })
                 })
             }
@@ -837,7 +856,7 @@ impl<C: Connector> ReadClient<C> {
         self.ui_resident_status().map(Into::into)
     }
 
-    /// Ui-role status read including the judgment, when the resident supplies one.
+    /// Ui-role status read with the resident's optional judgment and draft summary.
     pub fn ui_resident_status(&self) -> Option<UiResidentStatus> {
         if self.role != Role::Ui {
             return None;

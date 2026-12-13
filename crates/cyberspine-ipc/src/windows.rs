@@ -153,6 +153,7 @@ impl Server {
             review_feed: None,
             daily_focus: None,
             situation: None,
+            escalation_draft: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })

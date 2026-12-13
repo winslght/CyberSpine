@@ -109,6 +109,7 @@ mod tests {
             last_episode: LastEpisodeKind::Fact,
         }),
         situation: None,
+        escalation_draft: None,
         reviews: None,
         daily_focus: None,
     };

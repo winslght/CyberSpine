@@ -1,4 +1,4 @@
-//! Resident status, situation, daily focus and review feed displayed by the GPUI host.
+//! Resident status, situation, draft, daily focus and review feed displayed by the GPUI host.
 
 use std::time::{Duration, Instant};
 
@@ -6,6 +6,7 @@ use crate::confirmation::card::feed::{
     ReviewDismissal, ReviewFeed, ReviewFeedItem, ReviewFeedView,
 };
 use crate::daily_focus::{DailyFocusInput, DailyFocusView};
+use crate::escalation_draft::EscalationDraftSummary;
 use crate::fluent_tokens::FluentTheme;
 use crate::resident_status::{ResidentStatusCard, ResidentStatusInput};
 use crate::situation::{SituationStatus, SituationView};
@@ -18,6 +19,7 @@ pub struct StatusWindowInput {
     pub status: Option<ResidentStatusInput>,
     /// A successful read can still lack a resident situation assessment.
     pub situation: Option<SituationStatus>,
+    pub escalation_draft: Option<EscalationDraftSummary>,
     /// `None` includes transport and authentication failures. An empty list is a successful read.
     pub reviews: Option<Vec<ReviewFeedItem>>,
     /// `None` is a failed read. An available resident can explicitly send `NoData`.
@@ -49,6 +51,7 @@ impl StatusWindowSource {
     pub fn fresh_until(&self, now: Instant) -> Option<Instant> {
         if self.input.status.is_none()
             && self.input.situation.is_none()
+            && self.input.escalation_draft.is_none()
             && self.input.reviews.is_none()
             && self.input.daily_focus.is_none()
         {
@@ -75,6 +78,13 @@ impl StatusWindowSource {
             Some(status) if self.fresh_until(now).is_some() => SituationView::Current(status),
             Some(_) => SituationView::Stale,
         }
+    }
+
+    pub fn escalation_draft_line(&self, now: Instant) -> Option<&'static str> {
+        self.fresh_until(now)?;
+        self.input
+            .escalation_draft
+            .map(EscalationDraftSummary::sentence)
     }
 
     pub fn resident(&self, now: Instant, theme: FluentTheme) -> ResidentStatusCard {
@@ -250,6 +260,48 @@ mod tests {
         assert_eq!(
             StatusWindowSource::default().situation(now),
             SituationView::Unavailable
+        );
+    }
+
+    #[test]
+    fn draft_line_requires_a_fresh_draft() {
+        use crate::escalation_draft::{
+            EscalationDraftCategory, EscalationDraftReason, EscalationDurationBucket::*,
+        };
+
+        let now = Instant::now();
+        let deadline = now + STATUS_FRESHNESS_WINDOW;
+        for (duration, expected) in [
+            (UnderOneMinute, "网络已持续断开，本地已备好情况说明草案。"),
+            (OneMinuteOrMore, "已离线较久，本地已备好情况说明草案。"),
+        ] {
+            let source = StatusWindowSource::received(
+                StatusWindowInput {
+                    escalation_draft: Some(EscalationDraftSummary {
+                        category: EscalationDraftCategory::Escalate,
+                        reason: EscalationDraftReason::OfflineSustained,
+                        duration,
+                    }),
+                    ..StatusWindowInput::default()
+                },
+                now,
+            );
+            assert_eq!(source.fresh_until(now), Some(deadline));
+            assert_eq!(source.escalation_draft_line(now), Some(expected));
+            assert_eq!(source.escalation_draft_line(deadline), None);
+        }
+
+        let judged = StatusWindowSource::received(
+            StatusWindowInput {
+                situation: Some(SituationStatus::EscalateOfflineSustained),
+                ..StatusWindowInput::default()
+            },
+            now,
+        );
+        assert_eq!(judged.escalation_draft_line(now), None);
+        assert_eq!(
+            StatusWindowSource::default().escalation_draft_line(now),
+            None
         );
     }
 
