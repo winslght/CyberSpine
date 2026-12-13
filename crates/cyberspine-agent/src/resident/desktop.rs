@@ -14,6 +14,7 @@ use cyberspine_core::{Availability, PrivacyLevel};
 use cyberspine_policy::ACTION_OPEN_WORKSPACE;
 use cyberspine_resident::JobAdmission;
 use cyberspine_sensing::activity::WorkSessionEvent;
+pub use cyberspine_sensing::activity::{DailyFocusSummary, DurationBucket, InterruptionBucket};
 use cyberspine_sensing::desktop::DesktopAdapter;
 use cyberspine_sensing::desktop::{FOREGROUND_APP, FOREGROUND_SOURCE, IDLE_SOURCE, IDLE_STATE};
 pub use cyberspine_sensing::desktop::{PollSelection, PollSource, PollUnavailable};
@@ -374,6 +375,17 @@ impl<A: AuditSink> ResidentController<A> {
         }
     }
 
+    /// Coarse lower bounds for the trusted local host's current day. Coverage
+    /// starts at the first known sample and ends at a break or stale poll.
+    /// Reading adds no credit, and days with no known samples return NoData.
+    pub fn daily_focus(&self, clock: Clock) -> DailyFocusSummary {
+        self.desktop
+            .as_ref()
+            .map_or(DailyFocusSummary::NoData, |desktop| {
+                desktop.perception.daily_focus(clock)
+            })
+    }
+
     /// Removes all pending intents in ascending sequence order. This leaves the
     /// current edge and all counters intact. The outbox also drops its oldest
     /// entry on overflow and clears on pause, stop, lock or unknown session.
@@ -419,7 +431,7 @@ impl<A: AuditSink> ResidentController<A> {
         let selection = self.desktop_selection();
         if let Some(desktop) = &mut self.desktop {
             if !self.policy.enabled(SourceId::IdleTime) {
-                desktop.perception = Perception::default();
+                desktop.perception.disable();
             }
             // Publishing settings can also pause the resident on a clock fault.
             if self.policy.state() != State::Running {
@@ -474,7 +486,7 @@ impl<A: AuditSink> ResidentController<A> {
                 };
                 let event = desktop.perception.observe(
                     monotonic_ms,
-                    clock.unix_ms,
+                    clock,
                     CoarseContext {
                         session_lock,
                         ..CoarseContext::default()
@@ -577,10 +589,9 @@ impl<A: AuditSink> ResidentController<A> {
                         .agent
                         .cognition
                         .allows_proposal(ACTION_OPEN_WORKSPACE, clock.unix_ms);
-                let event =
-                    desktop
-                        .perception
-                        .observe(monotonic_ms, clock.unix_ms, context, cooldown);
+                let event = desktop
+                    .perception
+                    .observe(monotonic_ms, clock, context, cooldown);
                 self.record_work_session(clock, event)?;
             }
         }
@@ -610,7 +621,6 @@ mod tests {
         resident::{Pause, synthetic::CLOCK},
     };
     use cyberspine_cognition::wake_gate::situation::{SituationDecision::*, SituationReason::*};
-    use cyberspine_sensing::activity::DurationBucket;
     use cyberspine_store::SummaryCategory;
 
     #[derive(Default)]
@@ -808,6 +818,87 @@ mod tests {
                 },
                 WorkSessionEvent::Started,
             ]
+        );
+    }
+
+    #[test]
+    fn daily_focus_without_observations_is_no_data() {
+        let host =
+            ResidentController::start_with_desktop(noon(0), vec![], Samples::default(), IDLE_ONLY)
+                .unwrap();
+        assert_eq!(host.daily_focus(noon(LIVE_MS)), DailyFocusSummary::NoData);
+    }
+
+    #[test]
+    fn daily_focus_marks_silence_without_crediting_it() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0, 0, 35, 0, 0, 0].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for ms in [0, 1_000, 2_000, 3_000, 4_000] {
+            host.poll_with_session(noon(ms), ms, Session::Unlocked)
+                .unwrap();
+        }
+        let expected = |has_unknown_gaps| DailyFocusSummary::Summarized {
+            total_focus: Some(DurationBucket::UnderMinute),
+            longest_stretch: Some(DurationBucket::UnderMinute),
+            interruptions: InterruptionBucket::Few,
+            has_unknown_gaps,
+        };
+        assert_eq!(host.daily_focus(noon(4_000 + LIVE_MS - 1)), expected(false));
+        assert_eq!(host.daily_focus(noon(4_000 + LIVE_MS)), expected(true));
+        assert_eq!(host.daily_focus(noon(1_800_000)), expected(true));
+        host.poll_with_session(noon(1_800_000), 1_800_000, Session::Unlocked)
+            .unwrap();
+        assert_eq!(host.daily_focus(noon(1_800_000)), expected(true));
+    }
+
+    #[test]
+    fn daily_focus_rolls_over_at_the_callers_local_midnight() {
+        let at = |ms| Clock {
+            unix_ms: 57_600_000 + ms,
+            offset_minutes_east: 480,
+        };
+        let mut host = ResidentController::start_with_desktop(
+            at(-2_000),
+            vec![],
+            Samples {
+                idle: [0, 0, 0].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for ms in [0, 1_000] {
+            host.poll_with_session(at(ms - 2_000), ms, Session::Unlocked)
+                .unwrap();
+        }
+        assert_eq!(
+            host.daily_focus(at(-1_000)),
+            DailyFocusSummary::Summarized {
+                total_focus: Some(DurationBucket::UnderMinute),
+                longest_stretch: Some(DurationBucket::UnderMinute),
+                interruptions: InterruptionBucket::None,
+                has_unknown_gaps: false,
+            }
+        );
+        assert_eq!(host.daily_focus(at(0)), DailyFocusSummary::NoData);
+        host.poll_with_session(at(0), 2_000, Session::Unlocked)
+            .unwrap();
+        assert_eq!(
+            host.daily_focus(at(0)),
+            DailyFocusSummary::Summarized {
+                total_focus: None,
+                longest_stretch: None,
+                interruptions: InterruptionBucket::None,
+                has_unknown_gaps: false,
+            }
         );
     }
 
