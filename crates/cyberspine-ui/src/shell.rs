@@ -2,14 +2,15 @@
 pub mod episode;
 pub mod timeline;
 
+use crate::confirmation::ActionKind;
 use crate::confirmation::review::{ReviewModel, ReviewState, ReviewView};
 use crate::settings_confirmation::{
     ConfirmationAudit, ConfirmationHandler, DenyReason, SettingsIntent, SettingsReview,
 };
-use cyberspine_core::review::{Identity, Outcome, WorkspaceReview};
+use cyberspine_core::review::{Identity, WorkspaceReview};
 use cyberspine_core::{Availability, TimestampMs};
 use episode::LatestEpisode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,11 @@ pub struct Health {
 }
 
 impl Health {
+    pub const UNKNOWN: Self = Self {
+        sensing: Availability::TemporarilyUnavailable,
+        audit: Availability::TemporarilyUnavailable,
+    };
+
     pub fn degraded(self) -> bool {
         self.sensing != Availability::Observed || self.audit != Availability::Observed
     }
@@ -156,6 +162,60 @@ pub struct DecisionIntent {
     pub decision: Decision,
 }
 
+/// One confirmed dismissal, bound to the displayed review and caller time.
+pub struct DismissalSubmission {
+    identity: Identity,
+    action: ActionKind,
+    timestamp_ms: TimestampMs,
+}
+
+impl DismissalSubmission {
+    pub fn proposal_id(&self) -> u128 {
+        self.identity.proposal_id
+    }
+
+    pub fn action(&self) -> ActionKind {
+        self.action
+    }
+
+    pub fn timestamp_ms(&self) -> TimestampMs {
+        self.timestamp_ms
+    }
+
+    /// Dispatch once on the host's worker and carry the matching result back.
+    pub fn send(self, send: impl FnOnce(&Self) -> DismissalStatus) -> DismissalCompletion {
+        let status = send(&self);
+        DismissalCompletion {
+            identity: self.identity,
+            status,
+        }
+    }
+}
+
+pub struct DismissalCompletion {
+    identity: Identity,
+    status: DismissalStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DismissalStatus {
+    Acknowledged,
+    Denied,
+    Unavailable,
+    NotDelivered,
+}
+
+impl DismissalStatus {
+    pub fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "已忽略，常驻服务已记录冷却",
+            Self::Denied => "忽略请求被拒绝",
+            Self::Unavailable => "忽略未生效，常驻服务暂无法处理",
+            Self::NotDelivered => "未确认送达，未收到有效回复",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
     #[default]
@@ -192,6 +252,8 @@ pub struct ShellView<'a> {
     pub pending_escalations_line: &'static str,
     pub latest_episode: LatestEpisode,
     pub cards: Vec<ReviewView>,
+    pub dismissal_status: Option<DismissalStatus>,
+    pub dismissal_in_flight: bool,
     pub timeline: &'a [TimelineEntry],
     pub focused: Focus,
     pub focus_order: Vec<Focus>,
@@ -201,11 +263,11 @@ pub struct ShellView<'a> {
 struct Card {
     review: WorkspaceReview,
     state: CardState,
+    displayed: bool,
 }
 
 enum CardState {
     Reviewing(ReviewModel),
-    Dismissed,
     Retired,
 }
 
@@ -237,12 +299,23 @@ pub struct Shell {
     pending_escalations_line: Option<&'static str>,
     latest_episode: LatestEpisode,
     cards: BTreeMap<u128, Card>,
+    dismissed: BTreeSet<u128>,
+    dismissal_in_flight: Option<Identity>,
+    dismissal_status: Option<DismissalStatus>,
     focused: Focus,
     timeline: Vec<TimelineEntry>,
     reduced_motion: bool,
 }
 
 impl Shell {
+    /// Remove the displayed reviews when their source becomes unavailable.
+    pub fn clear_reviews(&mut self) {
+        self.cards.clear();
+        if self.focused.review().is_some() {
+            self.focused = Focus::Status;
+        }
+    }
+
     /// The review is the single-use presentation token. Sample the same
     /// trusted clock before display and on return, even for enabled controls.
     ///
@@ -327,24 +400,20 @@ impl Shell {
         self.latest_episode = latest_episode;
         self.reduced_motion = snapshot.reduced_motion;
         self.timeline = recent_audit(snapshot.audit);
-        // Keep local dismissals for this shell session, even after the resident
-        // drops them from its snapshot. A later stale review cannot reopen them.
-        let mut next: BTreeMap<_, _> = self
-            .cards
-            .extract_if(.., |_, card| matches!(card.state, CardState::Dismissed))
-            .collect();
+        let mut next = BTreeMap::new();
         for &review in snapshot.reviews {
             let id = review.identity.proposal_id;
-            if next
-                .get(&id)
-                .is_some_and(|card| matches!(card.state, CardState::Dismissed))
-            {
+            if self.dismissed.contains(&id) {
                 continue;
             }
             let mut card = self.cards.remove(&id).unwrap_or_else(|| Card {
                 review,
                 state: CardState::Reviewing(ReviewModel::default()),
+                displayed: false,
             });
+            if snapshot.resident == Resident::Locked {
+                card.displayed = false;
+            }
             card.review = review;
             // Ambiguous IDs cannot receive a gesture.
             if next.contains_key(&id) {
@@ -433,7 +502,9 @@ impl Shell {
         decision: Decision,
         now: Instant,
     ) -> Option<DecisionIntent> {
-        if matches!(self.status, Some((_, Resident::Locked, _))) {
+        if matches!(self.status, Some((_, Resident::Locked, _)))
+            || self.dismissal_in_flight == Some(identity)
+        {
             return None;
         }
         let card = self.cards.get_mut(&identity.proposal_id)?;
@@ -446,14 +517,66 @@ impl Shell {
         if decision == Decision::Approve && !view.approve_enabled {
             return None;
         }
-        card.state = match decision {
-            Decision::Dismiss => CardState::Dismissed,
-            Decision::Approve | Decision::Deny => CardState::Retired,
-        };
-        if self.focused.review() == Some(identity) {
-            self.focused = Focus::Status;
+        if decision != Decision::Dismiss {
+            card.state = CardState::Retired;
+            if self.focused.review() == Some(identity) {
+                self.focused = Focus::Status;
+            }
         }
         Some(DecisionIntent { identity, decision })
+    }
+
+    /// Recheck the exact review just before dispatch. The host owns the transport.
+    pub fn begin_dismissal(
+        &mut self,
+        intent: DecisionIntent,
+        timestamp_ms: TimestampMs,
+        now: Instant,
+    ) -> Option<DismissalSubmission> {
+        if intent.decision != Decision::Dismiss
+            || self.dismissal_in_flight.is_some()
+            || matches!(self.status, Some((_, Resident::Locked, _)))
+        {
+            return None;
+        }
+        let identity = intent.identity;
+        let card = self.cards.get_mut(&identity.proposal_id)?;
+        if !card.displayed || card.review.identity != identity {
+            return None;
+        }
+        let ReviewState::Pending(view) = card.pending(now, self.focused.review())?.state else {
+            return None;
+        };
+        self.dismissal_in_flight = Some(identity);
+        self.dismissal_status = None;
+        Some(DismissalSubmission {
+            identity,
+            action: view.summary.action,
+            timestamp_ms,
+        })
+    }
+
+    pub fn finish_dismissal(&mut self, completion: DismissalCompletion) {
+        let DismissalCompletion { identity, status } = completion;
+        if self.dismissal_in_flight != Some(identity) {
+            return;
+        }
+        self.dismissal_in_flight = None;
+        self.dismissal_status = Some(status);
+        if status == DismissalStatus::Acknowledged {
+            // Keep an acknowledgment even if the review disappeared during the call.
+            self.dismissed.insert(identity.proposal_id);
+            if self
+                .cards
+                .get(&identity.proposal_id)
+                .is_some_and(|card| card.review.identity == identity)
+            {
+                self.cards.remove(&identity.proposal_id);
+            }
+            if self.focused.review() == Some(identity) {
+                self.focused = Focus::Status;
+            }
+        }
     }
 
     /// No status is inferred before the first snapshot.
@@ -463,14 +586,8 @@ impl Shell {
         let mut focus_order = vec![Focus::Status];
         if resident != Resident::Locked {
             for card in self.cards.values_mut() {
-                if matches!(card.state, CardState::Dismissed) {
-                    cards.push(ReviewView {
-                        identity: card.review.identity,
-                        state: ReviewState::Closed(Outcome::Dismissed),
-                    });
-                    continue;
-                }
                 if let Some(view) = card.pending(now, self.focused.review()) {
+                    card.displayed = true;
                     let id = view.identity;
                     focus_order.push(Focus::Control(id, Decision::Dismiss));
                     focus_order.push(Focus::Control(id, Decision::Deny));
@@ -499,6 +616,8 @@ impl Shell {
                 .unwrap_or("Pending escalations · unknown"),
             latest_episode: self.latest_episode,
             cards,
+            dismissal_status: self.dismissal_status,
+            dismissal_in_flight: self.dismissal_in_flight.is_some(),
             timeline: &self.timeline,
             focused: self.focused,
             focus_order,

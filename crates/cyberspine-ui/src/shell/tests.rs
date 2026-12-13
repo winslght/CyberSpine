@@ -200,7 +200,7 @@ fn each_gesture_emits_only_one_intent_and_never_writes_audit() {
     let now = Instant::now();
     let reviews = [pending(42)];
     let id = reviews[0].identity;
-    for decision in [Decision::Approve, Decision::Deny, Decision::Dismiss] {
+    for decision in [Decision::Approve, Decision::Deny] {
         let mut shell = Shell::default();
         shell.apply(snapshot(1, &reviews), now);
         assert_eq!(shell.decide(id, decision, now), None);
@@ -222,17 +222,7 @@ fn each_gesture_emits_only_one_intent_and_never_writes_audit() {
         shell.focus(Some(id), when);
         assert_eq!(shell.decide(id, decision, when), None);
         let view = shell.view(when).unwrap();
-        if decision == Decision::Dismiss {
-            assert_eq!(
-                view.cards,
-                [ReviewView {
-                    identity: id,
-                    state: ReviewState::Closed(Outcome::Dismissed),
-                }]
-            );
-        } else {
-            assert!(view.cards.is_empty());
-        }
+        assert!(view.cards.is_empty());
         assert!(view.timeline.is_empty());
     }
 }
@@ -369,29 +359,30 @@ fn escape_and_window_close_dismiss_only_the_target_review() {
     let mut stale = b.identity;
     stale.proposal_hash[0] ^= 1;
     assert_eq!(shell.close_review(stale, ready), None);
-    assert_eq!(
-        shell.close_review(b.identity, ready),
-        Some(DecisionIntent {
-            identity: b.identity,
-            decision: Decision::Dismiss,
-        })
-    );
+    let close = DecisionIntent {
+        identity: b.identity,
+        decision: Decision::Dismiss,
+    };
+    let intent = shell.close_review(b.identity, ready).unwrap();
+    assert_eq!(intent, close);
+    let submission = shell.begin_dismissal(intent, 42, ready).unwrap();
     assert_eq!(shell.close_review(b.identity, ready), None);
+    assert_eq!(shell.view(ready).unwrap().cards.len(), 2);
+    shell.finish_dismissal(submission.send(|_| DismissalStatus::Acknowledged));
+    let intent = shell.shortcut(Shortcut::Escape, ready).unwrap();
     assert_eq!(
-        shell.shortcut(Shortcut::Escape, ready),
-        Some(DecisionIntent {
+        intent,
+        DecisionIntent {
             identity: a.identity,
             decision: Decision::Dismiss,
-        })
+        }
     );
+    let submission = shell.begin_dismissal(intent, 42, ready).unwrap();
+    shell.finish_dismissal(submission.send(|_| DismissalStatus::Acknowledged));
     let view = shell.view(ready).unwrap();
     assert_eq!(view.resident, Resident::Running);
     assert_eq!(view.focused, Focus::Status);
-    for (card, review) in view.cards.iter().zip([a, b]) {
-        assert_eq!(card.identity, review.identity);
-        assert_eq!(card.state, ReviewState::Closed(Outcome::Dismissed));
-    }
-    assert_eq!(view.cards.len(), 2);
+    assert!(view.cards.is_empty());
     assert_eq!(
         view.focus_order,
         [Focus::Status, Focus::Timeline, Focus::Health]
@@ -411,21 +402,20 @@ fn dismissed_identity_stays_terminal_while_a_new_review_can_be_approved() {
         view.focus_order
             .contains(&Focus::Control(old.identity, Decision::Approve))
     );
-    assert!(shell.shortcut(Shortcut::Escape, ready).is_some());
+    let intent = shell.shortcut(Shortcut::Escape, ready).unwrap();
+    let submission = shell.begin_dismissal(intent, 42, ready).unwrap();
 
     shell.apply(snapshot(2, &[]), ready);
-    assert_eq!(
-        shell.view(ready).unwrap().cards[0].state,
-        ReviewState::Closed(Outcome::Dismissed)
-    );
+    shell.finish_dismissal(submission.send(|_| DismissalStatus::Acknowledged));
+    assert!(shell.view(ready).unwrap().cards.is_empty());
     shell.apply(snapshot(3, &[old, fresh]), ready);
     shell.focus(Some(old.identity), ready);
     assert_eq!(shell.decide(old.identity, Decision::Approve, ready), None);
     assert_eq!(shell.close_review(old.identity, ready), None);
     let view = shell.view(ready).unwrap();
-    assert_eq!(view.cards[0].state, ReviewState::Closed(Outcome::Dismissed));
-    assert_eq!(view.cards[1].identity, fresh.identity);
-    assert!(matches!(view.cards[1].state, ReviewState::Pending(_)));
+    assert_eq!(view.cards.len(), 1);
+    assert_eq!(view.cards[0].identity, fresh.identity);
+    assert!(matches!(view.cards[0].state, ReviewState::Pending(_)));
 
     shell.focus(Some(fresh.identity), ready);
     assert_eq!(shell.shortcut(Shortcut::CtrlEnter, ready), None);
@@ -436,6 +426,96 @@ fn dismissed_identity_stays_terminal_while_a_new_review_can_be_approved() {
             decision: Decision::Approve
         }),
     );
+}
+
+#[test]
+fn confirmed_dismissal_sends_once_and_only_ack_clears_the_review() {
+    for (result, expected_label) in [
+        (DismissalStatus::Acknowledged, "已忽略，常驻服务已记录冷却"),
+        (DismissalStatus::Denied, "忽略请求被拒绝"),
+        (
+            DismissalStatus::Unavailable,
+            "忽略未生效，常驻服务暂无法处理",
+        ),
+        (DismissalStatus::NotDelivered, "未确认送达，未收到有效回复"),
+    ] {
+        let now = Instant::now();
+        let mut shell = Shell::default();
+        let review = pending(u128::MAX);
+        shell.apply(snapshot(1, &[review]), now);
+        let identity = shell.view(now).unwrap().cards[0].identity;
+        let click = || DecisionIntent {
+            identity,
+            decision: Decision::Dismiss,
+        };
+        let submission = shell
+            .begin_dismissal(click(), 1_800_000_000_123, now)
+            .unwrap();
+        assert!(
+            shell
+                .begin_dismissal(click(), 1_800_000_000_124, now)
+                .is_none()
+        );
+
+        let mut calls = Vec::new();
+        let completed = submission.send(|request| {
+            calls.push((
+                request.proposal_id(),
+                request.action(),
+                request.timestamp_ms(),
+            ));
+            result
+        });
+        assert_eq!(
+            calls,
+            [(u128::MAX, ActionKind::OpenWorkspace, 1_800_000_000_123)]
+        );
+        let view = shell.view(now).unwrap();
+        assert_eq!(view.cards[0].identity, identity);
+        assert_eq!(view.dismissal_status, None);
+        assert!(view.dismissal_in_flight);
+        shell.finish_dismissal(completed);
+
+        let view = shell.view(now).unwrap();
+        assert_eq!(view.dismissal_status.unwrap().label_zh_cn(), expected_label);
+        assert!(!view.dismissal_in_flight);
+        if result == DismissalStatus::Acknowledged {
+            assert!(view.cards.is_empty());
+            assert!(
+                shell
+                    .begin_dismissal(click(), 1_800_000_000_125, now)
+                    .is_none()
+            );
+        } else {
+            assert_eq!(view.cards[0].identity, identity);
+            assert!(matches!(view.cards[0].state, ReviewState::Pending(_)));
+        }
+    }
+}
+
+#[test]
+fn dismiss_cannot_dispatch_without_the_exact_currently_displayed_review() {
+    let now = Instant::now();
+    let mut shell = Shell::default();
+    let a = pending(1);
+    let click = || DecisionIntent {
+        identity: a.identity,
+        decision: Decision::Dismiss,
+    };
+    shell.apply(snapshot(1, &[a]), now);
+    assert!(shell.begin_dismissal(click(), 10, now).is_none());
+    assert_eq!(shell.view(now).unwrap().cards[0].identity, a.identity);
+    shell.clear_reviews();
+    assert!(shell.begin_dismissal(click(), 10, now).is_none());
+    shell.apply(snapshot(2, &[pending(2)]), now);
+    assert!(shell.begin_dismissal(click(), 10, now).is_none());
+    shell.apply(snapshot(3, &[a]), now);
+    assert!(shell.begin_dismissal(click(), 10, now).is_none());
+    shell.view(now);
+    let mut locked = snapshot(4, std::slice::from_ref(&a));
+    locked.resident = Resident::Locked;
+    shell.apply(locked, now);
+    assert!(shell.begin_dismissal(click(), 10, now).is_none());
 }
 
 mod settings {

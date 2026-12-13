@@ -5,8 +5,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::resident_status::ResidentStatusInput;
-use crate::status_window::StatusWindowSource;
+use crate::status_window::{StatusWindowInput, StatusWindowSource};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -21,14 +20,14 @@ impl StatusPoller {
     /// `read` and `publish` run on the worker. The caller must bound each read's
     /// duration and publish without waiting for the UI so shutdown can join.
     pub fn start(
-        read: impl FnMut() -> Option<ResidentStatusInput> + Send + 'static,
+        read: impl FnMut() -> Option<StatusWindowInput> + Send + 'static,
         publish: impl FnMut(StatusWindowSource) + Send + 'static,
     ) -> io::Result<Self> {
         Self::spawn(read, publish, POLL_INTERVAL)
     }
 
     fn spawn(
-        mut read: impl FnMut() -> Option<ResidentStatusInput> + Send + 'static,
+        mut read: impl FnMut() -> Option<StatusWindowInput> + Send + 'static,
         mut publish: impl FnMut(StatusWindowSource) + Send + 'static,
         interval: Duration,
     ) -> io::Result<Self> {
@@ -59,17 +58,14 @@ impl Drop for StatusPoller {
 }
 
 fn poll_once(
-    read: impl FnOnce() -> Option<ResidentStatusInput>,
+    read: impl FnOnce() -> Option<StatusWindowInput>,
     now: impl FnOnce() -> Instant,
     publish: impl FnOnce(StatusWindowSource),
 ) -> Instant {
-    let status = read();
+    let input = read();
     let received_at = now();
-    let source = match status {
-        Some(status) => StatusWindowSource::Snapshot {
-            status,
-            received_at,
-        },
+    let source = match input {
+        Some(input) => StatusWindowSource::Snapshot { input, received_at },
         None => StatusWindowSource::Disconnected,
     };
     publish(source);
@@ -84,23 +80,31 @@ mod tests {
     use super::*;
     use crate::confirmation::card::CardStatus;
     use crate::fluent_tokens::FluentTheme;
-    use crate::resident_status::{LastEpisodeKind, PendingProposalBucket, ResidentState};
+    use crate::resident_status::{
+        LastEpisodeKind, PendingProposalBucket, ResidentState, ResidentStatusInput,
+    };
     use crate::status_window::StatusWindowCard;
 
-    const RUNNING: ResidentStatusInput = ResidentStatusInput {
-        state: ResidentState::Running,
-        pending_proposals: PendingProposalBucket::One,
-        last_episode: LastEpisodeKind::Fact,
+    const RUNNING: StatusWindowInput = StatusWindowInput {
+        status: ResidentStatusInput {
+            state: ResidentState::Running,
+            pending_proposals: PendingProposalBucket::One,
+            last_episode: LastEpisodeKind::Fact,
+        },
+        review: None,
     };
 
     #[test]
     fn success_failure_and_recovery_replace_status_at_receipt() {
         let start = Instant::now();
         let clock = Cell::new(start);
-        let paused = ResidentStatusInput {
-            state: ResidentState::Paused,
-            pending_proposals: PendingProposalBucket::Zero,
-            ..RUNNING
+        let paused = StatusWindowInput {
+            status: ResidentStatusInput {
+                state: ResidentState::Paused,
+                pending_proposals: PendingProposalBucket::Zero,
+                ..RUNNING.status
+            },
+            review: None,
         };
         let mut replies = [Some(RUNNING), None, Some(paused)].into_iter();
         let mut read = || {
@@ -109,7 +113,7 @@ mod tests {
         };
         let mut source = StatusWindowSource::Disconnected;
 
-        for (elapsed, status, label, confirmation_status) in [
+        for (elapsed, input, label, confirmation_status) in [
             (1, Some(RUNNING), "运行状态 · 运行中", CardStatus::Pending),
             (2, None, "连接状态 · 未连接", CardStatus::Unavailable),
             (3, Some(paused), "运行状态 · 已暂停", CardStatus::NoPending),
@@ -118,9 +122,9 @@ mod tests {
             assert_eq!(completed_at, start + Duration::from_secs(elapsed));
             assert_eq!(
                 source,
-                match status {
-                    Some(status) => StatusWindowSource::Snapshot {
-                        status,
+                match input {
+                    Some(input) => StatusWindowSource::Snapshot {
+                        input,
                         received_at: completed_at,
                     },
                     None => StatusWindowSource::Disconnected,
@@ -135,7 +139,7 @@ mod tests {
             };
             assert_eq!(resident.lines[0], label);
             assert_eq!(confirmation.status, confirmation_status);
-            if status.is_none() {
+            if input.is_none() {
                 assert_eq!(
                     resident.lines[1..],
                     ["待审核请求 · 暂无数据", "最近活动 · 暂无数据"]

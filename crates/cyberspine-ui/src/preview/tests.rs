@@ -246,9 +246,15 @@ fn reverse_navigation_deny_and_dismiss_leave_history_alone() {
     preview.key("escape", false, false, now);
     assert_eq!(preview.last, Some(Decision::Dismiss));
     let frame = preview.frame(now);
-    assert!(!frame.ticking);
-    assert_eq!(frame.rows[1], "已忽略");
-    assert_eq!(frame.rows[2], history);
+    assert!(frame.ticking);
+    assert!(frame.rows[1].contains("local_mind"));
+    assert_eq!(frame.rows[3], history);
+    assert!(
+        frame
+            .rows
+            .iter()
+            .any(|row| row.contains("Dismiss   ·   Nothing sent"))
+    );
 }
 
 #[test]

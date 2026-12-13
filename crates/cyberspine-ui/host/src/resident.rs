@@ -1,20 +1,47 @@
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
-use cyberspine_ipc::{EpisodeKind, PendingProposalCountBucket, ResidentState, Role};
+use cyberspine_ipc::{
+    DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind,
+    PendingProposalCountBucket, ResidentState, Role,
+};
+use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::resident_status::{
     LastEpisodeKind, PendingProposalBucket, ResidentState as UiResidentState, ResidentStatusInput,
 };
+use cyberspine_ui::shell::{DismissalStatus, DismissalSubmission};
+use cyberspine_ui::status_window::StatusWindowInput;
 
-pub(crate) fn read_status() -> Option<ResidentStatusInput> {
-    // Rediscover on every poll so a resident restart can rotate the token.
+fn ui_client() -> Option<Client> {
+    // Rediscover for each request so a resident restart can rotate the token.
     let token = read_ui_token().ok()?;
     // The host and resident are installed together in a trusted directory.
     let image = std::env::current_exe()
         .ok()?
         .with_file_name("cyberspine.exe");
     let verify = resident_image_verifier(image).ok()?;
-    let status = Client::open_pipe(Role::Ui, token, verify).coarse_resident_status()?;
+    Some(Client::open_pipe(Role::Ui, token, verify))
+}
 
-    Some(ResidentStatusInput {
+pub(crate) fn dismiss(submission: &DismissalSubmission) -> DismissalStatus {
+    let request = DismissalRequest {
+        proposal_id: submission.proposal_id(),
+        action_kind: match submission.action() {
+            ActionKind::OpenWorkspace => DismissalActionKind::OpenWorkspace,
+        },
+        timestamp_ms: submission.timestamp_ms(),
+    };
+    match ui_client().and_then(|client| client.dismiss(request)) {
+        Some(DismissalReply::Ack) => DismissalStatus::Acknowledged,
+        Some(DismissalReply::Rejected(DismissalRejectReason::Denied)) => DismissalStatus::Denied,
+        Some(DismissalReply::Rejected(DismissalRejectReason::Unavailable)) => {
+            DismissalStatus::Unavailable
+        }
+        None => DismissalStatus::NotDelivered,
+    }
+}
+
+pub(crate) fn read_status() -> Option<StatusWindowInput> {
+    let status = ui_client()?.coarse_resident_status()?;
+    let status = ResidentStatusInput {
         state: match status.state {
             ResidentState::Running => UiResidentState::Running,
             ResidentState::Paused => UiResidentState::Paused,
@@ -32,5 +59,10 @@ pub(crate) fn read_status() -> Option<ResidentStatusInput> {
             Some(EpisodeKind::ActionResult) => LastEpisodeKind::ActionResult,
             None => LastEpisodeKind::None,
         },
+    };
+    Some(StatusWindowInput {
+        status,
+        // Coarse status carries a count bucket. An exact review requires a trusted feed.
+        review: None,
     })
 }

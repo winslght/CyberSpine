@@ -1,5 +1,6 @@
 //! The GPUI host's status cards in display order.
 
+use cyberspine_core::review::WorkspaceReview;
 use std::time::{Duration, Instant};
 
 use crate::confirmation::card::{CardInput, ConfirmationCard};
@@ -9,12 +10,19 @@ use crate::resident_status::{PendingProposalBucket, ResidentStatusCard, Resident
 /// Allow brief gaps between updates while bounding how long a snapshot is current.
 const STATUS_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusWindowInput {
+    pub status: ResidentStatusInput,
+    /// An exact review from the trusted resident, when the host has one.
+    pub review: Option<WorkspaceReview>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StatusWindowSource {
     #[default]
     Disconnected,
     Snapshot {
-        status: ResidentStatusInput,
+        input: StatusWindowInput,
         /// Monotonic time when this snapshot was received from the resident.
         received_at: Instant,
     },
@@ -40,8 +48,8 @@ impl StatusWindowCard {
     /// Both cards use the same freshness check, including at the expiry boundary.
     pub fn project(source: StatusWindowSource, now: Instant, theme: FluentTheme) -> [Self; 2] {
         let status = match source {
-            StatusWindowSource::Snapshot { status, .. } if source.fresh_until(now).is_some() => {
-                Some(status)
+            StatusWindowSource::Snapshot { input, .. } if source.fresh_until(now).is_some() => {
+                Some(input.status)
             }
             _ => None,
         };
@@ -137,7 +145,10 @@ mod tests {
                 StatusWindowCard::Confirmation(confirmation),
             ] = StatusWindowCard::project(
                 StatusWindowSource::Snapshot {
-                    status,
+                    input: StatusWindowInput {
+                        status,
+                        review: None,
+                    },
                     received_at,
                 },
                 now,
@@ -173,7 +184,10 @@ mod tests {
                 last_episode: LastEpisodeKind::Approval,
             };
             let snapshot = StatusWindowSource::Snapshot {
-                status,
+                input: StatusWindowInput {
+                    status,
+                    review: None,
+                },
                 received_at,
             };
             for now in [expires_at, expires_at + Duration::from_secs(1)] {
@@ -208,11 +222,17 @@ mod tests {
             last_episode: LastEpisodeKind::None,
         };
         let expired = StatusWindowSource::Snapshot {
-            status,
+            input: StatusWindowInput {
+                status,
+                review: None,
+            },
             received_at,
         };
         let fresh = StatusWindowSource::Snapshot {
-            status,
+            input: StatusWindowInput {
+                status,
+                review: None,
+            },
             received_at: now,
         };
         for (source, resident_label, confirmation_status) in [
