@@ -2,6 +2,10 @@
 
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 
+mod explanation;
+use WakeReason::*;
+pub use explanation::{CoalescedCount, WakeExplanation, WakeReason};
+
 const BUCKET_DWELL_MS: TimestampMs = 5_000;
 const IDLE_INTERVAL_MS: TimestampMs = 60_000;
 
@@ -87,24 +91,49 @@ impl WakeGate {
         signals: DesktopSignals,
         request: WakeRequest,
     ) -> WakeDecision {
-        let (next, decision) = decide(*self, now, signals, request);
+        self.step_explained(now, signals, request).0
+    }
+
+    /// Advance the gate once and return the decision and its payload-free explanation.
+    pub fn step_explained(
+        &mut self,
+        now: TimestampMs,
+        signals: DesktopSignals,
+        request: WakeRequest,
+    ) -> (WakeDecision, WakeExplanation) {
+        let (next, decision, explanation) = decide_explained(*self, now, signals, request);
         *self = next;
-        decision
+        (decision, explanation)
     }
 }
 
 /// Pure transition. Supply nondecreasing monotonic milliseconds for this gate.
 pub fn decide(
-    mut gate: WakeGate,
+    gate: WakeGate,
     now: TimestampMs,
     signals: DesktopSignals,
     request: WakeRequest,
 ) -> (WakeGate, WakeDecision) {
+    let (next, decision, _) = decide_explained(gate, now, signals, request);
+    (next, decision)
+}
+
+/// Pure transition with a payload-free explanation. Use nondecreasing monotonic milliseconds.
+pub fn decide_explained(
+    mut gate: WakeGate,
+    now: TimestampMs,
+    signals: DesktopSignals,
+    request: WakeRequest,
+) -> (WakeGate, WakeDecision, WakeExplanation) {
     let Some(observed) = signals.idle else {
         gate.stable = None;
         gate.candidate = None;
         gate.pending = 0;
-        return (gate, WakeDecision::Legacy);
+        return (
+            gate,
+            WakeDecision::Legacy,
+            WakeExplanation::new(IdleStateUnavailable, 0),
+        );
     };
 
     match gate.stable {
@@ -122,15 +151,25 @@ pub fn decide(
     }
 
     if request == WakeRequest::Urgent {
-        return (gate, WakeDecision::Legacy);
+        return (
+            gate,
+            WakeDecision::Legacy,
+            WakeExplanation::new(UrgentRequest, 0),
+        );
     }
 
     let foreground_wake = observed == Bucket::Active && signals.foreground_change;
     let requested = request == WakeRequest::NonUrgent || foreground_wake;
-    let decision = match gate.stable {
-        Some(Bucket::Active) if foreground_wake || gate.pending != 0 => WakeDecision::Reevaluate {
-            coalesced: std::mem::take(&mut gate.pending),
-        },
+    let (decision, reason) = match gate.stable {
+        Some(Bucket::Active) if foreground_wake || gate.pending != 0 => {
+            let coalesced = std::mem::take(&mut gate.pending);
+            let reason = if coalesced == 0 {
+                ForegroundChanged
+            } else {
+                ActiveWithDeferredRequests
+            };
+            (WakeDecision::Reevaluate { coalesced }, reason)
+        }
         Some(Bucket::Idle)
             if request == WakeRequest::NonUrgent
                 && gate
@@ -138,18 +177,31 @@ pub fn decide(
                     .is_none_or(|at| now.saturating_sub(at) >= IDLE_INTERVAL_MS) =>
         {
             gate.last_idle_wake_ms = Some(now);
-            WakeDecision::Reevaluate {
-                coalesced: std::mem::take(&mut gate.pending),
-            }
+            (
+                WakeDecision::Reevaluate {
+                    coalesced: std::mem::take(&mut gate.pending),
+                },
+                IdleIntervalReady,
+            )
         }
-        Some(Bucket::Idle | Bucket::Away) if requested => {
+        Some(bucket @ (Bucket::Idle | Bucket::Away)) if requested => {
             gate.pending = gate.pending.saturating_add(1);
-            WakeDecision::Suppressed
+            let reason = match bucket {
+                Bucket::Idle if request == WakeRequest::NonUrgent => IdleRateLimited,
+                Bucket::Idle => IdleForegroundDeferred,
+                _ => AwayDeferred,
+            };
+            (WakeDecision::Suppressed, reason)
         }
-        _ if request == WakeRequest::NonUrgent => WakeDecision::Legacy,
-        _ => WakeDecision::Quiet,
+        _ if request == WakeRequest::NonUrgent => (WakeDecision::Legacy, ScheduledRequest),
+        _ => (WakeDecision::Quiet, NoWakeRequested),
     };
-    (gate, decision)
+    let coalesced = match decision {
+        WakeDecision::Reevaluate { coalesced } => coalesced,
+        WakeDecision::Suppressed => gate.pending,
+        _ => 0,
+    };
+    (gate, decision, WakeExplanation::new(reason, coalesced))
 }
 
 #[cfg(test)]
