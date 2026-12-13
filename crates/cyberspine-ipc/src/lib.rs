@@ -17,6 +17,8 @@ use std::{
 
 mod admission;
 pub use admission::PeerIdentity;
+mod ask_ui;
+pub use ask_ui::AskCompletion;
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "test-support"))]
@@ -620,6 +622,21 @@ pub struct ReadClient<C> {
     token: Token,
 }
 
+enum ClientFailure {
+    Unavailable,
+    TimedOut,
+    Malformed,
+}
+
+impl ClientFailure {
+    fn transport(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::TimedOut,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 fn next_request_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -650,16 +667,25 @@ impl<C: Connector> ReadClient<C> {
 
     /// Ui-role Ask. The frame deadline for the reply is the Ask deadline
     /// plus grace, not the 3s read-frame budget: provider work happens
-    /// between request and reply. None means transport/auth failure,
-    /// distinct from a handler's Denied/Busy/TimedOut/Unavailable.
+    /// between request and reply. None means the client has no valid Ask
+    /// reply. Handler Denied/Busy/TimedOut/Unavailable replies are typed.
     pub fn ask(&self, query: &str, include_context: bool, deadline: Duration) -> Option<AskReply> {
+        self.ask_result(query, include_context, deadline).ok()
+    }
+
+    fn ask_result(
+        &self,
+        query: &str,
+        include_context: bool,
+        deadline: Duration,
+    ) -> Result<AskReply, ClientFailure> {
         if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
-            return None;
+            return Err(ClientFailure::Unavailable);
         }
         if deadline < Duration::from_millis(1)
             || deadline > Duration::from_millis(MAX_ASK_DEADLINE_MS)
         {
-            return None;
+            return Err(ClientFailure::Unavailable);
         }
         let deadline_ms = deadline.as_millis() as u64;
         let req = Request {
@@ -677,16 +703,16 @@ impl<C: Connector> ReadClient<C> {
                 text,
                 context_used,
                 fields_dropped,
-            } => Some(AskReply::Answered {
+            } => Ok(AskReply::Answered {
                 text,
                 context_used,
                 fields_dropped,
             }),
-            View::AskDenied => Some(AskReply::Denied),
-            View::AskBusy => Some(AskReply::Busy),
-            View::AskTimedOut => Some(AskReply::TimedOut),
-            View::Unavailable => Some(AskReply::Unavailable),
-            _ => None,
+            View::AskDenied => Ok(AskReply::Denied),
+            View::AskBusy => Ok(AskReply::Busy),
+            View::AskTimedOut => Ok(AskReply::TimedOut),
+            View::Unavailable => Ok(AskReply::Unavailable),
+            _ => Err(ClientFailure::Malformed),
         }
     }
 
@@ -700,12 +726,12 @@ impl<C: Connector> ReadClient<C> {
             deadline_ms: None,
             request_id: None,
         };
-        self.request_with(req, self.timeout)
+        self.request_with(req, self.timeout).ok()
     }
 
-    fn request_with(&self, req: Request, timeout: Duration) -> Option<View> {
-        let mut stream = self.endpoint.connect().ok()?;
-        write_frame(&mut stream, &req, MAX_REQUEST).ok()?;
+    fn request_with(&self, req: Request, timeout: Duration) -> Result<View, ClientFailure> {
+        let mut stream = self.endpoint.connect().map_err(ClientFailure::transport)?;
+        write_frame(&mut stream, &req, MAX_REQUEST).map_err(ClientFailure::transport)?;
         let bytes = match read_frame(&mut stream, MAX_RESPONSE, timeout, Instant::now) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -719,19 +745,25 @@ impl<C: Connector> ReadClient<C> {
                     "actor={} action=ipc_response_rejected subject={reason}",
                     self.role.actor()
                 );
-                return None;
+                return Err(if err.kind() == io::ErrorKind::InvalidData {
+                    ClientFailure::Malformed
+                } else {
+                    ClientFailure::transport(err)
+                });
             }
         };
-        let reply: Response = serde_json::from_slice(&bytes).ok()?;
+        let reply: Response =
+            serde_json::from_slice(&bytes).map_err(|_| ClientFailure::Malformed)?;
         // Nested domain types allow extensions in storage. Refuse fields
         // that would be silently discarded or defaulted on the wire.
         if reply.version != VERSION
-            || serde_json::to_value(&reply).ok()?
-                != serde_json::from_slice::<serde_json::Value>(&bytes).ok()?
+            || serde_json::to_value(&reply).map_err(|_| ClientFailure::Malformed)?
+                != serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .map_err(|_| ClientFailure::Malformed)?
         {
-            return None;
+            return Err(ClientFailure::Malformed);
         }
-        Some(reply.result)
+        Ok(reply.result)
     }
 }
 
