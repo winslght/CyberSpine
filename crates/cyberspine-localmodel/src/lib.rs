@@ -4,6 +4,10 @@ pub mod lifecycle;
 #[cfg(feature = "llama-http")]
 pub mod llama;
 pub mod offline;
+mod wake_audit;
+
+use wake_audit::Reason;
+pub use wake_audit::WakeAudit;
 
 use cyberspine_cognition::{Error, Escalation, Intent, LocalMind, LocalMindInput, LocalMindOutput};
 use cyberspine_core::{Availability, PrivacyLevel, TimestampMs};
@@ -87,7 +91,7 @@ impl TryFrom<&LocalMindInput<'_>> for Request {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Quiet,
@@ -104,15 +108,24 @@ pub enum WakeRule {
 /// The replay rule covers every current projected category. Reserve residue
 /// for a future input for which there is explicit evidence of ambiguity.
 pub fn classify(request: Request) -> WakeRule {
+    classify_with_reason(request).0
+}
+
+fn classify_with_reason(request: Request) -> (WakeRule, Reason) {
     use Situation::*;
     use WakeRule::*;
-    if request.availability != Availability::Observed {
-        return DecidedQuiet;
+    match request.availability {
+        Availability::TemporarilyUnavailable => {
+            return (DecidedQuiet, Reason::TemporarilyUnavailable);
+        }
+        Availability::Unavailable => return (DecidedQuiet, Reason::Unavailable),
+        Availability::Observed => {}
     }
     match (request.current, request.prior) {
-        (Peak, _) | (High, Some(High)) => DecidedEscalate,
+        (Peak, _) => (DecidedEscalate, Reason::PeakLoad),
+        (High, Some(High)) => (DecidedEscalate, Reason::SustainedLoad),
         (High | Low | Active | Idle | Locked | AppA | AppB | Temporary | Unavailable, _) => {
-            DecidedQuiet
+            (DecidedQuiet, Reason::BelowWakeThreshold)
         }
     }
 }
@@ -187,6 +200,11 @@ pub struct Usage {
 pub trait Provider: Send + Sync + 'static {
     fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error>;
 
+    /// Opt in only when a successful response comes from a model invocation.
+    fn reports_model_verdict(&self) -> bool {
+        false
+    }
+
     /// Only synthetic fixtures substitute a deterministic cost for wall time.
     fn fixture_latency_ms(&self) -> Option<u64> {
         None
@@ -258,6 +276,7 @@ pub struct Harness {
     deadline: Option<Instant>,
     stalled: Option<mpsc::Receiver<Result<Inference, Error>>>,
     legacy: bool,
+    last_wake_audit: Option<WakeAudit>,
 }
 
 impl Harness {
@@ -275,6 +294,7 @@ impl Harness {
             deadline: None,
             stalled: None,
             legacy: false,
+            last_wake_audit: None,
         }
     }
 
@@ -291,7 +311,7 @@ impl Harness {
         self.deadline = Some(deadline);
     }
 
-    fn admit(&mut self, now: TimestampMs, needs_provider: bool) -> Result<(), Error> {
+    fn admit(&mut self, now: TimestampMs, needs_provider: bool) -> Result<(), Reason> {
         let cfg = &self.config;
         let hour = now.div_euclid(3_600_000).rem_euclid(24) as u8;
         let quiet = cfg.quiet_hours.is_some_and(|(start, end)| {
@@ -303,12 +323,14 @@ impl Harness {
                     hour >= start || hour < end
                 }
         });
-        if quiet
-            || cfg.timeout.is_zero()
-            || cfg.window_ms == 0
-            || self.last_event.is_some_and(|last| now <= last)
-        {
-            return Err(Error::LimitExceeded);
+        if quiet {
+            return Err(Reason::QuietHours);
+        }
+        if cfg.timeout.is_zero() || cfg.window_ms == 0 {
+            return Err(Reason::InvalidConfig);
+        }
+        if self.last_event.is_some_and(|last| now <= last) {
+            return Err(Reason::NonIncreasingTime);
         }
         for queue in [&mut self.calls, &mut self.noise] {
             while queue
@@ -321,7 +343,7 @@ impl Harness {
         if needs_provider {
             if self.calls.len() >= usize::from(cfg.max_inferences) {
                 self.usage.budget_exceeded = true;
-                return Err(Error::LimitExceeded);
+                return Err(Reason::InferenceBudget);
             }
             self.calls.push_back(now);
         }
@@ -333,12 +355,17 @@ impl Harness {
         &self.usage
     }
 
+    /// The latest `LocalMind::perceive` audit, including rejected inputs.
+    pub fn last_wake_audit(&self) -> Option<WakeAudit> {
+        self.last_wake_audit
+    }
+
     /// Count timely completions whose content passed the provider's strict decoder.
     pub fn schema_valid(&self) -> u64 {
         self.schema_valid
     }
 
-    fn run(&mut self, request: Request) -> Result<Response, Error> {
+    fn run(&mut self, request: Request) -> Result<(Response, Duration), Error> {
         let start = Instant::now();
         let timeout = self.config.timeout.min(MAX_TIMEOUT);
         let deadline = self
@@ -376,7 +403,7 @@ impl Harness {
             return Err(Error::ProviderUnavailable);
         }
         self.schema_valid += u64::from(inference.response.is_ok());
-        inference.response
+        inference.response.map(|response| (response, elapsed))
     }
 
     fn infer(&mut self, request: Request) -> Result<Response, Error> {
@@ -384,19 +411,33 @@ impl Harness {
             Err(Error::InvalidOutput | Error::LimitExceeded) => {
                 self.usage.invalid += 1;
                 if self.legacy {
+                    self.last_wake_audit = Some(WakeAudit::unknown(Reason::InvalidOutput));
                     Err(Error::InvalidOutput)
                 } else {
+                    self.last_wake_audit = Some(WakeAudit::invalid_output_fallback());
                     Ok(Response {
                         assessment: request.current,
                         decision: Decision::Quiet,
                     })
                 }
             }
-            Ok(response) if !self.legacy => Ok(Response {
-                assessment: request.current,
-                decision: response.decision,
-            }),
-            result => result,
+            Ok((mut response, elapsed)) => {
+                self.last_wake_audit = Some(
+                    if self.fixture_latency_ms.is_none() && self.provider.reports_model_verdict() {
+                        WakeAudit::model(response.decision, elapsed)
+                    } else {
+                        WakeAudit::unknown(Reason::ModelUnverified)
+                    },
+                );
+                if !self.legacy {
+                    response.assessment = request.current;
+                }
+                Ok(response)
+            }
+            Err(error) => {
+                self.last_wake_audit = Some(WakeAudit::unknown(Reason::ProviderFailed));
+                Err(error)
+            }
         }
     }
 
@@ -431,27 +472,39 @@ impl Harness {
 
 impl LocalMind for Harness {
     fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, Error> {
-        let request = Request::try_from(&input)?;
+        let request = Request::try_from(&input).inspect_err(|error| {
+            let reason = if *error == Error::Privacy {
+                Reason::PrivacyBlocked
+            } else {
+                Reason::InputRejected
+            };
+            self.last_wake_audit = Some(WakeAudit::unknown(reason));
+        })?;
         let now = input.snapshot.generated_at_ms;
-        let rule = classify(request);
+        let (rule, reason) = classify_with_reason(request);
         let needs_provider = self.legacy || rule == WakeRule::AmbiguousResidue;
         if needs_provider && request.privacy != PrivacyLevel::Internal {
+            self.last_wake_audit = Some(WakeAudit::unknown(Reason::PrivacyBlocked));
             return Err(Error::Privacy);
         }
-        self.admit(now, needs_provider).inspect_err(|_| {
+        self.admit(now, needs_provider).map_err(|reason| {
             self.usage.admission_denied += 1;
+            self.last_wake_audit = Some(WakeAudit::unknown(reason));
+            Error::LimitExceeded
         })?;
         let response = if needs_provider {
             self.usage.residue += u64::from(!self.legacy);
             self.infer(request)?
         } else {
             self.usage.decided_by_rule += 1;
+            let decision = match rule {
+                WakeRule::DecidedEscalate => Decision::Escalate,
+                _ => Decision::Quiet,
+            };
+            self.last_wake_audit = Some(WakeAudit::rules(decision, reason));
             Response {
                 assessment: request.current,
-                decision: match rule {
-                    WakeRule::DecidedEscalate => Decision::Escalate,
-                    _ => Decision::Quiet,
-                },
+                decision,
             }
         };
         let summary = serde_json::to_value(response.assessment)
@@ -470,6 +523,9 @@ impl LocalMind for Harness {
             })
         } else {
             if response.decision == Decision::Escalate {
+                if let Some(audit) = &mut self.last_wake_audit {
+                    audit.suppress_wake();
+                }
                 self.usage.noise_suppressed += 1;
                 self.usage.budget_exceeded = true;
             }

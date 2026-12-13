@@ -31,6 +31,10 @@ fn tick(h: &mut Harness, snapshot: &ContextSnapshot) -> Result<LocalMindOutput, 
     })
 }
 
+fn assert_audit(h: &Harness, expected: &str) {
+    assert_eq!(h.last_wake_audit().unwrap().to_string(), expected);
+}
+
 #[test]
 fn strict_response() {
     for data in [
@@ -75,11 +79,19 @@ fn restricted_mixed_empty_and_unknown_never_reach_provider() {
     let mut snapshot = event(0);
     snapshot.facts[0].privacy = PrivacyLevel::Restricted;
     assert_eq!(tick(&mut h, &snapshot), Err(Error::Privacy));
+    assert_audit(
+        &h,
+        "source=no-model-unknown decision=unknown latency=unknown reason=privacy-blocked",
+    );
     snapshot.facts.insert(0, event(0).facts.remove(0));
     assert_eq!(tick(&mut h, &snapshot), Err(Error::Privacy));
     snapshot.facts.pop();
     snapshot.facts[0].payload = "private text".into();
     assert_eq!(tick(&mut h, &snapshot), Err(Error::InvalidSnapshot));
+    assert_audit(
+        &h,
+        "source=no-model-unknown decision=unknown latency=unknown reason=input-rejected",
+    );
     snapshot.facts.clear();
     assert_eq!(tick(&mut h, &snapshot), Err(Error::InvalidSnapshot));
     let mut legacy = Harness::new_legacy(Spy(calls.clone()), Config::default());
@@ -101,10 +113,19 @@ fn rule_decisions_bypass_provider_and_keep_wake_gates() {
         },
     );
     let dawn = 7 * 3_600_000;
+    assert_eq!(h.last_wake_audit(), None);
     assert_eq!(tick(&mut h, &event(dawn - 1)), Err(Error::LimitExceeded));
+    assert_audit(
+        &h,
+        "source=no-model-unknown decision=unknown latency=unknown reason=quiet-hours",
+    );
     let mut high = event(dawn);
     high.facts[0].payload = "high".into();
     assert!(tick(&mut h, &high).unwrap().escalation.is_none());
+    assert_audit(
+        &h,
+        "source=rules-only decision=quiet latency=unknown reason=below-wake-threshold",
+    );
     let mut next = event(dawn + 1);
     next.facts[0].payload = "high".into();
     let sustained = h
@@ -115,12 +136,32 @@ fn rule_decisions_bypass_provider_and_keep_wake_gates() {
         })
         .unwrap();
     assert!(sustained.escalation.is_some());
+    assert_audit(
+        &h,
+        "source=rules-only decision=escalate latency=unknown reason=sustained-load",
+    );
     assert!(tick(&mut h, &event(dawn + 2)).unwrap().escalation.is_none());
+    assert_audit(
+        &h,
+        "source=rules-only decision=quiet latency=unknown reason=noise-budget",
+    );
     assert!(
         tick(&mut h, &event(dawn + 60_001))
             .unwrap()
             .escalation
             .is_some()
+    );
+    assert_audit(
+        &h,
+        "source=rules-only decision=escalate latency=unknown reason=peak-load",
+    );
+    assert_eq!(
+        tick(&mut h, &event(dawn + 60_001)),
+        Err(Error::LimitExceeded)
+    );
+    assert_audit(
+        &h,
+        "source=no-model-unknown decision=unknown latency=unknown reason=non-increasing-time",
     );
     assert_eq!(h.usage().noise_suppressed, 1);
     assert_eq!(h.usage().decided_by_rule, 4);
@@ -166,6 +207,12 @@ fn residue_accepts_only_exact_bytes_and_invalid_falls_quiet() {
         let response = h.infer(request).unwrap();
         assert_eq!(response.assessment, Situation::High);
         assert_eq!(response.decision, expected);
+        let audit = if expected == Decision::Quiet {
+            "source=no-model-unknown decision=quiet latency=unknown reason=invalid-output-fallback"
+        } else {
+            "source=no-model-unknown decision=unknown latency=unknown reason=model-unverified"
+        };
+        assert_audit(&h, audit);
         assert_eq!(h.usage().invalid, u64::from(expected == Decision::Quiet));
         assert_eq!(
             h.usage().tokens_exceeded,
@@ -234,6 +281,10 @@ fn timeout_does_not_wait_for_provider_or_queue_retries() {
     let start = Instant::now();
     assert_eq!(tick(&mut h, &event(0)), Err(Error::ProviderUnavailable));
     assert_eq!(tick(&mut h, &event(1)), Err(Error::ProviderUnavailable));
+    assert_audit(
+        &h,
+        "source=no-model-unknown decision=unknown latency=unknown reason=provider-failed",
+    );
     assert_eq!(h.calls.len(), 2);
     assert!(h.usage().budget_exceeded);
     assert_eq!(h.usage().latency_exceeded, 1);

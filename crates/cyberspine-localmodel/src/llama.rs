@@ -27,6 +27,10 @@ impl Provider for Llama {
     fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error> {
         complete(8080, request, deadline)
     }
+
+    fn reports_model_verdict(&self) -> bool {
+        true
+    }
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, Error> {
