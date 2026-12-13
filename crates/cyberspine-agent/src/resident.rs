@@ -257,6 +257,12 @@ impl<A: AuditSink> ResidentController<A> {
         if was_running && self.policy.state() != State::Running {
             if let Some(desktop) = &mut self.desktop {
                 desktop.fail_quiet();
+                if let Some(event) = desktop.interrupt_perception()
+                    && let Ok(mut state) = self.agent.state()
+                {
+                    let at = self.policy.high_water_ms().unwrap_or(clock.unix_ms);
+                    state.memory.record_work_session(at, event);
+                }
             }
             for epoch in self.generations.sources.values_mut() {
                 *epoch = Default::default();
@@ -342,8 +348,21 @@ impl<A: AuditSink> ResidentController<A> {
         monotonic_ms: i64,
         session: Session,
     ) -> Result<usize, Error> {
+        self.poll_with_coarse_signals(clock, monotonic_ms, session, Default::default())
+    }
+
+    /// Drive the resident poll with this tick's already-collected connectivity
+    /// and power readings. The trusted host gates those collectors individually.
+    /// No collector is called here for either reading.
+    pub fn poll_with_coarse_signals(
+        &mut self,
+        clock: Clock,
+        monotonic_ms: i64,
+        session: Session,
+        signals: desktop::SituationSignals,
+    ) -> Result<usize, Error> {
         self.apply(clock, Command::Tick);
-        let mut inserted = self.poll_desktop(clock, monotonic_ms, session)?;
+        let mut inserted = self.poll_desktop(clock, monotonic_ms, session, signals)?;
         if self.policy.state() != State::Running {
             return Ok(inserted);
         }

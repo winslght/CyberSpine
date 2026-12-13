@@ -305,7 +305,7 @@ impl<A: AuditSink> ResidentController<A> {
                 self.pending.purges.insert(name.clone());
             }
         }
-        self.clear_disabled_desktop();
+        self.clear_disabled_desktop(clock, &mut state.memory);
         if disabled {
             // Neither episodes nor cognition summaries carry reliable provenance.
             state.memory = Default::default();

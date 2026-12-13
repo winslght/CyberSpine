@@ -2,19 +2,34 @@
 use super::{
     AuditSink, Clock, Error, Fact, ResidentController, SensorDescriptor, Session, SourceId, State,
 };
+mod perception;
+
+use crate::memory::Memory;
 use cyberspine_cognition::wake_gate::{
-    CoalescedCount, DesktopSignals, WakeDecision, WakeExplanation, WakeGate, WakeRequest,
+    Activity, CoalescedCount, CoarseContext, DesktopSignals, SessionLock, WakeDecision,
+    WakeExplanation, WakeGate, WakeRequest, situation::SituationAssessment,
 };
-use cyberspine_core::PrivacyLevel;
+pub use cyberspine_cognition::wake_gate::{Connectivity, Power};
+use cyberspine_core::{Availability, PrivacyLevel};
 use cyberspine_policy::ACTION_OPEN_WORKSPACE;
 use cyberspine_resident::JobAdmission;
+use cyberspine_sensing::activity::WorkSessionEvent;
 use cyberspine_sensing::desktop::DesktopAdapter;
 use cyberspine_sensing::desktop::{FOREGROUND_APP, FOREGROUND_SOURCE, IDLE_SOURCE, IDLE_STATE};
 pub use cyberspine_sensing::desktop::{PollSelection, PollSource, PollUnavailable};
 #[cfg(windows)]
 pub use cyberspine_sensing::desktop::{WindowsPollSource, session_locked};
 use cyberspine_store::Retention;
-use std::{collections::VecDeque, time::Duration};
+use perception::Perception;
+pub use perception::SituationSignals;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_MS: i64 = 5_000;
@@ -23,6 +38,8 @@ const ESCALATION_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopStatus {
+    /// The last situation judgement from the idle-enabled poll, if one ran.
+    pub situation: Option<SituationAssessment>,
     pub wake_decision: Option<WakeReason>,
     /// The last gate decision, or the fixed fallback before the first decision.
     /// Read its stable code with `reason().code()` and display text with `line()`.
@@ -41,6 +58,7 @@ pub struct DesktopStatus {
 impl Default for DesktopStatus {
     fn default() -> Self {
         Self {
+            situation: None,
             wake_decision: None,
             wake_explanation: fallback_wake_explanation(),
             pending_escalations: 0,
@@ -150,8 +168,37 @@ impl EscalationOutbox {
     }
 }
 
+// Preserve the adapter's existing idle buckets for wake scheduling. Keep only
+// the long-idle bit from the same idle reading for situation judgement.
+struct DesktopSource {
+    inner: Box<dyn PollSource + Send>,
+    long_idle: Arc<AtomicBool>,
+}
+
+impl PollSource for DesktopSource {
+    fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+        self.inner.foreground_app()
+    }
+
+    fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+        let reading = self.inner.idle_seconds();
+        self.long_idle.store(
+            reading.is_ok_and(|seconds| {
+                matches!(
+                    Activity::idle_for(Duration::from_secs(seconds.into())),
+                    Activity::Idle { long: true }
+                )
+            }),
+            Ordering::Relaxed,
+        );
+        reading
+    }
+}
+
 pub(super) struct Desktop {
-    adapter: DesktopAdapter<Box<dyn PollSource + Send>>,
+    adapter: DesktopAdapter<DesktopSource>,
+    long_idle: Arc<AtomicBool>,
+    perception: Perception,
     last_poll: Option<(i64, i64)>,
     last_retention_ms: i64,
     wake_gate: WakeGate,
@@ -165,12 +212,33 @@ impl Desktop {
     fn clear_observations(&mut self) {
         self.adapter.clear_unselected(PollSelection::default());
         self.idle_sample = None;
+        self.long_idle.store(false, Ordering::Relaxed);
         self.reset_wake();
     }
 
     pub(super) fn fail_quiet(&mut self) {
         self.clear_observations();
         self.outbox.fail_quiet();
+    }
+
+    pub(super) fn interrupt_perception(&mut self) -> Option<WorkSessionEvent> {
+        self.perception.interrupt()
+    }
+
+    fn activity(&self) -> Activity {
+        let bucket = self
+            .idle_sample
+            .as_ref()
+            .filter(|fact| fact.availability == Availability::Observed)
+            .and_then(|fact| fact.payload.get("bucket"))
+            .and_then(|bucket| bucket.as_str());
+        match bucket {
+            Some("active") => Activity::Active,
+            Some("idle" | "away") => Activity::Idle {
+                long: self.long_idle.load(Ordering::Relaxed),
+            },
+            _ => Activity::Unknown,
+        }
     }
 
     fn reset_wake(&mut self) {
@@ -243,8 +311,14 @@ impl<A: AuditSink> ResidentController<A> {
             )?;
             host.bindings.insert(id, name.into());
         }
-        let source: Box<dyn PollSource + Send> = Box::new(source);
+        let long_idle = Arc::new(AtomicBool::default());
+        let source = DesktopSource {
+            inner: Box::new(source),
+            long_idle: Arc::clone(&long_idle),
+        };
         host.desktop = Some(Desktop {
+            long_idle,
+            perception: Perception::default(),
             adapter: DesktopAdapter::new(source, POLL_INTERVAL.as_millis() as i64, 30, 120)
                 .map_err(|_| Error::Unavailable)?,
             last_poll: None,
@@ -289,6 +363,7 @@ impl<A: AuditSink> ResidentController<A> {
             desktop.wake_decision
         };
         DesktopStatus {
+            situation: desktop.perception.situation,
             wake_decision,
             wake_explanation: desktop.wake_explanation,
             pending_escalations: desktop.outbox.pending.len(),
@@ -340,17 +415,25 @@ impl<A: AuditSink> ResidentController<A> {
         }
     }
 
-    pub(super) fn clear_disabled_desktop(&mut self) {
+    pub(super) fn clear_disabled_desktop(&mut self, clock: Clock, memory: &mut Memory) {
         let selection = self.desktop_selection();
         if let Some(desktop) = &mut self.desktop {
+            if !self.policy.enabled(SourceId::IdleTime) {
+                desktop.perception = Perception::default();
+            }
             // Publishing settings can also pause the resident on a clock fault.
             if self.policy.state() != State::Running {
                 desktop.fail_quiet();
+                if let Some(event) = desktop.interrupt_perception() {
+                    let at = self.policy.high_water_ms().unwrap_or(clock.unix_ms);
+                    memory.record_work_session(at, event);
+                }
                 return;
             }
             desktop.adapter.clear_unselected(selection);
             if !selection.idle {
                 desktop.idle_sample = None;
+                desktop.long_idle.store(false, Ordering::Relaxed);
             }
             if !selection.idle || !selection.foreground {
                 desktop.reset_wake();
@@ -363,6 +446,7 @@ impl<A: AuditSink> ResidentController<A> {
         clock: Clock,
         monotonic_ms: i64,
         session: Session,
+        signals: SituationSignals,
     ) -> Result<usize, Error> {
         let selection = self.desktop_selection();
         let Some(desktop) = &mut self.desktop else {
@@ -383,6 +467,27 @@ impl<A: AuditSink> ResidentController<A> {
                     Session::Unlocked => None,
                 };
             }
+            if selection.idle {
+                let session_lock = match session {
+                    Session::Locked => SessionLock::Locked,
+                    _ => SessionLock::Unknown,
+                };
+                let event = desktop.perception.observe(
+                    monotonic_ms,
+                    clock.unix_ms,
+                    CoarseContext {
+                        session_lock,
+                        ..CoarseContext::default()
+                    },
+                    false,
+                );
+                if let Some(event) = event {
+                    self.agent
+                        .state()?
+                        .memory
+                        .record_work_session(clock.unix_ms, event);
+                }
+            }
         }
         if desktop.last_poll.is_some()
             && clock.unix_ms.saturating_sub(desktop.last_retention_ms) >= RETENTION_INTERVAL_MS
@@ -398,6 +503,12 @@ impl<A: AuditSink> ResidentController<A> {
         }
         if let Some((previous_tick, previous_wall)) = desktop.last_poll {
             let elapsed = monotonic_ms.saturating_sub(previous_tick);
+            if elapsed < 0 {
+                desktop.fail_quiet();
+                let event = desktop.interrupt_perception();
+                self.record_work_session(clock, event)?;
+                return Ok(0);
+            }
             if elapsed < POLL_INTERVAL.as_millis() as i64 {
                 return Ok(0);
             }
@@ -410,6 +521,8 @@ impl<A: AuditSink> ResidentController<A> {
         let batch = desktop.adapter.poll(monotonic_ms, clock.unix_ms, selection);
         let Ok(batch) = batch else {
             desktop.clear_observations();
+            let event = desktop.interrupt_perception();
+            self.record_work_session(clock, event)?;
             return Err(Error::Unavailable);
         };
         let mut inserted = 0;
@@ -437,6 +550,8 @@ impl<A: AuditSink> ResidentController<A> {
                 Err(error) => {
                     if let Some(desktop) = &mut self.desktop {
                         desktop.clear_observations();
+                        let event = desktop.interrupt_perception();
+                        self.record_work_session(clock, event)?;
                     }
                     return Err(error);
                 }
@@ -448,15 +563,54 @@ impl<A: AuditSink> ResidentController<A> {
             }
             // Empty polls advance dwell without replaying a foreground change.
             desktop.decide_wake(clock, monotonic_ms, foreground.as_ref());
+            if selection.idle {
+                // A successful selected poll samples idle even when the adapter
+                // emits no transition. Do not use this baseline between polls.
+                let context = CoarseContext {
+                    activity: desktop.activity(),
+                    session_lock: SessionLock::Unlocked,
+                    connectivity: signals.connectivity,
+                    power: signals.power,
+                };
+                let cooldown = context.connectivity == Connectivity::Offline
+                    && !self
+                        .agent
+                        .cognition
+                        .allows_proposal(ACTION_OPEN_WORKSPACE, clock.unix_ms);
+                let event =
+                    desktop
+                        .perception
+                        .observe(monotonic_ms, clock.unix_ms, context, cooldown);
+                self.record_work_session(clock, event)?;
+            }
         }
         Ok(inserted)
+    }
+
+    fn record_work_session(
+        &self,
+        clock: Clock,
+        event: Option<WorkSessionEvent>,
+    ) -> Result<(), Error> {
+        if let Some(event) = event {
+            self.agent
+                .state()?
+                .memory
+                .record_work_session(clock.unix_ms, event);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resident::{Pause, synthetic::CLOCK};
+    use crate::{
+        memory::Evidence,
+        resident::{Pause, synthetic::CLOCK},
+    };
+    use cyberspine_cognition::wake_gate::situation::{SituationDecision::*, SituationReason::*};
+    use cyberspine_sensing::activity::DurationBucket;
     use cyberspine_store::SummaryCategory;
 
     #[derive(Default)]
@@ -486,13 +640,200 @@ mod tests {
         }
     }
 
-    #[test]
-    fn active_foreground_review_obeys_dismissal_cooldown() {
-        let at = |ms: i64| Clock {
-            // Noon UTC stays outside the default quiet hours.
+    fn noon(ms: i64) -> Clock {
+        Clock {
             unix_ms: 43_200_000 + ms,
             offset_minutes_east: 0,
+        }
+    }
+
+    const IDLE_ONLY: PollSelection = PollSelection {
+        idle: true,
+        foreground: false,
+    };
+    const OFFLINE: SituationSignals = SituationSignals {
+        connectivity: Connectivity::Offline,
+        power: Power::Ac,
+    };
+
+    #[test]
+    fn current_coarse_samples_drive_situation_hysteresis() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0, 0, 0, 0, 0, 0, 0, 0, 1_799, 1_800, 0, 0, 0, 0].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        let online = SituationSignals {
+            connectivity: Connectivity::Online,
+            ..OFFLINE
         };
+        let missing_power = SituationSignals {
+            power: Power::Unknown,
+            ..OFFLINE
+        };
+        for (tick, (session, signals, decision, reason)) in [
+            (Session::Unlocked, online, Quiet, ContextClear),
+            (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
+            (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
+            (Session::Locked, OFFLINE, Quiet, Locked),
+            (Session::Unknown, OFFLINE, Quiet, UnknownContext),
+            (Session::Unlocked, missing_power, Quiet, UnknownContext),
+            (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
+            (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
+            (Session::Unlocked, OFFLINE, Escalate, OfflineSustained),
+            (Session::Unlocked, OFFLINE, Watch, AlreadyEscalated),
+            (Session::Unlocked, OFFLINE, Watch, AlreadyEscalated),
+            (Session::Unlocked, OFFLINE, Quiet, LongIdle),
+            (Session::Unlocked, online, Watch, Recovering),
+            (Session::Unlocked, online, Quiet, ContextClear),
+            (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
+            (Session::Unlocked, OFFLINE, Watch, OfflineObserved),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ms = tick as i64 * 1_000;
+            host.poll_with_coarse_signals(noon(ms), ms, session, signals)
+                .unwrap();
+            assert_eq!(
+                host.desktop_status().situation,
+                Some(SituationAssessment { decision, reason }),
+                "tick {tick}"
+            );
+        }
+    }
+
+    #[test]
+    fn situation_poll_honors_workspace_dismissal_until_expiry() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 61].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        host.record_dismissal(ACTION_OPEN_WORKSPACE, noon(0).unix_ms);
+        for tick in 0..=60 {
+            let ms = tick * 1_000;
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
+                .unwrap();
+            let (decision, reason) = match tick {
+                0..=1 => (Watch, OfflineObserved),
+                60 => (Escalate, OfflineSustained),
+                _ => (Watch, DismissalCooldown),
+            };
+            assert_eq!(
+                host.desktop_status().situation,
+                Some(SituationAssessment { decision, reason })
+            );
+        }
+    }
+
+    fn work_events(
+        host: &mut ResidentController<Vec<crate::resident::DropAudit>>,
+        ms: i64,
+    ) -> Vec<WorkSessionEvent> {
+        host.audited_recall(noon(ms), Session::Unlocked, PrivacyLevel::Internal, 16)
+            .unwrap()
+            .records
+            .into_iter()
+            .filter_map(|record| match record.evidence {
+                Evidence::WorkSession(event) => Some(event),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn work_session_records_duration_and_interruption_from_desktop_polls() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0, 0, 35, 0, 0].into_iter().chain([35; 301]).collect(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for tick in 0..=305 {
+            let ms = tick * 1_000;
+            host.poll_with_session(noon(ms), ms, Session::Unlocked)
+                .unwrap();
+            if tick == 0 {
+                assert!(work_events(&mut host, ms).is_empty());
+            } else if tick == 1 {
+                assert_eq!(work_events(&mut host, ms), [WorkSessionEvent::Started]);
+            }
+        }
+        assert_eq!(
+            work_events(&mut host, 305_000),
+            [WorkSessionEvent::Ended {
+                duration_bucket: Some(DurationBucket::UnderMinute),
+                interruption_count: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_poll_gap_ends_work_session_as_incomplete() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 3].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for ms in [0, 1_000, 6_000] {
+            host.poll_with_session(noon(ms), ms, Session::Unlocked)
+                .unwrap();
+        }
+        assert_eq!(
+            work_events(&mut host, 6_000),
+            [
+                WorkSessionEvent::Ended {
+                    duration_bucket: None,
+                    interruption_count: 0
+                },
+                WorkSessionEvent::Started,
+            ]
+        );
+    }
+
+    #[test]
+    fn permission_off_yields_no_situation_or_work_session_data() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples::default(),
+            PollSelection::default(),
+        )
+        .unwrap();
+        for ms in [0, 1_000, 2_000] {
+            assert_eq!(
+                host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(host.desktop_status().situation, None);
+        }
+        assert!(work_events(&mut host, 2_000).is_empty());
+    }
+
+    #[test]
+    fn active_foreground_review_obeys_dismissal_cooldown() {
+        let at = noon;
         let cases = [
             (ACTION_OPEN_WORKSPACE, 1, false),
             ("other_action", 1, true),
@@ -895,7 +1236,9 @@ mod tests {
                 .memory
                 .view(now, PrivacyLevel::Internal, 16)
                 .records
-                .len(),
+                .iter()
+                .filter(|record| matches!(record.evidence, Evidence::Episode { .. }))
+                .count(),
             6
         );
         let episodes = state.memory.view(now, PrivacyLevel::Sensitive, 16);
