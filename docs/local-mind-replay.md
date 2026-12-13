@@ -99,6 +99,30 @@ third-party code or guarantee cancellation inside a server. HTTP operations
 share the deadline. Responses require a Content-Length and connection close,
 at most 8 KiB including headers.
 
+### Wake decision audit
+
+After `LocalMind::perceive`, `Harness::last_wake_audit()` returns the latest
+local outcome, including a rejection. `Display` emits a single ASCII line
+of at most 90 bytes with four fixed fields and no trailing newline.
+
+```text
+source=rules-only decision=escalate latency=unknown reason=sustained-load
+```
+
+`rules-only` means inference was skipped. `no-model-unknown` means there
+is no accepted model verdict. Its reason code distinguishes a gate that
+prevented the call, an unverified provider result, and provider failure or
+invalid output. `decision=unknown` means there is no decision to report.
+An invalid-output fallback records the local `quiet` decision with
+`reason=invalid-output-fallback`. When the noise budget suppresses a rule
+or model wake, the line records `quiet` with `reason=noise-budget`.
+
+`model` requires a timely, accepted result from a provider that reports
+model provenance. Harness elapsed time for that result is bucketed as
+`lt-100ms`, `100-999ms`, or `ge-1s`. Other entries use `latency=unknown`.
+The line carries no payload, confidence, or exact timing. The caller can
+read it before the next `perceive` call replaces it.
+
 ## Legacy JSON experiment (schema version 1)
 
 The no-argument score command preserves the checked `rule` and `fake` score groups. The rule
