@@ -1,15 +1,16 @@
-use super::{Clock, LIVE_MS};
+use super::{Clock, LIVE_MS, ResidentEscalationDraft};
 mod focus;
 
 use self::focus::DailyFocus;
 use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, Connectivity, Power, SessionLock,
-    situation::{SituationAssessment, SituationJudge, SituationTelemetry},
+    situation::{SituationAssessment, SituationJudge, SituationReason, SituationTelemetry},
 };
 use cyberspine_core::TimestampMs;
 use cyberspine_sensing::activity::{
     ActivityState, ActivityTransition, DailyFocusSummary, WorkSessionEvent, WorkSessionTracker,
 };
+use std::fmt;
 
 /// Readings from the trusted host's existing permission-gated collectors, sampled
 /// for this poll. Leave a reading unknown when permission or a current value is absent.
@@ -19,10 +20,32 @@ pub struct SituationSignals {
     pub power: Power,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct LiveDraft {
+    draft: ResidentEscalationDraft,
+    tick_ms: TimestampMs,
+    wall_ms: TimestampMs,
+}
+
+impl fmt::Debug for LiveDraft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.draft.fmt(formatter)
+    }
+}
+
+impl LiveDraft {
+    pub(super) fn current(self, clock: Clock) -> Option<ResidentEscalationDraft> {
+        (0..LIVE_MS)
+            .contains(&clock.unix_ms.saturating_sub(self.wall_ms))
+            .then_some(self.draft)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Perception {
     judge: SituationJudge,
     pub(super) situation: Option<SituationAssessment>,
+    pub(super) latest_draft: Option<LiveDraft>,
     work: WorkSessionTracker,
     previous: Option<(TimestampMs, TimestampMs)>,
     last_sample: Option<SituationTelemetry>,
@@ -52,10 +75,11 @@ impl Perception {
 
     pub(super) fn interrupt(&mut self) -> Option<WorkSessionEvent> {
         self.situation = None;
+        self.latest_draft = None;
         self.last_sample = None;
         if let Some((tick, _)) = self.previous {
             self.judge
-                .step_with_telemetry(tick, SituationTelemetry::Unavailable, false);
+                .step_with_telemetry_and_draft(tick, SituationTelemetry::Unavailable, false);
         }
         self.interrupt_activity()
     }
@@ -130,7 +154,28 @@ impl Perception {
                 }
             }
         };
-        self.situation = Some(self.judge.step_with_telemetry(tick, telemetry, cooldown));
+        let (assessment, draft) = self
+            .judge
+            .step_with_telemetry_and_draft(tick, telemetry, cooldown);
+        self.situation = Some(assessment);
+        if let Some(advice) = draft {
+            self.latest_draft = Some(LiveDraft {
+                draft: ResidentEscalationDraft {
+                    advice,
+                    tick_seconds: tick.div_euclid(1_000),
+                },
+                tick_ms: tick,
+                wall_ms: wall,
+            });
+        } else {
+            // A later offline poll can confirm the episode without extending
+            // the original draft's life. Recovery or invalid telemetry clears it.
+            self.latest_draft = self.latest_draft.filter(|draft| {
+                assessment.reason == SituationReason::AlreadyEscalated
+                    && (0..LIVE_MS).contains(&tick.saturating_sub(draft.tick_ms))
+                    && draft.current(clock).is_some()
+            });
+        }
 
         let state = match (context.session_lock, context.activity) {
             (SessionLock::Locked, _) => ActivityState::Locked,

@@ -7,7 +7,8 @@ mod perception;
 use crate::memory::Memory;
 use cyberspine_cognition::wake_gate::{
     Activity, CoalescedCount, CoarseContext, DesktopSignals, SessionLock, WakeDecision,
-    WakeExplanation, WakeGate, WakeRequest, situation::SituationAssessment,
+    WakeExplanation, WakeGate, WakeRequest,
+    situation::{EscalationDraft, SituationAssessment},
 };
 pub use cyberspine_cognition::wake_gate::{Connectivity, Power};
 use cyberspine_core::{Availability, PrivacyLevel};
@@ -21,8 +22,8 @@ pub use cyberspine_sensing::desktop::{PollSelection, PollSource, PollUnavailable
 #[cfg(windows)]
 pub use cyberspine_sensing::desktop::{WindowsPollSource, session_locked};
 use cyberspine_store::Retention;
-use perception::Perception;
 pub use perception::SituationSignals;
+use perception::{LiveDraft, Perception};
 use std::{
     collections::VecDeque,
     sync::{
@@ -42,6 +43,7 @@ const DEFAULT_FOCUS_DAY_OFFSET_MINUTES: i16 = 480; // Beijing (UTC+08:00).
 pub struct DesktopStatus {
     /// The last situation judgement from the idle-enabled poll, if one ran.
     pub situation: Option<SituationAssessment>,
+    latest_draft: Option<LiveDraft>,
     pub wake_decision: Option<WakeReason>,
     /// The last gate decision, or the fixed fallback before the first decision.
     /// Read its stable code with `reason().code()` and display text with `line()`.
@@ -61,6 +63,7 @@ impl Default for DesktopStatus {
     fn default() -> Self {
         Self {
             situation: None,
+            latest_draft: None,
             wake_decision: None,
             wake_explanation: fallback_wake_explanation(),
             pending_escalations: 0,
@@ -70,6 +73,22 @@ impl Default for DesktopStatus {
             dropped_escalations: 0,
         }
     }
+}
+
+impl DesktopStatus {
+    /// Read the advisory draft while its original live window still holds.
+    /// Pass the current clock even when no new desktop poll has run.
+    pub fn latest_escalation_draft(&self, clock: Clock) -> Option<ResidentEscalationDraft> {
+        self.latest_draft?.current(clock)
+    }
+}
+
+/// Local advisory data generated on a situation escalation edge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentEscalationDraft {
+    pub advice: EscalationDraft,
+    /// The emission tick in whole monotonic seconds.
+    pub tick_seconds: i64,
 }
 
 fn fallback_wake_explanation() -> WakeExplanation {
@@ -368,6 +387,7 @@ impl<A: AuditSink> ResidentController<A> {
         };
         DesktopStatus {
             situation: desktop.perception.situation,
+            latest_draft: desktop.perception.latest_draft,
             wake_decision,
             wake_explanation: desktop.wake_explanation,
             pending_escalations: desktop.outbox.pending.len(),
@@ -629,7 +649,9 @@ mod tests {
         memory::Evidence,
         resident::{Pause, synthetic::CLOCK},
     };
-    use cyberspine_cognition::wake_gate::situation::{SituationDecision::*, SituationReason::*};
+    use cyberspine_cognition::wake_gate::situation::{
+        SituationDecision::*, SituationReason::*, SustainedDuration::*,
+    };
     use cyberspine_store::SummaryCategory;
 
     #[derive(Default)]
@@ -789,6 +811,12 @@ mod tests {
                 host.desktop_status().situation,
                 Some(SituationAssessment { decision, reason })
             );
+            assert_eq!(
+                host.desktop_status()
+                    .latest_escalation_draft(noon(ms))
+                    .is_some(),
+                decision == Escalate
+            );
         }
     }
 
@@ -842,7 +870,69 @@ mod tests {
                 Some(SituationAssessment { decision, reason }),
                 "tick {tick}"
             );
+            let expected = (8..=10).contains(&tick).then_some(ResidentEscalationDraft {
+                advice: EscalationDraft {
+                    situation: Escalate,
+                    reason: OfflineSustained,
+                    duration: UnderOneMinute,
+                },
+                tick_seconds: 8,
+            });
+            assert_eq!(
+                host.desktop_status().latest_escalation_draft(noon(ms)),
+                expected,
+                "draft at tick {tick}"
+            );
         }
+    }
+
+    #[test]
+    fn escalation_draft_expires_without_a_poll_and_a_later_episode_gets_a_new_draft() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 12].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for ms in [0, 1_000, 2_000, 3_000, 6_000] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
+                .unwrap();
+        }
+
+        let deadline = 2_000 + LIVE_MS;
+        let status = host.desktop_status();
+        let first = status.latest_escalation_draft(noon(deadline - 1)).unwrap();
+        assert_eq!(first.tick_seconds, 2);
+        assert_eq!(status.latest_escalation_draft(noon(deadline)), None);
+
+        // A current offline poll cannot renew the original edge.
+        host.poll_with_coarse_signals(noon(deadline), deadline, Session::Unlocked, OFFLINE)
+            .unwrap();
+        assert_eq!(host.desktop_status().latest_draft, None);
+
+        // Wait out the cognition draft cooldown and recover before the next edge.
+        for (ms, signals) in [
+            (60_000, ONLINE),
+            (61_000, ONLINE),
+            (62_000, ONLINE),
+            (63_000, OFFLINE),
+            (64_000, OFFLINE),
+            (65_000, OFFLINE),
+        ] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
+                .unwrap();
+        }
+        assert_eq!(
+            host.desktop_status().latest_escalation_draft(noon(65_000)),
+            Some(ResidentEscalationDraft {
+                tick_seconds: 65,
+                ..first
+            })
+        );
     }
 
     #[test]
@@ -870,6 +960,18 @@ mod tests {
             assert_eq!(
                 host.desktop_status().situation,
                 Some(SituationAssessment { decision, reason })
+            );
+            let expected = (tick == 60).then_some(ResidentEscalationDraft {
+                advice: EscalationDraft {
+                    situation: Escalate,
+                    reason: OfflineSustained,
+                    duration: OneMinuteOrMore,
+                },
+                tick_seconds: 60,
+            });
+            assert_eq!(
+                host.desktop_status().latest_escalation_draft(noon(ms)),
+                expected
             );
         }
     }
