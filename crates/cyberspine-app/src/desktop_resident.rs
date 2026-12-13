@@ -10,13 +10,17 @@ use cyberspine_agent::{
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
-use cyberspine_cognition::wake_gate::situation::{SituationDecision, SituationReason};
+use cyberspine_cognition::wake_gate::situation::{
+    SituationDecision, SituationReason, SustainedDuration,
+};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
     ConsoleShutdown, DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
-    DismissalRejectReason, DismissalRequest, Listener, PendingReviewItem, ReadServer,
-    ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
+    DismissalRejectReason, DismissalRequest, EscalationDraftCategory, EscalationDraftProvider,
+    EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, Listener,
+    PendingReviewItem, ReadServer, ReviewExpiryBucket, ReviewFeedProvider, SituationProvider,
+    SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -345,6 +349,33 @@ where
     }
 }
 
+impl<F> EscalationDraftProvider for DesktopProviders<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn escalation_draft(&self) -> Option<EscalationDraftSummary> {
+        let (host, now) = self.live_idle_host()?;
+        let draft = host.desktop_status().latest_escalation_draft(now)?;
+        let (category, reason) = match (draft.advice.situation, draft.advice.reason) {
+            (SituationDecision::Escalate, SituationReason::OfflineSustained) => (
+                EscalationDraftCategory::Escalate,
+                EscalationDraftReason::OfflineSustained,
+            ),
+            _ => return None,
+        };
+        // The window describes the outage duration captured when the draft was generated.
+        let duration = match draft.advice.duration {
+            SustainedDuration::UnderOneMinute => EscalationDurationBucket::UnderOneMinute,
+            SustainedDuration::OneMinuteOrMore => EscalationDurationBucket::OneMinuteOrMore,
+        };
+        Some(EscalationDraftSummary {
+            category,
+            reason,
+            duration,
+        })
+    }
+}
+
 fn attach_desktop_providers<L: Listener>(
     server: ReadServer<L>,
     host: Arc<Mutex<Host>>,
@@ -360,7 +391,8 @@ fn attach_desktop_providers<L: Listener>(
         .with_dismissal_handler(desktop.clone())
         .with_review_feed_provider(desktop.clone())
         .with_daily_focus_provider(desktop.clone())
-        .with_situation_provider(desktop)
+        .with_situation_provider(desktop.clone())
+        .with_escalation_draft_provider(desktop)
 }
 
 fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
@@ -566,8 +598,9 @@ mod tests {
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
             Client, DailyFocusSummary, DismissalActionKind, DismissalRejectReason, DismissalReply,
-            DismissalRequest, DurationBucket, InterruptionBucket, PendingReviewItem,
-            ReviewExpiryBucket, Server, SituationStatus,
+            DismissalRequest, DurationBucket, EscalationDraftCategory, EscalationDraftReason,
+            EscalationDraftSummary, EscalationDurationBucket, InterruptionBucket,
+            PendingReviewItem, ReviewExpiryBucket, Server, SituationStatus,
         };
         use cyberspine_store::Store;
         use std::{
@@ -807,6 +840,81 @@ mod tests {
                 }
                 host.lock().unwrap().pause(at(3_000), Pause::Sensing);
                 assert_eq!(situation(), None);
+            });
+        }
+
+        #[test]
+        fn ui_status_reads_the_resident_draft_through_a_stale_telemetry_gap() {
+            let scratch = Scratch::new();
+            let host = Arc::new(Mutex::new(focus_host()));
+            let path = scratch.0.join("approvals.db");
+            let _reviews = WorkspaceReviews::open(&path, &[]).unwrap();
+            let current = Arc::new(Mutex::new(Some((at(0), Session::Unlocked))));
+            let observe = {
+                let current = current.clone();
+                move || *current.lock().unwrap()
+            };
+            let provider = Host::read_provider_with_approvals(
+                &host,
+                Some(PendingReviews::open(&path).unwrap()),
+                observe.clone(),
+            )
+            .unwrap();
+            let server = attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe);
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    server
+                        .serve_coarse_until(&provider, || stop.load(Ordering::Relaxed))
+                        .unwrap();
+                });
+                let _stop = StopListener(&stop);
+                assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, None);
+
+                let offline = CoarseSignals {
+                    wifi: Some(WifiConnectivity::NotConnected),
+                    power: Some(PowerState::Battery),
+                }
+                .situation_signals();
+                let poll = |ms| {
+                    poll_at(
+                        &mut host.lock().unwrap(),
+                        at(ms),
+                        ms,
+                        Session::Unlocked,
+                        offline,
+                        None,
+                    )
+                    .unwrap();
+                    *current.lock().unwrap() = Some((at(ms), Session::Unlocked));
+                };
+                for ms in [0, 1_000, 2_000] {
+                    poll(ms);
+                }
+                let draft = Some(EscalationDraftSummary {
+                    category: EscalationDraftCategory::Escalate,
+                    reason: EscalationDraftReason::OfflineSustained,
+                    duration: EscalationDurationBucket::UnderOneMinute,
+                });
+                assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, draft);
+
+                poll(62_000);
+                let status = ui.ui_resident_status().unwrap();
+                assert_eq!(
+                    status.situation,
+                    Some(SituationStatus::UnjudgedStaleTelemetry)
+                );
+                assert_eq!(status.escalation_draft, draft);
+
+                *current.lock().unwrap() = None;
+                assert!(ui.ui_resident_status().is_none());
+
+                // Task 179's 30-minute cap is exclusive, even without another poll.
+                *current.lock().unwrap() = Some((at(1_801_999), Session::Unlocked));
+                assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, draft);
+                *current.lock().unwrap() = Some((at(1_802_000), Session::Unlocked));
+                assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, None);
             });
         }
 
