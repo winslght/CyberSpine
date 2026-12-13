@@ -1,20 +1,53 @@
-//! Menu state for the Windows notification area spike.
+//! Host-supplied menu state for the Windows notification area.
 
 #[cfg(windows)]
 pub mod windows;
 
-/// Coarse status supplied by the host.
+/// Coarse sensing status supplied by the host.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TrayStatus {
+    /// The current sensing state is unknown.
     #[default]
     Disconnected,
     Running,
     Paused,
 }
 
+/// The menu receives a bucket, so its snapshot never holds an exact count.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PendingConfirmations {
+    #[default]
+    None,
+    One,
+    TwoToNine,
+    TenOrMore,
+}
+
+impl PendingConfirmations {
+    pub const fn from_count(count: usize) -> Self {
+        match count {
+            0 => Self::None,
+            1 => Self::One,
+            2..=9 => Self::TwoToNine,
+            _ => Self::TenOrMore,
+        }
+    }
+
+    const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::One => Some("待确认 1 项"),
+            Self::TwoToNine => Some("待确认 2–9 项"),
+            Self::TenOrMore => Some("待确认 10 项以上"),
+        }
+    }
+}
+
 /// A request from the menu for the host to handle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TrayIntent {
+    #[default]
+    None,
     Pause,
     Resume,
     OpenWindow,
@@ -24,45 +57,67 @@ pub enum TrayIntent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MenuEntry {
     pub label: &'static str,
-    /// Entries without an intent are disabled.
-    pub intent: Option<TrayIntent>,
+    /// A plain menu entry has no check state.
+    pub checked: Option<bool>,
+    intent: TrayIntent,
+}
+
+impl MenuEntry {
+    const fn new(label: &'static str, checked: Option<bool>, intent: TrayIntent) -> Self {
+        Self {
+            label,
+            checked,
+            intent,
+        }
+    }
+
+    pub const fn enabled(self) -> bool {
+        !matches!(self.intent, TrayIntent::None)
+    }
+
+    /// Returns the intent a click would emit. Disabled rows emit `None`.
+    pub const fn intent(self) -> TrayIntent {
+        self.intent
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TrayMenu {
     status: TrayStatus,
+    pending: PendingConfirmations,
 }
 
 impl TrayMenu {
     pub const fn new(status: TrayStatus) -> Self {
-        Self { status }
+        Self {
+            status,
+            pending: PendingConfirmations::None,
+        }
     }
 
-    pub fn entries(self) -> [MenuEntry; 4] {
-        let (status_label, pause_label, pause_intent) = match self.status {
-            TrayStatus::Disconnected => ("未连接", "暂停", None),
-            TrayStatus::Running => ("运行中", "暂停", Some(TrayIntent::Pause)),
-            TrayStatus::Paused => ("已暂停", "恢复", Some(TrayIntent::Resume)),
-        };
+    pub const fn with_pending_confirmations(mut self, pending: PendingConfirmations) -> Self {
+        self.pending = pending;
+        self
+    }
 
-        [
-            MenuEntry {
-                label: status_label,
-                intent: None,
-            },
-            MenuEntry {
-                label: pause_label,
-                intent: pause_intent,
-            },
-            MenuEntry {
-                label: "打开窗口",
-                intent: Some(TrayIntent::OpenWindow),
-            },
-            MenuEntry {
-                label: "退出",
-                intent: Some(TrayIntent::Quit),
-            },
-        ]
+    pub fn entries(self) -> impl Iterator<Item = MenuEntry> {
+        let (status_label, sensing_checked, pause_label, pause_intent) = match self.status {
+            TrayStatus::Disconnected => ("未连接", None, "暂停", TrayIntent::None),
+            TrayStatus::Running => ("感知中", Some(true), "暂停", TrayIntent::Pause),
+            TrayStatus::Paused => ("已暂停", Some(false), "恢复", TrayIntent::Resume),
+        };
+        let status = MenuEntry::new(status_label, sensing_checked, TrayIntent::None);
+        let pending = match self.status {
+            TrayStatus::Disconnected => None,
+            TrayStatus::Running | TrayStatus::Paused => self.pending.label(),
+        }
+        .map(|label| MenuEntry::new(label, None, TrayIntent::None));
+
+        std::iter::once(status).chain(pending).chain([
+            MenuEntry::new(pause_label, None, pause_intent),
+            MenuEntry::new("打开窗口", None, TrayIntent::OpenWindow),
+            MenuEntry::new("退出", None, TrayIntent::Quit),
+        ])
     }
 }
 
@@ -79,35 +134,90 @@ mod tests {
 
     #[test]
     fn default_menu_reports_disconnected_and_disables_pause() {
-        let entries = TrayMenu::default().entries();
         assert_eq!(
-            entries.map(|entry| (entry.label, entry.intent)),
+            TrayMenu::default()
+                .entries()
+                .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
+                .collect::<Vec<_>>(),
             [
-                ("未连接", None),
-                ("暂停", None),
-                ("打开窗口", Some(TrayIntent::OpenWindow)),
-                ("退出", Some(TrayIntent::Quit)),
+                ("未连接", false, None, TrayIntent::None),
+                ("暂停", false, None, TrayIntent::None),
+                ("打开窗口", true, None, TrayIntent::OpenWindow),
+                ("退出", true, None, TrayIntent::Quit),
             ]
         );
     }
 
     #[test]
-    fn running_status_offers_pause() {
-        let [status, pause, ..] = TrayMenu::new(TrayStatus::Running).entries();
-        assert_eq!((status.label, status.intent), ("运行中", None));
+    fn running_menu_checks_sensing_and_offers_pause() {
         assert_eq!(
-            (pause.label, pause.intent),
-            ("暂停", Some(TrayIntent::Pause))
+            TrayMenu::new(TrayStatus::Running)
+                .entries()
+                .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
+                .collect::<Vec<_>>(),
+            [
+                ("感知中", false, Some(true), TrayIntent::None),
+                ("暂停", true, None, TrayIntent::Pause),
+                ("打开窗口", true, None, TrayIntent::OpenWindow),
+                ("退出", true, None, TrayIntent::Quit),
+            ]
         );
     }
 
     #[test]
-    fn paused_status_offers_resume() {
-        let [status, resume, ..] = TrayMenu::new(TrayStatus::Paused).entries();
-        assert_eq!((status.label, status.intent), ("已暂停", None));
+    fn paused_menu_unchecks_sensing_and_only_offers_resume_for_sensing() {
         assert_eq!(
-            (resume.label, resume.intent),
-            ("恢复", Some(TrayIntent::Resume))
+            TrayMenu::new(TrayStatus::Paused)
+                .entries()
+                .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
+                .collect::<Vec<_>>(),
+            [
+                ("已暂停", false, Some(false), TrayIntent::None),
+                ("恢复", true, None, TrayIntent::Resume),
+                ("打开窗口", true, None, TrayIntent::OpenWindow),
+                ("退出", true, None, TrayIntent::Quit),
+            ]
         );
+    }
+
+    #[test]
+    fn pending_confirmation_counts_map_to_read_only_buckets() {
+        for (count, expected_label) in [
+            (0, None),
+            (1, Some("待确认 1 项")),
+            (2, Some("待确认 2–9 项")),
+            (9, Some("待确认 2–9 项")),
+            (10, Some("待确认 10 项以上")),
+            (usize::MAX, Some("待确认 10 项以上")),
+        ] {
+            let menu = TrayMenu::new(TrayStatus::Running)
+                .with_pending_confirmations(PendingConfirmations::from_count(count));
+            let mut entries = menu.entries().skip(1);
+            if let Some(label) = expected_label {
+                let pending = entries.next().unwrap();
+                assert_eq!(pending.label, label);
+                assert!(!pending.enabled());
+                assert_eq!(pending.checked, None);
+                assert_eq!(pending.intent(), TrayIntent::None);
+            }
+            assert_eq!(entries.next().unwrap().intent(), TrayIntent::Pause);
+        }
+    }
+
+    #[test]
+    fn pending_confirmation_does_not_replace_paused_status_or_resume_action() {
+        let menu =
+            TrayMenu::new(TrayStatus::Paused).with_pending_confirmations(PendingConfirmations::One);
+        assert_eq!(
+            menu.entries().map(|entry| entry.label).collect::<Vec<_>>(),
+            ["已暂停", "待确认 1 项", "恢复", "打开窗口", "退出"]
+        );
+        assert_eq!(menu.entries().nth(2).unwrap().intent(), TrayIntent::Resume);
+    }
+
+    #[test]
+    fn disconnected_menu_omits_an_unverifiable_pending_bucket() {
+        let menu = TrayMenu::default().with_pending_confirmations(PendingConfirmations::TenOrMore);
+        assert!(menu.entries().eq(TrayMenu::default().entries()));
     }
 }
