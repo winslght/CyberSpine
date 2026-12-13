@@ -252,7 +252,8 @@ fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
     );
     let list = request(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
+    assert!(tools.iter().any(|t| t["name"] == "ask_resident"));
     for (id, name) in [(3, "context_snapshot"), (4, "sensor_status")] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(
