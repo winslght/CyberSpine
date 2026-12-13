@@ -1,4 +1,4 @@
-use super::{PollSource, PollUnavailable};
+use super::{PollSource, PollUnavailable, elapsed_idle_seconds};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::CloseHandle,
@@ -14,7 +14,6 @@ use windows_sys::Win32::{
 };
 
 /// Poll from the consenting user's interactive session under resident gating.
-/// Run this source in place of the legacy spike's foreground and idle samplers.
 pub struct WindowsPollSource;
 
 impl PollSource for WindowsPollSource {
@@ -23,22 +22,21 @@ impl PollSource for WindowsPollSource {
     }
 
     fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
-        let mut info = LASTINPUTINFO {
-            cbSize: size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        // SAFETY: The call receives a sized, writable LASTINPUTINFO.
-        let elapsed_ms = unsafe {
-            if GetLastInputInfo(&mut info) == 0 {
-                return Err(PollUnavailable::TemporarilyUnavailable);
-            }
-            GetTickCount().wrapping_sub(info.dwTime)
-        };
-        // Reject a backwards input tick and ambiguous intervals over half a cycle.
-        if elapsed_ms > i32::MAX as u32 {
+        idle_seconds()
+    }
+}
+
+pub(super) fn idle_seconds() -> Result<u32, PollUnavailable> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: The call receives a sized, writable LASTINPUTINFO.
+    unsafe {
+        if GetLastInputInfo(&mut info) == 0 {
             return Err(PollUnavailable::TemporarilyUnavailable);
         }
-        Ok(elapsed_ms / 1_000)
+        elapsed_idle_seconds(GetTickCount(), info.dwTime)
     }
 }
 

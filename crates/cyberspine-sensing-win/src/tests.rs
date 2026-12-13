@@ -8,6 +8,12 @@ fn session_poll_is_explicitly_unknown_without_windows() {
     assert_eq!(poll_session_lock(), SessionLock::Unknown);
 }
 
+#[cfg(not(windows))]
+#[test]
+fn idle_poll_is_explicitly_unknown_without_windows() {
+    assert_eq!(poll_idle(), IdleBucket::Unknown);
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires an interactive Windows session and manual lock/unlock"]
@@ -82,10 +88,38 @@ fn unknowns_are_distinct_from_zero_or_absence() {
         Some(json!({"ac_online":false,"battery_present":true,"battery_percent":0}))
     );
     assert_eq!(power(255, 255, 101), None);
-    assert_eq!(idle(3, u32::MAX - 1), Some(json!({"idle_ms":5})));
-    assert_eq!(idle(9, 10), None);
     assert_eq!(memory(100), Some(json!({"memory_percent":100})));
     assert_eq!(memory(101), None);
+}
+
+#[test]
+fn idle_fact_contains_only_the_bucket_and_unknown_is_unobserved() {
+    let kind = Kind::Idle;
+    let poll = Poll {
+        kind,
+        descriptor: kind.descriptor(),
+        session: Arc::default(),
+    };
+    assert_eq!(poll.descriptor().collected_fields, ["bucket"]);
+    for (bucket, label) in [
+        (IdleBucket::Active, "active"),
+        (IdleBucket::OneToFiveMinutes, "1-5m"),
+        (IdleBucket::FiveToThirtyMinutes, "5-30m"),
+        (IdleBucket::ThirtyMinutesOrMore, "30m+"),
+        (IdleBucket::Unknown, "unknown"),
+    ] {
+        let fact = poll.fact(100, idle(bucket));
+        fact.validate().unwrap();
+        assert_eq!(fact.source, "win.idle");
+        assert_eq!(fact.privacy, PrivacyLevel::Internal);
+        assert_eq!(fact.payload, json!({"bucket": label}));
+        let expected_availability = match bucket {
+            IdleBucket::Unknown if cfg!(windows) => Availability::TemporarilyUnavailable,
+            IdleBucket::Unknown => Availability::Unavailable,
+            _ => Availability::Observed,
+        };
+        assert_eq!(fact.availability, expected_availability);
+    }
 }
 
 #[test]
@@ -114,8 +148,13 @@ fn locked_unknown_and_disabled_sessions_never_call_other_samplers() {
     for state in [Some(json!({"locked":true})), None, Some(json!({}))] {
         let session = &sensors.session;
         session.admit(Kind::Lock, || Some(json!({"locked":false})));
-        assert!(session.admit(Kind::Idle, || idle(1, 0)).is_some());
+        assert!(
+            session
+                .admit(Kind::Idle, || idle(IdleBucket::Active))
+                .is_some()
+        );
         session.admit(Kind::Lock, || state);
+        assert_eq!(session.admit(Kind::Idle, || panic!("collected")), None);
         assert_eq!(
             session.admit(Kind::Foreground, || panic!("collected")),
             None
@@ -143,6 +182,8 @@ fn locked_unknown_and_disabled_sessions_never_call_other_samplers() {
 fn descriptors_are_poll_only_and_disabled_by_default() {
     let mut sensors = WindowsSensors::default();
     assert!(sensors.collect_all(1).is_empty());
+    assert!(sensors.health().iter().all(|status| !status.enabled));
+    assert!(!sensors.set_enabled("win.idle_time", true));
     assert_eq!(sensors.descriptors().len(), 6);
     for d in sensors.descriptors() {
         assert!(!d.event_driven);
@@ -177,7 +218,12 @@ fn stubs_report_unavailable_in_facts_and_health() {
     for f in facts {
         f.validate().unwrap();
         assert_eq!(f.availability, Availability::Unavailable);
-        assert_eq!(f.payload, json!({}));
+        let expected = if f.source == "win.idle" {
+            json!({"bucket": "unknown"})
+        } else {
+            json!({})
+        };
+        assert_eq!(f.payload, expected);
     }
     for h in sensors.health() {
         assert_eq!(h.availability, Availability::Unavailable);

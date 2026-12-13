@@ -1,4 +1,4 @@
-use super::{Session, TimestampMs};
+use super::{IdleBucket, Session, TimestampMs};
 use serde_json::{Value, json};
 
 pub(super) fn foreground(path: &[u16]) -> Option<Value> {
@@ -14,10 +14,8 @@ pub(super) fn foreground(path: &[u16]) -> Option<Value> {
     Some(json!({"app": app}))
 }
 
-pub(super) fn idle(now: u32, last: u32) -> Option<Value> {
-    let ms = now.wrapping_sub(last);
-    // Treat backwards ticks and ambiguous intervals over half a cycle as unknown.
-    (ms <= i32::MAX as u32).then(|| json!({"idle_ms": ms}))
+pub(super) fn idle(bucket: IdleBucket) -> Option<Value> {
+    (bucket != IdleBucket::Unknown).then(|| json!({"bucket": bucket.as_str()}))
 }
 
 pub(super) fn power(ac: u8, flag: u8, percent: u8) -> Option<Value> {

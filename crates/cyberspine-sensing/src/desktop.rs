@@ -32,6 +32,61 @@ pub fn poll_session_lock() -> SessionLock {
     }
 }
 
+/// Time since the calling session last received input, rounded to a fixed band.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdleBucket {
+    Active,
+    OneToFiveMinutes,
+    FiveToThirtyMinutes,
+    ThirtyMinutesOrMore,
+    Unknown,
+}
+
+impl IdleBucket {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::OneToFiveMinutes => "1-5m",
+            Self::FiveToThirtyMinutes => "5-30m",
+            Self::ThirtyMinutesOrMore => "30m+",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn from_seconds(seconds: u32) -> Self {
+        match seconds {
+            0..=59 => Self::Active,
+            60..=299 => Self::OneToFiveMinutes,
+            300..=1_799 => Self::FiveToThirtyMinutes,
+            _ => Self::ThirtyMinutesOrMore,
+        }
+    }
+}
+
+/// Poll once after the resident checks opt-in. Failed and unsupported polls
+/// return `Unknown`. No input content or exact elapsed time is returned.
+pub fn poll_idle() -> IdleBucket {
+    #[cfg(windows)]
+    {
+        windows::idle_seconds().map_or(IdleBucket::Unknown, IdleBucket::from_seconds)
+    }
+    #[cfg(not(windows))]
+    {
+        IdleBucket::Unknown
+    }
+}
+
+#[cfg(any(windows, test))]
+fn elapsed_idle_seconds(now: u32, last_input: u32) -> Result<u32, PollUnavailable> {
+    let elapsed_ms = now.wrapping_sub(last_input);
+    // Reject future ticks and ambiguous intervals beyond half the 32-bit cycle.
+    if elapsed_ms > i32::MAX as u32 {
+        return Err(PollUnavailable::TemporarilyUnavailable);
+    }
+    Ok(elapsed_ms / 1_000)
+}
+
 const MAX_APP_BYTES: usize = 128;
 pub const FOREGROUND_APP: &str = "foreground_app";
 pub const IDLE_STATE: &str = "idle_state";
@@ -82,7 +137,7 @@ pub struct DesktopAdapter<S> {
     source: S,
     foreground: Coalescer,
     last_foreground_availability: Option<Availability>,
-    last_idle: Option<Result<IdleBucket, PollUnavailable>>,
+    last_idle: Option<Result<IdleState, PollUnavailable>>,
     idle_after_seconds: u32,
     away_after_seconds: u32,
     last_poll_ms: Option<TimestampMs>,
@@ -90,13 +145,13 @@ pub struct DesktopAdapter<S> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IdleBucket {
+enum IdleState {
     Active,
     Idle,
     Away,
 }
 
-impl IdleBucket {
+impl IdleState {
     fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
@@ -209,11 +264,11 @@ impl<S: PollSource> DesktopAdapter<S> {
     fn poll_idle(&mut self, observed_at_ms: TimestampMs) -> Option<Fact> {
         let state = self.source.idle_seconds().map(|seconds| {
             if seconds >= self.away_after_seconds {
-                IdleBucket::Away
+                IdleState::Away
             } else if seconds >= self.idle_after_seconds {
-                IdleBucket::Idle
+                IdleState::Idle
             } else {
-                IdleBucket::Active
+                IdleState::Active
             }
         });
         if self.last_idle.replace(state) == Some(state) {

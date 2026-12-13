@@ -1,6 +1,6 @@
 use cyberspine_core::PrivacyLevel::{Internal, Public, Restricted, Sensitive};
 use cyberspine_policy::sensor_permissions::{
-    SESSION_SENSOR_ID, SensorOptIn, SensorPermissionRegistry, UnknownSensor,
+    IDLE_SENSOR_ID, SESSION_SENSOR_ID, SensorOptIn, SensorPermissionRegistry, UnknownSensor,
 };
 
 #[test]
@@ -9,7 +9,7 @@ fn declared_sensors_start_off_and_list_their_fact_fields() {
     let expected: &[(_, _, &[&str])] = &[
         ("win.session", Internal, &["state"]),
         ("win.session_lock", Internal, &["locked"]),
-        ("win.idle_time", Internal, &["idle_ms"]),
+        ("win.idle", Internal, &["bucket"]),
         ("win.foreground_app", Sensitive, &["app"]),
         (
             "win.power",
@@ -50,7 +50,7 @@ fn opt_in_only_enables_the_bound_sensor_and_disable_removes_its_record() {
         assert!(!SensorPermissionRegistry::default().is_enabled(id));
 
         let other_id = if id == "win.power" {
-            "win.idle_time"
+            IDLE_SENSOR_ID
         } else {
             "win.power"
         };
@@ -80,7 +80,15 @@ fn opt_in_only_enables_the_bound_sensor_and_disable_removes_its_record() {
 fn unknown_ids_cannot_acquire_or_affect_permission() {
     let mut registry = SensorPermissionRegistry::default();
     registry.enable(SensorOptIn::record_explicit("win.power", 100).unwrap());
-    for id in ["", "power", "win.power ", "win.window_title", "win.wifi "] {
+    for id in [
+        "",
+        "power",
+        "win.power ",
+        "win.window_title",
+        "win.wifi ",
+        "win.idle_time",
+        "win.idle ",
+    ] {
         assert_eq!(
             SensorPermissionRegistry::declaration(id),
             Err(UnknownSensor)
@@ -99,7 +107,7 @@ fn unknown_ids_cannot_acquire_or_affect_permission() {
 
 #[test]
 fn caller_cannot_lower_coarse_sensor_privacy_floors() {
-    for id in ["win.wifi", "win.power", "win.session"] {
+    for id in ["win.wifi", "win.power", "win.session", IDLE_SENSOR_ID] {
         for (reported, expected) in [
             (Public, Internal),
             (Internal, Internal),
@@ -129,4 +137,21 @@ fn session_poll_requires_its_own_active_opt_in() {
 
     registry.disable(SESSION_SENSOR_ID).unwrap();
     assert_eq!(registry.poll_session(must_not_poll), None);
+}
+
+#[test]
+fn idle_poll_requires_its_own_active_opt_in() {
+    let mut registry = SensorPermissionRegistry::default();
+    let must_not_poll = || -> &'static str { panic!("denied idle sensor was polled") };
+    assert_eq!(registry.poll_idle(must_not_poll), None);
+    for id in [SESSION_SENSOR_ID, "win.wifi", "win.session_lock"] {
+        registry.enable(SensorOptIn::record_explicit(id, 100).unwrap());
+        assert_eq!(registry.poll_idle(must_not_poll), None);
+    }
+
+    registry.enable(SensorOptIn::record_explicit(IDLE_SENSOR_ID, 101).unwrap());
+    assert_eq!(registry.poll_idle(|| "unknown"), Some("unknown"));
+
+    registry.disable(IDLE_SENSOR_ID).unwrap();
+    assert_eq!(registry.poll_idle(must_not_poll), None);
 }
