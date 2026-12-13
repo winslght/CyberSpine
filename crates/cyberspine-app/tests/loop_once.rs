@@ -9,19 +9,20 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<_> = stdout.lines().collect();
-    let [sensing, wifi, power, decision, journal, next] = lines.as_slice() else {
-        panic!("expected six status lines, got {stdout:?}");
-    };
-    assert_eq!(*sensing, "sensing: wifi=unknown power=unknown");
-    assert_eq!(*wifi, "permission: wifi denied/off (unregistered)");
-    assert_eq!(*power, "permission: power denied/off");
-    assert_eq!(*decision, "decision: quiet (rules-only)");
-    assert!(journal.starts_with(
-        "journal: in-memory | Incomplete | sensed=Unknown | wake_decision=WakeQuiet@"
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(stdout.starts_with(
+        "wifi=Unavailable(denied) power=Unavailable(denied) decision=allow-escalation coarse-reason=coarse_context_clear "
     ));
-    assert!(journal.ends_with(" | brief_sent=Unknown | plan_received=Unknown | action_proposed=Unknown | approval=Unknown | executed=Unknown | result=Unknown"));
-    assert_eq!(*next, "next: top-brain: not-connected");
+    assert!(stdout.contains(
+        "wake-audit=present [source=rules-only decision=escalate latency=unknown reason=unknown]"
+    ));
+    assert!(stdout.contains(
+        "top-brain:not-connected limb:not-wired journal=in-memory [Incomplete | sensed=Unknown | wake_decision=WakeEscalate@"
+    ));
+    assert!(stdout.contains(
+        " | brief_sent=Unknown | plan_received=Unknown | action_proposed=Unknown | approval=Unknown | executed=NotRun@"
+    ));
+    assert!(stdout.ends_with(" | result=Unknown]\n"));
 }
 
 #[cfg(not(windows))]
@@ -34,8 +35,18 @@ fn opting_in_to_power_still_reports_unknown_on_unsupported_platforms() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("sensing: wifi=unknown power=unknown\n"));
-    assert!(stdout.contains("permission: power allowed (this run)\n"));
-    assert!(stdout.contains("decision: quiet (rules-only)\n"));
-    assert!(stdout.contains("sensed=Unknown | wake_decision=WakeQuiet@"));
+    assert!(stdout.starts_with(
+        "wifi=Unavailable(denied) power=Unknown decision=allow-escalation coarse-reason=coarse_context_clear "
+    ));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn wifi_adapter_reports_unsupported_if_polled_on_this_platform() {
+    use cyberspine_sensing_win::{WifiConnectivity, WifiUnknownReason, poll_wifi_connectivity};
+
+    assert_eq!(
+        poll_wifi_connectivity(),
+        WifiConnectivity::Unknown(WifiUnknownReason::Unsupported)
+    );
 }

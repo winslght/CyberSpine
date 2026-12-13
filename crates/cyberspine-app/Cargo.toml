@@ -9,12 +9,14 @@ repository.workspace = true
 
 [dependencies]
 cyberspine-agent = { path = "../cyberspine-agent" }
+cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-ipc = { path = "../cyberspine-ipc" }
 cyberspine-mcp = { path = "../cyberspine-mcp" }
 cyberspine-context = { path = "../cyberspine-context" }
 cyberspine-core = { path = "../cyberspine-core" }
 cyberspine-disclosure = { path = "../cyberspine-disclosure" }
 cyberspine-journal = { path = "../cyberspine-journal" }
+cyberspine-localmodel = { path = "../cyberspine-localmodel" }
 cyberspine-policy = { path = "../cyberspine-policy" }
 cyberspine-sensing-win = { path = "../cyberspine-sensing-win" }
 serde_json.workspace = true
@@ -28,7 +30,6 @@ cyberspine-ipc = { path = "../cyberspine-ipc", features = ["test-support"] }
 cyberspine-store = { path = "../cyberspine-store" }
 rusqlite.workspace = true
 cyberspine-actions = { path = "../cyberspine-actions" }
-cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-executor = { path = "../cyberspine-executor" }
 cyberspine-topbrain = { path = "../cyberspine-topbrain" }
 cyberspine-ui = { path = "../cyberspine-ui" }
