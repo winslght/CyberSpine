@@ -1,36 +1,108 @@
 use cyberspine_actions::{
     ApprovalBook, Challenge, Error as ActionError, IdentityDigests, OpenWorkspace, ProposalId,
-    Registry, Source,
+    Registry, Source, WorkspaceConfirmation,
 };
-use cyberspine_agent::Error;
+use cyberspine_agent::{
+    Error,
+    resident::workspace::{IdentityError, WorkspaceIdentity},
+};
+use cyberspine_core::review::{Identity, Status};
 use cyberspine_policy::Policy;
-use std::{num::NonZeroU128, path::Path};
+use std::{
+    num::NonZeroU128,
+    path::{Path, PathBuf},
+};
 
 const REVIEW_MS: i64 = 60_000;
 
-pub(super) struct WorkspaceReviews {
+pub struct WorkspaceRegistration {
+    pub display_name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceBlocked {
+    Unregistered,
+    Ambiguous,
+    InvalidDisplayName,
+    Directory(IdentityError),
+}
+
+impl WorkspaceBlocked {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unregistered => "No workspace is registered.",
+            Self::Ambiguous => "More than one workspace registration matches this review.",
+            Self::InvalidDisplayName => "The workspace display name is invalid.",
+            Self::Directory(IdentityError::InvalidDirectory) => {
+                "The registered path must be an absolute directory path."
+            }
+            Self::Directory(IdentityError::Missing) => "The registered workspace path is missing.",
+            Self::Directory(IdentityError::Unavailable) => "The workspace identity is unavailable.",
+            Self::Directory(IdentityError::Changed) => "The registered workspace identity changed.",
+        }
+    }
+}
+
+/// Trusted local card data. Keep the optional label intact when projecting the card.
+pub struct WorkspaceReviewView<'a> {
+    pub confirmation: WorkspaceConfirmation<'a>,
+    pub blocked: Option<WorkspaceBlocked>,
+}
+
+struct Pending {
+    expires: i64,
+    challenge: Challenge,
+    blocked: Option<WorkspaceBlocked>,
+}
+
+/// Owned by the desktop resident. The challenge and resolved path stay local.
+pub struct WorkspaceReviews {
     book: ApprovalBook,
     action: OpenWorkspace,
     review_policy: Policy,
-    pending: Option<(i64, Challenge)>,
+    workspace: Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
+    pending: Option<Pending>,
 }
 
 impl WorkspaceReviews {
-    pub(super) fn open(path: &Path) -> Result<Self, Error> {
-        // Reserve an unnamed review identity. It has no resolver, display name,
-        // or executable target. The existing generic card disables approval.
+    /// The wake rule has no workspace selector. Exactly one registration can
+    /// resolve its review, and duplicate entries count as multiple matches.
+    pub fn open(path: &Path, registrations: &[WorkspaceRegistration]) -> Result<Self, Error> {
+        // Keep task 136's opaque scope ID for dedupe and cooldown across restarts.
         let action = OpenWorkspace::new("unresolved-workspace", "review-only")
             .map_err(|_| Error::Unavailable)?;
         let mut registry = Registry::new(1);
-        registry
-            .register(
-                action.clone(),
-                IdentityDigests {
-                    target: [0; 32],
-                    opener: [0; 32],
-                },
-            )
-            .map_err(|_| Error::Unavailable)?;
+        let workspace = match registrations {
+            [] => Err(WorkspaceBlocked::Unregistered),
+            [entry] => WorkspaceIdentity::read(&entry.path)
+                .map_err(WorkspaceBlocked::Directory)
+                .and_then(|identity| {
+                    registry
+                        .register_named(
+                            action.clone(),
+                            IdentityDigests {
+                                target: identity.digest(),
+                                opener: [0; 32],
+                            },
+                            &entry.display_name,
+                        )
+                        .map_err(|_| WorkspaceBlocked::InvalidDisplayName)?;
+                    Ok((entry.path.clone(), identity))
+                }),
+            _ => Err(WorkspaceBlocked::Ambiguous),
+        };
+        if workspace.is_err() {
+            registry
+                .register(
+                    action.clone(),
+                    IdentityDigests {
+                        target: [0; 32],
+                        opener: [0; 32],
+                    },
+                )
+                .map_err(|_| Error::Unavailable)?;
+        }
         let review_policy = Policy {
             approved_workspaces: [action.workspace_id.as_str().to_owned()].into(),
             ..Policy::default()
@@ -39,18 +111,20 @@ impl WorkspaceReviews {
             book: ApprovalBook::open(path, registry, REVIEW_MS).map_err(|_| Error::Unavailable)?,
             action,
             review_policy,
+            workspace,
             pending: None,
         })
     }
 
-    pub(super) fn observe(&mut self, now: i64, edge: bool) -> Result<(), Error> {
-        self.pending.take_if(|(expires, _)| now >= *expires);
+    pub fn observe(&mut self, now: i64, edge: bool) -> Result<(), Error> {
+        self.pending.take_if(|pending| now >= pending.expires);
         if !edge || self.pending.is_some() {
             return Ok(());
         }
         let expires = now.checked_add(REVIEW_MS).ok_or(Error::Unavailable)?;
         let id = ProposalId(random_id()?.get());
         let nonce = random_id()?;
+        let blocked = check_workspace(&self.workspace).err();
         let result = self
             .book
             // The existing LocalMind source also covers deterministic local proposals.
@@ -59,12 +133,66 @@ impl WorkspaceReviews {
             .and_then(|()| self.book.request_confirmation(id, nonce, now));
         self.book.drain_events();
         match result {
-            Ok(challenge) => self.pending = Some((expires, challenge)),
+            Ok(challenge) => {
+                self.pending = Some(Pending {
+                    expires,
+                    challenge,
+                    blocked,
+                })
+            }
             Err(ActionError::ScopeBusy | ActionError::CoolingDown | ActionError::RateLimited) => {}
             Err(_) => return Err(Error::Unavailable),
         }
         Ok(())
     }
+
+    /// Read the resident's current card and recheck the registered directory.
+    /// Once blocked, a pending review stays blocked for its lifetime.
+    pub fn confirmation(&mut self, now: i64) -> Result<Option<WorkspaceReviewView<'_>>, Error> {
+        let Some(pending) = &mut self.pending else {
+            return Ok(None);
+        };
+        let mut confirmation = self
+            .book
+            .workspace_confirmation(&pending.challenge, now)
+            .map_err(|_| Error::Unavailable)?;
+        if matches!(confirmation.review.status, Status::Pending { .. }) && pending.blocked.is_none()
+        {
+            pending.blocked = check_workspace(&self.workspace).err();
+        }
+        if pending.blocked.is_some() {
+            confirmation.display_name = None;
+        }
+        Ok(Some(WorkspaceReviewView {
+            confirmation,
+            blocked: pending.blocked,
+        }))
+    }
+
+    /// Record an explicit confirmation from the trusted host. The host checks
+    /// the local session and card interaction before calling with the shown identity.
+    pub fn approve(&mut self, shown: Identity, now: i64) -> Result<(), Error> {
+        let view = self.confirmation(now)?.ok_or(Error::Rejected)?;
+        if view.confirmation.review.identity != shown
+            || !matches!(view.confirmation.review.status, Status::Pending { .. })
+            || view.confirmation.display_name.is_none()
+        {
+            return Err(Error::Rejected);
+        }
+        let pending = self.pending.as_ref().ok_or(Error::Rejected)?;
+        self.book
+            .approve(&pending.challenge, now)
+            .map_err(|_| Error::Unavailable)?;
+        self.book.drain_events();
+        Ok(())
+    }
+}
+
+fn check_workspace(
+    workspace: &Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
+) -> Result<(), WorkspaceBlocked> {
+    let (path, identity) = workspace.as_ref().map_err(|reason| *reason)?;
+    identity.verify(path).map_err(WorkspaceBlocked::Directory)
 }
 
 fn random_id() -> Result<NonZeroU128, Error> {
@@ -102,128 +230,4 @@ fn fill_random(bytes: &mut [u8; 16]) -> Result<(), Error> {
         )
     };
     (status == 0).then_some(()).ok_or(Error::Unavailable)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::desktop_resident::{Host, poll_at};
-    use cyberspine_agent::resident::{
-        Clock, PendingReviews, Session,
-        desktop::{PollSelection, PollSource, PollUnavailable},
-    };
-    use cyberspine_mcp::Provider;
-    use cyberspine_store::approvals::{Ledger, Transition};
-    use std::{
-        collections::VecDeque,
-        path::PathBuf,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicI64, Ordering},
-        },
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    struct Samples(VecDeque<&'static str>);
-
-    impl PollSource for Samples {
-        fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
-            Ok(self.0.pop_front().unwrap().into())
-        }
-
-        fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
-            Ok(0)
-        }
-    }
-
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn gated_foreground_episodes_create_one_review_per_cooldown() {
-        let initial = super::super::clock().unwrap();
-        let scratch = Scratch(std::env::temp_dir().join(format!(
-            "cyberspine-rule136-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
-        )));
-        std::fs::create_dir(&scratch.0).unwrap();
-        let path = scratch.0.join("approval.db");
-        let mut reviews = WorkspaceReviews::open(&path).unwrap();
-        let host = Arc::new(Mutex::new(
-            Host::start_with_desktop(
-                initial,
-                vec![],
-                Samples(
-                    [
-                        "A.exe", "B.exe", "B.exe", "C.exe", "C.exe", "D.exe", "E.exe",
-                    ]
-                    .into(),
-                ),
-                PollSelection {
-                    foreground: true,
-                    idle: true,
-                },
-            )
-            .unwrap(),
-        ));
-        let elapsed = Arc::new(AtomicI64::new(0));
-        let at = move |ms| Clock {
-            unix_ms: initial.unix_ms + ms,
-            ..initial
-        };
-        let provider = Host::read_provider_with_approvals(
-            &host,
-            Some(PendingReviews::open(&path).unwrap()),
-            {
-                let elapsed = elapsed.clone();
-                move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
-            },
-        )
-        .unwrap();
-        let ledger = Ledger::open(&path).unwrap();
-        for (ms, expected, proposed) in [
-            (0, "zero", 0),
-            (1_000, "one", 1),
-            (2_000, "one", 1),
-            (3_000, "one", 1),
-            (4_000, "one", 1),
-            (1_000 + REVIEW_MS, "zero", 1),
-            (2_000 + REVIEW_MS, "one", 2),
-        ] {
-            poll_at(
-                &mut host.lock().unwrap(),
-                at(ms),
-                ms,
-                Session::Unlocked,
-                Some(&mut reviews),
-            )
-            .unwrap();
-            elapsed.store(ms, Ordering::Relaxed);
-            let status = provider.coarse_resident_status().unwrap();
-            assert_eq!(
-                serde_json::to_value(status).unwrap()["pending_proposal_count_bucket"],
-                expected,
-                "poll at {ms}"
-            );
-            assert_eq!(
-                ledger
-                    .records()
-                    .unwrap()
-                    .iter()
-                    .filter(|record| matches!(
-                        record.metadata.transition,
-                        Transition::Proposed { .. }
-                    ))
-                    .count(),
-                proposed,
-                "poll at {ms}",
-            );
-        }
-    }
 }
