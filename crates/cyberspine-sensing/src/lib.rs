@@ -7,6 +7,7 @@ pub mod activity;
 pub mod coalescing;
 pub mod desktop;
 pub mod measurement;
+pub mod transitions;
 
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 use serde::{Deserialize, Serialize};
