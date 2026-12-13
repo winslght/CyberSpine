@@ -6,7 +6,7 @@ use cyberspine_agent::{
     Error, ResidentController,
     resident::{
         Clock, DropAudit, PendingReviews, Session, SourceId,
-        desktop::{POLL_INTERVAL, PollSelection, SituationSignals},
+        desktop::{POLL_INTERVAL, PerceptionTickAge, PollSelection, SituationSignals},
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
@@ -19,8 +19,8 @@ use cyberspine_ipc::{
     ConsoleShutdown, DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
     DismissalRejectReason, DismissalRequest, EscalationDraftCategory, EscalationDraftProvider,
     EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, Listener,
-    PendingReviewItem, ReadServer, ReviewExpiryBucket, ReviewFeedProvider, SituationProvider,
-    SituationStatus, StoppableListener,
+    PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer,
+    ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -376,12 +376,44 @@ where
     }
 }
 
+struct DesktopHeartbeat<F> {
+    host: Arc<Mutex<Host>>,
+    monotonic_ms: F,
+}
+
+impl<F> PerceptionHeartbeatProvider for DesktopHeartbeat<F>
+where
+    F: Fn() -> i64 + Send + Sync,
+{
+    fn perception_freshness(&self) -> Option<PerceptionFreshness> {
+        let host = self.host.try_lock().ok()?;
+        let policy = host.policy();
+        if policy.recovery().is_some()
+            || !(policy.may_collect(SourceId::ForegroundApp)
+                || policy.may_collect(SourceId::IdleTime))
+        {
+            return None;
+        }
+        Some(match host.perception_tick_age((self.monotonic_ms)())? {
+            PerceptionTickAge::UnderOneSecond | PerceptionTickAge::OneToUnderFiveSeconds => {
+                PerceptionFreshness::Recent
+            }
+            PerceptionTickAge::FiveSecondsOrMore => PerceptionFreshness::Stale,
+        })
+    }
+}
+
 fn attach_desktop_providers<L: Listener>(
     server: ReadServer<L>,
     host: Arc<Mutex<Host>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
+    monotonic_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> ReadServer<L> {
+    let heartbeat = Arc::new(DesktopHeartbeat {
+        host: Arc::clone(&host),
+        monotonic_ms,
+    });
     let desktop = Arc::new(DesktopProviders {
         host,
         reviews,
@@ -392,7 +424,12 @@ fn attach_desktop_providers<L: Listener>(
         .with_review_feed_provider(desktop.clone())
         .with_daily_focus_provider(desktop.clone())
         .with_situation_provider(desktop.clone())
+        .with_perception_heartbeat_provider(heartbeat)
         .with_escalation_draft_provider(desktop)
+}
+
+fn elapsed_ms(start: Instant) -> i64 {
+    start.elapsed().as_millis() as i64
 }
 
 fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
@@ -452,9 +489,15 @@ where
     let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
     let observe = || Some((clock()?, session()));
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
-    let server = attach_desktop_providers(server, Arc::clone(&host), reviews.clone(), observe);
-    let stop_listener = AtomicBool::new(false);
     let start = Instant::now();
+    let server = attach_desktop_providers(
+        server,
+        Arc::clone(&host),
+        reviews.clone(),
+        observe,
+        move || elapsed_ms(start),
+    );
+    let stop_listener = AtomicBool::new(false);
     let (poll_result, listener_result) = thread::scope(|scope| {
         let listener = scope.spawn(|| {
             server.serve_coarse_until(&provider, || {
@@ -488,7 +531,7 @@ where
                     }
                     signals.emit_transitions(
                         &mut detector,
-                        start.elapsed().as_millis() as i64,
+                        elapsed_ms(start),
                         now.unix_ms,
                         |line| println!("{line}"),
                     );
@@ -528,7 +571,7 @@ fn poll(
     let admitted = poll_at(
         &mut host,
         clock().ok_or(Error::Unavailable)?,
-        start.elapsed().as_millis() as i64,
+        elapsed_ms(start),
         session,
         signals,
         reviews.as_deref_mut(),
@@ -594,13 +637,14 @@ mod tests {
     #[cfg(unix)]
     mod unix_ipc {
         use super::*;
-        use crate::desktop_resident::{StopListener, attach_desktop_providers};
+        use crate::desktop_resident::{DesktopHeartbeat, StopListener, attach_desktop_providers};
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
             Client, DailyFocusSummary, DismissalActionKind, DismissalRejectReason, DismissalReply,
             DismissalRequest, DurationBucket, EscalationDraftCategory, EscalationDraftReason,
             EscalationDraftSummary, EscalationDurationBucket, InterruptionBucket,
-            PendingReviewItem, ReviewExpiryBucket, Server, SituationStatus,
+            PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider,
+            ReviewExpiryBucket, Server, SituationStatus,
         };
         use cyberspine_store::Store;
         use std::{
@@ -670,6 +714,7 @@ mod tests {
                     self.host.clone(),
                     Some(self.reviews.clone()),
                     observe,
+                    || 0,
                 )
             }
 
@@ -715,9 +760,13 @@ mod tests {
 
         fn read_focus(host: Arc<Mutex<Host>>, ms: i64) -> Option<DailyFocusSummary> {
             let scratch = Scratch::new();
-            let server = attach_desktop_providers(endpoint(&scratch), host, None, move || {
-                Some((at(ms), Session::Unlocked))
-            });
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host,
+                None,
+                move || Some((at(ms), Session::Unlocked)),
+                move || ms,
+            );
             let ui = Client::open_ui(&scratch.0).unwrap();
             exchange(&server, || ui.daily_focus())
         }
@@ -780,6 +829,93 @@ mod tests {
         }
 
         #[test]
+        fn perception_heartbeat_provider_maps_resident_age_and_pause() {
+            use PerceptionFreshness::{Recent, Stale};
+
+            let host = Arc::new(Mutex::new(
+                Host::new(at(0), None, Duration::ZERO, vec![]).unwrap(),
+            ));
+            let elapsed = AtomicI64::new(0);
+            let heartbeat = DesktopHeartbeat {
+                host: host.clone(),
+                monotonic_ms: || elapsed.load(Ordering::Relaxed),
+            };
+            assert_eq!(heartbeat.perception_freshness(), None);
+            host.lock().unwrap().start(at(0));
+            assert_eq!(heartbeat.perception_freshness(), None);
+            *host.lock().unwrap() = focus_host();
+            assert_eq!(heartbeat.perception_freshness(), None);
+
+            host.lock()
+                .unwrap()
+                .poll_with_session(at(1), 1, Session::Unlocked)
+                .unwrap();
+            for (ms, expected) in [
+                (0, None),
+                (1, Some(Recent)),
+                (1_000, Some(Recent)),
+                (1_001, Some(Recent)),
+                (5_000, Some(Recent)),
+                (5_001, Some(Stale)),
+            ] {
+                elapsed.store(ms, Ordering::Relaxed);
+                assert_eq!(heartbeat.perception_freshness(), expected, "tick {ms} ms");
+            }
+
+            for mode in [Pause::Sensing, Pause::Full] {
+                host.lock().unwrap().pause(at(1), mode);
+                assert_eq!(heartbeat.perception_freshness(), None);
+                host.lock().unwrap().resume(at(1));
+            }
+            let _busy = host.lock().unwrap();
+            assert_eq!(heartbeat.perception_freshness(), None);
+        }
+
+        #[test]
+        fn ui_perception_heartbeat_reads_registered_provider() {
+            use PerceptionFreshness::{Recent, Stale, Unknown};
+
+            let scratch = Scratch::new();
+            let host = Arc::new(Mutex::new(focus_host()));
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let provider = Host::coarse_status_provider(&host, || {
+                Some((at(10_000), Session::Unlocked, Some(0)))
+            });
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host.clone(),
+                None,
+                || Some((at(10_000), Session::Unlocked)),
+                {
+                    let elapsed = elapsed.clone();
+                    move || elapsed.load(Ordering::Relaxed)
+                },
+            );
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    server
+                        .serve_coarse_until(&provider, || stop.load(Ordering::Relaxed))
+                        .unwrap();
+                });
+                let _stop = StopListener(&stop);
+                let freshness = || ui.ui_resident_status().unwrap().perception_freshness;
+                assert_eq!(freshness(), Unknown);
+
+                host.lock()
+                    .unwrap()
+                    .poll_with_session(at(10_000), 0, Session::Unlocked)
+                    .unwrap();
+                assert_eq!(freshness(), Recent);
+                elapsed.store(5_000, Ordering::Relaxed);
+                assert_eq!(freshness(), Stale);
+                host.lock().unwrap().pause(at(10_000), Pause::Sensing);
+                assert_eq!(freshness(), Unknown);
+            });
+        }
+
+        #[test]
         fn ui_situation_tracks_resident_polls_and_exposes_only_the_coarse_cooldown_reason() {
             use SituationStatus::*;
 
@@ -798,7 +934,8 @@ mod tests {
                 observe.clone(),
             )
             .unwrap();
-            let server = attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe);
+            let server =
+                attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe, || 0);
             let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -860,7 +997,8 @@ mod tests {
                 observe.clone(),
             )
             .unwrap();
-            let server = attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe);
+            let server =
+                attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe, || 0);
             let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -1024,10 +1162,13 @@ mod tests {
 
             let scratch = Scratch::new();
             let desktop = Desktop::new(&scratch.0);
-            let server =
-                attach_desktop_providers(endpoint(&scratch), desktop.host.clone(), None, || {
-                    Some((at(2_000), Session::Unlocked))
-                });
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                desktop.host.clone(),
+                None,
+                || Some((at(2_000), Session::Unlocked)),
+                || 0,
+            );
             let ui = Client::open_ui(&scratch.0).unwrap();
             let empty = exchange(&server, || ui.dismiss(desktop.request));
             assert_eq!(empty, Some(DismissalReply::Rejected(Unavailable)));
