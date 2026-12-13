@@ -2,7 +2,29 @@ use super::*;
 use cyberspine_core::review::{Identity, Outcome, Requester, Status, WorkspaceReview};
 use std::time::Duration;
 
+/// Card inputs from the same checked proposal and registry revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceConfirmation<'a> {
+    pub review: WorkspaceReview,
+    pub display_name: Option<&'a str>,
+}
+
 impl ApprovalBook {
+    /// Resolve the registered label for this exact review. A missing label
+    /// leaves the confirmation card's approve control disabled.
+    pub fn workspace_confirmation(
+        &self,
+        challenge: &Challenge,
+        now: TimestampMs,
+    ) -> Result<WorkspaceConfirmation<'_>, Error> {
+        let review = self.workspace_review(challenge, now)?;
+        let registration = self.registry.registration(&challenge.snapshot.action)?;
+        Ok(WorkspaceConfirmation {
+            review,
+            display_name: registration.display_name.as_deref(),
+        })
+    }
+
     /// Read a fresh, payload-free snapshot for a trusted controller. This never
     /// advances the ledger or drains events. Discard the display on any error.
     pub fn workspace_review(

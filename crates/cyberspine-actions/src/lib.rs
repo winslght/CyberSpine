@@ -2,6 +2,7 @@
 //! Only the trusted native confirmation path may call approve, dismiss or reject.
 
 mod review;
+pub use review::WorkspaceConfirmation;
 
 use cyberspine_core::{Proposal, RiskLevel, TimestampMs};
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, Policy, PolicyDecision, hex_digest};
@@ -12,6 +13,7 @@ use std::num::NonZeroU128;
 pub enum Error {
     Storage,
     InvalidId,
+    InvalidDisplayName,
     DuplicatePair,
     Unregistered,
     Denied,
@@ -79,10 +81,16 @@ pub struct IdentityDigests {
 
 pub struct Registry {
     revision: u64,
-    pairs: BTreeMap<OpenWorkspace, IdentityDigests>,
+    pairs: BTreeMap<OpenWorkspace, Registration>,
+}
+
+struct Registration {
+    identities: IdentityDigests,
+    display_name: Option<String>,
 }
 
 impl Registry {
+    /// Change the revision whenever a registration changes, including its display name.
     pub fn new(revision: u64) -> Self {
         Self {
             revision,
@@ -95,15 +103,50 @@ impl Registry {
         pair: OpenWorkspace,
         identities: IdentityDigests,
     ) -> Result<(), Error> {
+        self.insert(pair, identities, None)
+    }
+
+    /// Register a trusted display name for the native confirmation card.
+    /// The proposal source supplies only the workspace and opener IDs.
+    pub fn register_named(
+        &mut self,
+        pair: OpenWorkspace,
+        identities: IdentityDigests,
+        display_name: &str,
+    ) -> Result<(), Error> {
+        let name = display_name.trim();
+        let has_unsafe_characters = display_name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        });
+        if matches!(name, "" | "." | "..") || has_unsafe_characters {
+            return Err(Error::InvalidDisplayName);
+        }
+        self.insert(pair, identities, Some(name.to_owned()))
+    }
+
+    fn insert(
+        &mut self,
+        pair: OpenWorkspace,
+        identities: IdentityDigests,
+        display_name: Option<String>,
+    ) -> Result<(), Error> {
         let std::collections::btree_map::Entry::Vacant(slot) = self.pairs.entry(pair) else {
             return Err(Error::DuplicatePair);
         };
-        slot.insert(identities);
+        slot.insert(Registration {
+            identities,
+            display_name,
+        });
         Ok(())
     }
 
+    fn registration(&self, action: &OpenWorkspace) -> Result<&Registration, Error> {
+        self.pairs.get(action).ok_or(Error::Unregistered)
+    }
+
     fn identities(&self, action: &OpenWorkspace) -> Result<IdentityDigests, Error> {
-        self.pairs.get(action).copied().ok_or(Error::Unregistered)
+        Ok(self.registration(action)?.identities)
     }
 }
 
