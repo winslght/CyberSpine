@@ -172,3 +172,78 @@ fn serialized_summary_contains_only_coarse_episodes_and_counts() {
         })
     );
 }
+
+#[test]
+fn steady_work_starts_silently_and_reports_one_bucketed_session() {
+    let mut tracker = WorkSessionTracker::default();
+    for second in 0..420 {
+        let state = if second < 120 { Active } else { Idle };
+        let at = second * 1_000;
+        let event = tracker.observe(test_transition(at, at + 1_000, state));
+        assert_eq!(event, (second == 1).then_some(WorkSessionEvent::Started));
+    }
+
+    let ended = tracker.observe(test_transition(420_000, 421_000, Idle));
+    assert_eq!(
+        serde_json::to_value(ended).unwrap(),
+        json!({
+            "event": "ended",
+            "duration_bucket": "one_to_five_minutes",
+            "interruption_count": 0,
+        })
+    );
+    assert_eq!(
+        tracker.observe(test_transition(421_000, 422_000, Idle)),
+        None
+    );
+}
+
+#[test]
+fn idle_and_lock_share_a_short_interruption_and_a_long_break_ends_the_session() {
+    let mut tracker = WorkSessionTracker::default();
+    let mut observe = |seconds: i64, covered_until: i64, state| {
+        tracker.observe(test_transition(
+            seconds * 1_000,
+            covered_until * 1_000,
+            state,
+        ))
+    };
+    assert_eq!(observe(0, 30, Active), None);
+    assert_eq!(observe(30, 50, Idle), Some(WorkSessionEvent::Started));
+    assert_eq!(observe(50, 70, Locked), None);
+    assert_eq!(observe(70, 90, Active), None);
+    assert_eq!(observe(90, 390, Locked), None);
+    assert_eq!(
+        observe(390, 400, Active),
+        Some(WorkSessionEvent::Ended {
+            duration_bucket: Some(OneToFiveMinutes),
+            interruption_count: 1,
+        })
+    );
+    assert_eq!(observe(400, 410, Active), Some(WorkSessionEvent::Started));
+}
+
+#[test]
+fn lost_coverage_and_clock_regression_close_with_unknown_duration() {
+    for loss in [
+        test_transition(60_001, 61_000, Active),
+        test_transition(60_000, 61_000, Unknown),
+        test_transition(i64::MIN, i64::MIN + 1, Active),
+    ] {
+        let mut tracker = WorkSessionTracker::default();
+        assert_eq!(tracker.observe(test_transition(0, 0, Active)), None);
+        assert_eq!(tracker.observe(test_transition(0, 30_000, Active)), None);
+        assert_eq!(
+            tracker.observe(test_transition(30_000, 60_000, Active)),
+            Some(WorkSessionEvent::Started)
+        );
+        assert_eq!(
+            tracker.observe(loss),
+            Some(WorkSessionEvent::Ended {
+                duration_bucket: None,
+                interruption_count: 0,
+            })
+        );
+        assert_eq!(tracker.observe(loss), None);
+    }
+}

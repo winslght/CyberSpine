@@ -1,4 +1,8 @@
-//! Bounded summaries of caller-supplied activity transitions.
+//! Bounded summaries of caller-supplied activity transitions and work sessions.
+
+mod session;
+
+pub use session::{WorkSessionEvent, WorkSessionTracker};
 
 use cyberspine_core::TimestampMs;
 use serde::Serialize;
