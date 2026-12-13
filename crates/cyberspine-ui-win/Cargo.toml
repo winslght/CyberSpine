@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "cyberspine-ui-win"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-ui = { path = "../cyberspine-ui" }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre"] }
