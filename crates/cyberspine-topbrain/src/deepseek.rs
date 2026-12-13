@@ -1,4 +1,7 @@
-//! The DeepSeek profile and HTTPS boundary for coarse escalation briefs.
+//! The DeepSeek profile for advisory drafts and coarse escalation briefs.
+
+mod draft;
+pub use draft::{DraftRequestError, DraftResponseError, parse_draft_response, shape_draft_request};
 
 use crate::{
     Adapter, Api, BriefPlan, Cancellation, Clock, Error, EscalationBrief, GatedProvider, Origin,

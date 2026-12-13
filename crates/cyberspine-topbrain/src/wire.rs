@@ -1,5 +1,6 @@
 use super::*;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -97,9 +98,18 @@ pub(crate) fn brief_request(
         BriefError::DisclosureBlocked => Error::DisclosureBlocked,
         _ => Error::InvalidInput,
     })?;
-    let mut request = chat_request(model, rules, &data, store);
+    Ok(brief_chat_request(model, rules, &data, store))
+}
+
+pub(crate) fn brief_chat_request(
+    model: &str,
+    rules: &str,
+    data: &str,
+    store: Option<bool>,
+) -> Value {
+    let mut request = chat_request(model, rules, data, store);
     request["stream"] = Value::Bool(false);
-    Ok(request)
+    request
 }
 
 /// Ordered advisory recommendations with the original brief's local deadline.
@@ -126,7 +136,18 @@ fn advisory_kind(kind: &str) -> Result<Advice, Error> {
 
 pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<BriefPlan, Error> {
     let text = brief_reply_text(bytes)?;
-    let draft: BriefDraft = serde_json::from_str(&text).map_err(|_| Error::InvalidPlan)?;
+    Ok(BriefPlan {
+        recommendations: parse_recommendations(&text)?,
+        expires_at_ms,
+    })
+}
+
+pub(crate) fn parse_recommendations(text: &str) -> Result<Vec<Advice>, Error> {
+    // Serde also accepts positional arrays for a derived struct.
+    if !text.trim_start().starts_with('{') {
+        return Err(Error::InvalidPlan);
+    }
+    let draft: BriefDraft = serde_json::from_str(text).map_err(|_| Error::InvalidPlan)?;
     if draft.authority != "no_execution_authority" {
         return Err(Error::ForbiddenAction);
     }
@@ -141,10 +162,7 @@ pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<Br
         }
         recommendations.push(advice);
     }
-    Ok(BriefPlan {
-        recommendations,
-        expires_at_ms,
-    })
+    Ok(recommendations)
 }
 
 pub(crate) fn brief_reply_text(bytes: &[u8]) -> Result<String, Error> {
@@ -162,23 +180,104 @@ pub(crate) fn brief_reply_text(bytes: &[u8]) -> Result<String, Error> {
 #[derive(Deserialize)]
 struct Chat {
     // Unknown envelope metadata, including usage, is discarded by Serde.
-    choices: [Choice; 1],
+    choices: Vec<JsonObject<Choice>>,
     error: Option<IgnoredAny>,
 }
 #[derive(Deserialize)]
 struct Choice {
     finish_reason: String,
-    message: Message,
+    message: JsonObject<Message>,
+    delta: Option<IgnoredAny>,
 }
 #[derive(Deserialize)]
 struct Message {
     // DeepSeek's reasoning_content is discarded. Only content can become advice.
     role: String,
     content: Option<String>,
-    refusal: Option<IgnoredAny>,
+    refusal: Option<String>,
     tool_calls: Option<IgnoredAny>,
     function_call: Option<IgnoredAny>,
 }
+// The derived structs also accept positional arrays. A completion requires objects.
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+pub(crate) fn draft_reply_text(bytes: &[u8]) -> Result<Option<String>, Error> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    if bytes
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return Ok(None);
+    }
+    match chat_reply(bytes)? {
+        ChatReply::Text(content) => Ok(Some(content)),
+        ChatReply::Empty => Ok(None),
+        ChatReply::Filtered => Err(Error::ProviderRefusal),
+    }
+}
+
+enum ChatReply {
+    Text(String),
+    Empty,
+    Filtered,
+}
+
+fn chat_reply(bytes: &[u8]) -> Result<ChatReply, Error> {
+    let invalid = Error::InvalidEnvelope;
+    let JsonObject(Chat { choices, error }) = serde_json::from_slice(bytes).map_err(|_| invalid)?;
+    if error.is_some() {
+        return Err(invalid);
+    }
+    if choices.is_empty() {
+        return Ok(ChatReply::Empty);
+    }
+    let [JsonObject(choice)] = choices.try_into().map_err(|_| invalid)?;
+    let JsonObject(message) = choice.message;
+    if message.tool_calls.is_some()
+        || message.function_call.is_some()
+        || matches!(
+            choice.finish_reason.as_str(),
+            "tool_calls" | "function_call"
+        )
+    {
+        return Err(Error::ForbiddenAction);
+    }
+    if message.role != "assistant" || choice.delta.is_some() {
+        return Err(invalid);
+    }
+    match choice.finish_reason.as_str() {
+        "stop" => match message.refusal {
+            Some(refusal) if refusal.trim().is_empty() => Err(invalid),
+            Some(_) => Err(Error::ProviderRefusal),
+            None => Ok(message.content.map_or(ChatReply::Empty, ChatReply::Text)),
+        },
+        "content_filter" => Ok(ChatReply::Filtered),
+        _ => Err(invalid),
+    }
+}
+
 #[derive(Deserialize)]
 struct Responses {
     status: String,
@@ -202,29 +301,10 @@ struct Part {
 fn extract(api: Api, bytes: &[u8]) -> Result<String, Error> {
     let invalid = Error::InvalidEnvelope;
     match api {
-        Api::ChatCompletions => {
-            let Chat {
-                choices: [choice],
-                error,
-            } = serde_json::from_slice(bytes).map_err(|_| Error::InvalidEnvelope)?;
-            let m = choice.message;
-            if m.tool_calls.is_some()
-                || m.function_call.is_some()
-                || matches!(
-                    choice.finish_reason.as_str(),
-                    "tool_calls" | "function_call"
-                )
-            {
-                return Err(Error::ForbiddenAction);
-            }
-            if m.refusal.is_some() {
-                return Err(Error::ProviderRefusal);
-            }
-            if choice.finish_reason != "stop" || m.role != "assistant" || error.is_some() {
-                return Err(invalid);
-            }
-            m.content.ok_or(invalid)
-        }
+        Api::ChatCompletions => match chat_reply(bytes)? {
+            ChatReply::Text(content) => Ok(content),
+            ChatReply::Empty | ChatReply::Filtered => Err(invalid),
+        },
         Api::Responses => {
             let r: Responses = serde_json::from_slice(bytes).map_err(|_| Error::InvalidEnvelope)?;
             if r.output.iter().any(|o| o.kind != "message") {
