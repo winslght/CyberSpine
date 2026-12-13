@@ -1,4 +1,4 @@
-//! Read-only stdio boundary. The resident agent owns authorization, projection
+//! MCP stdio boundary. The resident agent owns authorization, projection
 //! and auditing. No sensor registry, policy engine or ledger lives here.
 use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
 use cyberspine_disclosure::{DisclosureGate, Verdict};
@@ -40,6 +40,16 @@ pub struct HistoryItem {
     pub text: String,
 }
 
+/// An authorized resident answer. The bridge also applies the disclosure
+/// gate's whole-text checks, including its byte limit, before serialization.
+#[derive(serde::Serialize)]
+pub struct AskAnswer {
+    pub answer: String,
+    pub context_included: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<i64>,
+}
+
 /// Supply already authorized, redacted views. None means no view is available.
 pub trait Provider: Send + Sync + 'static {
     /// Only a resident with trusted session observations may opt in.
@@ -57,6 +67,12 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     fn history(&self) -> Option<Vec<HistoryItem>> {
+        None
+    }
+
+    /// Use the resident's gated and audited Ask path. Honor the context opt-in.
+    /// This question channel grants no action approval or collection changes.
+    fn ask(&self, _question: &str, _include_context: bool) -> Option<AskAnswer> {
         None
     }
 
@@ -79,6 +95,41 @@ const SNAPSHOT: &str = "context_snapshot";
 const STATUS: &str = "sensor_status";
 const RESIDENT_STATUS: &str = "resident_status";
 const HISTORY: &str = "context_history";
+const ASK: &str = "ask_resident";
+const MAX_QUESTION_CHARS: usize = 512;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskArguments {
+    question: String,
+    #[serde(default)]
+    include_context: bool,
+}
+
+fn ask_tool() -> Tool {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "question": {"type": "string", "minLength": 1, "maxLength": MAX_QUESTION_CHARS},
+            "include_context": {"type": "boolean", "default": false}
+        },
+        "required": ["question"],
+        "additionalProperties": false
+    });
+    Tool::new(
+        ASK,
+        "Ask the resident a bounded question and receive a disclosure-filtered answer. \
+         This may cause resident work and the answer may be unavailable. \
+         This question channel cannot approve actions, widen collection, or change resident state.",
+        schema.as_object().unwrap().clone(),
+    )
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(false)
+            .open_world(false),
+    )
+}
 
 fn tools(provider: &impl Provider) -> Vec<Tool> {
     [
@@ -98,6 +149,7 @@ fn tools(provider: &impl Provider) -> Vec<Tool> {
         Tool::new(name, description, schema.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
     })
+    .chain(std::iter::once(ask_tool()))
     .collect()
 }
 
@@ -151,7 +203,37 @@ pub fn resident_status_result(status: Option<ResidentStatus>) -> CallToolResult 
 struct Bridge<P>(P);
 
 impl<P: Provider> Bridge<P> {
-    fn read(&self, request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
+    fn ask(&self, request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
+        let invalid = || ErrorData::invalid_params("Invalid ask_resident arguments", None);
+        if request.input_responses.is_some() || request.request_state.is_some() {
+            return Err(invalid());
+        }
+        let args = request.arguments.ok_or_else(invalid)?;
+        let AskArguments {
+            question,
+            include_context,
+        } = serde_json::from_value(serde_json::Value::Object(args)).map_err(|_| invalid())?;
+        if question.chars().take(MAX_QUESTION_CHARS + 1).count() > MAX_QUESTION_CHARS
+            || question.chars().any(char::is_control)
+            || question.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+
+        let question = question.trim();
+        let result = self.0.ask(question, include_context).and_then(|answer| {
+            (DisclosureGate::new(&[]).check_text(&answer.answer) == Verdict::Allow
+                && !answer.answer.contains(question)
+                && (include_context || !answer.context_included))
+                .then(|| json!(answer))
+        });
+        Ok(tool_result(result))
+    }
+
+    fn invoke(&self, request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
+        if request.name == ASK {
+            return self.ask(request);
+        }
         if request.arguments.is_some_and(|args| !args.is_empty()) {
             return Err(ErrorData::invalid_params("No arguments accepted", None));
         }
@@ -225,7 +307,7 @@ impl<P: Provider> ServerHandler for Bridge<P> {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.read(request).map(Into::into)
+        self.invoke(request).map(Into::into)
     }
 }
 
@@ -245,6 +327,7 @@ pub fn serve_stdio(provider: impl Provider) -> Result<(), Box<dyn std::error::Er
 mod tests {
     use super::*;
     use cyberspine_core::{Fact, Hypothesis};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Fixture(ContextSnapshot);
 
@@ -331,7 +414,7 @@ mod tests {
     fn resident_status_has_one_refusal_and_one_success() {
         let request = || CallToolRequestParams::new(RESIDENT_STATUS);
         let generic = Bridge(Disconnected)
-            .read(CallToolRequestParams::new(STATUS))
+            .invoke(CallToolRequestParams::new(STATUS))
             .unwrap();
         let unavailable = serde_json::to_vec(&generic).unwrap();
         for opted_in in [false, true] {
@@ -340,7 +423,7 @@ mod tests {
                 available: !opted_in,
             });
             assert_eq!(
-                serde_json::to_vec(&bridge.read(request()).unwrap()).unwrap(),
+                serde_json::to_vec(&bridge.invoke(request()).unwrap()).unwrap(),
                 unavailable
             );
             let mut forged = request();
@@ -350,14 +433,14 @@ mod tests {
                     .unwrap()
                     .clone(),
             );
-            assert!(bridge.read(forged).is_err());
+            assert!(bridge.invoke(forged).is_err());
         }
         let bridge = Bridge(StatusFixture {
             opted_in: true,
             available: true,
         });
         for (result, allowed, availability) in [
-            (bridge.read(request()).unwrap(), true, "available"),
+            (bridge.invoke(request()).unwrap(), true, "available"),
             (generic, false, "unavailable"),
         ] {
             let data = json!({"availability":availability});
@@ -383,7 +466,7 @@ mod tests {
                 json!({"sensors":[{"sensor_id":"test","enabled":true,"availability":"temporarily_unavailable"}]}),
             ),
         ] {
-            let result = bridge.read(CallToolRequestParams::new(name)).unwrap();
+            let result = bridge.invoke(CallToolRequestParams::new(name)).unwrap();
             assert_eq!(result.is_error, Some(false));
             assert_eq!(result.structured_content, Some(expected));
         }
@@ -402,7 +485,7 @@ mod tests {
                 .evidence_fact_ids
                 .push("hidden-id".into());
             let result = Bridge(Fixture(snapshot))
-                .read(CallToolRequestParams::new(SNAPSHOT))
+                .invoke(CallToolRequestParams::new(SNAPSHOT))
                 .unwrap();
             assert_eq!(result.is_error, Some(false));
             let wire = json!(result);
@@ -432,7 +515,7 @@ mod tests {
         mixed.facts.push(hidden);
         for snapshot in [mixed, missing, expired] {
             let result = Bridge(Fixture(snapshot))
-                .read(CallToolRequestParams::new(SNAPSHOT))
+                .invoke(CallToolRequestParams::new(SNAPSHOT))
                 .unwrap();
             assert_eq!(result.is_error, Some(true));
             let wire = json!(result);
@@ -443,5 +526,149 @@ mod tests {
             assert!(!wire.to_string().contains("private-marker"));
             assert!(!wire.to_string().contains("visible"));
         }
+    }
+
+    #[derive(Default)]
+    struct AskFixture {
+        calls: AtomicUsize,
+        expected_question: String,
+        expected_context: bool,
+        answer: Option<AskAnswer>,
+    }
+
+    impl Provider for AskFixture {
+        fn ask(&self, question: &str, include_context: bool) -> Option<AskAnswer> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(question, self.expected_question);
+            assert_eq!(include_context, self.expected_context);
+            self.answer.as_ref().map(|answer| AskAnswer {
+                answer: answer.answer.clone(),
+                context_included: answer.context_included,
+                as_of_ms: answer.as_of_ms,
+            })
+        }
+
+        fn snapshot(&self) -> Option<ContextSnapshot> {
+            panic!("Ask must go through Provider::ask")
+        }
+
+        fn sensors(&self) -> Option<Vec<SensorStatus>> {
+            panic!("Ask must go through Provider::ask")
+        }
+    }
+
+    fn ask_request(args: serde_json::Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(ASK).with_arguments(args.as_object().unwrap().clone())
+    }
+
+    #[test]
+    fn ask_rejects_invalid_arguments_without_calling_provider() {
+        let bridge = Bridge(AskFixture::default());
+        for request in [
+            CallToolRequestParams::new(ASK),
+            ask_request(json!({})),
+            ask_request(json!({"question": ""})),
+            ask_request(json!({"question": " \u{3000} "})),
+            ask_request(json!({"question": "private question\n"})),
+            ask_request(json!({"question": "private\u{0085}question"})),
+            ask_request(json!({"question": "界".repeat(513)})),
+            ask_request(json!({"question": format!(" {}", "界".repeat(512))})),
+            ask_request(json!({"question": 42})),
+            ask_request(json!({"question": "private question", "include_context": null})),
+            ask_request(json!({"question": "private question", "include_context": "false"})),
+            ask_request(json!({"question": "private question", "approve": true})),
+            ask_request(json!({"question": "private question"})).with_request_state("opaque"),
+        ] {
+            let error = bridge.invoke(request).unwrap_err();
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(
+                json!(error),
+                json!({"code": -32602, "message": "Invalid ask_resident arguments"})
+            );
+        }
+        assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ask_defaults_to_unavailable_and_refuses_unsafe_answers() {
+        let request = || ask_request(json!({"question": "private question"}));
+        let bridge = Bridge(Disconnected);
+        let unavailable = json!(bridge.invoke(CallToolRequestParams::new(STATUS)).unwrap());
+        assert_eq!(json!(bridge.invoke(request()).unwrap()), unavailable);
+
+        for (answer, context_included) in [
+            ("x".repeat(cyberspine_disclosure::MAX_TEXT_BYTES + 1), false),
+            ("Contact private@example.invalid".into(), false),
+            ("You asked a private question earlier".into(), false),
+            ("A safe answer with unsolicited context".into(), true),
+        ] {
+            let bridge = Bridge(AskFixture {
+                expected_question: "private question".into(),
+                answer: Some(AskAnswer {
+                    answer,
+                    context_included,
+                    as_of_ms: Some(20),
+                }),
+                ..AskFixture::default()
+            });
+            assert_eq!(json!(bridge.invoke(request()).unwrap()), unavailable);
+            assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn ask_returns_a_bounded_answer_with_optional_context() {
+        for include_context in [false, true] {
+            let question = "界".repeat(MAX_QUESTION_CHARS - 2);
+            let answer = "x".repeat(cyberspine_disclosure::MAX_TEXT_BYTES);
+            let bridge = Bridge(AskFixture {
+                expected_question: question.clone(),
+                expected_context: include_context,
+                answer: Some(AskAnswer {
+                    answer: answer.clone(),
+                    context_included: include_context,
+                    as_of_ms: include_context.then_some(20),
+                }),
+                ..AskFixture::default()
+            });
+            let mut args = json!({"question": format!(" {question} ")});
+            let mut expected = json!({"answer": answer, "context_included": include_context});
+            if include_context {
+                args["include_context"] = json!(true);
+                expected["as_of_ms"] = json!(20);
+            }
+            let result = bridge.invoke(ask_request(args)).unwrap();
+            assert_eq!(result.is_error, Some(false));
+            assert_eq!(result.structured_content.as_ref(), Some(&expected));
+            assert!(!json!(result).to_string().contains(&question));
+            assert_eq!(bridge.0.calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn ask_is_listed_with_bounded_inputs_and_honest_annotations() {
+        let list = ListToolsResult::with_all_items(tools(&Disconnected));
+        let tool = list.tools.iter().find(|tool| tool.name == ASK).unwrap();
+        assert_eq!(
+            json!(Bridge(Disconnected).get_tool(ASK).unwrap()),
+            json!(tool)
+        );
+        let wire = json!(tool);
+        assert_eq!(
+            wire["annotations"],
+            json!({"readOnlyHint": false, "openWorldHint": false, "destructiveHint": false})
+        );
+        assert_eq!(
+            wire["inputSchema"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "include_context": {"type": "boolean", "default": false}
+                },
+                "required": ["question"],
+                "additionalProperties": false
+            })
+        );
     }
 }

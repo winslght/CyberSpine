@@ -1,6 +1,6 @@
 [package]
 name = "cyberspine-mcp"
-description = "Read-only MCP stdio bridge."
+description = "MCP stdio bridge for gated resident reads and questions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
