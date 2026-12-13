@@ -42,7 +42,7 @@ fn review_preview_test_fixture(now: Instant) -> Preview {
 }
 
 #[test]
-fn default_preview_shows_only_disconnected_and_empty_rows() {
+fn default_preview_shows_disconnected_and_unavailable_rows() {
     let now = Instant::now();
     let mut preview = Preview::new(now);
     assert!(preview.shell.view(now).is_none());
@@ -51,7 +51,7 @@ fn default_preview_shows_only_disconnected_and_empty_rows() {
         frame.rows,
         [
             "▶ Not connected",
-            "No pending reviews",
+            "Pending reviews unavailable",
             "Audit history   /   History unavailable",
             "Sensing unavailable   ·   Audit unavailable",
             "Latest episode · No data (not connected)",
@@ -90,6 +90,7 @@ fn connected_preview_distinguishes_missing_data_from_explicitly_not_run() {
     let now = Instant::now();
     let mut preview = Preview::new(now);
     assert!(apply_episode(&mut preview, 1, LatestEpisode::NoData, now));
+    assert_eq!(preview.frame(now).rows[1], "No pending reviews");
     assert_eq!(preview.frame(now).rows[4..], ["Latest episode · No data"]);
     assert!(apply_episode(&mut preview, 2, LatestEpisode::NotRun, now));
     assert_eq!(
