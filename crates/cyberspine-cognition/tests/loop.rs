@@ -1,3 +1,4 @@
+use cyberspine_cognition::wake_gate::{CoarseContext, Connectivity, WakeReason};
 use cyberspine_cognition::*;
 use cyberspine_core::{Availability, ContextSnapshot, Fact, Hypothesis, PrivacyLevel};
 use std::time::Duration;
@@ -112,6 +113,47 @@ fn setup() -> (CognitionLoop, Mind, Brain) {
             calls: 0,
         },
     )
+}
+
+#[test]
+fn offline_defers_planning_and_reconnection_rechecks_the_current_question() {
+    let (mut state, mut mind, mut brain) = setup();
+    brain.reply = Err(Error::ProviderUnavailable);
+    let current = snapshot("high");
+    let (step, explanation) = state
+        .step_with_context(
+            0,
+            &current,
+            &mut mind,
+            &mut brain,
+            CoarseContext {
+                connectivity: Connectivity::Offline,
+                ..CoarseContext::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(step.outcome, Outcome::Suppressed);
+    assert_eq!(explanation.unwrap().reason(), WakeReason::OfflineDeferred);
+    assert_eq!(state.summary(), Some("Load changed"));
+    assert_eq!(brain.calls, 0);
+
+    assert_eq!(
+        state.step_with_context(
+            1,
+            &current,
+            &mut mind,
+            &mut brain,
+            CoarseContext {
+                connectivity: Connectivity::Online,
+                ..CoarseContext::default()
+            },
+            true,
+        ),
+        Err(Error::ProviderUnavailable)
+    );
+    assert_eq!(brain.calls, 1);
+    assert_eq!(mind.priors, [None, Some("Load changed".into())]);
 }
 
 #[test]

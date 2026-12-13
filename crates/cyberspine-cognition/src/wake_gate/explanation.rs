@@ -12,6 +12,10 @@ pub enum WakeReason {
     ForegroundChanged,
     ActiveWithDeferredRequests,
     IdleIntervalReady,
+    OfflineDeferred,
+    LockedSuppressed,
+    LongIdleSuppressed,
+    BatteryThreshold,
     Unknown,
 }
 
@@ -35,6 +39,10 @@ impl WakeReason {
             ForegroundChanged,
             ActiveWithDeferredRequests,
             IdleIntervalReady,
+            OfflineDeferred,
+            LockedSuppressed,
+            LongIdleSuppressed,
+            BatteryThreshold,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -76,6 +84,22 @@ impl WakeReason {
                 "Woke to review deferred requests while the desktop was active",
             ),
             IdleIntervalReady => ("idle_interval_ready", "Woke for a scheduled idle check"),
+            OfflineDeferred => (
+                "offline_deferred",
+                "Deferred cloud escalation while offline",
+            ),
+            LockedSuppressed => (
+                "locked_suppressed",
+                "Suppressed a non-urgent escalation while locked",
+            ),
+            LongIdleSuppressed => (
+                "long_idle_suppressed",
+                "Suppressed a non-urgent escalation after prolonged idle",
+            ),
+            BatteryThreshold => (
+                "battery_threshold",
+                "Suppressed escalation below the battery confidence threshold",
+            ),
             Unknown => ("unknown", "Wake decision reason unavailable"),
         }
     }
@@ -132,7 +156,16 @@ impl WakeExplanation {
 
     /// Render the decision and reason first, followed by the count when present.
     pub fn line(self) -> String {
-        let (_, description) = self.reason.description();
+        let (code, description) = self.reason.description();
+        if matches!(
+            self.reason,
+            WakeReason::OfflineDeferred
+                | WakeReason::LockedSuppressed
+                | WakeReason::LongIdleSuppressed
+                | WakeReason::BatteryThreshold
+        ) {
+            return format!("[{code}] {description}.");
+        }
         let count = match self.coalesced {
             CoalescedCount::None => return format!("{description}."),
             CoalescedCount::One => "1 deferred request",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::wake_gate::{CoarseContext, WakeExplanation};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -108,6 +109,21 @@ impl CognitionLoop {
         mind: &mut dyn LocalMind,
         brain: &mut dyn TopBrain,
     ) -> Result<Step, Error> {
+        self.step_with_context(now, snapshot, mind, brain, CoarseContext::default(), false)
+            .map(|(step, _)| step)
+    }
+
+    /// Evaluate coarse context before sending an eligible question to a cloud top brain.
+    /// Supply current coarse observations and urgency from trusted caller policy.
+    pub fn step_with_context(
+        &mut self,
+        now: TimestampMs,
+        snapshot: &ContextSnapshot,
+        mind: &mut dyn LocalMind,
+        brain: &mut dyn TopBrain,
+        context: CoarseContext,
+        urgent: bool,
+    ) -> Result<(Step, Option<WakeExplanation>), Error> {
         let evidence = Evidence::check(snapshot, now).inspect_err(|_| self.recovering.clear())?;
         if self.local_retry.blocked(now) {
             return Err(Error::Backoff);
@@ -133,6 +149,7 @@ impl CognitionLoop {
             })?;
         self.local_retry = Backoff::default();
 
+        let mut explanation = None;
         let outcome = match &local.escalation {
             None => {
                 self.observe_quiet(snapshot);
@@ -155,29 +172,34 @@ impl CognitionLoop {
                         Outcome::Suppressed
                     }
                     _ => {
-                        let request = TopBrainRequest {
-                            requested_at_ms: now,
-                            escalation,
-                            evidence: cited,
-                            limits: self.limits,
-                        };
-                        let response = brain
-                            .plan(request.clone())
-                            .and_then(|response| {
-                                response.validate(&request, now)?;
-                                Ok(response)
-                            })
-                            .inspect_err(|_| self.brain_retry.fail(now))?;
-                        self.brain_retry = Backoff::default();
-                        self.last_escalation_ms = Some(now);
-                        self.active_evidence = values;
-                        Outcome::Escalated(response)
+                        explanation = context.escalation_hold(urgent, escalation.confidence_milli);
+                        if explanation.is_some() {
+                            Outcome::Suppressed
+                        } else {
+                            let request = TopBrainRequest {
+                                requested_at_ms: now,
+                                escalation,
+                                evidence: cited,
+                                limits: self.limits,
+                            };
+                            let response = brain
+                                .plan(request.clone())
+                                .and_then(|response| {
+                                    response.validate(&request, now)?;
+                                    Ok(response)
+                                })
+                                .inspect_err(|_| self.brain_retry.fail(now))?;
+                            self.brain_retry = Backoff::default();
+                            self.last_escalation_ms = Some(now);
+                            self.active_evidence = values;
+                            Outcome::Escalated(response)
+                        }
                     }
                 }
             }
         };
         self.summary = Some(local.summary.clone());
-        Ok(Step { local, outcome })
+        Ok((Step { local, outcome }, explanation))
     }
 }
 
