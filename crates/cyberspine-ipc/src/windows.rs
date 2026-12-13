@@ -150,6 +150,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             dismissal: None,
+            review_feed: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })

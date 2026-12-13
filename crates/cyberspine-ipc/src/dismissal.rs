@@ -62,20 +62,24 @@ pub(super) struct DismissalFrame {
 
 impl DismissalFrame {
     pub(super) fn into_request(self) -> Option<DismissalRequest> {
-        // A review ID is a u128. Canonical decimal text preserves every bit.
-        let bytes = self.proposal_id.as_bytes();
-        if !(1..=39).contains(&bytes.len())
-            || (bytes.len() > 1 && bytes[0] == b'0')
-            || !bytes.iter().all(u8::is_ascii_digit)
-        {
-            return None;
-        }
         Some(DismissalRequest {
-            proposal_id: self.proposal_id.parse().ok()?,
+            proposal_id: parse_proposal_id(&self.proposal_id)?,
             action_kind: self.action_kind,
             timestamp_ms: self.timestamp_ms,
         })
     }
+}
+
+pub(super) fn parse_proposal_id(id: &str) -> Option<u128> {
+    // A review ID is a u128. Canonical decimal text preserves every bit.
+    let bytes = id.as_bytes();
+    if !(1..=39).contains(&bytes.len())
+        || (bytes.len() > 1 && bytes[0] == b'0')
+        || !bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    id.parse().ok()
 }
 
 impl<C: Connector> ReadClient<C> {

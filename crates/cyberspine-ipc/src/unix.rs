@@ -140,6 +140,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             dismissal: None,
+            review_feed: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
@@ -158,6 +159,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             dismissal: None,
+            review_feed: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
@@ -321,6 +323,7 @@ pub mod test_support {
                 audit: Mutex::new(Store::open_in_memory().map_err(io::Error::other)?),
                 ask: None,
                 dismissal: None,
+                review_feed: None,
                 seen_asks: Mutex::new(Default::default()),
                 shed: Default::default(),
             },

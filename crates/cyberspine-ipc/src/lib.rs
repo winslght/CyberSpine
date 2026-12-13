@@ -1,5 +1,5 @@
 //! One authenticated request per local connection. MCP context reads use an
-//! AgentProvider. The Ui status read uses the resident's audited projection.
+//! AgentProvider. Ui status and review reads use resident-owned projections.
 use cyberspine_agent::AgentProvider;
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
@@ -28,6 +28,11 @@ use dismissal::DismissalFrame;
 pub use dismissal::{
     DismissalActionKind, DismissalHandler, DismissalRejectReason, DismissalReply, DismissalRequest,
 };
+mod review_feed;
+pub use review_feed::{
+    MAX_PENDING_REVIEW_ITEMS, PendingReviewItem, ReviewExpiryBucket, ReviewFeedProvider,
+};
+use review_feed::{MAX_REVIEW_FEED_RESPONSE, REVIEW_FEED_METHOD};
 #[cfg(any(unix, windows))]
 mod shutdown;
 #[cfg(any(unix, windows))]
@@ -112,6 +117,7 @@ enum View {
     SensorStatus(Vec<SensorStatus>),
     #[serde(with = "coarse_status::Status")]
     CoarseResidentStatus(CoarseResidentStatus),
+    PendingReviews(Vec<PendingReviewItem>),
     Ready,
     Unavailable,
     AskAnswered {
@@ -363,6 +369,7 @@ pub struct ReadServer<L> {
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
     dismissal: Option<Arc<dyn DismissalHandler>>,
+    review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -372,6 +379,7 @@ enum Method {
     Sensors,
     Probe,
     CoarseResidentStatus,
+    PendingReviews,
     Ask(AskRequest),
     Dismiss(DismissalRequest),
 }
@@ -404,6 +412,12 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's handler for authenticated UI dismissals.
     pub fn with_dismissal_handler(mut self, handler: Arc<dyn DismissalHandler>) -> Self {
         self.dismissal = Some(handler);
+        self
+    }
+
+    /// Attach the resident's provider for the authenticated Ui review feed.
+    pub fn with_review_feed_provider(mut self, provider: Arc<dyn ReviewFeedProvider>) -> Self {
+        self.review_feed = Some(provider);
         self
     }
 
@@ -452,6 +466,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
             (Role::Ui, "probe") if plain => Ok(Method::Probe),
             (Role::Ui, "coarse_resident_status") if plain => Ok(Method::CoarseResidentStatus),
+            (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
             (Role::Ui, "ask") => {
                 let query = request.query.ok_or(io::ErrorKind::InvalidData)?;
                 if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
@@ -556,6 +571,10 @@ impl<L: Listener> ReadServer<L> {
             }
         };
         self.record(role, &peer, "ipc_accepted", "request")?;
+        let response_limit = match method {
+            Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
+            _ => MAX_RESPONSE,
+        };
         let result = match (method, reads) {
             (Method::Snapshot, Reads::Agent(agent)) => agent
                 .snapshot()
@@ -565,6 +584,12 @@ impl<L: Listener> ReadServer<L> {
             (Method::CoarseResidentStatus, Reads::CoarseStatus(provider)) => provider
                 .coarse_resident_status()
                 .map(View::CoarseResidentStatus),
+            (Method::PendingReviews, _) => self
+                .review_feed
+                .as_ref()
+                .and_then(|provider| provider.pending_reviews())
+                .filter(|items| items.len() <= MAX_PENDING_REVIEW_ITEMS)
+                .map(View::PendingReviews),
             (Method::Probe, _) => Some(View::Ready),
             (Method::Dismiss(request), _) => Some(match &self.dismissal {
                 Some(handler) => match handler.dismiss(request) {
@@ -601,7 +626,7 @@ impl<L: Listener> ReadServer<L> {
             version: VERSION,
             result: result.unwrap_or(View::Unavailable),
         };
-        if write_frame(&mut stream, &reply, MAX_RESPONSE).is_err() {
+        if write_frame(&mut stream, &reply, response_limit).is_err() {
             self.record(role, &peer, "ipc_interrupted", "response")?;
         }
         Ok(())
@@ -827,6 +852,10 @@ impl<C: Connector> ReadClient<C> {
     }
 
     fn request(&self, method: &str) -> Option<View> {
+        self.request_bounded(method, MAX_RESPONSE)
+    }
+
+    fn request_bounded(&self, method: &str, response_limit: usize) -> Option<View> {
         let req = Request {
             version: VERSION,
             token: self.token,
@@ -836,13 +865,22 @@ impl<C: Connector> ReadClient<C> {
             deadline_ms: None,
             request_id: None,
         };
-        self.request_with(req, self.timeout).ok()
+        self.exchange(req, self.timeout, response_limit).ok()
     }
 
     fn request_with(&self, req: impl Serialize, timeout: Duration) -> Result<View, ClientFailure> {
+        self.exchange(req, timeout, MAX_RESPONSE)
+    }
+
+    fn exchange(
+        &self,
+        req: impl Serialize,
+        timeout: Duration,
+        response_limit: usize,
+    ) -> Result<View, ClientFailure> {
         let mut stream = self.endpoint.connect().map_err(ClientFailure::transport)?;
         write_frame(&mut stream, &req, MAX_REQUEST).map_err(ClientFailure::transport)?;
-        let bytes = match read_frame(&mut stream, MAX_RESPONSE, timeout, Instant::now) {
+        let bytes = match read_frame(&mut stream, response_limit, timeout, Instant::now) {
             Ok(bytes) => bytes,
             Err(err) => {
                 drop(stream);

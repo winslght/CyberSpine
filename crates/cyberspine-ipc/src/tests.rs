@@ -156,6 +156,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: None,
         dismissal: None,
+        review_feed: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     };
@@ -441,6 +442,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         audit: Mutex::new(Store::open(&path).unwrap()),
         ask: None,
         dismissal: None,
+        review_feed: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };
@@ -686,6 +688,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: Some(handler.clone() as Arc<dyn AskHandler>),
         dismissal: None,
+        review_feed: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };
