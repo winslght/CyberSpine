@@ -1,13 +1,16 @@
 use cyberspine_cognition::wake_gate::{
-    CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
+    Activity, CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
 };
 use cyberspine_core::Availability;
 use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
 use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
-use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
+use cyberspine_policy::sensor_permissions::{
+    IDLE_SENSOR_ID, SensorOptIn, SensorPermissionRegistry,
+};
 use cyberspine_sensing_win::{
-    PowerSource, WifiConnectivity, WifiUnknownReason, poll_power, poll_wifi_connectivity,
+    IdleBucket, PowerSource, WifiConnectivity, WifiUnknownReason, poll_idle, poll_power,
+    poll_wifi_connectivity,
 };
 use cyberspine_topbrain::{
     Adapter, Advice, Api, BriefPlan, Cancellation, Clock, EnvHttp, Error, EscalationBrief,
@@ -19,6 +22,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const WIFI: &str = "win.wifi";
 const POWER: &str = "win.power";
 const TOP_BRAIN_TIMEOUT_MS: u32 = 10_000;
+
+#[derive(Clone, Copy)]
+enum IdleStatus {
+    Off,
+    Denied,
+    Polled(IdleBucket),
+}
 
 #[derive(Clone, Copy)]
 struct LoopClock {
@@ -39,12 +49,16 @@ impl Clock for LoopClock {
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut sense_power = false;
     let mut sense_wifi = false;
+    let mut sense_idle = false;
     for arg in args {
         match arg.as_str() {
             "--sense-power" if !sense_power => sense_power = true,
             "--sense-wifi" if !sense_wifi => sense_wifi = true,
+            "--sense-idle" if !sense_idle => sense_idle = true,
             _ => {
-                eprintln!("Usage: cyberspine --loop-once [--sense-power] [--sense-wifi]");
+                eprintln!(
+                    "Usage: cyberspine --loop-once [--sense-power] [--sense-wifi] [--sense-idle]"
+                );
                 return ExitCode::from(2);
             }
         }
@@ -69,6 +83,9 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     if sense_wifi && let Ok(opt_in) = SensorOptIn::record_explicit(WIFI, now_ms) {
         permissions.enable(opt_in);
     }
+    if sense_idle && let Ok(opt_in) = SensorOptIn::record_explicit(IDLE_SENSOR_ID, now_ms) {
+        permissions.enable(opt_in);
+    }
 
     let clock = LoopClock {
         unix_ms: now_ms,
@@ -76,9 +93,11 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     };
     let wifi = gated_wifi(&permissions, poll_wifi_connectivity);
     let power = permissions.is_enabled(POWER).then(poll_power);
+    let idle = gated_idle(sense_idle, &permissions, poll_idle);
     match report(
         wifi,
         power,
+        idle,
         clock,
         |brief| {
             // This identity belongs to the single route loaded for this invocation.
@@ -135,6 +154,7 @@ fn with_disclosure_gate<T>(
 fn report(
     wifi: Option<WifiConnectivity>,
     power: Option<PowerSource>,
+    idle: IdleStatus,
     clock: LoopClock,
     consult: impl FnOnce(&EscalationBrief) -> Result<BriefPlan, Error>,
     mut emit: impl FnMut(String),
@@ -157,7 +177,23 @@ fn report(
         Some(PowerSource::Unknown) => ("Unknown", Power::Unknown),
         None => ("Unavailable(denied)", Power::Unknown),
     };
+    let (idle_label, activity) = match idle {
+        IdleStatus::Off => ("off", Activity::Unknown),
+        IdleStatus::Denied => ("unavailable(denied)", Activity::Unknown),
+        IdleStatus::Polled(IdleBucket::Unknown) if cfg!(windows) => {
+            ("temporarily-unavailable", Activity::Unknown)
+        }
+        IdleStatus::Polled(IdleBucket::Unknown) => ("unavailable(unsupported)", Activity::Unknown),
+        IdleStatus::Polled(bucket @ IdleBucket::Active) => (bucket.as_str(), Activity::Active),
+        IdleStatus::Polled(bucket @ IdleBucket::OneToFiveMinutes) => {
+            (bucket.as_str(), Activity::Idle { long: false })
+        }
+        IdleStatus::Polled(
+            bucket @ (IdleBucket::FiveToThirtyMinutes | IdleBucket::ThirtyMinutesOrMore),
+        ) => (bucket.as_str(), Activity::Idle { long: true }),
+    };
     let context = CoarseContext {
+        activity,
         connectivity,
         power: coarse_power,
         ..CoarseContext::default()
@@ -177,6 +213,7 @@ fn report(
     };
     let audit = WakeAudit::from_decision(Some(wake), audit_reason, WakeModelState::RulesOnly);
 
+    // The idle observation is local to this pass. The brief keeps its existing inputs.
     let observed = connectivity != Connectivity::Unknown || coarse_power != Power::Unknown;
     let availability = if observed {
         Availability::Observed
@@ -189,7 +226,7 @@ fn report(
     };
     let mut journal = EpisodeJournal::default();
     let id = journal.start()?;
-    if observed {
+    if observed || activity != Activity::Unknown {
         journal.record(id, bucket, Code::Sensed)?;
     }
     journal.record(id, bucket, code)?;
@@ -220,7 +257,7 @@ fn report(
 
     for row in journal.rows() {
         emit(format!(
-            "wifi={wifi_label} power={power_label} decision={label} coarse-reason={} \
+            "wifi={wifi_label} power={power_label} idle={idle_label} decision={label} coarse-reason={} \
              wake-audit=present [{audit}] top-brain:{top_brain} limb:not-wired \
              journal=in-memory [{row}]",
             reason.code()
@@ -253,6 +290,19 @@ fn gated_wifi(
     poll: impl FnOnce() -> WifiConnectivity,
 ) -> Option<WifiConnectivity> {
     permissions.is_enabled(WIFI).then(poll)
+}
+
+fn gated_idle(
+    requested: bool,
+    permissions: &SensorPermissionRegistry,
+    poll: impl FnOnce() -> IdleBucket,
+) -> IdleStatus {
+    if !requested {
+        return IdleStatus::Off;
+    }
+    permissions
+        .poll_idle(poll)
+        .map_or(IdleStatus::Denied, IdleStatus::Polled)
 }
 
 #[cfg(test)]
@@ -311,6 +361,7 @@ mod tests {
         let status = report(
             Some(WifiConnectivity::Connected),
             Some(PowerSource::Ac),
+            IdleStatus::Off,
             clock,
             |brief| {
                 with_disclosure_gate(&mut adapter, |provider| {
@@ -386,6 +437,7 @@ mod tests {
             let status = report(
                 wifi,
                 power,
+                IdleStatus::Off,
                 test_clock(),
                 |_| panic!("endpoint consulted"),
                 |line| lines.push(line),
@@ -444,5 +496,99 @@ mod tests {
             gated_wifi(&permissions, || panic!("denied sensor was polled")),
             None
         );
+    }
+
+    #[test]
+    fn idle_request_without_idle_permission_never_polls_or_reports_a_bucket() {
+        let mut permissions = SensorPermissionRegistry::default();
+        permissions.enable(SensorOptIn::record_explicit(POWER, 0).unwrap());
+        let idle = gated_idle(true, &permissions, || {
+            panic!("denied idle sensor was polled")
+        });
+        let mut lines = Vec::new();
+        let status = report(
+            None,
+            None,
+            idle,
+            test_clock(),
+            |_| Err(Error::NotConfigured),
+            |line| lines.push(line),
+        )
+        .unwrap();
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert!(lines[0].contains(" idle=unavailable(denied) decision="));
+        assert!(lines[0].contains("sensed=Unknown"));
+    }
+
+    #[test]
+    fn permitted_idle_reports_only_the_fixed_bucket_and_a_payload_free_episode() {
+        let mut permissions = SensorPermissionRegistry::default();
+        permissions.enable(SensorOptIn::record_explicit(IDLE_SENSOR_ID, 0).unwrap());
+        for (bucket, label, decision, reason, wake, top_brain, wake_code) in [
+            (
+                IdleBucket::Active,
+                "active",
+                "allow-escalation",
+                "session_lock_unknown",
+                "escalate",
+                "not-connected",
+                "WakeEscalate",
+            ),
+            (
+                IdleBucket::OneToFiveMinutes,
+                "1-5m",
+                "allow-escalation",
+                "session_lock_unknown",
+                "escalate",
+                "not-connected",
+                "WakeEscalate",
+            ),
+            (
+                IdleBucket::FiveToThirtyMinutes,
+                "5-30m",
+                "suppress",
+                "long_idle_suppressed",
+                "quiet",
+                "skipped(local-gate)",
+                "WakeQuiet",
+            ),
+            (
+                IdleBucket::ThirtyMinutesOrMore,
+                "30m+",
+                "suppress",
+                "long_idle_suppressed",
+                "quiet",
+                "skipped(local-gate)",
+                "WakeQuiet",
+            ),
+        ] {
+            let idle = gated_idle(true, &permissions, || bucket);
+            let mut lines = Vec::new();
+            let status = report(
+                None,
+                None,
+                idle,
+                test_clock(),
+                |_| Err(Error::NotConfigured),
+                |line| lines.push(line),
+            )
+            .unwrap();
+            assert_eq!(status, ExitCode::SUCCESS);
+            assert_eq!(
+                lines,
+                [
+                    format!(
+                        "wifi=unavailable(denied) power=Unavailable(denied) idle={label} \
+                         decision={decision} coarse-reason={reason} wake-audit=present \
+                         [source=rules-only decision={wake} latency=unknown reason=unknown] \
+                         top-brain:{top_brain} limb:not-wired journal=in-memory \
+                         [Incomplete | sensed=Sensed@1m | wake_decision={wake_code}@1m | \
+                         brief_sent=Unknown | plan_received=Unknown | action_proposed=Unknown | \
+                         approval=Unknown | executed=NotRun@1m | result=Unknown]"
+                    ),
+                    format!("decision={decision} stage=local-gate"),
+                ]
+            );
+        }
     }
 }
