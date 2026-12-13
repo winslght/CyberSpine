@@ -22,6 +22,7 @@ pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
+    SituationProvider, SituationStatus, UiResidentStatus,
 };
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
@@ -120,8 +121,7 @@ struct Response {
 enum View {
     ContextSnapshot(ContextSnapshot),
     SensorStatus(Vec<SensorStatus>),
-    #[serde(with = "coarse_status::Status")]
-    CoarseResidentStatus(CoarseResidentStatus),
+    CoarseResidentStatus(UiResidentStatus),
     PendingReviews(Vec<PendingReviewItem>),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
@@ -378,6 +378,7 @@ pub struct ReadServer<L> {
     dismissal: Option<Arc<dyn DismissalHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
+    situation: Option<Arc<dyn SituationProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -436,6 +437,12 @@ impl<L: Listener> ReadServer<L> {
         self
     }
 
+    /// Attach the resident's judgment provider for the authenticated Ui status read.
+    pub fn with_situation_provider(mut self, provider: Arc<dyn SituationProvider>) -> Self {
+        self.situation = Some(provider);
+        self
+    }
+
     fn authorize(
         &self,
         stream: &mut L::Stream,
@@ -480,7 +487,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Mcp, "context_snapshot") if plain => Ok(Method::Snapshot),
             (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
             (Role::Ui, "probe") if plain => Ok(Method::Probe),
-            (Role::Ui, "coarse_resident_status") if plain => Ok(Method::CoarseResidentStatus),
+            (Role::Ui, coarse_status::METHOD) if plain => Ok(Method::CoarseResidentStatus),
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, "ask") => {
@@ -588,6 +595,7 @@ impl<L: Listener> ReadServer<L> {
         };
         self.record(role, &peer, "ipc_accepted", "request")?;
         let response_limit = match method {
+            Method::CoarseResidentStatus => coarse_status::MAX_RESPONSE,
             Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             _ => MAX_RESPONSE,
@@ -598,9 +606,19 @@ impl<L: Listener> ReadServer<L> {
                 .filter(safe_view)
                 .map(View::ContextSnapshot),
             (Method::Sensors, Reads::Agent(agent)) => agent.sensors().map(View::SensorStatus),
-            (Method::CoarseResidentStatus, Reads::CoarseStatus(provider)) => provider
-                .coarse_resident_status()
-                .map(View::CoarseResidentStatus),
+            (Method::CoarseResidentStatus, Reads::CoarseStatus(provider)) => {
+                provider.coarse_resident_status().map(|status| {
+                    View::CoarseResidentStatus(UiResidentStatus {
+                        state: status.state,
+                        pending_proposal_count_bucket: status.pending_proposal_count_bucket,
+                        last_episode_kind: status.last_episode_kind,
+                        situation: self
+                            .situation
+                            .as_ref()
+                            .and_then(|provider| provider.situation()),
+                    })
+                })
+            }
             (Method::PendingReviews, _) => self
                 .review_feed
                 .as_ref()
@@ -816,7 +834,15 @@ impl<C: Connector> ReadClient<C> {
 
     /// Ui-role read. None means the resident supplied no valid coarse status.
     pub fn coarse_resident_status(&self) -> Option<CoarseResidentStatus> {
-        match self.request("coarse_resident_status")? {
+        self.ui_resident_status().map(Into::into)
+    }
+
+    /// Ui-role status read including the judgment, when the resident supplies one.
+    pub fn ui_resident_status(&self) -> Option<UiResidentStatus> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(coarse_status::METHOD, coarse_status::MAX_RESPONSE)? {
             View::CoarseResidentStatus(status) => Some(status),
             _ => None,
         }

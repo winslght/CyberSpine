@@ -9,6 +9,7 @@ pub mod preview;
 pub mod resident_status;
 pub mod settings_confirmation;
 pub mod shell;
+pub mod situation;
 pub mod status_poller;
 pub mod status_window;
 

@@ -1,4 +1,4 @@
-//! Resident status, daily focus and review feed displayed by the GPUI host.
+//! Resident status, situation, daily focus and review feed displayed by the GPUI host.
 
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use crate::confirmation::card::feed::{
 use crate::daily_focus::{DailyFocusInput, DailyFocusView};
 use crate::fluent_tokens::FluentTheme;
 use crate::resident_status::{ResidentStatusCard, ResidentStatusInput};
+use crate::situation::{SituationStatus, SituationView};
 
 /// Allow brief gaps between updates while bounding how long a snapshot is current.
 pub(crate) const STATUS_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
@@ -15,6 +16,8 @@ pub(crate) const STATUS_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StatusWindowInput {
     pub status: Option<ResidentStatusInput>,
+    /// A successful read can still lack a resident situation assessment.
+    pub situation: Option<SituationStatus>,
     /// `None` includes transport and authentication failures. An empty list is a successful read.
     pub reviews: Option<Vec<ReviewFeedItem>>,
     /// `None` is a failed read. An available resident can explicitly send `NoData`.
@@ -45,6 +48,7 @@ impl StatusWindowSource {
     /// When a currently displayed snapshot will expire, for scheduling a redraw.
     pub fn fresh_until(&self, now: Instant) -> Option<Instant> {
         if self.input.status.is_none()
+            && self.input.situation.is_none()
             && self.input.reviews.is_none()
             && self.input.daily_focus.is_none()
         {
@@ -62,6 +66,14 @@ impl StatusWindowSource {
             None => self
                 .previous_focus
                 .map_or(DailyFocusView::Unavailable, DailyFocusView::Stale),
+        }
+    }
+
+    pub fn situation(&self, now: Instant) -> SituationView {
+        match self.input.situation {
+            None => SituationView::Unavailable,
+            Some(status) if self.fresh_until(now).is_some() => SituationView::Current(status),
+            Some(_) => SituationView::Stale,
         }
     }
 
@@ -108,17 +120,15 @@ mod tests {
         let received_at = Instant::now();
         let empty = StatusWindowSource::received(
             StatusWindowInput {
-                status: None,
                 reviews: Some(Vec::new()),
-                daily_focus: None,
+                ..StatusWindowInput::default()
             },
             received_at,
         );
         let unavailable = StatusWindowSource::received(
             StatusWindowInput {
                 status: Some(STATUS),
-                reviews: None,
-                daily_focus: None,
+                ..StatusWindowInput::default()
             },
             received_at,
         );
@@ -191,6 +201,59 @@ mod tests {
     }
 
     #[test]
+    fn situation_reports_each_resident_telemetry_reason() {
+        use SituationStatus::*;
+        let now = Instant::now();
+        let deadline = now + STATUS_FRESHNESS_WINDOW;
+        for (status, sentence) in [
+            (UnjudgedEmptyTelemetry, "还没判断，还没收到读数。"),
+            (UnjudgedUnavailableTelemetry, "还没判断，读数不可用。"),
+            (UnjudgedStaleTelemetry, "还没判断，读数已过期。"),
+        ] {
+            let source = StatusWindowSource::received(
+                StatusWindowInput {
+                    situation: Some(status),
+                    ..StatusWindowInput::default()
+                },
+                now,
+            );
+            assert_eq!(source.fresh_until(now), Some(deadline));
+            assert_eq!(source.situation(now).sentence(), sentence);
+            assert_eq!(
+                source.situation(deadline).sentence(),
+                "上次的情况判断已过期。"
+            );
+        }
+    }
+
+    #[test]
+    fn situation_keeps_unavailable_and_the_four_decisions_distinct() {
+        use SituationStatus::*;
+        let now = Instant::now();
+        for (situation, sentence) in [
+            (Some(QuietContextClear), "情况平稳，暂时无需提醒。"),
+            (Some(WatchOfflineObserved), "继续观察，刚发现网络断开。"),
+            (Some(EscalateOfflineSustained), "需要留意，网络已持续断开。"),
+            (Some(UnjudgedUnavailableTelemetry), "还没判断，读数不可用。"),
+            (None, "暂时无法读取情况判断。"),
+        ] {
+            let source = StatusWindowSource::received(
+                StatusWindowInput {
+                    status: Some(STATUS),
+                    situation,
+                    ..StatusWindowInput::default()
+                },
+                now,
+            );
+            assert_eq!(source.situation(now).sentence(), sentence);
+        }
+        assert_eq!(
+            StatusWindowSource::default().situation(now),
+            SituationView::Unavailable
+        );
+    }
+
+    #[test]
     fn dismissal_requires_the_selected_item_in_a_fresh_feed() {
         let received_at = Instant::now();
         let item = ReviewFeedItem {
@@ -202,7 +265,7 @@ mod tests {
             StatusWindowInput {
                 status: Some(STATUS),
                 reviews: Some(vec![item]),
-                daily_focus: None,
+                ..StatusWindowInput::default()
             },
             received_at,
         );

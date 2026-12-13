@@ -52,27 +52,27 @@ pub(crate) fn read_status() -> StatusWindowInput {
     let Some(client) = ui_client() else {
         return StatusWindowInput::default();
     };
-    let status = client
-        .coarse_resident_status()
-        .map(|status| ResidentStatusInput {
-            state: match status.state {
-                ResidentState::Running => UiResidentState::Running,
-                ResidentState::Paused => UiResidentState::Paused,
-            },
-            pending_proposals: match status.pending_proposal_count_bucket {
-                PendingProposalCountBucket::Zero => PendingProposalBucket::Zero,
-                PendingProposalCountBucket::One => PendingProposalBucket::One,
-                PendingProposalCountBucket::TwoOrMore => PendingProposalBucket::TwoOrMore,
-            },
-            last_episode: match status.last_episode_kind {
-                Some(EpisodeKind::Fact) => LastEpisodeKind::Fact,
-                Some(EpisodeKind::Hypothesis) => LastEpisodeKind::Hypothesis,
-                Some(EpisodeKind::Proposal) => LastEpisodeKind::Proposal,
-                Some(EpisodeKind::Approval) => LastEpisodeKind::Approval,
-                Some(EpisodeKind::ActionResult) => LastEpisodeKind::ActionResult,
-                None => LastEpisodeKind::None,
-            },
-        });
+    let resident = client.ui_resident_status();
+    let situation = resident.as_ref().and_then(|status| status.situation);
+    let status = resident.map(|status| ResidentStatusInput {
+        state: match status.state {
+            ResidentState::Running => UiResidentState::Running,
+            ResidentState::Paused => UiResidentState::Paused,
+        },
+        pending_proposals: match status.pending_proposal_count_bucket {
+            PendingProposalCountBucket::Zero => PendingProposalBucket::Zero,
+            PendingProposalCountBucket::One => PendingProposalBucket::One,
+            PendingProposalCountBucket::TwoOrMore => PendingProposalBucket::TwoOrMore,
+        },
+        last_episode: match status.last_episode_kind {
+            Some(EpisodeKind::Fact) => LastEpisodeKind::Fact,
+            Some(EpisodeKind::Hypothesis) => LastEpisodeKind::Hypothesis,
+            Some(EpisodeKind::Proposal) => LastEpisodeKind::Proposal,
+            Some(EpisodeKind::Approval) => LastEpisodeKind::Approval,
+            Some(EpisodeKind::ActionResult) => LastEpisodeKind::ActionResult,
+            None => LastEpisodeKind::None,
+        },
+    });
     let reviews = client.pending_reviews().map(|items| {
         items
             .into_iter()
@@ -91,6 +91,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
     let daily_focus = client.daily_focus().map(daily_focus_input);
     StatusWindowInput {
         status,
+        situation,
         reviews,
         daily_focus,
     }
