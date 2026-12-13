@@ -9,6 +9,29 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{WindowsPollSource, session_locked};
 
+/// The coarse lock state of the calling Windows session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionLock {
+    Locked,
+    Unlocked,
+    Unknown,
+}
+
+/// Poll the existing lock collector once after the resident checks opt-in.
+/// Unusable Windows readings and platforms without a collector return `Unknown`.
+pub fn poll_session_lock() -> SessionLock {
+    #[cfg(windows)]
+    let locked = session_locked();
+    #[cfg(not(windows))]
+    let locked = None;
+
+    match locked {
+        Some(true) => SessionLock::Locked,
+        Some(false) => SessionLock::Unlocked,
+        None => SessionLock::Unknown,
+    }
+}
+
 const MAX_APP_BYTES: usize = 128;
 pub const FOREGROUND_APP: &str = "foreground_app";
 pub const IDLE_STATE: &str = "idle_state";

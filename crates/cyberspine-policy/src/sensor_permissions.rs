@@ -3,6 +3,8 @@
 use cyberspine_core::{PrivacyLevel, TimestampMs};
 use std::collections::BTreeMap;
 
+pub const SESSION_SENSOR_ID: &str = "win.session";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SensorDeclaration {
     pub id: &'static str,
@@ -18,6 +20,11 @@ impl SensorDeclaration {
 }
 
 const DECLARATIONS: &[SensorDeclaration] = &[
+    SensorDeclaration {
+        id: SESSION_SENSOR_ID,
+        privacy_tier: PrivacyLevel::Internal,
+        fact_fields: &["state"],
+    },
     SensorDeclaration {
         id: "win.session_lock",
         privacy_tier: PrivacyLevel::Internal,
@@ -129,6 +136,12 @@ impl SensorPermissionRegistry {
     /// Unknown IDs are denied even when other sensors have opted in.
     pub fn is_enabled(&self, sensor_id: &str) -> bool {
         matches!(self.active_opt_in(sensor_id), Ok(Some(_)))
+    }
+
+    /// Run the coarse session poll only with an active opt-in for `win.session`.
+    /// `None` means permission was absent. The poll supplies its own result.
+    pub fn poll_session<T>(&self, poll: impl FnOnce() -> T) -> Option<T> {
+        self.is_enabled(SESSION_SENSOR_ID).then(poll)
     }
 
     pub fn enable(&mut self, opt_in: SensorOptIn) {

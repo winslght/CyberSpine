@@ -2,6 +2,34 @@ use super::*;
 use normalize::*;
 use serde_json::json;
 
+#[cfg(not(windows))]
+#[test]
+fn session_poll_is_explicitly_unknown_without_windows() {
+    assert_eq!(poll_session_lock(), SessionLock::Unknown);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an interactive Windows session and manual lock/unlock"]
+fn interactive_session_lock_smoke() {
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    assert_eq!(poll_session_lock(), SessionLock::Unlocked);
+    println!("Lock this Windows session, then unlock it again within 45 seconds.");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut saw_lock = false;
+    while Instant::now() < deadline {
+        match poll_session_lock() {
+            SessionLock::Locked => saw_lock = true,
+            SessionLock::Unlocked if saw_lock => return,
+            _ => {}
+        }
+        sleep(Duration::from_millis(250));
+    }
+    panic!("did not observe a complete lock and unlock cycle (saw lock: {saw_lock})");
+}
+
 #[test]
 fn foreground_fact_contains_only_basename_even_for_unc_and_mixed_paths() {
     let kind = Kind::Foreground;
