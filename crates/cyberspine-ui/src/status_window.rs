@@ -117,13 +117,41 @@ mod tests {
     use crate::confirmation::ActionKind;
     use crate::confirmation::card::CardStatus;
     use crate::confirmation::card::feed::{ReviewItemId, ReviewRemainingBucket};
-    use crate::resident_status::{LastEpisodeKind, PendingProposalBucket, ResidentState};
+    use crate::resident_status::{
+        LastEpisodeKind, PendingProposalBucket, PerceptionFreshness, ResidentState,
+    };
 
     const STATUS: ResidentStatusInput = ResidentStatusInput {
         state: ResidentState::Running,
         pending_proposals: PendingProposalBucket::Zero,
         last_episode: LastEpisodeKind::Fact,
+        perception_freshness: PerceptionFreshness::Unknown,
     };
+
+    #[test]
+    fn expired_resident_snapshot_displays_disconnected_over_perception_stale() {
+        let now = Instant::now();
+        let input = ResidentStatusInput {
+            perception_freshness: PerceptionFreshness::Stale,
+            ..STATUS
+        };
+        let source = StatusWindowSource::received(
+            StatusWindowInput {
+                status: Some(input),
+                ..Default::default()
+            },
+            now,
+        );
+        let deadline = now + STATUS_FRESHNESS_WINDOW;
+        assert_eq!(
+            source.resident(now, FluentTheme::Light).lines[3],
+            "感知 · 已有一段时间未更新"
+        );
+        assert_eq!(
+            source.resident(deadline, FluentTheme::Light).lines[3],
+            "感知 · 未连接"
+        );
+    }
 
     #[test]
     fn feed_distinguishes_empty_unavailable_and_stale_independently_of_status() {

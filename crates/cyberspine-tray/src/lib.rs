@@ -3,13 +3,19 @@
 #[cfg(windows)]
 pub mod windows;
 
-/// Coarse sensing status supplied by the host.
+/// Host-supplied resident connection and sensing snapshot status.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TrayStatus {
-    /// The current sensing state is unknown.
+    /// The host has no usable resident status yet.
     #[default]
+    Unknown,
+    /// The host knows that the resident connection is down.
     Disconnected,
+    /// The resident snapshot has expired.
+    Stale,
+    /// A fresh resident snapshot reports that sensing is running.
     Running,
+    /// A fresh resident snapshot reports that sensing is paused.
     Paused,
 }
 
@@ -52,6 +58,29 @@ pub enum TrayIntent {
     Resume,
     OpenWindow,
     Quit,
+}
+
+/// Coarse operation requested of the host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrayOutcome {
+    NoOp,
+    PauseSensing,
+    ResumeSensing,
+    OpenWindow,
+    Quit,
+}
+
+impl TrayIntent {
+    /// Resolves the intent without executing the operation.
+    pub const fn outcome(self) -> TrayOutcome {
+        match self {
+            Self::None => TrayOutcome::NoOp,
+            Self::Pause => TrayOutcome::PauseSensing,
+            Self::Resume => TrayOutcome::ResumeSensing,
+            Self::OpenWindow => TrayOutcome::OpenWindow,
+            Self::Quit => TrayOutcome::Quit,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,13 +131,15 @@ impl TrayMenu {
 
     pub fn entries(self) -> impl Iterator<Item = MenuEntry> {
         let (status_label, sensing_checked, pause_label, pause_intent) = match self.status {
+            TrayStatus::Unknown => ("状态未知", None, "暂停", TrayIntent::None),
             TrayStatus::Disconnected => ("未连接", None, "暂停", TrayIntent::None),
+            TrayStatus::Stale => ("状态已过期", None, "暂停", TrayIntent::None),
             TrayStatus::Running => ("感知中", Some(true), "暂停", TrayIntent::Pause),
             TrayStatus::Paused => ("已暂停", Some(false), "恢复", TrayIntent::Resume),
         };
         let status = MenuEntry::new(status_label, sensing_checked, TrayIntent::None);
         let pending = match self.status {
-            TrayStatus::Disconnected => None,
+            TrayStatus::Unknown | TrayStatus::Disconnected | TrayStatus::Stale => None,
             TrayStatus::Running | TrayStatus::Paused => self.pending.label(),
         }
         .map(|label| MenuEntry::new(label, None, TrayIntent::None));
@@ -133,9 +164,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_menu_reports_disconnected_and_disables_pause() {
+    fn each_intent_maps_to_its_outcome() {
+        for (intent, outcome) in [
+            (TrayIntent::None, TrayOutcome::NoOp),
+            (TrayIntent::Pause, TrayOutcome::PauseSensing),
+            (TrayIntent::Resume, TrayOutcome::ResumeSensing),
+            (TrayIntent::OpenWindow, TrayOutcome::OpenWindow),
+            (TrayIntent::Quit, TrayOutcome::Quit),
+        ] {
+            assert_eq!(intent.outcome(), outcome);
+        }
+    }
+
+    #[test]
+    fn disconnected_menu_disables_sensing_actions() {
         assert_eq!(
-            TrayMenu::default()
+            TrayMenu::new(TrayStatus::Disconnected)
                 .entries()
                 .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
                 .collect::<Vec<_>>(),
@@ -146,6 +190,28 @@ mod tests {
                 ("退出", true, None, TrayIntent::Quit),
             ]
         );
+    }
+
+    #[test]
+    fn unknown_and_stale_menus_report_status_and_disable_sensing_actions() {
+        assert_eq!(TrayMenu::default(), TrayMenu::new(TrayStatus::Unknown));
+        for (status, label) in [
+            (TrayStatus::Unknown, "状态未知"),
+            (TrayStatus::Stale, "状态已过期"),
+        ] {
+            let menu = TrayMenu::new(status).with_pending_confirmations(PendingConfirmations::One);
+            assert_eq!(
+                menu.entries()
+                    .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
+                    .collect::<Vec<_>>(),
+                [
+                    (label, false, None, TrayIntent::None),
+                    ("暂停", false, None, TrayIntent::None),
+                    ("打开窗口", true, None, TrayIntent::OpenWindow),
+                    ("退出", true, None, TrayIntent::Quit),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -217,7 +283,8 @@ mod tests {
 
     #[test]
     fn disconnected_menu_omits_an_unverifiable_pending_bucket() {
-        let menu = TrayMenu::default().with_pending_confirmations(PendingConfirmations::TenOrMore);
-        assert!(menu.entries().eq(TrayMenu::default().entries()));
+        let menu = TrayMenu::new(TrayStatus::Disconnected);
+        let with_pending = menu.with_pending_confirmations(PendingConfirmations::TenOrMore);
+        assert!(with_pending.entries().eq(menu.entries()));
     }
 }

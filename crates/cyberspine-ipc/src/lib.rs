@@ -21,8 +21,8 @@ mod ask_ui;
 pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
-    CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
-    SituationProvider, SituationStatus, UiResidentStatus,
+    CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, PerceptionFreshness,
+    ResidentState, SituationProvider, SituationStatus, UiResidentStatus,
 };
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
@@ -635,6 +635,7 @@ impl<L: Listener> ReadServer<L> {
                             .escalation_draft
                             .as_ref()
                             .and_then(|provider| provider.escalation_draft()),
+                        perception_freshness: PerceptionFreshness::Unknown,
                     })
                 })
             }
