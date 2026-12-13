@@ -135,6 +135,12 @@ mod tests {
             };
             assert_eq!(resident.lines[0], label);
             assert_eq!(confirmation.status, confirmation_status);
+            if status.is_none() {
+                assert_eq!(
+                    resident.lines[1..],
+                    ["待审核请求 · 暂无数据", "最近活动 · 暂无数据"]
+                );
+            }
         }
     }
 
