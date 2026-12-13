@@ -3,6 +3,7 @@ use cyberspine_core::{Availability, RiskLevel, TimestampMs};
 
 pub mod ask;
 pub mod confirmation;
+pub mod fluent_tokens;
 pub mod preview;
 pub mod settings_confirmation;
 pub mod shell;
