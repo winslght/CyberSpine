@@ -1,4 +1,6 @@
-use cyberspine_cognition::wake_gate::{CoarseContext, Connectivity, WakeReason};
+use cyberspine_cognition::wake_gate::{
+    Activity, CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
+};
 use cyberspine_cognition::*;
 use cyberspine_core::{Availability, ContextSnapshot, Fact, Hypothesis, PrivacyLevel};
 use std::time::Duration;
@@ -113,6 +115,61 @@ fn setup() -> (CognitionLoop, Mind, Brain) {
             calls: 0,
         },
     )
+}
+
+#[test]
+fn public_coarse_decision_resolves_competing_constraints() {
+    let unknown = CoarseContext::default();
+    let locked_on_battery = CoarseContext {
+        activity: Activity::Locked,
+        power: Power::Battery,
+        ..unknown
+    };
+    let offline = CoarseContext {
+        connectivity: Connectivity::Offline,
+        ..locked_on_battery
+    };
+
+    for (context, urgent, confidence, decision, code) in [
+        (
+            offline,
+            false,
+            99,
+            CoarseDecision::Defer,
+            "offline_deferred",
+        ),
+        (
+            locked_on_battery,
+            false,
+            99,
+            CoarseDecision::Suppress,
+            "locked_suppressed",
+        ),
+        (
+            locked_on_battery,
+            true,
+            99,
+            CoarseDecision::Suppress,
+            "battery_threshold",
+        ),
+        (
+            locked_on_battery,
+            true,
+            100,
+            CoarseDecision::AllowEscalation,
+            "coarse_context_clear",
+        ),
+        (
+            unknown,
+            false,
+            0,
+            CoarseDecision::AllowEscalation,
+            "coarse_context_clear",
+        ),
+    ] {
+        let (actual, reason) = context.decide_escalation(urgent, confidence);
+        assert_eq!((actual, reason.code()), (decision, code));
+    }
 }
 
 #[test]
