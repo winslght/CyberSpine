@@ -154,6 +154,7 @@ impl Server {
             daily_focus: None,
             situation: None,
             escalation_draft: None,
+            perception_heartbeat: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })

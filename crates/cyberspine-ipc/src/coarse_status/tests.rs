@@ -7,7 +7,14 @@ use crate::{
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus};
 use serde_json::json;
-use std::{sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 struct Resident;
 
@@ -101,6 +108,87 @@ fn ui_status_preserves_resident_judgments_drafts_and_absence() {
             assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Unknown);
         });
     }
+}
+
+#[test]
+fn ui_status_preserves_heartbeat_buckets_and_uses_unknown_without_data() {
+    struct Heartbeat(Option<PerceptionFreshness>);
+
+    impl PerceptionHeartbeatProvider for Heartbeat {
+        fn perception_freshness(&self) -> Option<PerceptionFreshness> {
+            self.0
+        }
+    }
+
+    use PerceptionFreshness::{Recent, Stale, Unknown};
+    for (provider, expected) in [
+        (None, Unknown),
+        (Some(Heartbeat(None)), Unknown),
+        (Some(Heartbeat(Some(Unknown))), Unknown),
+        (Some(Heartbeat(Some(Recent))), Recent),
+        (Some(Heartbeat(Some(Stale))), Stale),
+    ] {
+        let (mut server, client) = pair(Role::Ui).unwrap();
+        if let Some(provider) = provider {
+            server = server.with_perception_heartbeat_provider(Arc::new(provider));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (role, stream) = server.listener.accept().unwrap();
+                let peer = server.listener.identity(&stream);
+                server
+                    .handle(
+                        role,
+                        stream,
+                        peer,
+                        Reads::CoarseStatus(&Resident),
+                        server.timeout,
+                        Instant::now,
+                    )
+                    .unwrap();
+            });
+            assert_eq!(
+                client.ui_resident_status().unwrap().perception_freshness,
+                expected,
+            );
+        });
+    }
+}
+
+#[test]
+fn failed_heartbeat_reads_use_unknown() {
+    struct Panicking;
+
+    impl PerceptionHeartbeatProvider for Panicking {
+        fn perception_freshness(&self) -> Option<PerceptionFreshness> {
+            panic!("test provider panicked");
+        }
+    }
+
+    struct LateRecent;
+
+    impl PerceptionHeartbeatProvider for LateRecent {
+        fn perception_freshness(&self) -> Option<PerceptionFreshness> {
+            Some(PerceptionFreshness::Recent)
+        }
+    }
+
+    let timeout = Duration::from_millis(10);
+    assert_eq!(
+        read_perception_freshness(&Panicking, timeout, &Instant::now),
+        PerceptionFreshness::Unknown,
+    );
+
+    let simulated_time = Cell::new(Instant::now());
+    let now = || {
+        let time = simulated_time.get();
+        simulated_time.set(time + timeout);
+        time
+    };
+    assert_eq!(
+        read_perception_freshness(&LateRecent, timeout, &now),
+        PerceptionFreshness::Unknown,
+    );
 }
 
 #[test]
@@ -239,7 +327,7 @@ fn wire_draft_absence_reason_round_trips_only_coarse_codes() {
 }
 
 #[test]
-fn mcp_and_wrong_ui_tokens_cannot_read_the_situation_or_draft() {
+fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
     struct MustNotRun;
     impl SituationProvider for MustNotRun {
         fn situation(&self) -> Option<SituationStatus> {
@@ -252,11 +340,23 @@ fn mcp_and_wrong_ui_tokens_cannot_read_the_situation_or_draft() {
         }
     }
 
+    #[derive(Default)]
+    struct HeartbeatSpy(AtomicBool);
+
+    impl PerceptionHeartbeatProvider for HeartbeatSpy {
+        fn perception_freshness(&self) -> Option<PerceptionFreshness> {
+            self.0.store(true, Ordering::Relaxed);
+            Some(PerceptionFreshness::Recent)
+        }
+    }
+
     for role in [Role::Mcp, Role::Ui] {
         let (server, mut client) = pair(role).unwrap();
+        let heartbeat = Arc::new(HeartbeatSpy::default());
         let server = server
             .with_situation_provider(Arc::new(MustNotRun))
-            .with_escalation_draft_provider(Arc::new(MustNotRun));
+            .with_escalation_draft_provider(Arc::new(MustNotRun))
+            .with_perception_heartbeat_provider(heartbeat.clone());
         client.token = [1; 32]; // Valid MCP token only.
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -276,5 +376,6 @@ fn mcp_and_wrong_ui_tokens_cannot_read_the_situation_or_draft() {
             // Bypass the client role check to exercise server authorization.
             assert!(client.request(METHOD).is_none());
         });
+        assert!(!heartbeat.0.load(Ordering::Relaxed));
     }
 }
