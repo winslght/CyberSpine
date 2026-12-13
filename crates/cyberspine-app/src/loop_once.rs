@@ -4,7 +4,9 @@ use cyberspine_cognition::wake_gate::{
 use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
 use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
 use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
-use cyberspine_sensing_win::{PowerSource, WifiConnectivity, poll_power, poll_wifi_connectivity};
+use cyberspine_sensing_win::{
+    PowerSource, WifiConnectivity, WifiUnknownReason, poll_power, poll_wifi_connectivity,
+};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,14 +14,18 @@ const WIFI: &str = "win.wifi";
 const POWER: &str = "win.power";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
-    let sense_power = match args {
-        [] => false,
-        [flag] if flag == "--sense-power" => true,
-        _ => {
-            eprintln!("Usage: cyberspine --loop-once [--sense-power]");
-            return ExitCode::from(2);
+    let mut sense_power = false;
+    let mut sense_wifi = false;
+    for arg in args {
+        match arg.as_str() {
+            "--sense-power" if !sense_power => sense_power = true,
+            "--sense-wifi" if !sense_wifi => sense_wifi = true,
+            _ => {
+                eprintln!("Usage: cyberspine --loop-once [--sense-power] [--sense-wifi]");
+                return ExitCode::from(2);
+            }
         }
-    };
+    }
     let Some(now_ms) = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -37,6 +43,9 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         };
         permissions.enable(opt_in);
     }
+    if sense_wifi && let Ok(opt_in) = SensorOptIn::record_explicit(WIFI, now_ms) {
+        permissions.enable(opt_in);
+    }
 
     if report(&permissions, MinuteBucket::from_unix_ms(now_ms as u64)).is_err() {
         eprintln!("Loop could not record its journal episode");
@@ -50,13 +59,13 @@ fn report(permissions: &SensorPermissionRegistry, bucket: MinuteBucket) -> Resul
     let power = permissions.is_enabled(POWER).then(poll_power);
     // Connectivity is scoped to the local Wi-Fi link for this probe.
     let (wifi_label, connectivity) = match wifi {
-        Some(WifiConnectivity::Connected) => ("Connected".into(), Connectivity::Online),
-        Some(WifiConnectivity::NotConnected) => ("NotConnected".into(), Connectivity::Offline),
-        Some(WifiConnectivity::Unknown(reason)) => (
-            format!("Unknown({})", reason.as_str()),
-            Connectivity::Unknown,
-        ),
-        None => ("Unavailable(denied)".into(), Connectivity::Unknown),
+        Some(WifiConnectivity::Connected) => ("connected", Connectivity::Online),
+        Some(WifiConnectivity::NotConnected) => ("not-connected", Connectivity::Offline),
+        Some(WifiConnectivity::Unknown(WifiUnknownReason::Unsupported)) => {
+            ("unavailable(unsupported)", Connectivity::Unknown)
+        }
+        Some(WifiConnectivity::Unknown(_)) => ("unknown", Connectivity::Unknown),
+        None => ("unavailable(denied)", Connectivity::Unknown),
     };
     let (power_label, coarse_power) = match power {
         Some(PowerSource::Ac) => ("Ac", Power::Ac),

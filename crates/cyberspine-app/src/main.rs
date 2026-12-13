@@ -249,7 +249,7 @@ fn print_help() {
          Usage:\n  \
          cyberspine --status         Print a one-line local status summary\n  \
          cyberspine --status --ipc DIR   Check the resident connection (Unix)\n  \
-         cyberspine --loop-once [--sense-power]   Run one local pass, with optional power sensing\n  \
+         cyberspine --loop-once [--sense-power] [--sense-wifi]   Run one local pass with optional power and Wi-Fi sensing\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
