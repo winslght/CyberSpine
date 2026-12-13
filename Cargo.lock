@@ -171,6 +171,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-executor-win"
+version = "0.1.0"
+dependencies = [
+ "cyberspine-executor",
+ "windows-sys",
+]
+
+[[package]]
 name = "cyberspine-ipc"
 version = "0.1.0"
 dependencies = [

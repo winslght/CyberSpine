@@ -11,11 +11,9 @@ No new external packages.
 
 ## Flow and trust boundary
 
-This is a simulation for the trusted resident. There is no resident wiring,
-native confirmation, process launch or durable ActionResult here. The only
-provided openers are a test recorder and a Windows stub that always returns
-`IdentityUnverified`. An injected Opener is trusted code with access to the
-resolved path. Never accept one from a bridge.
+The portable executor runs the confirmed-action flow for the trusted resident.
+An injected `Opener` is trusted code with access to the resolved path. Never
+accept one from a bridge.
 
 1. Before proposing, the resident constructs one immutable Executor per
    registered (workspace ID, opener ID) pair from its own absolute directory,
@@ -66,7 +64,17 @@ keep verified handles through dispatch, recheck time and policy, and refuse
 if substitution cannot be excluded. Require durable result write-back and
 crash reconciliation before enabling any real opener.
 
-## Windows device gates before implementation
+## Windows adapter
+
+`cyberspine_executor_win::WindowsOpener` rechecks the executor's canonical
+directory, then passes its full native wide path to `ShellExecuteW` with
+the fixed `open` verb. The adapter reports `DispatchFailed` when the shell
+rejects the request, and returns `IdentityUnverified` on non-Windows hosts.
+It is available for later resident integration. Shell acceptance and visible
+Explorer behavior require device verification, including UNC and long paths.
+The adapter rechecks the path without pinning the directory object.
+
+## Windows device gates before resident integration
 
 - [ ] On supported Windows builds, verify the expected system Explorer
   image via a trusted system directory, final handle path, volume/file ID,
