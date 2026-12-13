@@ -169,6 +169,7 @@ name = "cyberspine-executor"
 version = "0.1.0"
 dependencies = [
  "cyberspine-actions",
+ "cyberspine-journal",
  "cyberspine-policy",
 ]
 
