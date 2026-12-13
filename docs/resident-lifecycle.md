@@ -146,10 +146,12 @@ collection gaps or idle disable. Empty batches advance the gate's dwell timer.
 Paused residents and locked or unknown sessions remain quiet. Missing idle
 evidence is quiet, including foreground-only opt-in.
 
-The resident's local desktop status holds one decision and a fixed reason
-code. The Windows serve loop prints only changes. An escalate decision marks
-a local reevaluation opportunity. UI and MCP display and any escalation
-action are future work.
+The resident's local desktop status holds one decision, a fixed reason code
+and the current number of pending escalation intents. The count comes from
+the in-memory outbox and is zero when it is empty. The status carries no
+observation payload or intent age. A drain removes all queued intents.
+Pause, stop, lock and unknown session also clear the queue. Resuming leaves
+the queue empty until a new escalation is queued.
 
 ### Crash recovery
 

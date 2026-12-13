@@ -519,17 +519,17 @@ mod tests {
         assert_eq!(initial.reason().code(), "unknown");
         assert_eq!(initial.line(), "Wake decision reason unavailable.");
 
-        for (tick, count, reason) in [
-            (0, 1, NoWake),
-            (1, 2, Suppressed),
-            (2, 0, NoWake),
-            (3, 0, NoWake),
-            (4, 0, NoWake),
-            (5, 0, NoWake),
-            (6, 0, Coalesced),
-            (7, 0, NoWake),
-            (8, 0, NoWake),
-            (9, 1, ActiveForeground),
+        for (tick, count, reason, pending) in [
+            (0, 1, NoWake, 0),
+            (1, 2, Suppressed, 0),
+            (2, 0, NoWake, 0),
+            (3, 0, NoWake, 0),
+            (4, 0, NoWake, 0),
+            (5, 0, NoWake, 0),
+            (6, 0, Coalesced, 1),
+            (7, 0, NoWake, 1),
+            (8, 0, NoWake, 1),
+            (9, 1, ActiveForeground, 2),
         ] {
             let ms = tick * 1_000;
             assert_eq!(
@@ -539,6 +539,7 @@ mod tests {
             );
             let status = host.desktop_status();
             assert_eq!(status.wake_decision, Some(reason), "poll {tick}");
+            assert_eq!(status.pending_escalations, pending, "poll {tick}");
             assert_eq!(
                 reason.decision(),
                 if matches!(tick, 6 | 9) {
@@ -602,6 +603,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(host.desktop_status().pending_escalations, 0);
         for (tick, reason, pending, sequence, suppressed) in [
             (0, NoWake, 0, None, 0),
             (1, ActiveForeground, 1, Some(1), 0),
@@ -639,6 +641,7 @@ mod tests {
                         resident_state: State::Running,
                     }]
                 );
+                assert_eq!(host.desktop_status().pending_escalations, 0);
                 assert!(host.drain_escalation_intents().is_empty());
             }
         }
@@ -682,6 +685,7 @@ mod tests {
                 host.poll_with_session(at(1_300), 1_300, Session::Unlocked)
                     .unwrap();
                 host.resume(at(1_400));
+                assert_eq!(host.desktop_status().pending_escalations, 0);
             }
             for ms in [2_000, 3_000] {
                 host.poll_with_session(at(ms), ms, Session::Unlocked)
