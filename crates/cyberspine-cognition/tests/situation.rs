@@ -1,6 +1,6 @@
 use cyberspine_cognition::wake_gate::situation::{
-    SituationDecision::{Escalate, Quiet, Watch},
-    SituationJudge,
+    SituationDecision::{Escalate, Quiet, Unjudged, Watch},
+    SituationJudge, SituationTelemetry,
 };
 use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, Power, SessionLock};
 use cyberspine_cognition::{CognitionLoop, Limits};
@@ -53,63 +53,63 @@ fn isolated_offline_blips_never_escalate() {
 }
 
 #[test]
-fn locked_unknown_and_long_idle_are_quiet_and_break_the_offline_streak() {
-    for (blocked, reason) in [
+fn locked_unknown_and_long_idle_break_the_offline_streak() {
+    for (blocked, expected) in [
         (
             CoarseContext {
                 session_lock: SessionLock::Locked,
                 ..OFFLINE
             },
-            "locked",
+            (Quiet, "locked"),
         ),
         (
             CoarseContext {
                 activity: Activity::Locked,
                 ..OFFLINE
             },
-            "locked",
+            (Quiet, "locked"),
         ),
         (
             CoarseContext {
                 session_lock: SessionLock::Unknown,
                 ..OFFLINE
             },
-            "unknown_context",
+            (Unjudged, "unknown_context"),
         ),
         (
             CoarseContext {
                 activity: Activity::Unknown,
                 ..OFFLINE
             },
-            "unknown_context",
+            (Unjudged, "unknown_context"),
         ),
         (
             CoarseContext {
                 activity: Activity::IdleBucketUnknown,
                 ..OFFLINE
             },
-            "unknown_context",
+            (Unjudged, "unknown_context"),
         ),
         (
             CoarseContext {
                 connectivity: Connectivity::Unknown,
                 ..OFFLINE
             },
-            "unknown_context",
+            (Unjudged, "unknown_context"),
         ),
         (
             CoarseContext {
                 power: Power::Unknown,
                 ..OFFLINE
             },
-            "unknown_context",
+            (Unjudged, "unknown_context"),
         ),
         (
             CoarseContext {
                 activity: Activity::Idle { long: true },
                 ..OFFLINE
             },
-            "long_idle",
+            (Quiet, "long_idle"),
         ),
     ] {
         let mut judge = SituationJudge::default();
@@ -117,13 +117,49 @@ fn locked_unknown_and_long_idle_are_quiet_and_break_the_offline_streak() {
         assert_eq!(judge.step(1, OFFLINE, false).decision, Watch);
         for now in 2..6 {
             let assessment = judge.step(now, blocked, false);
-            assert_eq!(
-                (assessment.decision, assessment.reason.code()),
-                (Quiet, reason)
-            );
+            assert_eq!((assessment.decision, assessment.reason.code()), expected);
         }
         assert_eq!(judge.step(6, OFFLINE, false).decision, Watch);
         assert_eq!(judge.step(7, OFFLINE, false).decision, Watch);
+    }
+}
+
+#[test]
+fn telemetry_gaps_are_distinct_and_break_recovery_streaks() {
+    use SituationTelemetry::{Empty, Sample, Unavailable};
+
+    let online = |valid_until_ms| Sample {
+        context: ONLINE,
+        valid_until_ms,
+    };
+    let offline = |valid_until_ms| Sample {
+        context: OFFLINE,
+        valid_until_ms,
+    };
+    let mut judge = SituationJudge::default();
+    for (now, telemetry, expected) in [
+        (0, online(1), (Quiet, "context_clear")),
+        (1, Empty, (Unjudged, "empty_telemetry")),
+        (2, Unavailable, (Unjudged, "unavailable_telemetry")),
+        (3, online(3), (Unjudged, "stale_telemetry")),
+        (4, online(6), (Quiet, "context_clear")),
+    ] {
+        let assessment = judge.step_with_telemetry(now, telemetry, false);
+        assert_eq!((assessment.decision, assessment.reason.code()), expected);
+    }
+
+    let mut judge = SituationJudge::default();
+    for (now, telemetry, expected) in [
+        (1, offline(2), (Watch, "offline_observed")),
+        (2, offline(3), (Watch, "offline_observed")),
+        (3, offline(4), (Escalate, "offline_sustained")),
+        (4, online(5), (Watch, "recovering")),
+        (5, offline(4), (Unjudged, "stale_telemetry")),
+        (6, online(7), (Watch, "recovering")),
+        (7, online(8), (Quiet, "context_clear")),
+    ] {
+        let assessment = judge.step_with_telemetry(now, telemetry, false);
+        assert_eq!((assessment.decision, assessment.reason.code()), expected);
     }
 }
 
