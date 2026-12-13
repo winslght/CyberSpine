@@ -16,7 +16,7 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.lines().count(), 2);
+    assert_eq!(stdout.lines().count(), 3);
     assert!(stdout.starts_with(
         "wifi=unavailable(denied) power=Unavailable(denied) idle=off decision=allow-escalation coarse-reason=session_lock_unknown "
     ));
@@ -29,7 +29,9 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     assert!(stdout.contains(
         " | brief_sent=Unknown | plan_received=Unknown | action_proposed=Unknown | approval=Unknown | executed=NotRun@"
     ));
-    assert!(stdout.ends_with(" | result=Unknown]\ndecision=allow-escalation stage=local-gate\n"));
+    assert!(stdout.ends_with(
+        " | result=Unknown]\ndecision=allow-escalation stage=local-gate\nresidue=ambiguous-shadow\n"
+    ));
 }
 
 #[test]
@@ -45,7 +47,10 @@ fn invalid_endpoint_configuration_fails_closed_with_a_journal_episode() {
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("journal=in-memory"));
-    assert!(stdout.ends_with("top-brain:failed reason=InvalidConfiguration\n"));
+    assert!(
+        stdout
+            .ends_with("top-brain:failed reason=InvalidConfiguration\nresidue=ambiguous-shadow\n")
+    );
     assert!(!stdout.contains("stage=top-brain"));
     assert!(!stdout.contains(CANARY));
 }
@@ -108,7 +113,7 @@ fn sensor_opt_ins_are_independent_and_combinable() {
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(stdout.lines().count(), 2);
+        assert_eq!(stdout.lines().count(), 3);
         assert!(
             stdout.starts_with(&format!("wifi={wifi} power={power} idle={idle} decision=")),
             "{stdout}"

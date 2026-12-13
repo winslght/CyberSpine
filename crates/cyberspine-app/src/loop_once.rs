@@ -1,7 +1,10 @@
+use cyberspine_cognition::wake_gate::residue::{
+    CoarseReadings, IdlePeriod, TimedReading, WakeRule,
+};
 use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
 };
-use cyberspine_core::Availability;
+use cyberspine_core::{Availability, TimestampMs};
 use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
 use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
@@ -22,6 +25,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const WIFI: &str = "win.wifi";
 const POWER: &str = "win.power";
 const TOP_BRAIN_TIMEOUT_MS: u32 = 10_000;
+// This probe has no candidate confidence or trusted urgency signal.
+const URGENT: bool = false;
+const CONFIDENCE_MILLI: u16 = 0;
 
 #[derive(Clone, Copy)]
 enum IdleStatus {
@@ -198,8 +204,26 @@ fn report(
         power: coarse_power,
         ..CoarseContext::default()
     };
-    // This probe has no candidate confidence or trusted urgency signal.
-    let (decision, reason) = context.decide_escalation(false, 0);
+    let idle_period = match activity {
+        Activity::Active | Activity::Idle { long: false } => IdlePeriod::BelowLongIdle,
+        Activity::Idle { long: true } => IdlePeriod::LongIdle,
+        _ => IdlePeriod::Unknown,
+    };
+    let wifi_reading = wifi.map(|_| pass_reading(connectivity, now_ms));
+    let power_reading = power.map(|_| pass_reading(coarse_power, now_ms));
+    let idle_reading =
+        matches!(idle, IdleStatus::Polled(_)).then(|| pass_reading(idle_period, now_ms));
+    let readings = CoarseReadings {
+        wifi: wifi_reading.as_slice(),
+        power: power_reading.as_slice(),
+        idle: idle_reading.as_slice(),
+        ..CoarseReadings::default()
+    };
+    let shadow_line = match readings.classify(now_ms, URGENT, CONFIDENCE_MILLI) {
+        WakeRule::Decided(..) => "residue=none",
+        WakeRule::Residue(_) => "residue=ambiguous-shadow",
+    };
+    let (decision, reason) = context.decide_escalation(URGENT, CONFIDENCE_MILLI);
     let (label, code, wake) = match decision {
         CoarseDecision::AllowEscalation => {
             ("allow-escalation", Code::WakeEscalate, Decision::Escalate)
@@ -282,7 +306,17 @@ fn report(
         }
         _ => {}
     }
+    emit(shadow_line.into());
     Ok(status)
+}
+
+fn pass_reading<T>(value: T, now_ms: TimestampMs) -> TimedReading<T> {
+    // These observations are used only at this pass's assessment timestamp.
+    TimedReading {
+        value,
+        observed_at_ms: now_ms,
+        valid_until_ms: now_ms.saturating_add(1),
+    }
 }
 
 fn gated_wifi(
@@ -447,7 +481,7 @@ mod tests {
             assert!(lines[0].contains("top-brain:skipped(local-gate)"));
             assert!(lines[0].contains("brief_sent=Unknown | plan_received=Unknown"));
             assert_eq!(lines[1], format!("decision={decision} stage=local-gate"));
-            assert_eq!(lines.len(), 2);
+            assert_eq!(&lines[2..], ["residue=none"]);
         }
     }
 
@@ -524,7 +558,7 @@ mod tests {
     fn permitted_idle_reports_only_the_fixed_bucket_and_a_payload_free_episode() {
         let mut permissions = SensorPermissionRegistry::default();
         permissions.enable(SensorOptIn::record_explicit(IDLE_SENSOR_ID, 0).unwrap());
-        for (bucket, label, decision, reason, wake, top_brain, wake_code) in [
+        for (bucket, label, decision, reason, wake, top_brain, wake_code, residue) in [
             (
                 IdleBucket::Active,
                 "active",
@@ -533,6 +567,7 @@ mod tests {
                 "escalate",
                 "not-connected",
                 "WakeEscalate",
+                "ambiguous-shadow",
             ),
             (
                 IdleBucket::OneToFiveMinutes,
@@ -542,6 +577,7 @@ mod tests {
                 "escalate",
                 "not-connected",
                 "WakeEscalate",
+                "ambiguous-shadow",
             ),
             (
                 IdleBucket::FiveToThirtyMinutes,
@@ -551,6 +587,7 @@ mod tests {
                 "quiet",
                 "skipped(local-gate)",
                 "WakeQuiet",
+                "none",
             ),
             (
                 IdleBucket::ThirtyMinutesOrMore,
@@ -560,6 +597,7 @@ mod tests {
                 "quiet",
                 "skipped(local-gate)",
                 "WakeQuiet",
+                "none",
             ),
         ] {
             let idle = gated_idle(true, &permissions, || bucket);
@@ -587,6 +625,7 @@ mod tests {
                          approval=Unknown | executed=NotRun@1m | result=Unknown]"
                     ),
                     format!("decision={decision} stage=local-gate"),
+                    format!("residue={residue}"),
                 ]
             );
         }
