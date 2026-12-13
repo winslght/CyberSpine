@@ -39,6 +39,11 @@ const DECLARATIONS: &[SensorDeclaration] = &[
         fact_fields: &["ac_online", "battery_present", "battery_percent"],
     },
     SensorDeclaration {
+        id: "win.wifi",
+        privacy_tier: PrivacyLevel::Internal,
+        fact_fields: &["wifi_connected"],
+    },
+    SensorDeclaration {
         id: "win.cpu_load",
         privacy_tier: PrivacyLevel::Internal,
         fact_fields: &["cpu_percent"],
@@ -106,6 +111,14 @@ impl SensorPermissionRegistry {
             .iter()
             .find(|declaration| declaration.id == sensor_id)
             .ok_or(UnknownSensor)
+    }
+
+    /// Apply the registered privacy floor to a caller-provided fact label.
+    pub fn effective_privacy(
+        sensor_id: &str,
+        reported: PrivacyLevel,
+    ) -> Result<PrivacyLevel, UnknownSensor> {
+        Ok(Self::declaration(sensor_id)?.privacy_tier.max(reported))
     }
 
     pub fn active_opt_in(&self, sensor_id: &str) -> Result<Option<&SensorOptIn>, UnknownSensor> {
