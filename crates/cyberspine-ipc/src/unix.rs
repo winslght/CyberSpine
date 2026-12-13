@@ -140,6 +140,7 @@ impl Server {
             token,
             ui_token: Some(ui_token),
             timeout: FRAME_TIMEOUT,
+            ask: None,
         })
     }
 
@@ -154,6 +155,7 @@ impl Server {
             token,
             ui_token: None,
             timeout: FRAME_TIMEOUT,
+            ask: None,
         })
     }
 }

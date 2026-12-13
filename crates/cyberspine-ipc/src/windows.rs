@@ -73,6 +73,7 @@ impl Server {
             ui_token: Some(ui),
             audit: Mutex::new(audit),
             timeout: FRAME_TIMEOUT,
+            ask: None,
         })
     }
 }

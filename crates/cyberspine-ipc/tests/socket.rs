@@ -309,3 +309,47 @@ fn byte_trickle_cannot_block_next_socket() {
     });
     assert_eq!(agent.verify_audit().unwrap(), 1);
 }
+
+#[test]
+fn ui_ask_round_trips_over_socket_and_mcp_cannot_ask() {
+    use cyberspine_ipc::{AskHandler, AskReply, AskRequest};
+    use std::sync::Arc;
+    struct Slow;
+    impl AskHandler for Slow {
+        fn ask(&self, request: AskRequest) -> AskReply {
+            assert_eq!(request.query, "how is power");
+            // Slower than the client's 50ms read-frame budget: only the
+            // Ask deadline plus grace may govern the reply wait.
+            std::thread::sleep(Duration::from_millis(300));
+            AskReply::Answered {
+                text: "ok".into(),
+                context_used: request.include_context,
+                fields_dropped: 0,
+            }
+        }
+    }
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0)
+        .unwrap()
+        .with_ask_handler(Arc::new(Slow));
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let serving = std::thread::spawn(move || {
+        server.serve_one(&provider).unwrap();
+        server.serve_one(&provider).unwrap();
+    });
+    let ui = Client::open_ui(&dir.0)
+        .unwrap()
+        .with_frame_timeout(Duration::from_millis(50));
+    assert_eq!(
+        ui.ask("how is power", true, Duration::from_secs(2)),
+        Some(AskReply::Answered {
+            text: "ok".into(),
+            context_used: true,
+            fields_dropped: 0,
+        })
+    );
+    let mcp = Client::open(&dir.0).unwrap();
+    assert_eq!(mcp.ask("how is power", false, Duration::from_secs(2)), None);
+    serving.join().unwrap();
+}

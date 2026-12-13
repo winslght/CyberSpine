@@ -5,7 +5,7 @@ use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
 use cyberspine_store::Store;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::{
     io::{self, Read, Write},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -23,7 +23,12 @@ mod pipe;
 pub mod windows;
 
 const VERSION: u8 = 1;
-const MAX_REQUEST: usize = 1024;
+// Bounded pre-auth frame: an Ask query may be 1024 bytes, plus JSON and
+// token overhead. The query itself is re-capped in `authorize`.
+const MAX_REQUEST: usize = 4096;
+pub const MAX_ASK_QUERY_BYTES: usize = 1024;
+pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
+const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
 const MAX_RESPONSE: usize = 1024 * 1024;
 type Token = [u8; 32];
 
@@ -33,6 +38,14 @@ struct Request {
     version: u8,
     token: Token,
     method: String,
+    // Ask parameters. Absent on every read method; `authorize` refuses
+    // them anywhere except Ui `ask` so params cannot smuggle past a role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_context: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +62,42 @@ enum View {
     SensorStatus(Vec<SensorStatus>),
     Ready,
     Unavailable,
+    AskAnswered {
+        text: String,
+        context_used: bool,
+        fields_dropped: usize,
+    },
+    AskDenied,
+    AskBusy,
+    AskTimedOut,
+}
+
+/// One explicit user Ask over the Ui role. The handler owns gating,
+/// single-flight, provider deadline and audit; IPC owns transport auth,
+/// size/deadline caps and payload-free transport audit only. The query
+/// is never written to any audit row by this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskRequest {
+    pub query: String,
+    pub include_context: bool,
+    pub deadline_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskReply {
+    Answered {
+        text: String,
+        context_used: bool,
+        fields_dropped: usize,
+    },
+    Denied,
+    Busy,
+    Unavailable,
+    TimedOut,
+}
+
+pub trait AskHandler: Send + Sync {
+    fn ask(&self, request: AskRequest) -> AskReply;
 }
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -163,17 +212,28 @@ pub struct ReadServer<L> {
     ui_token: Option<Token>,
     timeout: Duration,
     audit: Mutex<Store>,
+    ask: Option<Arc<dyn AskHandler>>,
 }
 
 enum Method {
     Snapshot,
     Sensors,
     Probe,
+    Ask(AskRequest),
 }
 
 impl<L: Listener> ReadServer<L> {
     pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Attach the Ui Ask handler. Without one, Ui `ask` is Unavailable.
+    /// Serving stays sequential: an Ask blocks later connections for up
+    /// to its deadline (capped at MAX_ASK_DEADLINE_MS); concurrent
+    /// serving is a separate increment, not implied here.
+    pub fn with_ask_handler(mut self, handler: Arc<dyn AskHandler>) -> Self {
+        self.ask = Some(handler);
         self
     }
 
@@ -198,10 +258,28 @@ impl<L: Listener> ReadServer<L> {
         if !peer.admits(role, verified) || request.version != VERSION {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let plain =
+            request.query.is_none() && !request.include_context && request.deadline_ms.is_none();
         match (role, request.method.as_str()) {
-            (Role::Mcp, "context_snapshot") => Ok(Method::Snapshot),
-            (Role::Mcp, "sensor_status") => Ok(Method::Sensors),
-            (Role::Ui, "probe") => Ok(Method::Probe),
+            (Role::Mcp, "context_snapshot") if plain => Ok(Method::Snapshot),
+            (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
+            (Role::Ui, "probe") if plain => Ok(Method::Probe),
+            (Role::Ui, "ask") => {
+                let query = request.query.ok_or(io::ErrorKind::InvalidData)?;
+                if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let deadline_ms = match request.deadline_ms {
+                    None => DEFAULT_ASK_DEADLINE_MS,
+                    Some(0) => return Err(io::ErrorKind::InvalidData.into()),
+                    Some(ms) => ms.min(MAX_ASK_DEADLINE_MS),
+                };
+                Ok(Method::Ask(AskRequest {
+                    query,
+                    include_context: request.include_context,
+                    deadline_ms,
+                }))
+            }
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -262,6 +340,31 @@ impl<L: Listener> ReadServer<L> {
                 .map(View::ContextSnapshot),
             Method::Sensors => agent.sensors().map(View::SensorStatus),
             Method::Probe => Some(View::Ready),
+            Method::Ask(request) => Some(match &self.ask {
+                None => View::Unavailable,
+                Some(handler) => {
+                    // A panicking handler must not kill the serve loop or
+                    // leak its payload; the answer is simply withheld.
+                    let handler = Arc::clone(handler);
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handler.ask(request)
+                    })) {
+                        Ok(AskReply::Answered {
+                            text,
+                            context_used,
+                            fields_dropped,
+                        }) => View::AskAnswered {
+                            text,
+                            context_used,
+                            fields_dropped,
+                        },
+                        Ok(AskReply::Denied) => View::AskDenied,
+                        Ok(AskReply::Busy) => View::AskBusy,
+                        Ok(AskReply::TimedOut) => View::AskTimedOut,
+                        Ok(AskReply::Unavailable) | Err(_) => View::Unavailable,
+                    }
+                }
+            }),
         };
         let reply = Response {
             version: VERSION,
@@ -303,15 +406,58 @@ impl<C: Connector> ReadClient<C> {
         matches!(self.request("probe"), Some(View::Ready))
     }
 
+    /// Ui-role Ask. The frame deadline for the reply is the Ask deadline
+    /// plus grace, not the 3s read-frame budget: provider work happens
+    /// between request and reply. None means transport/auth failure,
+    /// distinct from a handler's Denied/Busy/TimedOut/Unavailable.
+    pub fn ask(&self, query: &str, include_context: bool, deadline: Duration) -> Option<AskReply> {
+        if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
+            return None;
+        }
+        let deadline_ms = (deadline.as_millis() as u64).clamp(1, MAX_ASK_DEADLINE_MS);
+        let req = Request {
+            version: VERSION,
+            token: self.token,
+            method: "ask".into(),
+            query: Some(query.into()),
+            include_context,
+            deadline_ms: Some(deadline_ms),
+        };
+        let timeout = Duration::from_millis(deadline_ms) + Duration::from_secs(5);
+        match self.request_with(req, timeout)? {
+            View::AskAnswered {
+                text,
+                context_used,
+                fields_dropped,
+            } => Some(AskReply::Answered {
+                text,
+                context_used,
+                fields_dropped,
+            }),
+            View::AskDenied => Some(AskReply::Denied),
+            View::AskBusy => Some(AskReply::Busy),
+            View::AskTimedOut => Some(AskReply::TimedOut),
+            View::Unavailable => Some(AskReply::Unavailable),
+            _ => None,
+        }
+    }
+
     fn request(&self, method: &str) -> Option<View> {
-        let mut stream = self.endpoint.connect().ok()?;
         let req = Request {
             version: VERSION,
             token: self.token,
             method: method.into(),
+            query: None,
+            include_context: false,
+            deadline_ms: None,
         };
+        self.request_with(req, self.timeout)
+    }
+
+    fn request_with(&self, req: Request, timeout: Duration) -> Option<View> {
+        let mut stream = self.endpoint.connect().ok()?;
         write_frame(&mut stream, &req, MAX_REQUEST).ok()?;
-        let bytes = match read_frame(&mut stream, MAX_RESPONSE, self.timeout, Instant::now) {
+        let bytes = match read_frame(&mut stream, MAX_RESPONSE, timeout, Instant::now) {
             Ok(bytes) => bytes,
             Err(err) => {
                 drop(stream);

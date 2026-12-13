@@ -220,10 +220,14 @@ impl TaintSet {
         Self(values.into())
     }
 
-    /// True when an empty entry is present: the explicit lockdown state.
-    /// Callers must fail admission before snapshot/inference, not after.
+    /// True when an entry is empty after taint normalization (raw empty,
+    /// whitespace-only, or only zero-width/BiDi characters): the explicit
+    /// lockdown state. Callers must fail admission before
+    /// snapshot/inference, not after.
     pub fn is_lockdown(&self) -> bool {
-        self.0.iter().any(|needle| needle.trim().is_empty())
+        self.0
+            .iter()
+            .any(|needle| normalize_taint(needle).is_empty())
     }
 
     /// Substring taint check for long text (answers) that `check_text`
@@ -306,10 +310,24 @@ fn normalize_taint(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
     for ch in text.chars() {
-        if matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        {
+        if matches!(
+            ch,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        ) {
             continue;
         }
+        // Fold fullwidth ASCII so respelling cannot evade substring match.
+        let ch = match ch {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+            _ => ch,
+        };
         if ch.is_whitespace() {
             pending_space = !out.is_empty();
             continue;

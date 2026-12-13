@@ -219,3 +219,23 @@ fn nested_plan_scopes_only_tighten_and_restore_on_unwind() {
     });
     assert!(allowed("outer"));
 }
+
+#[test]
+fn normalized_empty_needle_is_lockdown_and_respelling_is_taint() {
+    // Only zero-width/BiDi/whitespace: raw non-empty, normalized empty.
+    let lockdown = TaintSet::new(vec!["\u{200b} \u{200e}".into()]);
+    assert!(lockdown.is_lockdown());
+    assert!(lockdown.contains_taint("anything"));
+    let taint = TaintSet::new(vec!["ProjectX".into()]);
+    assert!(!taint.is_lockdown());
+    // Soft hyphen, combining grapheme joiner, tag chars, fullwidth.
+    for respelled in [
+        "P\u{00ad}rojectX",
+        "Pro\u{034f}jectX",
+        "Project\u{e0041}X",
+        "ＰｒｏｊｅｃｔＸ",
+    ] {
+        assert!(taint.contains_taint(respelled), "{respelled:?}");
+    }
+    assert!(!taint.contains_taint("unrelated answer"));
+}

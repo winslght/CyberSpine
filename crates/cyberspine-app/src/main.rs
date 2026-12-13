@@ -177,22 +177,31 @@ fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
     let mut host = crate::synthetic::start()?;
     host.poll(crate::synthetic::CLOCK)?;
     host.set_sensitive(vec![crate::synthetic::CANARY.to_owned()])?;
-    let service = ask::AskService::new(ask::FakeAskProvider, vec![]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let outcome = ask::ask_resident(
-        &service,
-        &mut host,
-        crate::synthetic::CLOCK,
+    // Exercise the same handler the Ui IPC role will call: split-borrow
+    // resident anchoring, not the in-process &mut shortcut.
+    let host = std::sync::Arc::new(std::sync::Mutex::new(host));
+    let handler = ask::ResidentAskHandler::new(
+        ask::AskService::new(ask::FakeAskProvider, vec![]),
+        std::sync::Arc::clone(&host),
+        std::sync::Arc::new(|| crate::synthetic::CLOCK),
         // Synthetic demo: no OS session adapter yet; a real adapter must
         // bump the epoch on every lock/unlock transition.
-        cyberspine_agent::resident::SessionContext::unlocked(0),
-        "how is the synthetic power level",
-        true,
-        deadline,
+        std::sync::Arc::new(|| cyberspine_agent::resident::SessionContext::unlocked(0)),
     );
-    let verified = host.verify_audit()?;
-    match outcome {
-        ask::AskOutcome::Answered {
+    let reply = cyberspine_ipc::AskHandler::ask(
+        &handler,
+        cyberspine_ipc::AskRequest {
+            query: "how is the synthetic power level".into(),
+            include_context: true,
+            deadline_ms: 5_000,
+        },
+    );
+    let verified = host
+        .lock()
+        .map_err(|_| cyberspine_agent::Error::Rejected)?
+        .verify_audit()?;
+    match reply {
+        cyberspine_ipc::AskReply::Answered {
             text,
             context_used,
             fields_dropped,
@@ -202,7 +211,6 @@ fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
             "context_used": context_used,
             "fields_dropped": fields_dropped,
             "verified_audit_entries": verified,
-            "ask_audit_entries": service.audit().len(),
         })),
         _ => Err(cyberspine_agent::Error::Rejected),
     }

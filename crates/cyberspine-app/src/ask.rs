@@ -1,6 +1,7 @@
-//! On-demand Ask loop, in-process only. Explicit ask -> optional bounded
-//! context snapshot -> disclosure gate -> provider -> payload-free audit.
-//! No IPC/UI surface, no actions, no top-brain, no network, no polling.
+//! On-demand Ask loop. Explicit ask -> optional bounded context snapshot
+//! -> disclosure gate -> provider -> payload-free audit. Reachable
+//! in-process and, via `ResidentAskHandler`, over the Ui IPC role.
+//! No actions, no top-brain, no network, no polling.
 //!
 //! The provider trait lives here because `cyberspine-localmodel::Provider`
 //! is a Situation classifier (Request carries no free text); a real local
@@ -12,7 +13,7 @@ use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
 use cyberspine_disclosure::{DisclosureGate, Verdict};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const MAX_CONTEXT_FIELDS: usize = 16;
 pub const MAX_CONTEXT_BYTES: usize = 4096;
@@ -101,6 +102,7 @@ impl<P: AskProvider> AskService<P> {
         }
     }
 
+    #[cfg(test)]
     pub fn audit(&self) -> Vec<AskAudit> {
         self.audit
             .lock()
@@ -302,6 +304,7 @@ impl<P: AskProvider> AskService<P> {
 /// held across provider work in-process; the ticket re-check is what makes
 /// the same flow safe once IPC lets pause/settings interleave. An answer
 /// is delivered only if `finish_ask` re-validates and audits successfully.
+#[cfg(test)]
 pub fn ask_resident<P: AskProvider, A: AuditSink>(
     service: &AskService<P>,
     host: &mut ResidentController<A>,
@@ -328,6 +331,106 @@ pub fn ask_resident<P: AskProvider, A: AuditSink>(
         return AskOutcome::Unavailable;
     }
     outcome
+}
+
+/// Split-borrow anchored Ask for IPC serving: the resident lock is held
+/// only for begin/snapshot/finish, never across provider work, so pause,
+/// lock and taint rotation genuinely interleave mid-flight and are
+/// caught by `finish_ask`. Clock and session are re-sampled at each
+/// phase; a poisoned resident lock fails closed as Unavailable.
+pub fn ask_resident_shared<P: AskProvider, A: AuditSink>(
+    service: &AskService<P>,
+    host: &Mutex<ResidentController<A>>,
+    clock: impl Fn() -> Clock,
+    context: impl Fn() -> SessionContext,
+    query: &str,
+    include_context: bool,
+    deadline: Instant,
+) -> AskOutcome {
+    let ticket = {
+        let Ok(mut host) = host.lock() else {
+            return AskOutcome::Unavailable;
+        };
+        match host.begin_ask(clock(), context()) {
+            Ok(ticket) => ticket,
+            Err(_) => return AskOutcome::Unavailable,
+        }
+    };
+    let outcome = service.ask_inner(query, include_context, deadline, Some(&ticket), || {
+        let mut host = host.lock().map_err(|_| ())?;
+        host.audited_snapshot(clock()).map_err(|_| ())
+    });
+    let tag = match outcome {
+        AskOutcome::Answered { .. } => "answered",
+        AskOutcome::Denied => "denied",
+        AskOutcome::Busy => "busy",
+        AskOutcome::TimedOut => "timed_out",
+        AskOutcome::Unavailable => "unavailable",
+    };
+    let finished = host.lock().map_err(|_| ()).and_then(|mut host| {
+        host.finish_ask(clock(), context(), ticket, tag)
+            .map_err(|_| ())
+    });
+    if finished.is_err() {
+        return AskOutcome::Unavailable;
+    }
+    outcome
+}
+
+/// IPC Ui-role adapter: transport auth/caps live in cyberspine-ipc;
+/// admission, gating, single-flight and audit live here and in the
+/// resident. Not yet wired into the `--agent --ipc` serve mode, which
+/// still opens a read-only Agent without a ResidentController.
+pub struct ResidentAskHandler<P: AskProvider, A: AuditSink> {
+    service: AskService<P>,
+    host: Arc<Mutex<ResidentController<A>>>,
+    clock: Arc<dyn Fn() -> Clock + Send + Sync>,
+    context: Arc<dyn Fn() -> SessionContext + Send + Sync>,
+}
+
+impl<P: AskProvider, A: AuditSink> ResidentAskHandler<P, A> {
+    pub fn new(
+        service: AskService<P>,
+        host: Arc<Mutex<ResidentController<A>>>,
+        clock: Arc<dyn Fn() -> Clock + Send + Sync>,
+        context: Arc<dyn Fn() -> SessionContext + Send + Sync>,
+    ) -> Self {
+        Self {
+            service,
+            host,
+            clock,
+            context,
+        }
+    }
+}
+
+impl<P: AskProvider, A: AuditSink + Send> cyberspine_ipc::AskHandler for ResidentAskHandler<P, A> {
+    fn ask(&self, request: cyberspine_ipc::AskRequest) -> cyberspine_ipc::AskReply {
+        let deadline = Instant::now() + Duration::from_millis(request.deadline_ms);
+        match ask_resident_shared(
+            &self.service,
+            &self.host,
+            || (self.clock)(),
+            || (self.context)(),
+            &request.query,
+            request.include_context,
+            deadline,
+        ) {
+            AskOutcome::Answered {
+                text,
+                context_used,
+                fields_dropped,
+            } => cyberspine_ipc::AskReply::Answered {
+                text,
+                context_used,
+                fields_dropped,
+            },
+            AskOutcome::Denied => cyberspine_ipc::AskReply::Denied,
+            AskOutcome::Busy => cyberspine_ipc::AskReply::Busy,
+            AskOutcome::TimedOut => cyberspine_ipc::AskReply::TimedOut,
+            AskOutcome::Unavailable => cyberspine_ipc::AskReply::Unavailable,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -799,5 +902,106 @@ mod tests {
             ),
             AskOutcome::Unavailable
         );
+    }
+    struct BarrierProvider {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl AskProvider for BarrierProvider {
+        fn ask(&self, _p: &str, _d: Instant) -> Result<String, AskProviderError> {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().unwrap().recv();
+            Ok("late answer".to_owned())
+        }
+    }
+
+    #[test]
+    fn shared_ask_withholds_answer_when_paused_or_taint_rotates_mid_flight() {
+        use crate::synthetic::{CANARY, CLOCK, start};
+        use cyberspine_agent::resident::Pause;
+        for pause in [true, false] {
+            let mut host = start().unwrap();
+            host.poll(CLOCK).unwrap();
+            let host = Arc::new(Mutex::new(host));
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let service = Arc::new(AskService::new(
+                BarrierProvider {
+                    entered: entered_tx,
+                    release: Mutex::new(release_rx),
+                },
+                vec![],
+            ));
+            let worker = {
+                let service = Arc::clone(&service);
+                let host = Arc::clone(&host);
+                std::thread::spawn(move || {
+                    ask_resident_shared(
+                        &service,
+                        &host,
+                        || CLOCK,
+                        || SessionContext::unlocked(0),
+                        "how is power",
+                        false,
+                        deadline(),
+                    )
+                })
+            };
+            // Provider is genuinely in flight and the resident lock is
+            // free: this interleaving was impossible with &mut host.
+            entered_rx.recv().unwrap();
+            {
+                let mut host = host.lock().unwrap();
+                if pause {
+                    host.pause(CLOCK, Pause::Full);
+                } else {
+                    host.set_sensitive(vec![CANARY.to_owned()]).unwrap();
+                }
+            }
+            release_tx.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), AskOutcome::Unavailable);
+            host.lock().unwrap().verify_empty_audit_details().unwrap();
+        }
+        // Happy path through the shared entry still answers.
+        let mut host = start().unwrap();
+        host.poll(CLOCK).unwrap();
+        let host = Mutex::new(host);
+        let service = AskService::new(FakeAskProvider, vec![]);
+        assert!(matches!(
+            ask_resident_shared(
+                &service,
+                &host,
+                || CLOCK,
+                || SessionContext::unlocked(0),
+                "how is power",
+                true,
+                deadline(),
+            ),
+            AskOutcome::Answered {
+                context_used: true,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn superseded_ticket_cannot_steal_the_new_slot() {
+        use crate::synthetic::{CLOCK, start};
+        let mut host = start().unwrap();
+        let stale = host.begin_ask(CLOCK, SessionContext::unlocked(0)).unwrap();
+        let later = cyberspine_agent::resident::Clock {
+            unix_ms: CLOCK.unix_ms + 301_000,
+            ..CLOCK
+        };
+        // TTL supersede mints a distinct ticket id under unchanged
+        // settings/taint/session; the stale ticket must not finish
+        // against the new slot, and the new ticket still finishes.
+        let fresh = host.begin_ask(later, SessionContext::unlocked(0)).unwrap();
+        assert!(
+            host.finish_ask(later, SessionContext::unlocked(0), stale, "answered")
+                .is_err()
+        );
+        host.finish_ask(later, SessionContext::unlocked(0), fresh, "answered")
+            .unwrap();
+        host.verify_empty_audit_details().unwrap();
     }
 }
