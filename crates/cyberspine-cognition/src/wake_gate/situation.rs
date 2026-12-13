@@ -13,6 +13,22 @@ pub enum SituationDecision {
     Watch,
     /// The offline situation warrants local attention. Emitted once per episode.
     Escalate,
+    /// The telemetry could not support a judgment.
+    Unjudged,
+}
+
+/// Telemetry supplied by the caller for one judgment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SituationTelemetry {
+    /// The input contains no readings and reports no collection failure.
+    Empty,
+    /// A required reading could not be obtained.
+    Unavailable,
+    Sample {
+        context: CoarseContext,
+        /// Earliest validity deadline of the required readings, on the `now` clock.
+        valid_until_ms: TimestampMs,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +36,9 @@ pub enum SituationReason {
     ContextClear,
     Locked,
     UnknownContext,
+    EmptyTelemetry,
+    UnavailableTelemetry,
+    StaleTelemetry,
     LongIdle,
     ClockNotAdvanced,
     OfflineObserved,
@@ -35,6 +54,9 @@ impl SituationReason {
             Self::ContextClear => "context_clear",
             Self::Locked => "locked",
             Self::UnknownContext => "unknown_context",
+            Self::EmptyTelemetry => "empty_telemetry",
+            Self::UnavailableTelemetry => "unavailable_telemetry",
+            Self::StaleTelemetry => "stale_telemetry",
             Self::LongIdle => "long_idle",
             Self::ClockNotAdvanced => "clock_not_advanced",
             Self::OfflineObserved => "offline_observed",
@@ -69,8 +91,9 @@ pub struct SituationJudge {
 }
 
 impl SituationJudge {
-    /// Advance once per fresh coarse sample. Repeated or older timestamps break
-    /// confirmation streaks. Missing, stale, or unavailable readings must be unknown.
+    /// Advance once per coarse sample whose freshness the caller already checked.
+    /// Missing or untrustworthy readings must be unknown. Use `step_with_telemetry`
+    /// when the caller can supply an expiry or identify why readings are absent.
     /// Pass the inverse of `CognitionLoop::allows_proposal` for the applicable
     /// proposal kind as `dismissal_cooldown_active`.
     pub fn step(
@@ -79,18 +102,51 @@ impl SituationJudge {
         context: CoarseContext,
         dismissal_cooldown_active: bool,
     ) -> SituationAssessment {
-        use SituationDecision::{Escalate, Quiet, Watch};
+        self.judge(now, Ok(context), dismissal_cooldown_active)
+    }
+
+    /// Advance once per new sample within its existing validity window. Use a
+    /// monotonic clock for both `now` and the deadline. The deadline is exclusive.
+    pub fn step_with_telemetry(
+        &mut self,
+        now: TimestampMs,
+        telemetry: SituationTelemetry,
+        dismissal_cooldown_active: bool,
+    ) -> SituationAssessment {
+        let context = match telemetry {
+            SituationTelemetry::Empty => Err(SituationReason::EmptyTelemetry),
+            SituationTelemetry::Unavailable => Err(SituationReason::UnavailableTelemetry),
+            SituationTelemetry::Sample { valid_until_ms, .. } if now >= valid_until_ms => {
+                Err(SituationReason::StaleTelemetry)
+            }
+            SituationTelemetry::Sample { context, .. } => Ok(context),
+        };
+        self.judge(now, context, dismissal_cooldown_active)
+    }
+
+    fn judge(
+        &mut self,
+        now: TimestampMs,
+        context: Result<CoarseContext, SituationReason>,
+        dismissal_cooldown_active: bool,
+    ) -> SituationAssessment {
+        use SituationDecision::{Escalate, Quiet, Unjudged, Watch};
         use SituationReason::*;
 
-        // Use the wake gate's non-urgent rules at its admitted battery threshold.
-        // Offline is a local concern and the gate still defers cloud work for it.
-        let blocker = context.blocking_rule(false, BATTERY_MIN_CONFIDENCE_MILLI);
         let fresh = self.latest_ms.is_none_or(|latest| now > latest);
         if fresh {
             self.latest_ms = Some(now);
         }
-        let unavailable = match blocker {
-            Some((_, WakeReason::LockedSuppressed)) => Some(Locked),
+        let context = match context {
+            Ok(context) => context,
+            Err(reason) => return self.skip(Unjudged, reason),
+        };
+
+        // Use the wake gate's non-urgent rules at its admitted battery threshold.
+        // Offline is a local concern and the gate still defers cloud work for it.
+        let blocker = context.blocking_rule(false, BATTERY_MIN_CONFIDENCE_MILLI);
+        match blocker {
+            Some((_, WakeReason::LockedSuppressed)) => return self.skip(Quiet, Locked),
             _ if matches!(
                 context.activity,
                 Activity::Unknown | Activity::IdleBucketUnknown
@@ -98,21 +154,14 @@ impl SituationJudge {
                 || context.connectivity == Connectivity::Unknown
                 || context.power == Power::Unknown =>
             {
-                Some(UnknownContext)
+                return self.skip(Unjudged, UnknownContext);
             }
-            Some((_, WakeReason::LongIdleSuppressed)) => Some(LongIdle),
-            _ if !fresh => Some(ClockNotAdvanced),
-            _ => None,
-        };
+            Some((_, WakeReason::LongIdleSuppressed)) => return self.skip(Quiet, LongIdle),
+            _ if !fresh => return self.skip(Quiet, ClockNotAdvanced),
+            _ => {}
+        }
 
-        let (decision, reason) = if let Some(reason) = unavailable {
-            self.adverse_samples = 0;
-            self.recovery_samples = 0;
-            if self.episode == Episode::Watching {
-                self.episode = Episode::Quiet;
-            }
-            (Quiet, reason)
-        } else if matches!(blocker, Some((_, WakeReason::OfflineDeferred))) {
+        let (decision, reason) = if matches!(blocker, Some((_, WakeReason::OfflineDeferred))) {
             self.recovery_samples = 0;
             self.adverse_samples = (self.adverse_samples + 1).min(ADVERSE_SAMPLES);
             match self.episode {
@@ -144,6 +193,19 @@ impl SituationJudge {
                 (Watch, Recovering)
             }
         };
+        SituationAssessment { decision, reason }
+    }
+
+    fn skip(
+        &mut self,
+        decision: SituationDecision,
+        reason: SituationReason,
+    ) -> SituationAssessment {
+        self.adverse_samples = 0;
+        self.recovery_samples = 0;
+        if self.episode == Episode::Watching {
+            self.episode = Episode::Quiet;
+        }
         SituationAssessment { decision, reason }
     }
 }
