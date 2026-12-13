@@ -3,6 +3,7 @@ mod composition;
 #[cfg(windows)]
 mod desktop_resident;
 mod loop_once;
+mod mcp_stdio;
 #[cfg(unix)]
 mod resident_ipc;
 mod synthetic;
@@ -78,6 +79,21 @@ fn main() -> ExitCode {
                 }
                 [flag] if flag == "--synthetic" => synthetic_stdio::serve(),
                 [] => cyberspine_mcp::serve_stdio(cyberspine_mcp::Disconnected),
+                [store, path, sensors, file, approvals, ledger]
+                    if store == "--store"
+                        && sensors == "--sensors"
+                        && approvals == "--approvals" =>
+                {
+                    let Some((host, provider)) = std::fs::read(file).ok().and_then(|allowlist| {
+                        mcp_stdio::open(path.as_ref(), &allowlist, ledger.as_ref()).ok()
+                    }) else {
+                        eprintln!("Cannot open agent ledger or sensor allowlist");
+                        return ExitCode::FAILURE;
+                    };
+                    let result = cyberspine_mcp::serve_stdio(provider);
+                    drop(host);
+                    result
+                }
                 [store, path, sensors, file] if store == "--store" && sensors == "--sensors" => {
                     let Some(agent) = std::fs::read(file).ok().and_then(|allowlist| {
                         cyberspine_agent::Agent::open_for_reads(path.as_ref(), &allowlist).ok()
@@ -90,7 +106,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: cyberspine --mcp-stdio [--synthetic | --store DB --sensors JSON | --ipc DIR (Unix)]"
+                        "Usage: cyberspine --mcp-stdio [--synthetic | --store DB --sensors JSON [--approvals DB] | --ipc DIR (Unix)]"
                     );
                     return ExitCode::from(2);
                 }
@@ -262,7 +278,8 @@ fn print_help() {
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \
          cyberspine --mcp-stdio      Read-only MCP (disconnected by default)\n  \
          cyberspine --mcp-stdio --synthetic   Serve an isolated synthetic resident with history\n  \
-         cyberspine --mcp-stdio --store DB --sensors JSON   Serve audited agent reads\n  \
+         cyberspine --mcp-stdio --store DB --sensors JSON [--approvals DB]   Serve audited agent reads\n  \
+             --approvals DB attaches an existing dedicated workspace approval ledger\n  \
          cyberspine --version        Print version"
     );
 }
