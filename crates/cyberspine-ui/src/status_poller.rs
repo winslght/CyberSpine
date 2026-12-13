@@ -99,7 +99,8 @@ mod tests {
     use crate::confirmation::card::CardStatus;
     use crate::confirmation::card::feed::{ReviewFeedItem, ReviewItemId, ReviewRemainingBucket};
     use crate::resident_status::{
-        LastEpisodeKind, PendingProposalBucket, ResidentState, ResidentStatusInput,
+        LastEpisodeKind, PendingProposalBucket, PerceptionFreshness, ResidentState,
+        ResidentStatusInput,
     };
 
     const RUNNING: StatusWindowInput = StatusWindowInput {
@@ -107,6 +108,7 @@ mod tests {
             state: ResidentState::Running,
             pending_proposals: PendingProposalBucket::One,
             last_episode: LastEpisodeKind::Fact,
+            perception_freshness: PerceptionFreshness::Unknown,
         }),
         situation: None,
         escalation_draft: None,

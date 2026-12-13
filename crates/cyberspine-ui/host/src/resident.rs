@@ -56,6 +56,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
     let situation = resident.as_ref().and_then(|status| status.situation);
     let escalation_draft = resident.as_ref().and_then(|status| status.escalation_draft);
     let status = resident.map(|status| ResidentStatusInput {
+        perception_freshness: status.perception_freshness,
         state: match status.state {
             ResidentState::Running => UiResidentState::Running,
             ResidentState::Paused => UiResidentState::Paused,

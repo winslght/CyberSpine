@@ -26,12 +26,22 @@ pub enum LastEpisodeKind {
     None,
 }
 
+/// How recently the resident observed a perception tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PerceptionFreshness {
+    #[default]
+    Unknown,
+    Recent,
+    Stale,
+}
+
 /// The coarse status reported by the resident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentStatusInput {
     pub state: ResidentState,
     pub pending_proposals: PendingProposalBucket,
     pub last_episode: LastEpisodeKind,
+    pub perception_freshness: PerceptionFreshness,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,19 +56,20 @@ pub struct ResidentStatusColors {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentStatusCard {
     pub title: &'static str,
-    /// Resident state, requests awaiting review, and latest activity, in display order.
-    pub lines: [&'static str; 3],
+    /// Resident state, requests awaiting review, latest activity, and perception freshness.
+    pub lines: [&'static str; 4],
     pub colors: ResidentStatusColors,
 }
 
 impl ResidentStatusCard {
-    /// An absent snapshot displays unavailable status, reviews, and activity.
+    /// An absent snapshot displays disconnected status and unavailable details.
     pub fn project(input: Option<ResidentStatusInput>, theme: FluentTheme) -> Self {
         let lines = match input {
             None => [
                 "连接状态 · 未连接",
                 "待审核请求 · 暂无数据",
                 "最近活动 · 暂无数据",
+                "感知 · 未连接",
             ],
             Some(input) => [
                 match input.state {
@@ -77,6 +88,11 @@ impl ResidentStatusCard {
                     LastEpisodeKind::Approval => "最近活动 · 已记录审核决定",
                     LastEpisodeKind::ActionResult => "最近活动 · 已记录操作结果",
                     LastEpisodeKind::None => "最近活动 · 无记录",
+                },
+                match input.perception_freshness {
+                    PerceptionFreshness::Unknown => "感知 · 暂不清楚是否在更新",
+                    PerceptionFreshness::Recent => "感知 · 最近有更新",
+                    PerceptionFreshness::Stale => "感知 · 已有一段时间未更新",
                 },
             ],
         };
@@ -102,6 +118,7 @@ mod tests {
         state: ResidentState::Running,
         pending_proposals: PendingProposalBucket::Zero,
         last_episode: LastEpisodeKind::None,
+        perception_freshness: PerceptionFreshness::Unknown,
     };
 
     #[test]
@@ -115,6 +132,7 @@ mod tests {
                     "连接状态 · 未连接",
                     "待审核请求 · 暂无数据",
                     "最近活动 · 暂无数据",
+                    "感知 · 未连接",
                 ]
             );
         }
@@ -124,7 +142,12 @@ mod tests {
     fn reported_empty_status_displays_observed_values() {
         assert_eq!(
             ResidentStatusCard::project(Some(EMPTY), FluentTheme::Light).lines,
-            ["运行状态 · 运行中", "待审核请求 · 无", "最近活动 · 无记录"]
+            [
+                "运行状态 · 运行中",
+                "待审核请求 · 无",
+                "最近活动 · 无记录",
+                "感知 · 暂不清楚是否在更新",
+            ]
         );
     }
 
@@ -140,7 +163,7 @@ mod tests {
                 pending_proposals,
                 ..EMPTY
             };
-            let [state, pending, latest] =
+            let [state, pending, latest, _] =
                 ResidentStatusCard::project(Some(input), FluentTheme::Light).lines;
             assert_eq!(state, "运行状态 · 已暂停");
             assert_eq!(pending, expected);
@@ -164,6 +187,23 @@ mod tests {
             };
             let card = ResidentStatusCard::project(Some(input), FluentTheme::Light);
             assert_eq!(card.lines[2], expected);
+        }
+    }
+
+    #[test]
+    fn perception_line_uses_the_reported_bucket() {
+        for (perception_freshness, expected) in [
+            (PerceptionFreshness::Recent, "感知 · 最近有更新"),
+            (PerceptionFreshness::Stale, "感知 · 已有一段时间未更新"),
+        ] {
+            let input = ResidentStatusInput {
+                perception_freshness,
+                ..EMPTY
+            };
+            assert_eq!(
+                ResidentStatusCard::project(Some(input), FluentTheme::Light).lines[3],
+                expected
+            );
         }
     }
 

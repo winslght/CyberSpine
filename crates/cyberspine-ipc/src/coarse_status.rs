@@ -1,6 +1,7 @@
 pub use cyberspine_mcp::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
 };
+pub use cyberspine_ui::resident_status::PerceptionFreshness;
 pub use cyberspine_ui::situation::SituationStatus;
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +34,25 @@ pub struct UiResidentStatus {
         with = "escalation_draft"
     )]
     pub escalation_draft: Option<EscalationDraftSummary>,
+    /// Legacy responses omit this field and decode as unknown.
+    #[serde(
+        default,
+        skip_serializing_if = "perception_is_unknown",
+        with = "Freshness"
+    )]
+    pub perception_freshness: PerceptionFreshness,
+}
+
+fn perception_is_unknown(value: &PerceptionFreshness) -> bool {
+    *value == PerceptionFreshness::Unknown
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PerceptionFreshness", rename_all = "snake_case")]
+enum Freshness {
+    Unknown,
+    Recent,
+    Stale,
 }
 
 impl From<UiResidentStatus> for CoarseResidentStatus {

@@ -118,6 +118,7 @@ fn wire_status_omits_an_absent_assessment_and_accepts_only_coarse_codes() {
         panic!("expected an existing coarse status response");
     };
     assert_eq!(status.situation, None);
+    assert_eq!(status.perception_freshness, PerceptionFreshness::Unknown);
     assert_eq!(status.escalation_draft, None);
     status.situation = Some(SituationStatus::UnjudgedStaleTelemetry);
     reply["result"][METHOD]["situation"] = json!("unjudged_stale_telemetry");
@@ -141,6 +142,7 @@ fn wire_draft_accepts_only_fixed_category_reason_and_duration_bucket() {
             "pending_proposal_count_bucket": "zero",
             "last_episode_kind": null,
             "escalation_draft": draft,
+            "perception_freshness": "recent",
         }},
     });
     let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
@@ -148,6 +150,7 @@ fn wire_draft_accepts_only_fixed_category_reason_and_duration_bucket() {
         panic!("expected coarse status");
     };
     assert_eq!(status.escalation_draft, Some(DRAFT));
+    assert_eq!(status.perception_freshness, PerceptionFreshness::Recent);
     assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
     assert!(serde_json::to_vec(&decoded).unwrap().len() <= MAX_RESPONSE);
 
@@ -166,6 +169,21 @@ fn wire_draft_accepts_only_fixed_category_reason_and_duration_bucket() {
             "{field}"
         );
     }
+}
+
+#[test]
+fn wire_perception_freshness_preserves_stale_and_rejects_raw_values() {
+    let mut reply = json!({
+        "state": "running",
+        "pending_proposal_count_bucket": "zero",
+        "last_episode_kind": null,
+        "perception_freshness": "stale",
+    });
+    let status = serde_json::from_value::<UiResidentStatus>(reply.clone()).unwrap();
+    assert_eq!(status.perception_freshness, PerceptionFreshness::Stale);
+    assert_eq!(serde_json::to_value(status).unwrap(), reply);
+    reply["perception_freshness"] = json!(5000);
+    assert!(serde_json::from_value::<UiResidentStatus>(reply).is_err());
 }
 
 #[test]

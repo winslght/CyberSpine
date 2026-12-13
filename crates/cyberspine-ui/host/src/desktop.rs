@@ -68,7 +68,7 @@ fn render_resident(
 ) -> Div {
     let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
     let typography = tokens.typography;
-    let [status, pending, latest] = card.lines;
+    let [status, pending, latest, perception] = card.lines;
     div()
         .flex()
         .flex_col()
@@ -82,6 +82,7 @@ fn render_resident(
                 .child(text(typography.body_strong, status))
                 .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
                 .child(text(typography.caption, latest).text_color(color(card.colors.muted)))
+                .child(text(typography.body, perception))
                 .child(text(typography.body, situation))
                 .children(escalation_draft_line.map(|line| text(typography.body, line))),
         )
