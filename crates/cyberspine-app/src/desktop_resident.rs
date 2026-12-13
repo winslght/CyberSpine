@@ -99,6 +99,8 @@ pub fn serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(windows)]
+    let (server, _published_ui_token) = server;
     match run(
         server,
         &shutdown,
@@ -123,9 +125,17 @@ fn bind(dir: &str) -> Result<cyberspine_ipc::Server, &'static str> {
 }
 
 #[cfg(windows)]
-fn bind(sid: &str) -> Result<cyberspine_ipc::windows::Server, &'static str> {
-    use cyberspine_ipc::windows::{BindPipeError, Server};
-    use std::io::{IsTerminal, Read, stdin};
+fn bind(
+    sid: &str,
+) -> Result<
+    (
+        cyberspine_ipc::windows::Server,
+        Option<cyberspine_ipc::windows::PublishedUiToken>,
+    ),
+    &'static str,
+> {
+    use cyberspine_ipc::windows::{BindPipeError, Server, publish_ui_token};
+    use std::io::{IsTerminal, Read, Write, stderr, stdin};
 
     let mut input = stdin().lock();
     let mut mcp = [0; 32];
@@ -136,10 +146,22 @@ fn bind(sid: &str) -> Result<cyberspine_ipc::windows::Server, &'static str> {
     {
         return Err("Cannot read IPC provisioning from the trusted launcher");
     }
-    Server::bind_desktop_pipe(sid, mcp, ui).map_err(|error| match error {
+    let server = Server::bind_desktop_pipe(sid, mcp, ui).map_err(|error| match error {
         BindPipeError::AlreadyRunning(_) => "Local agent already running",
         BindPipeError::Io(_) => "Cannot bind private IPC endpoint",
-    })
+    })?;
+    let published_ui_token = match publish_ui_token(&ui) {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            let _ = writeln!(
+                stderr().lock(),
+                "Cannot publish desktop resident Ui token ({}). Continuing to serve.",
+                error.kind()
+            );
+            None
+        }
+    };
+    Ok((server, published_ui_token))
 }
 
 type Host = ResidentController<Vec<DropAudit>>;
