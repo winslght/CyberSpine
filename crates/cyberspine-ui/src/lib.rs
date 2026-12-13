@@ -5,6 +5,7 @@ pub mod ask;
 pub mod confirmation;
 pub mod fluent_tokens;
 pub mod preview;
+pub mod resident_status;
 pub mod settings_confirmation;
 pub mod shell;
 
