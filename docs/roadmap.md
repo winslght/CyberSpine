@@ -63,6 +63,12 @@ external process is terminated and audited.
 
 ## M5 — Second sensor batch and real-use hardening
 
+- Sensor batch 2 candidates are window state, Wi-Fi and power state, Explorer
+  state, and aggregate I/O activity. Plan an independent, default-off opt-in
+  for each sensor and declare its privacy tier and permitted fact fields.
+  Keep window titles, network identifiers, file names and paths, and I/O
+  contents outside these declarations. Extend existing declarations where
+  applicable and keep one collector per fact.
 - Approved-workspace file changes, clipboard format classes, media/do-not-
   disturb state.
 - Search, export/delete, backup/restore drills.

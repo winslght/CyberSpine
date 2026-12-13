@@ -4,6 +4,7 @@
 //! the enforcement point CyberSpine checks immediately before it executes a
 //! local action.
 
+pub mod sensor_permissions;
 pub mod settings;
 
 use cyberspine_core::{Approval, ApprovalDecision, Proposal, RiskLevel, TimestampMs};
