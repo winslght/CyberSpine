@@ -1,4 +1,4 @@
-use cyberspine_localmodel::llama::FixtureEndpoint;
+use cyberspine_localmodel::{MAX_RESIDUE_TOKENS, llama::FixtureEndpoint};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
@@ -33,11 +33,11 @@ pub fn start(mode: Mode, delay: Duration) -> io::Result<(FixtureEndpoint, Server
             match listener.accept() {
                 Ok((mut socket, _)) => {
                     requests += 1;
-                    let Ok(current) = read_current(&mut socket) else { continue };
+                    let Ok(peak) = read_peak(&mut socket) else { continue };
                     if !delay.is_zero() && stopped(&rx, delay) {
                         break;
                     }
-                    let body = reply(mode, current);
+                    let body = reply(mode, peak);
                     if socket.set_write_timeout(Some(Duration::from_millis(100))).is_ok() {
                         let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     }
@@ -75,7 +75,7 @@ impl Server {
     }
 }
 
-fn read_current(socket: &mut TcpStream) -> io::Result<Value> {
+fn read_peak(socket: &mut TcpStream) -> io::Result<bool> {
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut buf = [0; 4096];
     let mut used = 0;
@@ -91,31 +91,26 @@ fn read_current(socket: &mut TcpStream) -> io::Result<Value> {
             && headers.starts_with("POST /completion HTTP/1.1\r\n")
             && let Ok(request) = serde_json::from_str::<Value>(body)
             && let Some(prompt) = request["prompt"].as_str()
-            && let Some((_, input)) = prompt.split_once("\nInput: ")
-            && let Some(input) = input.strip_suffix("\nJSON:")
+            && prompt.starts_with("Now ")
         {
-            let input: Value = serde_json::from_str(input)?;
-            return Ok(input["current"].clone());
+            return Ok(prompt.starts_with(r#"Now "peak";"#));
         }
     }
     Err(io::ErrorKind::InvalidData.into())
 }
 
-fn reply(mode: Mode, current: Value) -> String {
+fn reply(mode: Mode, peak: bool) -> String {
     let content = match mode {
         Mode::Malformed => return "private-canary{".into(),
         Mode::Oversized => return "private-canary".repeat(700),
-        Mode::Empty => String::new(),
-        _ => json!({
-            "assessment": current,
-            "decision": if current == "peak" { "escalate" } else { "quiet" }
-        })
-        .to_string(),
+        Mode::Empty => "",
+        _ if peak => "E",
+        _ => "Q",
     };
     json!({
         "stop": true, "truncated": false, "content": content,
         "tokens_evaluated": 96,
-        "tokens_predicted": if matches!(mode, Mode::OverTokens) { 65 } else { 12 }
+        "tokens_predicted": if matches!(mode, Mode::OverTokens) { MAX_RESIDUE_TOKENS + 1 } else { 1 }
     })
     .to_string()
 }

@@ -35,21 +35,23 @@ fn remaining(deadline: Instant) -> Result<Duration, Error> {
         .ok_or(ProviderUnavailable)
 }
 
-fn complete(port: u16, request: Request, deadline: Instant) -> Result<Inference, Error> {
-    let input = serde_json::to_string(&request).map_err(|_| InvalidOutput)?;
-    let body = json!({
-        "prompt": format!("Copy current into assessment. Escalate on peak or high following high. Otherwise stay quiet. Return JSON only.\nInput: {input}\nJSON:"),
-        "temperature": 0, "seed": 42, "n_predict": MAX_GENERATED_TOKENS, "stream": false,
+fn completion_request(request: Request) -> serde_json::Value {
+    json!({
+        "prompt": format!(
+            "Now {}; prior {}. Wake top brain? Q=quiet, E=wake.\n",
+            json!(request.current), json!(request.prior)
+        ),
+        "temperature": 0, "seed": 42, "n_predict": MAX_RESIDUE_TOKENS, "stream": false,
         "response_fields": ["content", "stop", "truncated", "tokens_evaluated", "tokens_predicted"],
-        "json_schema": {
-            "type": "object",
-            "properties": {
-                "assessment": {"enum": ["low","high","peak","app-a","app-b","active","idle","locked","temporary","unavailable"]},
-                "decision": {"enum": ["quiet","escalate"]}
-            },
-            "required": ["assessment","decision"], "additionalProperties": false
-        }
-    }).to_string();
+        "grammar": "root ::= \"Q\" | \"E\"",
+    })
+}
+
+fn complete(port: u16, request: Request, deadline: Instant) -> Result<Inference, Error> {
+    if request.privacy != PrivacyLevel::Internal {
+        return Err(Error::Privacy);
+    }
+    let body = completion_request(request).to_string();
     let message = format!(
         "POST /completion HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -86,7 +88,7 @@ fn complete(port: u16, request: Request, deadline: Instant) -> Result<Inference,
             return Err(Error::LimitExceeded);
         }
     }
-    parse(&buf[..used])
+    parse(&buf[..used], request.current)
 }
 
 #[derive(Deserialize)]
@@ -99,7 +101,7 @@ struct Completion {
     tokens_predicted: u32,
 }
 
-fn parse(bytes: &[u8]) -> Result<Inference, Error> {
+fn parse(bytes: &[u8], current: Situation) -> Result<Inference, Error> {
     let raw = std::str::from_utf8(bytes).map_err(|_| InvalidOutput)?;
     let (headers, body) = raw.split_once("\r\n\r\n").ok_or(InvalidOutput)?;
     let mut lines = headers.split("\r\n");
@@ -124,14 +126,18 @@ fn parse(bytes: &[u8]) -> Result<Inference, Error> {
         return Err(InvalidOutput);
     }
     let completion: Completion = serde_json::from_str(body).map_err(|_| InvalidOutput)?;
-    if completion.tokens_evaluated == 0 || completion.tokens_predicted == 0 {
-        return Err(InvalidOutput);
-    }
     Ok(Inference {
         prompt_tokens: completion.tokens_evaluated,
         generated_tokens: completion.tokens_predicted,
-        response: if completion.stop && !completion.truncated {
-            Response::decode(completion.content.as_bytes())
+        response: if completion.stop
+            && !completion.truncated
+            && completion.tokens_evaluated > 0
+            && (1..=MAX_RESIDUE_TOKENS).contains(&completion.tokens_predicted)
+        {
+            decode_residue(completion.content.as_bytes()).map(|decision| Response {
+                assessment: current,
+                decision,
+            })
         } else {
             Err(InvalidOutput)
         },
@@ -141,49 +147,19 @@ fn parse(bytes: &[u8]) -> Result<Inference, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
-
     #[test]
-    fn loopback_completion() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(MAX_TIMEOUT)).unwrap();
-            let mut request = String::new();
-            let mut buf = [0; 2048];
-            loop {
-                let n = socket.read(&mut buf).unwrap();
-                assert!(n > 0);
-                request.push_str(std::str::from_utf8(&buf[..n]).unwrap());
-                if let Some((headers, body)) = request.split_once("\r\n\r\n")
-                    && serde_json::from_str::<serde_json::Value>(body).is_ok()
-                {
-                    assert!(headers.starts_with("POST /completion HTTP/1.1"));
-                    assert!(!headers.to_lowercase().contains("authorization"));
-                    break;
-                }
-            }
-            let body = json!({"stop":true,"truncated":false,"tokens_evaluated":90,"tokens_predicted":11,"content":r#"{"assessment":"low","decision":"quiet"}"#}).to_string();
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+    fn request_uses_short_grammar_and_cap() {
+        let body = completion_request(Request {
+            current: Situation::High,
+            prior: Some(Situation::Low),
+            availability: Availability::Observed,
+            privacy: PrivacyLevel::Internal,
         });
-        let result = complete(
-            port,
-            Request {
-                current: Situation::Low,
-                prior: None,
-                availability: Availability::Observed,
-                privacy: PrivacyLevel::Internal,
-            },
-            Instant::now() + MAX_TIMEOUT,
-        );
-        server.join().unwrap();
-        assert_eq!(result.unwrap().response.unwrap().decision, Decision::Quiet);
+        assert_eq!(body["n_predict"], MAX_RESIDUE_TOKENS);
+        assert_eq!(body["grammar"], r#"root ::= "Q" | "E""#);
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(prompt.len() < 64);
+        assert!(!prompt.contains("Internal"));
     }
 
     #[test]
@@ -194,21 +170,36 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
-            parse(wire.as_bytes())
+            parse(wire.as_bytes(), Situation::High)
         }
         let mut body = json!({
-            "content": r#"{"assessment":"peak","decision":"escalate"}"#,
+            "content": "E",
             "stop": true, "truncated": false, "tokens_evaluated": 105
         });
         assert!(matches!(decode(body.clone()), Err(InvalidOutput)));
-        for invalid in [json!(0), json!(-1), json!("12"), json!(4294967296_u64)] {
+        for invalid in [json!(-1), json!("2"), json!(4294967296_u64)] {
             body["tokens_predicted"] = invalid;
             assert!(matches!(decode(body.clone()), Err(InvalidOutput)));
         }
-        body["tokens_predicted"] = json!(12);
+        for invalid in [0, MAX_RESIDUE_TOKENS + 1] {
+            body["tokens_predicted"] = json!(invalid);
+            let sample = decode(body.clone()).unwrap();
+            assert_eq!(sample.generated_tokens, invalid);
+            assert_eq!(sample.response, Err(InvalidOutput));
+        }
+        body["tokens_predicted"] = json!(MAX_RESIDUE_TOKENS);
         let sample = decode(body.clone()).unwrap();
-        assert_eq!((sample.prompt_tokens, sample.generated_tokens), (105, 12));
-        assert_eq!(sample.response.unwrap().decision, Decision::Escalate);
+        assert_eq!(
+            (sample.prompt_tokens, sample.generated_tokens),
+            (105, MAX_RESIDUE_TOKENS)
+        );
+        assert_eq!(
+            sample.response.unwrap(),
+            Response {
+                assessment: Situation::High,
+                decision: Decision::Escalate,
+            }
+        );
         body["truncated"] = json!(true);
         assert_eq!(decode(body).unwrap().response, Err(InvalidOutput));
     }
@@ -220,7 +211,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
         ] {
-            assert!(parse(response.as_bytes()).is_err());
+            assert!(parse(response.as_bytes(), Situation::High).is_err());
         }
     }
 }

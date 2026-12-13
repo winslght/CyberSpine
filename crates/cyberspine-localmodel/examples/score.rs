@@ -5,7 +5,7 @@ mod shared;
 mod runner;
 
 use cyberspine_cognition::LocalMind;
-use cyberspine_localmodel::{Config, Fake, Harness, Provider};
+use cyberspine_localmodel::{Config, Fake, Harness, Provider, Usage};
 use serde_json::{Value, json};
 use shared::{Baseline, Metrics, corpus, replay};
 
@@ -54,7 +54,7 @@ fn experiment(provider: impl Provider) -> Value {
     } else {
         "measured"
     };
-    let mut harness = Harness::new(provider, config());
+    let mut harness = Harness::new_legacy(provider, config());
     let mut result = score(&mut harness);
     result["usage"] = json!(harness.usage());
     result["usage"]["source"] = json!(source);
@@ -63,6 +63,15 @@ fn experiment(provider: impl Provider) -> Value {
 
 fn baselines() -> Value {
     let cfg = config();
+    let mut rule = score(&mut Baseline);
+    rule["usage"] = json!(Usage {
+        decided_by_rule: corpus::CASES
+            .iter()
+            .filter(|(name, _)| *name != "validation")
+            .map(|(_, ticks)| ticks.len() as u64)
+            .sum(),
+        ..Usage::default()
+    });
     json!({
         "schema_version": 1,
         "budget": {
@@ -77,7 +86,7 @@ fn baselines() -> Value {
             "max_prompt_tokens_per_call": cfg.max_prompt_tokens,
             "max_generated_tokens_per_call": cfg.max_generated_tokens
         },
-        "rule": score(&mut Baseline),
+        "rule": rule,
         "fake": experiment(Fake)
     })
 }
