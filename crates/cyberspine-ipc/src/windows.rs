@@ -75,6 +75,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
+            shed: Default::default(),
         })
     }
 }
@@ -154,8 +155,8 @@ impl Listener for PipeListener {
         self.accept_with_priority(Role::Ui)
     }
 
-    fn accept_for_serve(&self) -> io::Result<(Role, Connection)> {
-        self.accept_with_priority(Role::Mcp)
+    fn accept_for_serve(&self, preferred: Role) -> io::Result<(Role, Connection)> {
+        self.accept_with_priority(preferred)
     }
 }
 
@@ -421,7 +422,7 @@ mod tests {
             assert_eq!(peer.facts.session_id, Some(actual));
             assert_eq!(peer.facts.pipe_session_id, Some(actual));
             assert!(
-                matches!(server.authorize(&mut stream, role, &peer, Instant::now),
+                matches!(server.authorize(&mut stream, role, &peer, server.timeout, Instant::now),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied)
             );
             done.send(()).unwrap();

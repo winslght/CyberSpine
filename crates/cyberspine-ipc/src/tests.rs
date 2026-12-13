@@ -7,6 +7,9 @@ use std::{
     sync::mpsc,
 };
 
+#[cfg(unix)]
+mod fairness;
+
 struct Queue(RefCell<VecDeque<(Role, Peer)>>);
 impl Listener for Queue {
     type Stream = Peer;
@@ -147,6 +150,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: None,
         seen_asks: Mutex::default(),
+        shed: Default::default(),
     };
     (server, incoming)
 }
@@ -259,6 +263,8 @@ fn four_slow_ui_asks_leave_capacity_for_mcp() {
         3
     );
     assert_eq!(server.seen_asks.lock().unwrap().len(), 2);
+    assert_eq!(server.shed_connections(Role::Ui), 2);
+    assert_eq!(server.shed_connections(Role::Mcp), 0);
 }
 
 #[test]
@@ -273,36 +279,59 @@ fn connection_panic_is_isolated_and_all_worker_slots_return() {
         .unwrap();
     let (valid, observed) = mpsc::channel();
     let mut releases = Vec::new();
-    for role in [Role::Mcp, Role::Mcp, Role::Ui, Role::Ui] {
-        let (release, wait) = mpsc::channel();
-        let request = match role {
-            Role::Mcp => sensor_request(),
-            Role::Ui => Request {
-                token: [2; 32],
-                method: "probe".into(),
-                ..sensor_request()
-            },
-        };
-        let mut connection = Connection::new(Some(request), &valid);
-        connection.release = Some(wait);
-        incoming.send((role, connection)).ok().unwrap();
-        releases.push(release);
-    }
-    drop(incoming);
-
     std::thread::scope(|scope| {
-        let serving = scope.spawn(|| server.serve_n(&provider, 5));
-        // Two MCP reads and two Ui probes must reach response writes together.
-        // Release blocked writes before asserting, even if a slot leaked.
-        let full_capacity = (0..4).all(|_| {
+        let mut queue = |role| {
+            let (release, wait) = mpsc::channel();
+            let request = match role {
+                Role::Mcp => sensor_request(),
+                Role::Ui => Request {
+                    token: [2; 32],
+                    method: "probe".into(),
+                    ..sensor_request()
+                },
+            };
+            let mut connection = Connection::new(Some(request), &valid);
+            connection.release = Some(wait);
+            incoming.send((role, connection)).ok().unwrap();
+            releases.push(release);
+        };
+        for role in [Role::Mcp, Role::Mcp, Role::Ui] {
+            queue(role);
+        }
+        let serving = scope.spawn(|| server.serve(&provider));
+        let initial_capacity = (0..3).all(|_| {
             matches!(
                 observed.recv_timeout(Duration::from_secs(2)),
                 Ok(ConnectionEvent::Started)
             )
         });
+        // The first replacement can arrive while the panic still holds its
+        // Ui permit. Retry unread closes until that slot becomes usable.
+        let started = Instant::now();
+        let mut replacement_started = false;
+        while initial_capacity && started.elapsed() < Duration::from_secs(2) {
+            queue(Role::Ui);
+            match observed.recv_timeout(Duration::from_secs(2)) {
+                Ok(ConnectionEvent::Started) => {
+                    replacement_started = true;
+                    break;
+                }
+                Ok(ConnectionEvent::Closed(frame)) if frame.is_empty() => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        drop(incoming);
         drop(releases);
-        serving.join().unwrap().unwrap();
-        assert!(full_capacity, "worker slot leaked after connection panic");
+        assert_eq!(
+            serving.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(
+            initial_capacity && replacement_started,
+            "worker slot leaked after connection panic"
+        );
         let mut reads = 0;
         let mut probes = 0;
         for _ in 0..4 {
@@ -405,6 +434,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         audit: Mutex::new(Store::open(&path).unwrap()),
         ask: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
+        shed: Default::default(),
     };
     let serve = || {
         server
@@ -648,6 +678,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: Some(handler.clone() as Arc<dyn AskHandler>),
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
+        shed: Default::default(),
     };
     for _ in 0..8 {
         server
