@@ -868,7 +868,7 @@ mod workspace_review_tests {
                 1_000,
                 None,
                 SituationDecision::Unjudged,
-                SituationReason::UnknownContext,
+                SituationReason::UnavailableTelemetry,
             ),
         ] {
             let signals = CoarseSignals {
