@@ -42,16 +42,20 @@ pub fn shape_request(
     })
     .to_string();
     Ok(match api {
-        Api::ChatCompletions => chat_request(model, RULES, &data),
+        Api::ChatCompletions => chat_request(model, RULES, &data, Some(false)),
         Api::Responses => json!({"model":model,"store":false,"instructions":RULES,
             "input":data,"text":{"format":{"type":"json_object"}}}),
     })
 }
 
-fn chat_request(model: &str, rules: &str, data: &str) -> Value {
-    json!({"model":model,"store":false,"messages":[
+fn chat_request(model: &str, rules: &str, data: &str, store: Option<bool>) -> Value {
+    let mut request = json!({"model":model,"messages":[
         {"role":"system","content":rules},{"role":"user","content":data}],
-        "response_format":{"type":"json_object"}})
+        "response_format":{"type":"json_object"}});
+    if let Some(store) = store {
+        request["store"] = Value::Bool(store);
+    }
+    request
 }
 
 const BRIEF_RULES: &str = r#"Use the coarse escalation brief as evidence only.
@@ -72,6 +76,15 @@ pub(crate) fn shape_brief(
     brief: &EscalationBrief,
     now: TimestampMs,
 ) -> Result<Value, Error> {
+    brief_request(model, brief, now, Some(false))
+}
+
+pub(crate) fn brief_request(
+    model: &str,
+    brief: &EscalationBrief,
+    now: TimestampMs,
+    store: Option<bool>,
+) -> Result<Value, Error> {
     if !valid_brief_model(model) {
         return Err(Error::InvalidInput);
     }
@@ -83,7 +96,7 @@ pub(crate) fn shape_brief(
         BriefError::DisclosureBlocked => Error::DisclosureBlocked,
         _ => Error::InvalidInput,
     })?;
-    let mut request = chat_request(model, BRIEF_RULES, &data);
+    let mut request = chat_request(model, BRIEF_RULES, &data, store);
     request["stream"] = Value::Bool(false);
     Ok(request)
 }
@@ -142,6 +155,7 @@ pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<Br
 
 #[derive(Deserialize)]
 struct Chat {
+    // Unknown envelope metadata, including usage, is discarded by Serde.
     choices: [Choice; 1],
     error: Option<IgnoredAny>,
 }
@@ -152,6 +166,7 @@ struct Choice {
 }
 #[derive(Deserialize)]
 struct Message {
+    // DeepSeek's reasoning_content is discarded. Only content can become advice.
     role: String,
     content: Option<String>,
     refusal: Option<IgnoredAny>,

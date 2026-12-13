@@ -35,6 +35,16 @@ incomplete and tool-bearing replies return category-only errors.
 The test server binds to an ephemeral IPv4 loopback port. Live-provider
 testing, TLS, account integration and resident wiring are future work.
 
+## DeepSeek brief profile
+
+`cyberspine_topbrain::deepseek` provides offline request shaping and response
+parsing for `https://api.deepseek.com`, `/chat/completions` and `deepseek-flash`.
+The body uses the same gated brief, JSON-object format and `stream: false`
+as loopback and omits `store`. The shared parser discards `reasoning_content`
+and `usage`, and applies the same response limit and advisory checks. This
+profile has fixture coverage. HTTPS transport and a live DeepSeek request
+remain unverified.
+
 ## Access decision
 
 | Route | When to evaluate | What must be verified |
