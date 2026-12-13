@@ -110,6 +110,7 @@ fn report(permissions: &SensorPermissionRegistry, bucket: MinuteBucket) -> Resul
             reason.code()
         );
     }
+    println!("decision={label} stage=local-gate");
     Ok(())
 }
 
