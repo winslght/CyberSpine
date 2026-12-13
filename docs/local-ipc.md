@@ -235,7 +235,8 @@ up the client's session with ProcessIdToSessionId. Both roles require a
 nonzero PID, matching pipe, process and server sessions, and the correct
 endpoint token. Missing or inconsistent evidence fails closed. A valid
 frame failing admission gets the same authentication rejection as a bad
-token. The sample also accompanies malformed frames and interrupted replies.
+token. Session ID 0 is valid when all three IDs match. The sample also
+accompanies malformed frames and interrupted replies. [Process session lookup](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-processidtosessionid), [pipe client session lookup](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientsessionid).
 
 **Same-user limit** — This checks the opening session. A process may
 exit and its PID may be reused between queries. A pipe handle can also be
@@ -247,29 +248,46 @@ token to read as MCP or probe as UI. Neither role proves human consent.
 Keep role secrets separate. Strong isolation requires separate security
 principals and corresponding token and pipe ACLs.
 
-Both ends use byte mode and PIPE_NOWAIT. The listener checks both roles
-every 10 ms when idle. Empty reads and full-buffer writes sleep up to
-1 ms per retry within the remaining read or per-write budget. The client
-retries a busy open for up to three seconds before sending anything.
+Both ends use byte mode and `PIPE_NOWAIT`. The listener checks both roles
+every 10 ms when idle. It accepts on `ERROR_PIPE_CONNECTED`, polls again
+after a successful transition to listening or `ERROR_PIPE_LISTENING`, and
+disconnects an early-closing client on `ERROR_NO_DATA` from
+`ConnectNamedPipe`. [ConnectNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-connectnamedpipe).
+
+`ReadFile` preserves the raw `ERROR_NO_DATA` status for an empty pipe.
+Rust's Windows `File::read` can map it to EOF before the retry loop sees it.
+Empty reads and full-buffer writes sleep up to 1 ms per retry within the
+remaining read or per-write budget. The client retries a busy open for up
+to three seconds before sending anything. [Pipe wait modes](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-type-read-and-wait-modes), [Rust Windows error mapping](https://github.com/rust-lang/rust/blob/1.96.0/library/std/src/sys/io/error/windows.rs), [Rust Windows handle reads](https://github.com/rust-lang/rust/blob/1.96.0/library/std/src/sys/pal/windows/handle.rs).
+
 Disconnect discards pending output, so after a response the server waits
 up to three seconds for client close instead of calling an unbounded
 FlushFileBuffers. Clients must close promptly after one exchange.
 Close does not prove delivery. Scheduling, provider work, verification
-and OS calls themselves have no hard wall-clock guarantee.
+and OS calls themselves have no hard wall-clock guarantee. [DisconnectNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-disconnectnamedpipe).
 
 On an isolated Windows test account with cached dependencies, run from
 the repository root in PowerShell with an external timeout.
 
 ```powershell
 $env:CYBERSPINE_TEST_USER_SID = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-cargo test --offline -p cyberspine-ipc -- --ignored --test-threads=1
+(Get-Process -Id $PID).SessionId
+cargo test --offline -p cyberspine-ipc --features test-support -- --ignored --test-threads=1 --nocapture
+Remove-Item Env:CYBERSPINE_TEST_USER_SID
 ```
 
-The synthetic tests check the child process PID and both session IDs in
-the acceptance row, first-instance ownership, both roles, a bad token
-and refusal on a real pipe with the expected server session deliberately
-changed in the test. That last case simulates a session mismatch. Before
-enabling, repeat with the same test user in two actual Windows sessions
+Run once from the SSH session and once from a signed-in desktop. Require
+three passing library tests and one passing integration test. The
+synthetic tests use fresh random role tokens, which give each test process
+its own pipe names. They check first-instance ownership, both roles, token
+refusal, client identity in the acceptance row, an idle-read deadline on
+both ends followed by a valid frame, and refusal when the expected server
+session is deliberately changed. Diagnostic builds report Win32 codes,
+session IDs and fixed reasons to test stderr. They omit SIDs, pipe names,
+tokens and message data. A client `invalid_frame` after an intentional
+refusal is expected because the server closes without a response.
+
+Before enabling, repeat with the same test user in two actual Windows sessions
 and a valid synthetic token. Require authentication rejection and no
 provider read. Also validate two accounts, server substitution, remote
 rejection, ACL tampering, restart, early disconnects, trickle reads,

@@ -22,9 +22,13 @@ const PARENT: &str = "CYBERSPINE_SYNTHETIC_PARENT_PID";
 fn verify_parent(file: &File) -> io::Result<()> {
     let mut pid = 0;
     // SAFETY: the client handle and output DWORD are live through the call.
-    if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0
-        || std::env::var(PARENT).ok() != Some(pid.to_string())
-    {
+    if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+        let error = io::Error::last_os_error();
+        eprintln!("pipe child verify_server win32={:?}", error.raw_os_error());
+        return Err(error);
+    }
+    if std::env::var(PARENT).ok() != Some(pid.to_string()) {
+        eprintln!("pipe child verify_server reason=unexpected_server_pid");
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
@@ -48,7 +52,14 @@ fn child_pipe_identity() {
     let pid = std::process::id();
     let mut session = 0;
     // SAFETY: session is a live DWORD output for this synchronous call.
-    assert_ne!(unsafe { ProcessIdToSessionId(pid, &mut session) }, 0);
+    if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {
+        let error = io::Error::last_os_error();
+        panic!(
+            "pipe parent ProcessIdToSessionId win32={:?}",
+            error.raw_os_error()
+        );
+    }
+    eprintln!("pipe child_identity parent_session={session}");
     let dir = std::env::temp_dir().join(format!("cyberspine-pipe-{pid}"));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("audit.db");
@@ -61,7 +72,13 @@ fn child_pipe_identity() {
         done.send(()).unwrap();
     });
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "child_pipe_identity"])
+        .args([
+            "--ignored",
+            "--exact",
+            "child_pipe_identity",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env(PARENT, pid.to_string())
         .stdin(Stdio::piped())
         .spawn()

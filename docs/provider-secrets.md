@@ -50,22 +50,42 @@ bindings and exercise pure helpers. They cannot establish Windows behavior.
   returns a single allocation. Validate the size before copying into a
   snapshot. The adapter wipes the returned blob before freeing the block,
   including on size rejection. This cannot erase internal OS copies.
+  Error 1312 (`ERROR_NO_SUCH_LOGON_SESSION`) means the caller's token has
+  no usable logon credential set. Network logons can lack a credential
+  set. Windows process session ID 0 alone does not establish this error.
 - Reuse Microsoft's maintained `windows-sys =0.61.2` (MIT OR Apache-2.0)
   with `Win32_Foundation` and `Win32_Security_Credentials` for error codes
-  and credential bindings. Handwritten FFI would duplicate ABI definitions.
+  and credential bindings. The Windows round-trip test uses
+  `Win32_System_RemoteDesktop` to label its process session.
 
 ## Real-device check
 
-On an authorized disposable Windows profile, from the workspace root run
+From the workspace root, use a PowerShell window opened in the signed-in
+desktop of an authorized disposable Windows profile.
 
 ```powershell
-cargo test -p cyberspine-secrets-win --test credential_manager -- --ignored
+(Get-Process -Id $PID).SessionId
+$env:CYBERSPINE_REQUIRE_CREDENTIAL_ROUND_TRIP = '1'
+cargo test --offline -p cyberspine-secrets-win --lib synthetic_round_trip -- --ignored --test-threads=1 --nocapture
+Remove-Item Env:CYBERSPINE_REQUIRE_CREDENTIAL_ROUND_TRIP
 ```
 
-Require one passing test. It checks initial absence, binary snapshots,
+Require one passing test and `credential PASS synthetic_round_trip`. It
+checks initial absence, binary snapshots,
 identity isolation, replacement at the size limit, deletion and repeated
 absence. It uses a synthetic per-run target and attempts cleanup during
 unwinding. Process termination or OS failure can leave an entry behind.
-Check for leftovers in the disposable profile. Before connecting callers,
+Check for leftovers in the disposable profile.
+
+To diagnose an SSH logon, rerun the same Cargo command with
+`CYBERSPINE_REQUIRE_CREDENTIAL_ROUND_TRIP` unset. If the initial
+`CredReadW` returns 1312, the test prints
+`credential SKIP reason=no_logon_credential_set` and exits before a
+write. A skip is reported as `ok` by the Rust test harness. Any other
+unexpected error fails the test. Diagnostics use the operation name,
+Win32 code and numeric process session. They omit credential targets
+and bytes.
+
+Before connecting callers,
 verify same-user exposure, persistence across logons and failure behavior
 with synthetic data. See the [provider design](top-brain-provider.md#windows-credential-design-only).
