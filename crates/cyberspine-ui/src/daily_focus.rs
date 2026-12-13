@@ -1,29 +1,9 @@
 //! Presentation of daily focus durations and recorded activity counts.
 
-use std::fmt;
-
-/// A count already capped by the source. The cap represents 99 or more.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DailyFocusCountBucket(u8);
-
-impl DailyFocusCountBucket {
-    const CAP: u8 = 99;
-
-    /// Values above the source cap are invalid.
-    pub fn from_capped_count(count: u8) -> Option<Self> {
-        (count <= Self::CAP).then_some(Self(count))
-    }
-}
-
-impl fmt::Display for DailyFocusCountBucket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0 == Self::CAP {
-            f.write_str("99+")
-        } else {
-            fmt::Display::fmt(&self.0, f)
-        }
-    }
-}
+pub use crate::focus_counts::{
+    FocusCountBucket as DailyFocusCountBucket, FocusCountsKind as DailyFocusCountsKind,
+    FocusCountsLine as DailyFocusCountsLine,
+};
 
 /// Evidence available for today's recorded activity counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,19 +17,6 @@ pub enum DailyFocusCountsInput {
         quiet: DailyFocusCountBucket,
         escalated: DailyFocusCountBucket,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DailyFocusCountsKind {
-    NoData,
-    Unknown,
-    Recorded,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DailyFocusCountsLine {
-    pub kind: DailyFocusCountsKind,
-    pub text: String,
 }
 
 /// Render the recorded counts as a single line for the status window.
