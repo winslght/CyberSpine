@@ -5,6 +5,7 @@ use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 mod context;
 mod explanation;
 pub mod residue;
+pub mod situation;
 use WakeReason::*;
 pub use context::{Activity, CoarseContext, CoarseDecision, Connectivity, Power, SessionLock};
 pub use explanation::{CoalescedCount, WakeExplanation, WakeReason};
