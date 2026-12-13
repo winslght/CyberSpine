@@ -11,6 +11,19 @@ use windows_sys::Win32::{
 
 const _: () = assert!(MAX_SECRET_BYTES <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize);
 
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static READ_ERROR: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn win32_error(_operation: &'static str) -> u32 {
+    // SAFETY: callers invoke this immediately after failure on the same thread.
+    let code = unsafe { GetLastError() };
+    #[cfg(all(test, windows))]
+    eprintln!("credential operation={_operation} win32={code}");
+    code
+}
+
 fn target(handle: Handle) -> Vec<u16> {
     target_name(handle).encode_utf16().chain([0]).collect()
 }
@@ -43,8 +56,7 @@ pub(super) fn put(handle: Handle, value: Secret) -> Result<(), StoreError> {
     // SAFETY: CredWriteW is synchronous and input-only despite the mutable
     // blob field. The terminated name and size-checked Secret remain live.
     if unsafe { CredWriteW(&credential, 0) } == 0 {
-        // SAFETY: read this thread's last error immediately after failure.
-        return Err(write_error(unsafe { GetLastError() }));
+        return Err(write_error(win32_error("CredWriteW")));
     }
     Ok(())
 }
@@ -69,12 +81,16 @@ impl Drop for ReadBuffer {
 }
 
 pub(super) fn get(handle: Handle) -> Result<Secret, StoreError> {
+    #[cfg(all(test, windows))]
+    READ_ERROR.set(None);
     let name = target(handle);
     let mut raw = ptr::null_mut();
     // SAFETY: name is terminated and live, raw is a writable output slot.
     if unsafe { CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) } == 0 {
-        // SAFETY: read this thread's last error immediately after failure.
-        return Err(lookup_error(unsafe { GetLastError() }));
+        let code = win32_error("CredReadW");
+        #[cfg(all(test, windows))]
+        READ_ERROR.set(Some(code));
+        return Err(lookup_error(code));
     }
     let buffer = ReadBuffer(NonNull::new(raw).ok_or(StoreError::Unavailable)?);
     // SAFETY: success returned a non-null credential owned by buffer.
@@ -94,8 +110,7 @@ pub(super) fn delete(handle: Handle) -> Result<(), StoreError> {
     let name = target(handle);
     // SAFETY: name remains live and NUL-terminated throughout the call.
     if unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
-        // SAFETY: read this thread's last error immediately after failure.
-        return Err(lookup_error(unsafe { GetLastError() }));
+        return Err(lookup_error(win32_error("CredDeleteW")));
     }
     Ok(())
 }
@@ -103,13 +118,21 @@ pub(super) fn delete(handle: Handle) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION;
 
     #[test]
     fn only_lookup_absence_means_missing() {
         assert_eq!(lookup_error(ERROR_NOT_FOUND), StoreError::Missing);
         assert_eq!(write_error(ERROR_NOT_FOUND), StoreError::Unavailable);
         assert_eq!(write_error(ERROR_DISK_FULL), StoreError::Full);
+        assert_eq!(
+            lookup_error(ERROR_NO_SUCH_LOGON_SESSION),
+            StoreError::Unavailable
+        );
         assert_eq!(lookup_error(u32::MAX), StoreError::Unavailable);
         assert_eq!(write_error(u32::MAX), StoreError::Unavailable);
     }
 }
+
+#[cfg(all(test, windows))]
+mod credential_manager;

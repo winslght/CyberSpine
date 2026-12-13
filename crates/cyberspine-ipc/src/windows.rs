@@ -14,15 +14,15 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-        INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT,
     },
     System::Pipes::{
@@ -36,6 +36,23 @@ use windows_sys::Win32::{
 pub type Server = ReadServer<PipeListener>;
 pub type Client = ReadClient<PipePath>;
 
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {
+        #[cfg(any(test, feature = "test-support"))]
+        eprintln!($($arg)*);
+    };
+}
+
+fn report_error(_operation: &'static str, error: io::Error) -> io::Error {
+    diagnostic!(
+        "pipe operation={} kind={:?} win32={:?}",
+        _operation,
+        error.kind(),
+        error.raw_os_error()
+    );
+    error
+}
+
 pub struct PipeListener {
     endpoints: Mutex<[(Role, Arc<File>); 2]>,
     server_session: u32,
@@ -45,6 +62,9 @@ fn session(pid: u32) -> Option<u32> {
     let mut id = 0;
     // SAFETY: the output is a live writable DWORD for this synchronous call.
     let ok = unsafe { ProcessIdToSessionId(pid, &mut id) };
+    if ok == 0 {
+        report_error("ProcessIdToSessionId", io::Error::last_os_error());
+    }
     (ok != 0 && id != u32::MAX).then_some(id)
 }
 
@@ -59,6 +79,7 @@ impl Server {
             .verify_audit_chain()
             .map_err(|_| io::Error::other("Invalid IPC audit"))?;
         let server_session = session(std::process::id()).ok_or(io::ErrorKind::PermissionDenied)?;
+        diagnostic!("pipe server_session={server_session}");
         let acl = pipe::user_acl(sid)?;
         let endpoints = [
             (Role::Ui, create(&acl, Role::Ui, &ui)?),
@@ -94,7 +115,10 @@ fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
             null_mut(),
         ) == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(report_error(
+                "ConvertSecurityDescriptor",
+                io::Error::last_os_error(),
+            ));
         }
         let attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -116,7 +140,7 @@ fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
         // SAFETY: release the converted descriptor once, even on create failure.
         LocalFree(descriptor);
         if handle == INVALID_HANDLE_VALUE {
-            return Err(error);
+            return Err(report_error("CreateNamedPipeW", error));
         }
         // SAFETY: transfer sole ownership of the valid pipe handle to File.
         Ok(Arc::new(File::from_raw_handle(handle)))
@@ -133,18 +157,30 @@ impl Listener for PipeListener {
         let mut pid = 0;
         // SAFETY: live server handle and writable DWORD, borrowed synchronously.
         let ok = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
+        if ok == 0 {
+            report_error("GetNamedPipeClientProcessId", io::Error::last_os_error());
+        }
         let pid = (ok != 0 && pid != 0).then_some(pid);
         let mut id = 0;
         // SAFETY: same connected handle and a separate live DWORD output.
         let ok = unsafe { GetNamedPipeClientSessionId(handle, &mut id) };
+        if ok == 0 {
+            report_error("GetNamedPipeClientSessionId", io::Error::last_os_error());
+        }
         let pipe_session_id = (ok != 0 && id != u32::MAX).then_some(id);
+        let session_id = pid.and_then(session);
+        diagnostic!(
+            "pipe identity pid_present={} process_session={session_id:?} pipe_session={pipe_session_id:?} expected_session={}",
+            pid.is_some(),
+            self.server_session
+        );
         PeerIdentity {
             boundary: admission::Boundary::NamedPipe {
                 server_session: self.server_session,
             },
             facts: admission::Facts {
                 pid,
-                session_id: pid.and_then(session),
+                session_id,
                 pipe_session_id,
                 ..admission::Facts::default()
             },
@@ -186,14 +222,19 @@ impl PipeListener {
                 let err = io::Error::last_os_error();
                 match err.raw_os_error().map(|e| e as u32) {
                     Some(ERROR_PIPE_CONNECTED) => {
+                        diagnostic!(
+                            "pipe accept role={} win32={ERROR_PIPE_CONNECTED}",
+                            role.actor()
+                        );
                         return Ok((*role, Connection::new(file.clone(), true)));
                     }
                     Some(ERROR_PIPE_LISTENING) => continue,
                     Some(ERROR_NO_DATA) => {
                         // Client opened and closed before accept.
+                        diagnostic!("pipe accept reason=early_close win32={ERROR_NO_DATA}");
                         disconnect(file)?;
                     }
-                    _ => return Err(err),
+                    _ => return Err(report_error("ConnectNamedPipe", err)),
                 }
             }
             sleep(Duration::from_millis(10));
@@ -204,7 +245,10 @@ impl PipeListener {
 fn disconnect(file: &File) -> io::Result<()> {
     // SAFETY: caller owns the server instance for this exchange.
     if unsafe { DisconnectNamedPipe(file.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(report_error(
+            "DisconnectNamedPipe",
+            io::Error::last_os_error(),
+        ));
     }
     Ok(())
 }
@@ -243,17 +287,23 @@ impl Connector for PipePath {
             {
                 Ok(file) => break file,
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                    pause(start, FRAME_TIMEOUT)?
+                    if let Err(timeout) = pause(start, FRAME_TIMEOUT) {
+                        diagnostic!("pipe operation=open reason=deadline win32={ERROR_PIPE_BUSY}");
+                        return Err(timeout);
+                    }
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(report_error("open", e)),
             }
         };
-        (self.verify_server)(&file)?;
+        (self.verify_server)(&file).map_err(|e| report_error("verify_server", e))?;
         // SAFETY: live client handle and mode pointer, no optional parameters.
         if unsafe { SetNamedPipeHandleState(file.as_raw_handle(), &PIPE_NOWAIT, null(), null()) }
             == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(report_error(
+                "SetNamedPipeHandleState",
+                io::Error::last_os_error(),
+            ));
         }
         Ok(Connection::new(Arc::new(file), false))
     }
@@ -294,15 +344,55 @@ impl FrameStream for Connection {
     }
 }
 
+fn read_pipe(file: &File, bytes: &mut [u8]) -> io::Result<usize> {
+    let mut count = 0;
+    let len = bytes.len().min(u32::MAX as usize) as u32;
+    // SAFETY: the live handle is synchronous and the writable slice and count
+    // remain valid for the call. No OVERLAPPED state is used.
+    if unsafe {
+        ReadFile(
+            file.as_raw_handle(),
+            bytes.as_mut_ptr(),
+            len,
+            &mut count,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(count as usize)
+}
+
 impl Read for Connection {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         let start = Instant::now();
+        // File::read maps ERROR_NO_DATA through BrokenPipe to EOF. On a
+        // connected NOWAIT pipe this code also means the writer has yet to
+        // supply bytes. Preserve the raw code to retry within the frame budget.
         loop {
-            match self.file.as_ref().read(bytes) {
+            match read_pipe(&self.file, bytes) {
                 Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
-                    pause(start, self.remaining.get())?
+                    if let Err(timeout) = pause(start, self.remaining.get()) {
+                        diagnostic!(
+                            "pipe operation=ReadFile server_end={} reason=deadline win32={ERROR_NO_DATA}",
+                            self.server
+                        );
+                        return Err(timeout);
+                    }
                 }
-                result => return result,
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    let operation = if self.server {
+                        "ReadFile(server)"
+                    } else {
+                        "ReadFile(client)"
+                    };
+                    return Err(report_error(operation, e));
+                }
             }
         }
     }
@@ -313,8 +403,12 @@ impl Write for Connection {
         let start = Instant::now();
         loop {
             match self.file.as_ref().write(bytes) {
-                Ok(0) if !bytes.is_empty() => pause(start, FRAME_TIMEOUT)?,
-                result => return result,
+                Ok(0) if !bytes.is_empty() => {
+                    pause(start, FRAME_TIMEOUT)
+                        .map_err(|e| report_error("WriteFile(no_progress)", e))?;
+                }
+                Ok(n) => return Ok(n),
+                Err(e) => return Err(report_error("WriteFile", e)),
             }
         }
     }
@@ -329,7 +423,14 @@ impl Write for Connection {
         self.remaining.set(FRAME_TIMEOUT);
         match self.read(&mut [0]) {
             Ok(0) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                ) =>
+            {
+                Ok(())
+            }
             Err(e) => Err(e),
             Ok(_) => Err(io::ErrorKind::InvalidData.into()),
         }
@@ -348,7 +449,24 @@ impl Drop for Connection {
 mod tests {
     use super::*;
     use cyberspine_agent::Agent;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    struct AuditDirectory(std::path::PathBuf);
+
+    impl Drop for AuditDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tokens() -> (Token, Token) {
+        let mut mcp = [0; 32];
+        let mut ui = [0; 32];
+        getrandom::fill(&mut mcp).unwrap();
+        getrandom::fill(&mut ui).unwrap();
+        (mcp, ui)
+    }
 
     fn same_process(file: &File) -> io::Result<()> {
         let mut pid = 0;
@@ -366,14 +484,21 @@ mod tests {
     #[ignore = "requires a Windows test account with CYBERSPINE_TEST_USER_SID"]
     fn first_instance_and_both_roles() {
         let sid = std::env::var("CYBERSPINE_TEST_USER_SID").unwrap();
-        let mut mcp = [0; 32];
-        let mut ui = [0; 32];
-        getrandom::fill(&mut mcp).unwrap();
-        getrandom::fill(&mut ui).unwrap();
+        let (mcp, ui) = tokens();
         let bind = |other| Server::bind_pipe(&sid, mcp, other, Store::open_in_memory().unwrap());
-        assert!(bind(mcp).is_err());
-        let server = bind(ui).unwrap();
-        assert!(bind(ui).is_err());
+        assert!(matches!(bind(mcp), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("cyberspine-roles-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = AuditDirectory(dir);
+        let path = dir.0.join("audit.db");
+        let server = Server::bind_pipe(&sid, mcp, ui, Store::open(&path).unwrap()).unwrap();
+        assert!(matches!(bind(ui), Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)));
+        diagnostic!("pipe first_instance reason=occupied win32={ERROR_ACCESS_DENIED}");
         let ui_client = Client::open_pipe(Role::Ui, ui, same_process);
         let mcp_client = Client::open_pipe(Role::Mcp, mcp, same_process);
         let (done, finished) = std::sync::mpsc::channel();
@@ -389,24 +514,52 @@ mod tests {
             );
             done.send(()).unwrap();
         });
-        assert!(ui_client.probe());
         let mut wrong_token = Client::open_pipe(Role::Ui, ui, same_process);
         wrong_token.token = mcp;
-        assert!(!wrong_token.probe());
-        assert!(!mcp_client.probe());
-        assert!(mcp_client.sensors().is_some());
-        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ui_ready = ui_client.probe();
+        let wrong_token_ready = wrong_token.probe();
+        let mcp_ready = mcp_client.probe();
+        let mcp_read = mcp_client.sensors().is_some();
+        let finished = finished.recv_timeout(Duration::from_secs(10));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut entries = db
+            .prepare("SELECT actor, action, subject FROM audit ORDER BY id")
+            .unwrap();
+        let mut rows = entries.query([]).unwrap();
+        for (role, action, reason) in [
+            ("ui", "ipc_accepted", "request"),
+            ("ui", "ipc_rejected", "authentication"),
+            ("mcp", "ipc_rejected", "invalid_request"),
+            ("mcp", "ipc_accepted", "request"),
+        ] {
+            let row = rows.next().unwrap().expect("missing IPC audit row");
+            let actual = (
+                row.get_ref(0).unwrap().as_str().unwrap(),
+                row.get_ref(1).unwrap().as_str().unwrap(),
+                row.get_ref(2).unwrap().as_str().unwrap(),
+            );
+            diagnostic!(
+                "pipe audit role={} action={} reason={}",
+                actual.0,
+                actual.1,
+                actual.2
+            );
+            assert_eq!(actual, (role, action, reason));
+        }
+        assert!(rows.next().unwrap().is_none());
+        finished.unwrap();
         worker.join().unwrap();
+        assert!(ui_ready, "valid UI probe failed");
+        assert!(!wrong_token_ready, "wrong-role token accepted on UI");
+        assert!(!mcp_ready, "UI probe accepted on MCP");
+        assert!(mcp_read, "valid MCP read failed");
     }
 
     #[test]
     #[ignore = "requires a Windows test account with CYBERSPINE_TEST_USER_SID"]
     fn real_pipe_refuses_mismatched_expected_session() {
         let sid = std::env::var("CYBERSPINE_TEST_USER_SID").unwrap();
-        let mut mcp = [0; 32];
-        let mut ui = [0; 32];
-        getrandom::fill(&mut mcp).unwrap();
-        getrandom::fill(&mut ui).unwrap();
+        let (mcp, ui) = tokens();
         let mut server =
             Server::bind_pipe(&sid, mcp, ui, Store::open_in_memory().unwrap()).unwrap();
         let actual = server.listener.server_session;
@@ -421,14 +574,52 @@ mod tests {
             assert_eq!(peer.facts.pid, Some(std::process::id()));
             assert_eq!(peer.facts.session_id, Some(actual));
             assert_eq!(peer.facts.pipe_session_id, Some(actual));
-            assert!(
-                matches!(server.authorize(&mut stream, role, &peer, server.timeout, Instant::now),
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied)
-            );
+            let Err(err) =
+                server.authorize(&mut stream, role, &peer, server.timeout, Instant::now)
+            else {
+                panic!("authorization accepted a mismatched session");
+            };
+            let err = report_error("authorize(mismatched_session)", err);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            diagnostic!("pipe refused reason=session_mismatch actual_session={actual}");
+            drop(stream);
             done.send(()).unwrap();
         });
         assert!(!client.probe());
         finished.recv_timeout(Duration::from_secs(10)).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Windows test account with CYBERSPINE_TEST_USER_SID"]
+    fn empty_nowait_pipe_waits_for_frame_deadline() {
+        let sid = std::env::var("CYBERSPINE_TEST_USER_SID").unwrap();
+        let (mcp, ui) = tokens();
+        let server = Server::bind_pipe(&sid, mcp, ui, Store::open_in_memory().unwrap()).unwrap();
+        let client = Client::open_pipe(Role::Ui, ui, same_process);
+        let mut client_stream = client.endpoint.connect().unwrap();
+        let (_, mut server_stream) = server.listener.accept().unwrap();
+
+        // Keep both handles open and send no bytes while each read is pending.
+        let timeout = Duration::from_millis(100);
+        for stream in [&mut client_stream, &mut server_stream] {
+            let raw = read_pipe(&stream.file, &mut [0]).unwrap_err();
+            let raw = report_error("ReadFile(empty_connected_pipe)", raw);
+            assert_eq!(raw.raw_os_error(), Some(ERROR_NO_DATA as i32));
+            let start = Instant::now();
+            let err = read_frame(stream, MAX_REQUEST, timeout, Instant::now).unwrap_err();
+            let err = report_error("read_frame(empty)", err);
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() >= timeout);
+        }
+        write_frame(&mut client_stream, &serde_json::json!({}), MAX_REQUEST).unwrap();
+        let frame = read_frame(&mut server_stream, MAX_REQUEST, FRAME_TIMEOUT, Instant::now)
+            .expect("frame after idle read failed");
+        assert!(frame == b"{}");
+        drop(client_stream);
+        server_stream
+            .flush()
+            .expect("peer close was not recognized");
+        diagnostic!("pipe idle_read reason=deadline recovery=frame_received");
     }
 }
