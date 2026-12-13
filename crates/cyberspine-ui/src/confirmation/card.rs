@@ -32,6 +32,16 @@ impl CardStatus {
             Self::AlreadyDecided(_) => "Review already decided",
         }
     }
+
+    pub fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::NoPending => "暂无待确认动作",
+            Self::Unavailable => "待确认动作状态不可用",
+            Self::Pending => "等待确认",
+            Self::Expired => "确认已过期",
+            Self::AlreadyDecided(_) => "确认已处理",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
-use cyberspine_ui::resident_status::ResidentStatusCard;
+use cyberspine_ui::status_window::StatusWindowCard;
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -37,6 +37,55 @@ fn text(style: TypeStyle, value: &'static str) -> Div {
         .child(value)
 }
 
+fn render_card(card: StatusWindowCard, tokens: FluentTokens) -> Div {
+    let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
+    let typography = tokens.typography;
+    let title = card.title();
+    let surface = div()
+        .flex()
+        .flex_col()
+        .bg(color(tokens.colors.card))
+        .border_1()
+        .border_color(color(tokens.colors.stroke))
+        .rounded(px(f32::from(tokens.corners.overlay_px)))
+        .p(spacing[4])
+        .gap(spacing[2]);
+
+    let (heading, surface) = match card {
+        StatusWindowCard::Resident(card) => {
+            let [status, pending, latest] = card.lines;
+            (
+                typography.title,
+                surface
+                    .id("resident-status")
+                    .role(Role::Status)
+                    .aria_label(title)
+                    .child(text(typography.body_strong, status))
+                    .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
+                    .child(text(typography.caption, latest).text_color(color(card.colors.muted))),
+            )
+        }
+        StatusWindowCard::Confirmation(card) => (
+            typography.subtitle,
+            surface
+                .id("pending-confirmation")
+                .role(Role::Status)
+                .aria_label(title)
+                .child(
+                    text(typography.body, card.status.label_zh_cn())
+                        .text_color(color(tokens.colors.text_secondary)),
+                ),
+        ),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(spacing[2])
+        .child(text(heading, title))
+        .child(surface)
+}
+
 struct StatusWindow {
     opaque: bool,
 }
@@ -49,26 +98,6 @@ impl Render for StatusWindow {
         };
         let tokens = FluentTokens::for_theme(theme);
         let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
-        let typography = tokens.typography;
-
-        // The host has no resident connection yet.
-        let card = ResidentStatusCard::project(None, theme);
-        let [status, pending, latest] = card.lines;
-        let rows = div()
-            .flex()
-            .flex_col()
-            .id("resident-status")
-            .role(Role::Status)
-            .aria_label(card.title)
-            .bg(color(card.colors.surface))
-            .border_1()
-            .border_color(color(tokens.colors.stroke))
-            .rounded(px(f32::from(tokens.corners.overlay_px)))
-            .p(spacing[4])
-            .gap(spacing[2])
-            .child(text(typography.body_strong, status))
-            .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
-            .child(text(typography.caption, latest).text_color(color(card.colors.muted)));
 
         let mut root = div()
             .flex()
@@ -76,10 +105,13 @@ impl Render for StatusWindow {
             .size_full()
             .p(spacing[6])
             .gap(spacing[4])
-            .font_family(typography.font_family)
-            .text_color(color(card.colors.text))
-            .child(text(typography.title, card.title))
-            .child(rows);
+            .font_family(tokens.typography.font_family)
+            .text_color(color(tokens.colors.text_primary))
+            .children(
+                StatusWindowCard::startup(theme)
+                    .into_iter()
+                    .map(|card| render_card(card, tokens)),
+            );
         if self.opaque {
             root = root.bg(color(tokens.mica_solid_fallback()));
         }
@@ -94,10 +126,10 @@ pub fn run() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(520.), px(320.)),
+                size(px(520.), px(360.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(360.), px(260.))),
+            window_min_size: Some(size(px(360.), px(340.))),
             window_background: if opaque {
                 WindowBackgroundAppearance::Opaque
             } else {
