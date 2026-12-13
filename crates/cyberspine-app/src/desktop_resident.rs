@@ -10,12 +10,13 @@ use cyberspine_agent::{
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
+use cyberspine_cognition::wake_gate::situation::{SituationDecision, SituationReason};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
     ConsoleShutdown, DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
     DismissalRejectReason, DismissalRequest, Listener, PendingReviewItem, ReadServer,
-    ReviewExpiryBucket, ReviewFeedProvider, StoppableListener,
+    ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -26,7 +27,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -228,6 +229,21 @@ where
         }
         use_reviews(&mut host, &mut reviews, now.unix_ms)
     }
+
+    fn live_idle_host(&self) -> Option<(MutexGuard<'_, Host>, Clock)> {
+        let host = self.host.lock().ok()?;
+        let (now, session) = (self.observe)()?;
+        let policy = host.policy();
+        if session != Session::Unlocked
+            || policy.recovery().is_some()
+            || !policy.may_collect(SourceId::IdleTime)
+            || !now.valid_offset()
+            || policy.high_water_ms().is_some_and(|ms| now.unix_ms < ms)
+        {
+            return None;
+        }
+        Some((host, now))
+    }
 }
 
 impl<F> DismissalHandler for DesktopProviders<F>
@@ -291,19 +307,41 @@ where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
     fn daily_focus(&self) -> Option<DailyFocusSummary> {
-        let host = self.host.lock().ok()?;
-        let (now, session) = (self.observe)()?;
-        let policy = host.policy();
-        if session != Session::Unlocked
-            || policy.recovery().is_some()
-            || !policy.may_collect(SourceId::IdleTime)
-            || !now.valid_offset()
-            || policy.high_water_ms().is_some_and(|ms| now.unix_ms < ms)
-        {
-            return None;
-        }
+        let (host, now) = self.live_idle_host()?;
         // IPC re-exports the sensing summary, so every coarse field passes through.
         Some(host.daily_focus(now))
+    }
+}
+
+impl<F> SituationProvider for DesktopProviders<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn situation(&self) -> Option<SituationStatus> {
+        use SituationDecision::*;
+        use SituationReason::*;
+        use SituationStatus::*;
+
+        let (host, _) = self.live_idle_host()?;
+        let assessment = host.desktop_status().situation?;
+        // Only the existing decision/reason codes cross the desktop boundary.
+        let status = match (assessment.decision, assessment.reason) {
+            (Quiet, ContextClear) => QuietContextClear,
+            (Quiet, Locked) => QuietLocked,
+            (Quiet, LongIdle) => QuietLongIdle,
+            (Quiet, ClockNotAdvanced) => QuietClockNotAdvanced,
+            (Watch, OfflineObserved) => WatchOfflineObserved,
+            (Watch, DismissalCooldown) => WatchDismissalCooldown,
+            (Watch, AlreadyEscalated) => WatchAlreadyEscalated,
+            (Watch, Recovering) => WatchRecovering,
+            (Escalate, OfflineSustained) => EscalateOfflineSustained,
+            (Unjudged, UnknownContext) => UnjudgedUnknownContext,
+            (Unjudged, EmptyTelemetry) => UnjudgedEmptyTelemetry,
+            (Unjudged, UnavailableTelemetry) => UnjudgedUnavailableTelemetry,
+            (Unjudged, StaleTelemetry) => UnjudgedStaleTelemetry,
+            _ => return None,
+        };
+        Some(status)
     }
 }
 
@@ -321,7 +359,8 @@ fn attach_desktop_providers<L: Listener>(
     server
         .with_dismissal_handler(desktop.clone())
         .with_review_feed_provider(desktop.clone())
-        .with_daily_focus_provider(desktop)
+        .with_daily_focus_provider(desktop.clone())
+        .with_situation_provider(desktop)
 }
 
 fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
@@ -523,18 +562,19 @@ mod tests {
     #[cfg(unix)]
     mod unix_ipc {
         use super::*;
-        use crate::desktop_resident::attach_desktop_providers;
+        use crate::desktop_resident::{StopListener, attach_desktop_providers};
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
             Client, DailyFocusSummary, DismissalActionKind, DismissalRejectReason, DismissalReply,
             DismissalRequest, DurationBucket, InterruptionBucket, PendingReviewItem,
-            ReviewExpiryBucket, Server,
+            ReviewExpiryBucket, Server, SituationStatus,
         };
         use cyberspine_store::Store;
         use std::{
             io::{Read, Write},
             os::unix::{fs::PermissionsExt, net::UnixStream},
             path::Path,
+            sync::atomic::AtomicBool,
             time::Duration,
         };
 
@@ -704,6 +744,70 @@ mod tests {
                 assert_eq!(read_focus(host.clone(), 1_000), None);
                 host.lock().unwrap().resume(at(1_000));
             }
+        }
+
+        #[test]
+        fn ui_situation_tracks_resident_polls_and_exposes_only_the_coarse_cooldown_reason() {
+            use SituationStatus::*;
+
+            let scratch = Scratch::new();
+            let host = Arc::new(Mutex::new(focus_host()));
+            let path = scratch.0.join("approvals.db");
+            let _reviews = WorkspaceReviews::open(&path, &[]).unwrap();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let observe = {
+                let elapsed = elapsed.clone();
+                move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
+            };
+            let provider = Host::read_provider_with_approvals(
+                &host,
+                Some(PendingReviews::open(&path).unwrap()),
+                observe.clone(),
+            )
+            .unwrap();
+            let server = attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe);
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    server
+                        .serve_coarse_until(&provider, || stop.load(Ordering::Relaxed))
+                        .unwrap();
+                });
+                let _stop = StopListener(&stop);
+                let situation = || ui.ui_resident_status().unwrap().situation;
+                assert_eq!(situation(), None);
+
+                host.lock()
+                    .unwrap()
+                    .record_dismissal(cyberspine_policy::ACTION_OPEN_WORKSPACE, at(0).unix_ms);
+                let offline = CoarseSignals {
+                    wifi: Some(WifiConnectivity::NotConnected),
+                    power: Some(PowerState::Battery),
+                }
+                .situation_signals();
+                for (ms, signals, expected) in [
+                    (0, SituationSignals::default(), UnjudgedUnavailableTelemetry),
+                    (1_000, offline, WatchOfflineObserved),
+                    (2_000, offline, WatchOfflineObserved),
+                    (3_000, offline, WatchDismissalCooldown),
+                ] {
+                    elapsed.store(ms, Ordering::Relaxed);
+                    poll_at(
+                        &mut host.lock().unwrap(),
+                        at(ms),
+                        ms,
+                        Session::Unlocked,
+                        signals,
+                        None,
+                    )
+                    .unwrap();
+                    // The UI client accepts only the fixed situation code.
+                    assert_eq!(situation(), Some(expected), "poll at {ms} ms");
+                }
+                host.lock().unwrap().pause(at(3_000), Pause::Sensing);
+                assert_eq!(situation(), None);
+            });
         }
 
         #[test]
