@@ -13,9 +13,9 @@ use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
-    ConsoleShutdown, DismissalActionKind, DismissalHandler, DismissalRejectReason,
-    DismissalRequest, Listener, PendingReviewItem, ReadServer, ReviewExpiryBucket,
-    ReviewFeedProvider, StoppableListener,
+    ConsoleShutdown, DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
+    DismissalRejectReason, DismissalRequest, Listener, PendingReviewItem, ReadServer,
+    ReviewExpiryBucket, ReviewFeedProvider, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -185,13 +185,13 @@ fn bind(
 
 type Host = ResidentController<Vec<DropAudit>>;
 
-struct DesktopReviews<F> {
+struct DesktopProviders<F> {
     host: Arc<Mutex<Host>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     observe: F,
 }
 
-impl<F> DesktopReviews<F>
+impl<F> DesktopProviders<F>
 where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
@@ -230,7 +230,7 @@ where
     }
 }
 
-impl<F> DismissalHandler for DesktopReviews<F>
+impl<F> DismissalHandler for DesktopProviders<F>
 where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
@@ -256,7 +256,7 @@ where
     }
 }
 
-impl<F> ReviewFeedProvider for DesktopReviews<F>
+impl<F> ReviewFeedProvider for DesktopProviders<F>
 where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
@@ -286,20 +286,42 @@ where
     }
 }
 
-fn attach_reviews<L: Listener>(
+impl<F> DailyFocusProvider for DesktopProviders<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn daily_focus(&self) -> Option<DailyFocusSummary> {
+        let host = self.host.lock().ok()?;
+        let (now, session) = (self.observe)()?;
+        let policy = host.policy();
+        if session != Session::Unlocked
+            || policy.recovery().is_some()
+            || !policy.may_collect(SourceId::IdleTime)
+            || !now.valid_offset()
+            || policy.high_water_ms().is_some_and(|ms| now.unix_ms < ms)
+        {
+            return None;
+        }
+        // IPC re-exports the sensing summary, so every coarse field passes through.
+        Some(host.daily_focus(now))
+    }
+}
+
+fn attach_desktop_providers<L: Listener>(
     server: ReadServer<L>,
     host: Arc<Mutex<Host>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
 ) -> ReadServer<L> {
-    let desktop = Arc::new(DesktopReviews {
+    let desktop = Arc::new(DesktopProviders {
         host,
         reviews,
         observe,
     });
     server
         .with_dismissal_handler(desktop.clone())
-        .with_review_feed_provider(desktop)
+        .with_review_feed_provider(desktop.clone())
+        .with_daily_focus_provider(desktop)
 }
 
 fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
@@ -359,7 +381,7 @@ where
     let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
     let observe = || Some((clock()?, session()));
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
-    let server = attach_reviews(server, Arc::clone(&host), reviews.clone(), observe);
+    let server = attach_desktop_providers(server, Arc::clone(&host), reviews.clone(), observe);
     let stop_listener = AtomicBool::new(false);
     let start = Instant::now();
     let (poll_result, listener_result) = thread::scope(|scope| {
@@ -471,7 +493,7 @@ fn poll_at(
 }
 
 #[cfg(test)]
-mod workspace_review_tests {
+mod tests {
     use super::{CoarseSignals, Host, SituationSignals, poll_at};
     use crate::coarse_sensing::PowerState;
     use cyberspine_agent::resident::{
@@ -499,13 +521,14 @@ mod workspace_review_tests {
     const REVIEW_MS: i64 = 60_000;
 
     #[cfg(unix)]
-    mod dismissals {
+    mod unix_ipc {
         use super::*;
-        use crate::desktop_resident::attach_reviews;
+        use crate::desktop_resident::attach_desktop_providers;
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
-            Client, DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest,
-            PendingReviewItem, ReviewExpiryBucket, Server,
+            Client, DailyFocusSummary, DismissalActionKind, DismissalRejectReason, DismissalReply,
+            DismissalRequest, DurationBucket, InterruptionBucket, PendingReviewItem,
+            ReviewExpiryBucket, Server,
         };
         use cyberspine_store::Store;
         use std::{
@@ -569,7 +592,7 @@ mod workspace_review_tests {
                 server: Server,
                 observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
             ) -> Server {
-                attach_reviews(
+                attach_desktop_providers(
                     server,
                     self.host.clone(),
                     Some(self.reviews.clone()),
@@ -602,6 +625,85 @@ mod workspace_review_tests {
         fn endpoint(scratch: &Scratch) -> Server {
             std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o700)).unwrap();
             Server::bind(&scratch.0).unwrap()
+        }
+
+        fn focus_host() -> Host {
+            Host::start_with_desktop(
+                at(0),
+                vec![],
+                Samples(VecDeque::new()),
+                PollSelection {
+                    foreground: false,
+                    idle: true,
+                },
+            )
+            .unwrap()
+        }
+
+        fn read_focus(host: Arc<Mutex<Host>>, ms: i64) -> Option<DailyFocusSummary> {
+            let scratch = Scratch::new();
+            let server = attach_desktop_providers(endpoint(&scratch), host, None, move || {
+                Some((at(ms), Session::Unlocked))
+            });
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            exchange(&server, || ui.daily_focus())
+        }
+
+        #[test]
+        fn daily_focus_provider_preserves_no_data() {
+            let host = Arc::new(Mutex::new(focus_host()));
+            assert_eq!(read_focus(host, 0), Some(DailyFocusSummary::NoData));
+        }
+
+        #[test]
+        fn daily_focus_provider_preserves_uncredited_gap() {
+            let mut host = focus_host();
+            host.poll_with_session(at(0), 0, Session::Unlocked).unwrap();
+            assert_eq!(
+                read_focus(Arc::new(Mutex::new(host)), 6_000),
+                Some(DailyFocusSummary::Summarized {
+                    total_focus: None,
+                    longest_stretch: None,
+                    interruptions: InterruptionBucket::None,
+                    has_unknown_gaps: true,
+                })
+            );
+        }
+
+        #[test]
+        fn daily_focus_provider_preserves_live_buckets() {
+            let mut host = focus_host();
+            for ms in (0..=60_000).step_by(1_000) {
+                host.poll_with_session(at(ms), ms, Session::Unlocked)
+                    .unwrap();
+            }
+            assert_eq!(
+                read_focus(Arc::new(Mutex::new(host)), 60_000),
+                Some(DailyFocusSummary::Summarized {
+                    total_focus: Some(DurationBucket::OneToFiveMinutes),
+                    longest_stretch: Some(DurationBucket::OneToFiveMinutes),
+                    interruptions: InterruptionBucket::None,
+                    has_unknown_gaps: false,
+                })
+            );
+        }
+
+        #[test]
+        fn daily_focus_provider_is_unavailable_before_start_and_during_pause() {
+            let starting = Host::new(at(0), None, Duration::ZERO, vec![]).unwrap();
+            assert_eq!(read_focus(Arc::new(Mutex::new(starting)), 0), None);
+
+            let mut host = focus_host();
+            for ms in [0, 1_000] {
+                host.poll_with_session(at(ms), ms, Session::Unlocked)
+                    .unwrap();
+            }
+            let host = Arc::new(Mutex::new(host));
+            for mode in [Pause::Sensing, Pause::Full] {
+                host.lock().unwrap().pause(at(1_000), mode);
+                assert_eq!(read_focus(host.clone(), 1_000), None);
+                host.lock().unwrap().resume(at(1_000));
+            }
         }
 
         #[test]
@@ -710,9 +812,10 @@ mod workspace_review_tests {
 
             let scratch = Scratch::new();
             let desktop = Desktop::new(&scratch.0);
-            let server = attach_reviews(endpoint(&scratch), desktop.host.clone(), None, || {
-                Some((at(2_000), Session::Unlocked))
-            });
+            let server =
+                attach_desktop_providers(endpoint(&scratch), desktop.host.clone(), None, || {
+                    Some((at(2_000), Session::Unlocked))
+                });
             let ui = Client::open_ui(&scratch.0).unwrap();
             let empty = exchange(&server, || ui.dismiss(desktop.request));
             assert_eq!(empty, Some(DismissalReply::Rejected(Unavailable)));
