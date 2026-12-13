@@ -1,4 +1,6 @@
-use super::{Clock, EscalationDraftAge, LIVE_MS, ResidentEscalationDraft};
+use super::{
+    Clock, EscalationDraftAge, EscalationDraftAvailability, LIVE_MS, ResidentEscalationDraft,
+};
 mod focus;
 
 use self::focus::DailyFocus;
@@ -27,6 +29,45 @@ pub struct SituationSignals {
     pub power: Power,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum DraftState {
+    #[default]
+    Empty,
+    Retained(LiveDraft),
+    Expired,
+    Unknown,
+}
+
+impl DraftState {
+    pub(super) fn current(self, clock: Clock) -> Option<ResidentEscalationDraft> {
+        match self {
+            Self::Retained(draft) => draft.current(clock),
+            _ => None,
+        }
+    }
+
+    pub(super) fn availability(self, clock: Clock) -> EscalationDraftAvailability {
+        use EscalationDraftAvailability::*;
+
+        match self {
+            Self::Empty => None,
+            Self::Expired => Expired,
+            Self::Unknown => Unknown,
+            Self::Retained(draft) => match draft.wall_age(clock) {
+                DraftAge::Current(_) => Present,
+                DraftAge::Expired => Expired,
+                DraftAge::Unknown => Unknown,
+            },
+        }
+    }
+}
+
+enum DraftAge {
+    Current(TimestampMs),
+    Expired,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct LiveDraft {
     advice: EscalationDraft,
@@ -46,12 +87,10 @@ impl fmt::Debug for LiveDraft {
 }
 
 impl LiveDraft {
-    pub(super) fn current(self, clock: Clock) -> Option<ResidentEscalationDraft> {
-        let age_ms = Self::retained_age_ms(
-            clock.unix_ms,
-            self.wall_ms,
-            self.recovered_at.map(|(_, wall)| wall),
-        )?;
+    fn current(self, clock: Clock) -> Option<ResidentEscalationDraft> {
+        let DraftAge::Current(age_ms) = self.wall_age(clock) else {
+            return None;
+        };
         let age = match age_ms {
             age if age < MINUTE_MS => EscalationDraftAge::UnderOneMinute,
             age if age < 10 * MINUTE_MS => EscalationDraftAge::OneToUnderTenMinutes,
@@ -64,25 +103,39 @@ impl LiveDraft {
         })
     }
 
-    fn retained_age_ms(
-        now: TimestampMs,
-        generated: TimestampMs,
-        recovered: Option<TimestampMs>,
-    ) -> Option<TimestampMs> {
-        let age = now.saturating_sub(generated);
-        ((0..DRAFT_MAX_AGE_MS).contains(&age)
-            && recovered.is_none_or(|at| now.saturating_sub(at) < DRAFT_RECOVERY_GRACE_MS))
-        .then_some(age)
+    fn wall_age(self, clock: Clock) -> DraftAge {
+        Self::age(
+            clock.unix_ms,
+            self.wall_ms,
+            self.recovered_at.map(|(_, wall)| wall),
+        )
     }
 
-    fn observe(&mut self, tick: TimestampMs, clock: Clock, reason: SituationReason) -> bool {
+    fn age(now: TimestampMs, generated: TimestampMs, recovered: Option<TimestampMs>) -> DraftAge {
+        let age = now.saturating_sub(generated);
+        if age < 0 {
+            DraftAge::Unknown
+        } else if age >= DRAFT_MAX_AGE_MS
+            || recovered.is_some_and(|at| now.saturating_sub(at) >= DRAFT_RECOVERY_GRACE_MS)
+        {
+            DraftAge::Expired
+        } else {
+            DraftAge::Current(age)
+        }
+    }
+
+    fn observe(mut self, tick: TimestampMs, clock: Clock, reason: SituationReason) -> DraftState {
         // ContextClear is the judge's confirmed recovery. Recovering and
         // skipped assessments leave the episode open. Record recovery once.
         if reason == SituationReason::ContextClear {
             self.recovered_at.get_or_insert((tick, clock.unix_ms));
         }
-        Self::retained_age_ms(tick, self.tick_ms, self.recovered_at.map(|(tick, _)| tick)).is_some()
-            && self.current(clock).is_some()
+        let tick_age = Self::age(tick, self.tick_ms, self.recovered_at.map(|(tick, _)| tick));
+        match (tick_age, self.wall_age(clock)) {
+            (DraftAge::Expired, _) | (_, DraftAge::Expired) => DraftState::Expired,
+            (DraftAge::Unknown, _) | (_, DraftAge::Unknown) => DraftState::Unknown,
+            (DraftAge::Current(_), DraftAge::Current(_)) => DraftState::Retained(self),
+        }
     }
 }
 
@@ -90,7 +143,7 @@ impl LiveDraft {
 pub(super) struct Perception {
     judge: SituationJudge,
     pub(super) situation: Option<SituationAssessment>,
-    pub(super) latest_draft: Option<LiveDraft>,
+    pub(super) latest_draft: DraftState,
     work: WorkSessionTracker,
     previous: Option<(TimestampMs, TimestampMs)>,
     last_sample: Option<SituationTelemetry>,
@@ -119,7 +172,7 @@ impl Perception {
     }
 
     pub(super) fn interrupt(&mut self) -> Option<WorkSessionEvent> {
-        self.latest_draft = None;
+        self.latest_draft = DraftState::Empty;
         self.interrupt_observations()
     }
 
@@ -208,15 +261,14 @@ impl Perception {
             .step_with_telemetry_and_draft(tick, telemetry, cooldown);
         self.situation = Some(assessment);
         if let Some(advice) = draft {
-            self.latest_draft = Some(LiveDraft {
+            self.latest_draft = DraftState::Retained(LiveDraft {
                 advice,
                 tick_ms: tick,
                 wall_ms: wall,
                 recovered_at: None,
             });
-        } else {
-            self.latest_draft
-                .take_if(|draft| !draft.observe(tick, clock, assessment.reason));
+        } else if let DraftState::Retained(draft) = self.latest_draft {
+            self.latest_draft = draft.observe(tick, clock, assessment.reason);
         }
 
         let state = match (context.session_lock, context.activity) {

@@ -23,7 +23,7 @@ pub use cyberspine_sensing::desktop::{PollSelection, PollSource, PollUnavailable
 pub use cyberspine_sensing::desktop::{WindowsPollSource, session_locked};
 use cyberspine_store::Retention;
 pub use perception::SituationSignals;
-use perception::{LiveDraft, Perception};
+use perception::{DraftState, Perception};
 use std::{
     collections::VecDeque,
     sync::{
@@ -58,7 +58,7 @@ impl PerceptionTickAge {
 pub struct DesktopStatus {
     /// The last situation judgement from the idle-enabled poll, if one ran.
     pub situation: Option<SituationAssessment>,
-    latest_draft: Option<LiveDraft>,
+    latest_draft: DraftState,
     pub wake_decision: Option<WakeReason>,
     /// The last gate decision, or the fixed fallback before the first decision.
     /// Read its stable code with `reason().code()` and display text with `line()`.
@@ -78,7 +78,7 @@ impl Default for DesktopStatus {
     fn default() -> Self {
         Self {
             situation: None,
-            latest_draft: None,
+            latest_draft: DraftState::Unknown,
             wake_decision: None,
             wake_explanation: fallback_wake_explanation(),
             pending_escalations: 0,
@@ -94,7 +94,38 @@ impl DesktopStatus {
     /// Read the retained advisory draft with its age at the time of the read.
     /// Pass the current clock even when no new desktop poll has run.
     pub fn latest_escalation_draft(&self, clock: Clock) -> Option<ResidentEscalationDraft> {
-        self.latest_draft?.current(clock)
+        self.latest_draft.current(clock)
+    }
+
+    /// Read only the availability bucket at the supplied current clock.
+    pub fn escalation_draft_availability(&self, clock: Clock) -> EscalationDraftAvailability {
+        self.latest_draft.availability(clock)
+    }
+}
+
+/// Coarse result of reading the resident's in-memory advisory draft state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EscalationDraftAvailability {
+    /// The resident has a draft within its retention limits.
+    Present,
+    /// The draft holder is empty.
+    None,
+    /// The draft reached a retention deadline.
+    Expired,
+    /// An attempted status read failed.
+    Unreadable,
+    /// There is no draft holder or the clock cannot establish retention.
+    Unknown,
+}
+
+impl EscalationDraftAvailability {
+    /// Classify a fallible status read, such as acquiring the resident's host lock.
+    /// An error means the status read failed. Its details are discarded.
+    pub fn from_status_read<E>(read: Result<DesktopStatus, E>, clock: Clock) -> Self {
+        match read {
+            Ok(status) => status.escalation_draft_availability(clock),
+            Err(_) => Self::Unreadable,
+        }
     }
 }
 
@@ -1003,6 +1034,50 @@ mod tests {
     }
 
     #[test]
+    fn escalation_draft_availability_distinguishes_an_empty_and_missing_holder() {
+        let host = ResidentController::new(noon(0), None, Duration::ZERO, vec![]).unwrap();
+        assert_eq!(
+            host.desktop_status().escalation_draft_availability(noon(0)),
+            EscalationDraftAvailability::Unknown,
+        );
+
+        let host =
+            ResidentController::start_with_desktop(noon(0), vec![], Samples::default(), IDLE_ONLY)
+                .unwrap();
+        assert_eq!(
+            host.desktop_status().escalation_draft_availability(noon(0)),
+            EscalationDraftAvailability::None,
+        );
+    }
+
+    #[test]
+    fn escalation_draft_availability_reports_a_failed_resident_read() {
+        use std::{
+            panic::{AssertUnwindSafe, catch_unwind},
+            sync::Mutex,
+        };
+
+        let host =
+            ResidentController::start_with_desktop(noon(0), vec![], Samples::default(), IDLE_ONLY)
+                .unwrap();
+        let host = Mutex::new(host);
+        let availability = || {
+            EscalationDraftAvailability::from_status_read(
+                host.lock().map(|host| host.desktop_status()),
+                noon(0),
+            )
+        };
+        assert_eq!(availability(), EscalationDraftAvailability::None);
+
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = host.lock().unwrap();
+            panic!("poison the resident status lock");
+        }));
+        assert!(failed.is_err());
+        assert_eq!(availability(), EscalationDraftAvailability::Unreadable);
+    }
+
+    #[test]
     fn escalation_draft_survives_the_telemetry_window_and_reports_its_age() {
         let mut host = ResidentController::start_with_desktop(
             noon(0),
@@ -1021,6 +1096,15 @@ mod tests {
         let before_gap = host.desktop_status();
         let first = before_gap.latest_escalation_draft(noon(8_000)).unwrap();
         assert_eq!(first.tick_seconds, 2);
+        assert_eq!(
+            before_gap.escalation_draft_availability(noon(8_000)),
+            EscalationDraftAvailability::Present
+        );
+        assert_eq!(
+            before_gap.escalation_draft_availability(noon(1_999)),
+            EscalationDraftAvailability::Unknown
+        );
+        assert_eq!(before_gap.latest_escalation_draft(noon(1_999)), None);
 
         // Exercise the no-poll read and a later poll reporting stale telemetry.
         assert_eq!(
@@ -1062,7 +1146,7 @@ mod tests {
             noon(0),
             vec![],
             Samples {
-                idle: [0; 8].into(),
+                idle: [0; 9].into(),
                 ..Samples::default()
             },
             IDLE_ONLY,
@@ -1088,6 +1172,22 @@ mod tests {
         assert_eq!(retained.tick_seconds, 2);
         assert_eq!(retained.age, EscalationDraftAge::TenMinutesOrMore);
         assert_eq!(status.latest_escalation_draft(noon(deadline)), None);
+        assert_eq!(
+            status.escalation_draft_availability(noon(deadline - 1)),
+            EscalationDraftAvailability::Present
+        );
+        assert_eq!(
+            status.escalation_draft_availability(noon(deadline)),
+            EscalationDraftAvailability::Expired
+        );
+
+        host.poll_with_coarse_signals(noon(deadline), deadline, Session::Unlocked, ONLINE)
+            .unwrap();
+        assert_eq!(
+            host.desktop_status()
+                .escalation_draft_availability(noon(deadline)),
+            EscalationDraftAvailability::Expired
+        );
     }
 
     #[test]
@@ -1168,13 +1268,32 @@ mod tests {
         assert_eq!(retained.age, EscalationDraftAge::TenMinutesOrMore);
         assert_eq!(status.latest_escalation_draft(noon(deadline)), None);
 
-        host.poll_with_coarse_signals(noon(deadline), deadline, Session::Unlocked, OFFLINE)
+        assert_eq!(
+            status.escalation_draft_availability(noon(deadline)),
+            EscalationDraftAvailability::Expired
+        );
+
+        let wall = noon(deadline - 1);
+        host.poll_with_coarse_signals(wall, deadline, Session::Unlocked, OFFLINE)
             .unwrap();
         assert_eq!(
             host.desktop_status().situation.unwrap().reason,
             AlreadyEscalated
         );
-        assert_eq!(host.desktop_status().latest_draft, None);
+        let status = host.desktop_status();
+        assert_eq!(status.latest_draft, DraftState::Expired);
+        assert_eq!(status.latest_escalation_draft(wall), None);
+        assert_eq!(
+            status.escalation_draft_availability(wall),
+            EscalationDraftAvailability::Expired
+        );
+
+        host.pause(noon(deadline), Pause::Sensing);
+        assert_eq!(
+            host.desktop_status()
+                .escalation_draft_availability(noon(deadline)),
+            EscalationDraftAvailability::None
+        );
     }
 
     #[test]
