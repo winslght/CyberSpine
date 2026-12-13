@@ -345,6 +345,42 @@ fn launch_resident(fixture: &Fixture) -> (Resident, Command) {
 
 #[cfg(unix)]
 #[test]
+fn status_probes_the_resident_and_reports_disconnection_after_exit() {
+    let fixture = Fixture::seeded();
+    let (resident, _) = launch_resident(&fixture);
+    let status = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+            .args(["--status", "--ipc"])
+            .arg(&fixture.dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let connected = status();
+    assert!(
+        connected.contains(" | Resident connected | "),
+        "{connected}"
+    );
+    assert!(
+        connected.ends_with(" | Wake decision reason unavailable. | Pending escalations unknown\n")
+    );
+
+    drop(resident);
+    let disconnected = status();
+    assert!(disconnected.contains(" | Resident not connected (resident probe failed) | "));
+    assert!(
+        disconnected
+            .ends_with(" | Wake decision reason unavailable. | Pending escalations unknown\n")
+    );
+
+    let store = Store::open(fixture.dir.join("state.db")).unwrap();
+    assert_eq!(store.verify_audit_chain().unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn resident_cli_serves_ask_only_on_ui_endpoint() {
     use cyberspine_ipc::{AskReply, Client};
 

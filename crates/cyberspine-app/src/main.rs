@@ -24,6 +24,7 @@ fn main() -> ExitCode {
             println!("cyberspine {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("--status") => print_status(&args[1..]),
         Some("--diagnose") => {
             println!(
                 "{}",
@@ -244,6 +245,8 @@ fn print_help() {
     println!(
         "CyberSpine — local fact and permission layer for AI agents\n\n\
          Usage:\n  \
+         cyberspine --status         Print a one-line local status summary\n  \
+         cyberspine --status --ipc DIR   Check the resident connection (Unix)\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
@@ -259,6 +262,31 @@ fn print_help() {
          cyberspine --mcp-stdio --store DB --sensors JSON   Serve audited agent reads\n  \
          cyberspine --version        Print version"
     );
+}
+
+fn print_status(args: &[String]) -> ExitCode {
+    let connection = match args {
+        [] => "not connected (no resident endpoint selected)",
+        #[cfg(unix)]
+        [flag, dir] if flag == "--ipc" => {
+            if cyberspine_ipc::Client::open_ui(dir.as_ref()).is_ok_and(|client| client.probe()) {
+                "connected"
+            } else {
+                "not connected (resident probe failed)"
+            }
+        }
+        _ => {
+            let ipc = if cfg!(unix) { " [--ipc DIR]" } else { "" };
+            eprintln!("Usage: cyberspine --status{ipc}");
+            return ExitCode::from(2);
+        }
+    };
+    println!(
+        "CyberSpine {} ({}) | Resident {connection} | Wake decision reason unavailable. | Pending escalations unknown",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+    );
+    ExitCode::SUCCESS
 }
 
 fn diagnose() -> serde_json::Value {
