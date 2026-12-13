@@ -1,11 +1,12 @@
+mod benchmark;
 mod fixture;
 
 use super::{
     Baseline, Harness, Metrics, Provider, Value, config, corpus, counts, json, replay,
-    shared::Timeline,
+    shared::{Label, Timeline},
 };
-use cyberspine_cognition::Outcome;
-use cyberspine_localmodel::llama::Llama;
+use cyberspine_cognition::{Error, Outcome};
+use cyberspine_localmodel::{Fake, llama::Llama};
 use fixture::Mode;
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,13 @@ const TOTAL: Duration = Duration::from_secs(60);
 const BASELINES: &str = include_str!("../../../../docs/local-mind-baselines.json");
 
 pub fn main(args: &[String]) {
+    let (benchmark, args) = match args {
+        [flag, rest @ ..] if flag == "--qwen-benchmark" => (true, rest),
+        _ => (false, args),
+    };
     let result = match args {
-        [flag] if flag == "--llama" => {
-            run(Llama, "llama_loopback", MAX_CASES, config().timeout, TOTAL)
-        }
+        [flag] if flag == "--llama" => run_selected(Llama, "llama_loopback", benchmark),
+        [flag] if benchmark && flag == "--fake" => run_selected(Fake, "in_process_fake", true),
         [flag, mode] if flag == "--fixture" => {
             let mode = match mode.as_str() {
                 "peak" => Mode::Peak,
@@ -34,17 +38,14 @@ pub fn main(args: &[String]) {
             } else {
                 Duration::ZERO
             };
-            let Ok((endpoint, server)) = fixture::start(mode, delay) else {
-                eprintln!("fixture unavailable");
-                std::process::exit(1);
+            let (endpoint, server) = match fixture::start(mode, delay) {
+                Ok(fixture) => fixture,
+                Err(error) => {
+                    eprintln!("fixture unavailable: {error}");
+                    std::process::exit(1);
+                }
             };
-            let mut report = run(
-                endpoint,
-                "loopback_fixture",
-                MAX_CASES,
-                config().timeout,
-                TOTAL,
-            );
+            let mut report = run_selected(endpoint, "loopback_fixture", benchmark);
             report["fixture"] = json!({"mode": args[1], "requests": server.finish()});
             report
         }
@@ -56,12 +57,24 @@ pub fn main(args: &[String]) {
     }
 }
 
+fn run_selected(provider: impl Provider, source: &str, benchmark: bool) -> Value {
+    run(
+        provider,
+        source,
+        MAX_CASES,
+        config().timeout,
+        TOTAL,
+        benchmark,
+    )
+}
+
 fn run(
     provider: impl Provider,
     source: &str,
     limit: usize,
     timeout: Duration,
     total: Duration,
+    benchmark: bool,
 ) -> Value {
     let limit = limit.min(MAX_CASES);
     let total = total.min(TOTAL);
@@ -75,7 +88,12 @@ fn run(
     let began = Instant::now();
     let deadline = began + total;
     let mut harness = Harness::new(provider, cfg);
-    'cases: for &(name, ticks) in corpus::CASES {
+    let cases = if benchmark {
+        benchmark::CASES
+    } else {
+        corpus::CASES
+    };
+    'cases: for &(name, ticks) in cases {
         if name == "validation" {
             let mut metrics = Metrics::default();
             replay(&mut Baseline, ticks, &mut metrics);
@@ -93,7 +111,9 @@ fn run(
                 before.prompt_tokens,
                 before.generated_tokens,
                 before.attempts,
+                before.missing_usage,
             );
+            let schema_valid_before = harness.schema_valid();
             let mismatches = natural.mismatches;
             let now = Instant::now();
             if now >= deadline {
@@ -121,8 +141,9 @@ fn run(
             } else {
                 None
             };
-            let reported = usage.attempts > previous.2 && usage.missing_usage == 0;
-            events.push(json!({
+            let attempted = usage.attempts > previous.2;
+            let reported = attempted && usage.missing_usage == previous.3;
+            let mut event = json!({
                 "timeline": name, "offset_ms": offset,
                 "expected": format!("{label:?}"), "actual": actual,
                 "matched": natural.mismatches == mismatches,
@@ -130,8 +151,24 @@ fn run(
                 "prompt_tokens": reported.then_some(usage.prompt_tokens - previous.0),
                 "generated_tokens": reported.then_some(usage.generated_tokens - previous.1),
                 "budget_pass": budget_error.is_none()
-            }));
-            abort = budget_error.or_else(|| result.err().map(|_| "inference_failed"));
+            });
+            if benchmark {
+                let due = matches!(label, Label::Due);
+                let escalated = matches!(result, Ok(Outcome::Escalated(_)));
+                event["attempted"] = json!(attempted);
+                event["schema_valid"] =
+                    json!(attempted.then(|| harness.schema_valid() > schema_valid_before));
+                event["label_correct"] =
+                    json!(budget_error.is_none() && result.is_ok() && escalated == due);
+                event["false_escalate"] = json!(!due && escalated);
+                event["missed_escalate"] = json!(due && !escalated);
+            }
+            events.push(event);
+            abort = budget_error.or(match result {
+                Ok(_) => None,
+                Err(Error::InvalidOutput | Error::Backoff) if benchmark => None,
+                Err(_) => Some("inference_failed"),
+            });
             if abort.is_some() {
                 break 'cases;
             }
@@ -144,8 +181,13 @@ fn run(
     if elapsed >= total && abort.is_none() {
         abort = Some("total_timeout");
     }
-    let comparison = compare(&natural, abort);
-    json!({
+    let comparison = if benchmark {
+        Value::Null
+    } else {
+        compare(&natural, abort)
+    };
+    let benchmark_summary = benchmark.then(|| benchmark::summary(&events));
+    let mut report = json!({
         "schema_version": 2, "source": source,
         "operator_observed": {"fan_noise": null, "power_watts": null},
         "limits": {"max_cases": limit, "max_concurrent_requests": 1,
@@ -155,7 +197,11 @@ fn run(
         "abort_reason": abort, "budget_pass": matches!(abort, None | Some("inference_failed")),
         "cases": counts(natural), "fault_injection": validation,
         "usage": harness.usage(), "events": events, "comparison": comparison
-    })
+    });
+    if let Some(summary) = benchmark_summary {
+        report["benchmark"] = summary;
+    }
+    report
 }
 
 fn compare(metrics: &Metrics, abort: Option<&str>) -> Value {
@@ -178,6 +224,67 @@ fn compare(metrics: &Metrics, abort: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cyberspine_localmodel::{Inference, Request, Response, Situation};
+
+    #[test]
+    fn qwen_corpus_is_balanced_and_scores_the_peak_fixture() {
+        let mut oracle = Metrics::default();
+        for &(_, ticks) in benchmark::CASES {
+            replay(&mut Baseline, ticks, &mut oracle);
+        }
+        assert_eq!(oracle.due, 13);
+        assert_eq!(oracle.mismatches, 0);
+        let report = run_selected(Fake, "in_process_fake", true);
+        assert_eq!(report["abort_reason"], Value::Null);
+        assert_eq!(report["benchmark"]["scheduled"], 26);
+        assert_eq!(report["benchmark"]["attempted"], 26);
+        assert_eq!(report["benchmark"]["schema_valid"], 26);
+        assert_eq!(report["benchmark"]["label_correct"], 23);
+        assert_eq!(report["benchmark"]["missed_escalates"], 3);
+        assert_eq!(report["benchmark"]["false_escalates"], 0);
+        assert_eq!(report["usage"]["prompt_tokens"], 2496);
+        assert_eq!(report["usage"]["generated_tokens"], 312);
+    }
+
+    #[test]
+    fn qwen_scores_invalid_content_and_continues_to_later_timelines() {
+        struct BrokenHigh;
+        impl Provider for BrokenHigh {
+            fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error> {
+                if request.current == Situation::AppA {
+                    return Ok(Inference {
+                        response: Response::decode(
+                            br#"{"assessment":"app-a","decision":"escalate"}"#,
+                        ),
+                        prompt_tokens: 90,
+                        generated_tokens: 10,
+                    });
+                }
+                if request.current != Situation::High {
+                    return Fake.infer(request, deadline);
+                }
+                Ok(Inference {
+                    response: Response::decode(br#"{"assessment":"high","decision":"unknown"}"#),
+                    prompt_tokens: 90,
+                    generated_tokens: 10,
+                })
+            }
+        }
+
+        let report = run_selected(BrokenHigh, "in_process_fake", true);
+        assert_eq!(report["abort_reason"], Value::Null);
+        assert_eq!(report["benchmark"]["scored"], 26);
+        assert_eq!(report["benchmark"]["false_escalates"], 1);
+        assert_eq!(report["events"][0]["schema_valid"], false);
+        assert_eq!(report["events"][0]["label_correct"], false);
+        assert_eq!(report["events"][0]["generated_tokens"], 10);
+        assert_eq!(report["events"][1]["actual"], "Backoff");
+        assert_eq!(report["events"][1]["attempted"], false);
+        assert_eq!(report["events"][1]["schema_valid"], Value::Null);
+        assert_eq!(report["events"][1]["generated_tokens"], Value::Null);
+        assert_eq!(report["events"][25]["schema_valid"], true);
+        assert_eq!(report["events"][25]["label_correct"], true);
+    }
 
     #[test]
     fn peak_matches_checked_fake_and_reports_rule_regression() {
@@ -188,6 +295,7 @@ mod tests {
             usize::MAX,
             Duration::MAX,
             Duration::MAX,
+            false,
         );
         assert_eq!(server.finish(), Some(35));
         let baseline: Value = serde_json::from_str(BASELINES).unwrap();
@@ -239,6 +347,7 @@ mod tests {
                 MAX_CASES,
                 config().timeout,
                 TOTAL,
+                false,
             );
             assert_eq!(server.finish(), Some(accepted));
             assert_eq!(report["usage"]["attempts"], 1);
@@ -266,7 +375,14 @@ mod tests {
         ] {
             let (endpoint, server) = fixture::start(Mode::Slow, TOTAL).unwrap();
             let began = Instant::now();
-            let report = run(endpoint, "loopback_fixture", MAX_CASES, timeout, total);
+            let report = run(
+                endpoint,
+                "loopback_fixture",
+                MAX_CASES,
+                timeout,
+                total,
+                false,
+            );
             assert_eq!(server.finish(), Some(1));
             assert!(began.elapsed() < config().timeout);
             assert_eq!(report["usage"]["attempts"], 1);
@@ -281,7 +397,14 @@ mod tests {
     #[test]
     fn case_limit_prevents_next_request() {
         let (endpoint, server) = fixture::start(Mode::Peak, Duration::ZERO).unwrap();
-        let report = run(endpoint, "loopback_fixture", 2, config().timeout, TOTAL);
+        let report = run(
+            endpoint,
+            "loopback_fixture",
+            2,
+            config().timeout,
+            TOTAL,
+            false,
+        );
         assert_eq!(server.finish(), Some(2));
         assert_eq!(report["abort_reason"], "case_limit");
         assert_eq!(report["budget_pass"], false);

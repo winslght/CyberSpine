@@ -215,6 +215,7 @@ pub struct Harness {
     calls: VecDeque<TimestampMs>,
     noise: VecDeque<TimestampMs>,
     usage: Usage,
+    schema_valid: u64,
     fixture_latency_ms: Option<u64>,
     deadline: Option<Instant>,
     stalled: Option<mpsc::Receiver<Result<Inference, Error>>>,
@@ -229,6 +230,7 @@ impl Harness {
             calls: VecDeque::new(),
             noise: VecDeque::new(),
             usage: Usage::default(),
+            schema_valid: 0,
             deadline: None,
             stalled: None,
         }
@@ -278,6 +280,11 @@ impl Harness {
         &self.usage
     }
 
+    /// Count timely completions whose content passed the provider's strict decoder.
+    pub fn schema_valid(&self) -> u64 {
+        self.schema_valid
+    }
+
     fn run(&mut self, request: Request) -> Result<Response, Error> {
         let start = Instant::now();
         let timeout = self.config.timeout.min(MAX_TIMEOUT);
@@ -305,6 +312,7 @@ impl Harness {
         let inference = result.inspect_err(|_| usage.missing_usage += 1)?;
         usage.prompt_tokens += u64::from(inference.prompt_tokens);
         usage.generated_tokens += u64::from(inference.generated_tokens);
+        self.schema_valid += u64::from(!late && inference.response.is_ok());
         if inference.prompt_tokens > self.config.max_prompt_tokens
             || inference.generated_tokens
                 > self.config.max_generated_tokens.min(MAX_GENERATED_TOKENS)

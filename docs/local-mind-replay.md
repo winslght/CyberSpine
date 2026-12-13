@@ -166,7 +166,40 @@ unreached. No requests contain fault labels.
   fill in fan noise and measured watts in a saved copy. Leave unobserved
   fields null. Do not include private content or raw server logs.
 
-## Future Qwen 0.5B comparison
+## Balanced Qwen 0.5B benchmark
+
+The benchmark has 26 prelabelled synthetic ticks across nine timelines. It
+expects 13 wakes and 13 no-wake outcomes. The timelines include oscillating
+load, a cooldown boundary, repeated peak suppression, availability gaps
+and foreground or session context. Load and context are closed categories
+from the existing projection. Several peak requests differ only in prior
+context, so the corpus measures a narrow synthetic rule.
+
+```sh
+cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --fake
+cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --fixture peak
+cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --llama
+```
+
+The first command exercises the scoring path in process. The second exercises
+the loopback fixture. The third uses a locally provisioned CPU llama.cpp
+server on `127.0.0.1:8080` with the existing prompt and completion schema.
+All three use the same harness, cognition loop and budget limits shown above.
+The benchmark continues after invalid content, with normal cognition
+backoff. Transport and budget failures stop the run. Inspect `abort_reason`
+and compare `scored` to `scheduled` before interpreting the reported accuracy.
+
+- Binary accuracy measures whether the top-level brain actually wakes.
+  Errors, including backoff, count as incorrect on scored ticks. The existing
+  `matched` field also checks the exact replay outcome, including cooldown.
+- Schema-valid rate uses attempted calls and the existing strict decoder.
+  A call skipped in backoff has no schema result. Tokens remain visible for
+  malformed content when the completion envelope reported usable counts.
+- Median and nearest-rank p95 use wall time on attempted ticks. The fake
+  has canned token counts and no model inference. Start-up is outside the
+  replay timer.
+
+## Running with a local Qwen server
 
 Use an isolated Windows machine with cached Cargo dependencies, a trusted
 local CPU build of llama.cpp and an already provisioned Qwen2.5-0.5B-Instruct
@@ -189,22 +222,20 @@ In a second PowerShell window at the workspace root, use a fresh output path.
 git rev-parse HEAD
 cargo test --offline --locked -p cyberspine-localmodel --example score
 if ($LASTEXITCODE) { throw 'Baseline check failed' }
-$json = cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --llama
+$json = cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --llama
 $status = $LASTEXITCODE
 if (!$json) { throw 'No evidence emitted' }
 $report = $json | ConvertFrom-Json
 $json | Out-File -Encoding utf8 -NoClobber qwen-run.json
 $report.usage
-$report.comparison
+$report.benchmark
 if ($status) { throw $report.abort_reason }
 ```
 
 Stop the server with Ctrl+C. Expect `source` to be `llama_loopback`,
-35 attempts and zero denied, missing, offline or rejected natural events.
-Check `budget_pass` even if the process exited successfully. Investigate
-incomplete runs before comparing misses, false alarms, repeats and
-mismatches with `rule.cases` and `fake.cases`. The intentional outage in
-`fault_injection` belongs to the rule fixture.
+26 scored ticks and 26 attempts if each tick reaches inference. Check
+`budget_pass` even if the process exits successfully. Compare the results
+with the in-process fake on the same corpus.
 
 The adapter requests native `/completion` with temperature zero, seed 42,
 a JSON schema and exactly `content`, `stop`, `truncated`, `tokens_evaluated`
