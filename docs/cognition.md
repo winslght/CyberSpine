@@ -90,6 +90,25 @@ The existing `CognitionLoop::step` receives a provider-admitted snapshot
 and has no input for the foreground metadata or trusted urgency. This
 increment exposes the scheduling seam for resident integration.
 
+### Coarse context at escalation
+
+For a cloud top brain, `CognitionLoop::step_with_context` accepts current
+`CoarseContext` and caller-authorized urgency. Validated local questions that pass the usual
+episode, retry and cooldown checks are evaluated in this order:
+
+1. Offline defers cloud escalation, including urgent questions (`offline_deferred`).
+2. Locked or idle for at least five minutes suppresses a non-urgent question
+   (`locked_suppressed` or `long_idle_suppressed`).
+3. Battery raises the minimum confidence from 0 to 100 on the 0–1,000 scale
+   (`battery_threshold` below the new minimum).
+
+Use `Activity::idle_for` to bucket a known idle duration. Each `Unknown`
+adds no constraint. The default context is all unknown. A hold returns
+`Outcome::Suppressed` with a fixed explanation line containing its reason code.
+The loop updates the validated local summary. Each later attempt requires a
+fresh question and evidence. The top-brain request carries no coarse context.
+Resident adoption and sourcing these observations are outside this increment.
+
 ## Historical evidence
 
 Fact validity limits admission and disclosure, including each retry. A plan

@@ -2,8 +2,10 @@
 
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 
+mod context;
 mod explanation;
 use WakeReason::*;
+pub use context::{Activity, CoarseContext, Connectivity, Power};
 pub use explanation::{CoalescedCount, WakeExplanation, WakeReason};
 
 const BUCKET_DWELL_MS: TimestampMs = 5_000;
