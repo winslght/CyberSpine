@@ -6,6 +6,7 @@ use cyberspine_cognition::wake_gate::{
     CoalescedCount, DesktopSignals, WakeDecision, WakeExplanation, WakeGate, WakeRequest,
 };
 use cyberspine_core::PrivacyLevel;
+use cyberspine_policy::ACTION_OPEN_WORKSPACE;
 use cyberspine_resident::JobAdmission;
 use cyberspine_sensing::desktop::DesktopAdapter;
 use cyberspine_sensing::desktop::{FOREGROUND_APP, FOREGROUND_SOURCE, IDLE_SOURCE, IDLE_STATE};
@@ -311,12 +312,21 @@ impl<A: AuditSink> ResidentController<A> {
     /// The wake gate requires both a foreground change and active idle state.
     pub fn take_active_foreground_review(&mut self, session: Session) -> Result<bool, Error> {
         let selection = self.desktop_selection();
+        let now = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.last_poll.map(|(_, wall)| wall));
         let has_edge = !self.drain_escalation_intents().is_empty();
         Ok(has_edge
             && self.policy.job_admission(session) == JobAdmission::Open
             && selection.foreground
             && selection.idle
-            && !self.agent.state()?.sensitive.is_lockdown())
+            && !self.agent.state()?.sensitive.is_lockdown()
+            && now.is_some_and(|now| {
+                self.agent
+                    .cognition
+                    .allows_proposal(ACTION_OPEN_WORKSPACE, now)
+            }))
     }
 
     pub(super) fn is_desktop_source(&self, id: SourceId) -> bool {
@@ -473,6 +483,54 @@ mod tests {
         Clock {
             unix_ms: CLOCK.unix_ms + ms,
             ..CLOCK
+        }
+    }
+
+    #[test]
+    fn active_foreground_review_obeys_dismissal_cooldown() {
+        let at = |ms: i64| Clock {
+            // Noon UTC stays outside the default quiet hours.
+            unix_ms: 43_200_000 + ms,
+            offset_minutes_east: 0,
+        };
+        let cases = [
+            (ACTION_OPEN_WORKSPACE, 1, false),
+            ("other_action", 1, true),
+            (ACTION_OPEN_WORKSPACE, 0, true),
+            (ACTION_OPEN_WORKSPACE, 60_001, true),
+        ];
+        for (kind, dismissed_at, allowed) in cases {
+            let mut host = ResidentController::start_with_desktop(
+                at(0),
+                vec![],
+                Samples {
+                    apps: ["A.exe", "B.exe"].into(),
+                    idle: [0; 2].into(),
+                },
+                PollSelection {
+                    foreground: true,
+                    idle: true,
+                },
+            )
+            .unwrap();
+            host.poll_with_session(at(59_000), 0, Session::Unlocked)
+                .unwrap();
+            // In the rollback case the dismissal clock is ahead of the next
+            // poll, while the poll sequence itself still passes resident policy.
+            host.record_dismissal(kind, at(dismissed_at).unix_ms);
+            host.poll_with_session(at(60_000), 1_000, Session::Unlocked)
+                .unwrap();
+            assert_eq!(
+                host.policy.job_admission(Session::Unlocked),
+                JobAdmission::Open
+            );
+            assert_eq!(host.desktop_status().pending_escalations, 1);
+            assert_eq!(
+                host.take_active_foreground_review(Session::Unlocked)
+                    .unwrap(),
+                allowed,
+                "dismissed {kind} at offset {dismissed_at} ms"
+            );
         }
     }
 
