@@ -108,7 +108,7 @@ impl Workspace {
             }
             report.stderr_truncated =
                 !report.stderr_complete || report.stderr_bytes > STDERR_LIMIT as u64;
-            report.finish();
+            report.finish(start);
             Ok(report)
         })
     }

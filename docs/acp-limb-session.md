@@ -42,6 +42,22 @@ truncation flags, phase, permission and update counts, cancellation and
 cleanup. Keep paths, identifiers, prompts, diagnostics and transient handler
 data out of audit. The resident caller owns correlation and persistence.
 
+Call `Report::receipt(LimbKind::Codex)` or `Report::receipt(LimbKind::Agy)`
+with the limb kind from trusted configuration. The returned
+`OutcomeReceipt` contains the limb, outcome code, a monotonic duration
+bucket (<1s, 1s to <10s, 10s to <60s, or ≥60s) and the UTC epoch hour at
+finalization. The UTC hour is absent if the clock predates the epoch.
+Its display form is one ASCII sentence of at most 120 bytes with no
+trailing newline or payload fields.
+
+`Completed` requires a validated ACP `end_turn` and successful cleanup.
+It confirms protocol turn completion. The resident caller owns verification
+of any external task effects. Disconnects and invalid protocol responses
+yield `Unknown`. A refusal, ACP limit stop, or explicit adapter failure
+yields `Failed`. Deadline stops yield `Timeout`, and local and peer
+cancellations yield `Cancelled`. Preflight and spawn errors return before
+a session report exists.
+
 ## Containment contract
 
 * Rebuild the command from a trusted absolute executable and arguments.
