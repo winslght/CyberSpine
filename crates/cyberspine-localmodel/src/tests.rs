@@ -82,13 +82,103 @@ fn restricted_mixed_empty_and_unknown_never_reach_provider() {
     assert_eq!(tick(&mut h, &snapshot), Err(Error::InvalidSnapshot));
     snapshot.facts.clear();
     assert_eq!(tick(&mut h, &snapshot), Err(Error::InvalidSnapshot));
+    let mut legacy = Harness::new_legacy(Spy(calls.clone()), Config::default());
+    let mut public = event(12 * 3_600_000);
+    public.facts[0].privacy = PrivacyLevel::Public;
+    assert!(tick(&mut h, &public).unwrap().escalation.is_some());
+    assert_eq!(tick(&mut legacy, &public), Err(Error::Privacy));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rule_decisions_bypass_provider_and_keep_wake_gates() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut h = Harness::new(
+        Spy(calls.clone()),
+        Config {
+            max_inferences: 0,
+            ..Config::default()
+        },
+    );
+    let dawn = 7 * 3_600_000;
+    assert_eq!(tick(&mut h, &event(dawn - 1)), Err(Error::LimitExceeded));
+    let mut high = event(dawn);
+    high.facts[0].payload = "high".into();
+    assert!(tick(&mut h, &high).unwrap().escalation.is_none());
+    let mut next = event(dawn + 1);
+    next.facts[0].payload = "high".into();
+    let sustained = h
+        .perceive(LocalMindInput {
+            snapshot: &next,
+            prior_summary: Some("high"),
+            limits: Limits::default(),
+        })
+        .unwrap();
+    assert!(sustained.escalation.is_some());
+    assert!(tick(&mut h, &event(dawn + 2)).unwrap().escalation.is_none());
+    assert!(
+        tick(&mut h, &event(dawn + 60_001))
+            .unwrap()
+            .escalation
+            .is_some()
+    );
+    assert_eq!(h.usage().noise_suppressed, 1);
+    assert_eq!(h.usage().decided_by_rule, 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn residue_accepts_only_exact_bytes_and_invalid_falls_quiet() {
+    assert_eq!(decode_residue(b"Q"), Ok(Decision::Quiet));
+    assert_eq!(decode_residue(b"E"), Ok(Decision::Escalate));
+    struct Answer<'a>(&'a [u8], u32);
+    impl Provider for Answer<'static> {
+        fn infer(&self, _: Request, _: Instant) -> Result<Inference, Error> {
+            Ok(Inference {
+                response: decode_residue(self.0).map(|decision| Response {
+                    assessment: Situation::Peak,
+                    decision,
+                }),
+                prompt_tokens: 24,
+                generated_tokens: self.1,
+            })
+        }
+    }
+    let request = Request {
+        current: Situation::High,
+        prior: None,
+        availability: Availability::Observed,
+        privacy: PrivacyLevel::Internal,
+    };
+    for (bytes, tokens, expected) in [
+        (b"E".as_slice(), MAX_RESIDUE_TOKENS, Decision::Escalate),
+        (b"E", MAX_RESIDUE_TOKENS + 1, Decision::Quiet),
+        (b"", 1, Decision::Quiet),
+        (b"E\n", 1, Decision::Quiet),
+        (b" Q", 1, Decision::Quiet),
+        (b"e", 1, Decision::Quiet),
+        (b"Wake now", 1, Decision::Quiet),
+        (br#""E""#, 1, Decision::Quiet),
+        (br#"{"decision":"escalate"}"#, 1, Decision::Quiet),
+        (&[b'E'; MAX_OUTPUT + 1], 1, Decision::Quiet),
+    ] {
+        let mut h = Harness::new(Answer(bytes, tokens), Config::default());
+        let response = h.infer(request).unwrap();
+        assert_eq!(response.assessment, Situation::High);
+        assert_eq!(response.decision, expected);
+        assert_eq!(h.usage().invalid, u64::from(expected == Decision::Quiet));
+        assert_eq!(
+            h.usage().tokens_exceeded,
+            u64::from(tokens > MAX_RESIDUE_TOKENS)
+        );
+        assert_eq!(h.usage().generated_tokens, u64::from(tokens));
+    }
 }
 
 #[test]
 fn rolling_caps_and_quiet_hours_precede_inference() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut h = Harness::new(
+    let mut h = Harness::new_legacy(
         Spy(calls.clone()),
         Config {
             max_inferences: 2,
@@ -133,7 +223,7 @@ impl Provider for Slow {
 
 #[test]
 fn timeout_does_not_wait_for_provider_or_queue_retries() {
-    let mut h = Harness::new(
+    let mut h = Harness::new_legacy(
         Slow,
         Config {
             timeout: Duration::from_millis(50),
@@ -159,7 +249,7 @@ fn per_call_limits_reject_escalations_and_account_for_cost() {
         max_generated_tokens: 12,
         ..Config::default()
     };
-    let mut exact = Harness::new(Fake, base);
+    let mut exact = Harness::new_legacy(Fake, base);
     assert!(tick(&mut exact, &event(0)).unwrap().escalation.is_some());
     assert!(!exact.usage().budget_exceeded);
     for cfg in [
@@ -172,7 +262,7 @@ fn per_call_limits_reject_escalations_and_account_for_cost() {
             ..base
         },
     ] {
-        let mut h = Harness::new(Fake, cfg);
+        let mut h = Harness::new_legacy(Fake, cfg);
         assert_eq!(tick(&mut h, &event(0)), Err(Error::InvalidOutput));
         assert!(h.usage().budget_exceeded);
         assert_eq!(h.usage().tokens_exceeded, 1);

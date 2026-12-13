@@ -17,6 +17,7 @@ use std::{
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_GENERATED_TOKENS: u32 = 64;
 pub const MAX_OUTPUT: usize = 512;
+pub const MAX_RESIDUE_TOKENS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -93,6 +94,38 @@ pub enum Decision {
     Escalate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeRule {
+    DecidedQuiet,
+    DecidedEscalate,
+    AmbiguousResidue,
+}
+
+/// The replay rule covers every current projected category. Reserve residue
+/// for a future input for which there is explicit evidence of ambiguity.
+pub fn classify(request: Request) -> WakeRule {
+    use Situation::*;
+    use WakeRule::*;
+    if request.availability != Availability::Observed {
+        return DecidedQuiet;
+    }
+    match (request.current, request.prior) {
+        (Peak, _) | (High, Some(High)) => DecidedEscalate,
+        (High | Low | Active | Idle | Locked | AppA | AppB | Temporary | Unavailable, _) => {
+            DecidedQuiet
+        }
+    }
+}
+
+/// The residue wire contract accepts exactly one ASCII byte.
+pub fn decode_residue(bytes: &[u8]) -> Result<Decision, Error> {
+    match bytes {
+        b"Q" => Ok(Decision::Quiet),
+        b"E" => Ok(Decision::Escalate),
+        _ => Err(Error::InvalidOutput),
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
@@ -111,6 +144,7 @@ fn string_enum<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>
 }
 
 impl Response {
+    /// Legacy JSON contract used by the offline adapter and historical fake.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > MAX_OUTPUT {
             return Err(Error::LimitExceeded);
@@ -133,6 +167,9 @@ pub struct Inference {
 
 #[derive(Default, Debug, Serialize)]
 pub struct Usage {
+    pub decided_by_rule: u64,
+    pub residue: u64,
+    pub invalid: u64,
     pub attempts: u64,
     pub admission_denied: u64,
     pub noise_suppressed: u64,
@@ -146,7 +183,7 @@ pub struct Usage {
     pub budget_exceeded: bool,
 }
 
-/// Transport implementations bound reads and decode with Response::decode.
+/// Transports bound reads and decode their wire contract before returning.
 pub trait Provider: Send + Sync + 'static {
     fn infer(&self, request: Request, deadline: Instant) -> Result<Inference, Error>;
 
@@ -213,27 +250,40 @@ pub struct Harness {
     provider: Arc<dyn Provider>,
     config: Config,
     calls: VecDeque<TimestampMs>,
+    last_event: Option<TimestampMs>,
     noise: VecDeque<TimestampMs>,
     usage: Usage,
     schema_valid: u64,
     fixture_latency_ms: Option<u64>,
     deadline: Option<Instant>,
     stalled: Option<mpsc::Receiver<Result<Inference, Error>>>,
+    legacy: bool,
 }
 
 impl Harness {
-    pub fn new(provider: impl Provider, config: Config) -> Self {
+    pub fn new(provider: impl Provider, mut config: Config) -> Self {
+        config.max_generated_tokens = config.max_generated_tokens.min(MAX_RESIDUE_TOKENS);
         Self {
             fixture_latency_ms: provider.fixture_latency_ms(),
             provider: Arc::new(provider),
             config,
             calls: VecDeque::new(),
+            last_event: None,
             noise: VecDeque::new(),
             usage: Usage::default(),
             schema_valid: 0,
             deadline: None,
             stalled: None,
+            legacy: false,
         }
+    }
+
+    /// Reproduce the historical JSON experiment, with inference on each tick.
+    pub fn new_legacy(provider: impl Provider, config: Config) -> Self {
+        let mut harness = Self::new(provider, config);
+        harness.config.max_generated_tokens = config.max_generated_tokens.min(MAX_GENERATED_TOKENS);
+        harness.legacy = true;
+        harness
     }
 
     /// Further cap dispatch by an absolute deadline until the caller updates it.
@@ -241,7 +291,7 @@ impl Harness {
         self.deadline = Some(deadline);
     }
 
-    fn admit(&mut self, now: TimestampMs) -> Result<(), Error> {
+    fn admit(&mut self, now: TimestampMs, needs_provider: bool) -> Result<(), Error> {
         let cfg = &self.config;
         let hour = now.div_euclid(3_600_000).rem_euclid(24) as u8;
         let quiet = cfg.quiet_hours.is_some_and(|(start, end)| {
@@ -256,7 +306,7 @@ impl Harness {
         if quiet
             || cfg.timeout.is_zero()
             || cfg.window_ms == 0
-            || self.calls.back().is_some_and(|&last| now <= last)
+            || self.last_event.is_some_and(|last| now <= last)
         {
             return Err(Error::LimitExceeded);
         }
@@ -268,11 +318,14 @@ impl Harness {
                 queue.pop_front();
             }
         }
-        if self.calls.len() >= usize::from(cfg.max_inferences) {
-            self.usage.budget_exceeded = true;
-            return Err(Error::LimitExceeded);
+        if needs_provider {
+            if self.calls.len() >= usize::from(cfg.max_inferences) {
+                self.usage.budget_exceeded = true;
+                return Err(Error::LimitExceeded);
+            }
+            self.calls.push_back(now);
         }
-        self.calls.push_back(now);
+        self.last_event = Some(now);
         Ok(())
     }
 
@@ -312,10 +365,8 @@ impl Harness {
         let inference = result.inspect_err(|_| usage.missing_usage += 1)?;
         usage.prompt_tokens += u64::from(inference.prompt_tokens);
         usage.generated_tokens += u64::from(inference.generated_tokens);
-        self.schema_valid += u64::from(!late && inference.response.is_ok());
         if inference.prompt_tokens > self.config.max_prompt_tokens
-            || inference.generated_tokens
-                > self.config.max_generated_tokens.min(MAX_GENERATED_TOKENS)
+            || inference.generated_tokens > self.config.max_generated_tokens
         {
             usage.tokens_exceeded += 1;
             usage.budget_exceeded = true;
@@ -324,7 +375,29 @@ impl Harness {
         if late {
             return Err(Error::ProviderUnavailable);
         }
+        self.schema_valid += u64::from(inference.response.is_ok());
         inference.response
+    }
+
+    fn infer(&mut self, request: Request) -> Result<Response, Error> {
+        match self.run(request) {
+            Err(Error::InvalidOutput | Error::LimitExceeded) => {
+                self.usage.invalid += 1;
+                if self.legacy {
+                    Err(Error::InvalidOutput)
+                } else {
+                    Ok(Response {
+                        assessment: request.current,
+                        decision: Decision::Quiet,
+                    })
+                }
+            }
+            Ok(response) if !self.legacy => Ok(Response {
+                assessment: request.current,
+                decision: response.decision,
+            }),
+            result => result,
+        }
     }
 
     fn dispatch(&mut self, request: Request, deadline: Instant) -> Result<Inference, Error> {
@@ -360,13 +433,27 @@ impl LocalMind for Harness {
     fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, Error> {
         let request = Request::try_from(&input)?;
         let now = input.snapshot.generated_at_ms;
-        self.admit(now).inspect_err(|_| {
+        let rule = classify(request);
+        let needs_provider = self.legacy || rule == WakeRule::AmbiguousResidue;
+        if needs_provider && request.privacy != PrivacyLevel::Internal {
+            return Err(Error::Privacy);
+        }
+        self.admit(now, needs_provider).inspect_err(|_| {
             self.usage.admission_denied += 1;
         })?;
-        let response = self.run(request).map_err(|error| match error {
-            Error::LimitExceeded => Error::InvalidOutput,
-            other => other,
-        })?;
+        let response = if needs_provider {
+            self.usage.residue += u64::from(!self.legacy);
+            self.infer(request)?
+        } else {
+            self.usage.decided_by_rule += 1;
+            Response {
+                assessment: request.current,
+                decision: match rule {
+                    WakeRule::DecidedEscalate => Decision::Escalate,
+                    _ => Decision::Quiet,
+                },
+            }
+        };
         let summary = serde_json::to_value(response.assessment)
             .map_err(|_| Error::InvalidOutput)?
             .as_str()

@@ -74,12 +74,14 @@ The caller gates facts and supplies a trusted, increasing snapshot timestamp
 in milliseconds. Only a single synthetic fact with matching stream, token,
 availability and Internal-or-lower privacy passes projection. IDs stay local.
 The prior assessment is a closed enum. Only quiet or escalate is accepted.
+A provider call requires an Internal fact.
 The harness binds any escalation to the sole fact with a fixed question and
 800/1000 fixture confidence. There is no action authority or resident wiring.
 
-Defaults allow six attempts and one escalation request per rolling minute,
+Defaults allow six provider attempts and one escalation request per rolling minute,
 muted from 22:00 through 06:59 UTC. Duplicate or regressing event times,
-quiet hours and exhausted inference budget return LimitExceeded before wake.
+and quiet hours return LimitExceeded before wake. Exhausting the inference
+budget blocks provider attempts.
 Failed attempts count. Admission refusals do not increase backoff.
 The harness maps provider-side size errors to InvalidOutput after admission.
 Exhausted noise budget yields quiet before loop deduplication.
@@ -95,12 +97,13 @@ Late results are discarded. A timed-out worker blocks further workers on
 that harness until it returns. This bounds waiting but cannot forcibly stop
 third-party code or guarantee cancellation inside a server. HTTP operations
 share the deadline. Responses require a Content-Length and connection close,
-at most 8 KiB including headers, with at most 512 bytes of model JSON.
+at most 8 KiB including headers.
 
-## Reading schema version 1
+## Legacy JSON experiment (schema version 1)
 
-The JSON preserves the checked `rule` and `fake` score groups. The rule
-uses no model. The top-level `budget` gives the replay gates and per-call
+The no-argument score command preserves the checked `rule` and `fake` score groups. The rule
+uses no model. The legacy fake uses JSON through `Harness::new_legacy` and
+`Response::decode`. The separate offline adapter also retains the JSON API. The top-level `budget` gives the replay gates and per-call
 limits. The new 256 prompt-token limit is an experimental guardrail.
 The existing generation cap is 64 tokens and the deadline is 2,000 ms.
 The client requests the generation cap and checks both counts after
@@ -125,127 +128,76 @@ Only the eight natural timelines contribute to each model's `usage`.
   10 ms, 96 prompt tokens and 12 generated tokens. These constants test
   accounting only. The fake passes through the same strict JSON decoder.
 
-## Bounded loopback experiment (schema version 2)
+## Rule-first scoring (schema version 3)
 
-The no-argument score command retains version 1. With `llama-http`,
-`--fixture peak` and `--llama` use the same bounded runner and emit version 2.
-Test it without a model or a separately running server.
+`classify(Request)` decides quiet when availability is non-observed. For
+observed input it requests wake on peak, or on high with a prior high
+assessment. It decides quiet for the remaining categories. The harness
+uses the current category as the summary and applies its quiet hours and
+wake quota. Cognition still controls duplicate and cooldown suppression.
+
+The rule covers all categories in the current projection. Across the
+balanced 26-tick corpus it decides all 26 ticks, including the ticks that
+cognition later suppresses. The 13 wakes match the replay labels. There
+are no ambiguous ticks to send to a provider. Adding a residue requires
+evidence for a case the current rule cannot settle.
 
 ```sh
-cargo test --offline --locked -p cyberspine-localmodel --features llama-http
-cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --fixture peak
+CARGO_TARGET_DIR=/opt/codex-work/target-personal cargo test --offline --locked -p cyberspine-localmodel --features llama-http
+CARGO_TARGET_DIR=/opt/codex-work/target-personal cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --fake
+CARGO_TARGET_DIR=/opt/codex-work/target-personal cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --llama
 ```
 
-The fixture binds an ephemeral IPv4 loopback port and answers the actual
-native completion request using the peak-only rule. Its latency is measured
-locally. Its token counts are canned. Replace `peak` with `absent`, `slow`,
-`malformed`, `empty`, `oversized` or `over-tokens` for failure injection.
-Slow mode delays the reply by three seconds and allows interrupted shutdown.
-An aborted experiment prints partial JSON and exits 1. Invalid arguments exit 2.
-A completed run exits 0 even when it records a regression.
+The two scoring commands use the same harness. Each report's `usage`
+includes `decided_by_rule`, `residue`, `invalid`, `attempts` and
+`generated_tokens`. For the balanced corpus expect 26 rule decisions,
+zero residue, zero invalid completions, zero attempts and zero generated
+tokens. An empty latency or validity statistic reflects zero attempts.
+The entry point also accepts the natural replay by dropping
+`--qwen-benchmark`. Its comparison uses the checked legacy baselines.
+The existing `--fixture peak` entry point exposes a synthetic loopback
+server when run manually. The current rule covers that replay too.
 
-Each natural tick is one case, identified by timeline and relative offset.
-At most 35 cases run serially with two seconds per tick and 60 seconds for
-the entire replay, excluding server setup, teardown and report formatting.
-The earlier deadline bounds the worker wait and socket operations.
-Scheduling and cleanup can add overhead. The first error or budget breach
-ends replay. Zero retries keep one observation per input and avoid extra
-work after a timeout. The separate rule-only validation group is null if
-unreached. No requests contain fault labels.
+The runner caps the replay at 35 cases, two seconds per tick and 60 seconds
+total. Transport and budget failures terminate the run with a partial
+report and exit status 1. Inspect `abort_reason`, `budget_pass` and the
+number of scored ticks. Reported token counts remain visible for invalid
+completions. A token overrun also flags a budget breach.
 
-- `events` records expected labels, actual outcomes or closed error names,
-  matches, wall latency rounded up in milliseconds, budget status and
-  reported counts (null when unavailable). `usage` measures the harness
-  portion only. Check `abort_reason` as well as `budget_pass` since a
-  failed connection can still be within budget.
-- `comparison` version 1 subtracts checked natural mismatch counts from
-  this run's count on the same corpus. Positive means lower accuracy.
-  Incomplete comparisons are null. The checked file has no timing data.
-  The latency flag uses the declared case and total limits.
-- `operator_observed` starts with null values. Only a human operator should
-  fill in fan noise and measured watts in a saved copy. Leave unobserved
-  fields null. Do not include private content or raw server logs.
+## Residue wire contract
 
-## Balanced Qwen 0.5B benchmark
+The llama.cpp adapter requests native `/completion` on 127.0.0.1:8080
+at temperature zero, seed 42 and a two-token cap. A grammar admits one
+ASCII character, `Q` for quiet or `E` for wake. The second token allows
+for an end-of-generation token. The prompt includes only the current and
+prior categories and a binary question. The decoder compares exact bytes,
+including whitespace, and requires a complete response with usable token
+counts. Invalid output counts as invalid and yields quiet in the harness.
+The server can report an overrun, which the adapter and harness reject.
+The local wake quota and cognition gates still apply to a valid `E`.
 
-The benchmark has 26 prelabelled synthetic ticks across nine timelines. It
-expects 13 wakes and 13 no-wake outcomes. The timelines include oscillating
-load, a cooldown boundary, repeated peak suppression, availability gaps
-and foreground or session context. Load and context are closed categories
-from the existing projection. Several peak requests differ only in prior
-context, so the corpus measures a narrow synthetic rule.
+To repeat the bounded replay on the VM, use an already provisioned
+Qwen2.5-0.5B-Instruct Q4_K_M GGUF and local llama.cpp b8075. Start a
+dedicated CPU server in the foreground with `--host 127.0.0.1 --port 8080
+-ngl 0 -c 2048 -t 4 -np 1`, then use the `--llama` command above.
+The balanced replay exercises the dispatch gate. Real server compatibility,
+token accounting and model quality on actual residue remain unverified.
 
-```sh
-cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --fake
-cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --fixture peak
+On Windows, set `CARGO_TARGET_DIR` to your shared Windows target directory.
+Use the same server flags with your local executable and GGUF paths.
+
+```powershell
+$env:CARGO_TARGET_DIR = 'C:\codex-work\target-personal'
+& 'C:\models\llama-server.exe' -m 'C:\models\qwen2.5-0.5b-instruct-q4_k_m.gguf' --host 127.0.0.1 --port 8080 -ngl 0 -c 2048 -t 4 -np 1
+```
+
+In a second PowerShell window at the workspace root, set the same target
+directory and run the bounded replay. Stop the server with Ctrl+C.
+
+```powershell
+$env:CARGO_TARGET_DIR = 'C:\codex-work\target-personal'
 cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --llama
 ```
-
-The first command exercises the scoring path in process. The second exercises
-the loopback fixture. The third uses a locally provisioned CPU llama.cpp
-server on `127.0.0.1:8080` with the existing prompt and completion schema.
-All three use the same harness, cognition loop and budget limits shown above.
-The benchmark continues after invalid content, with normal cognition
-backoff. Transport and budget failures stop the run. Inspect `abort_reason`
-and compare `scored` to `scheduled` before interpreting the reported accuracy.
-
-- Binary accuracy measures whether the top-level brain actually wakes.
-  Errors, including backoff, count as incorrect on scored ticks. The existing
-  `matched` field also checks the exact replay outcome, including cooldown.
-- Schema-valid rate uses attempted calls and the existing strict decoder.
-  A call skipped in backoff has no schema result. Tokens remain visible for
-  malformed content when the completion envelope reported usable counts.
-- Median and nearest-rank p95 use wall time on attempted ticks. The fake
-  has canned token counts and no model inference. Start-up is outside the
-  replay timer.
-
-## Running with a local Qwen server
-
-Use an isolated Windows machine with cached Cargo dependencies, a trusted
-local CPU build of llama.cpp and an already provisioned Qwen2.5-0.5B-Instruct
-Q4_K_M GGUF. Keep external networking disabled. Record the Git revision,
-CPU, RAM, server build and file hashes with the result. In PowerShell,
-adjust only the two local paths and start a dedicated foreground server.
-
-```powershell
-$server = 'C:\models\llama-server.exe'
-$model = 'C:\models\qwen2.5-0.5b-instruct-q4_k_m.gguf'
-Get-FileHash -Algorithm SHA256 -Path $server,$model
-& $server --version
-& $server -m $model --host 127.0.0.1 --port 8080 -ngl 0 -c 2048 -t 4 -np 1
-```
-
-Confirm CPU execution, loopback binding and readiness in the server console.
-In a second PowerShell window at the workspace root, use a fresh output path.
-
-```powershell
-git rev-parse HEAD
-cargo test --offline --locked -p cyberspine-localmodel --example score
-if ($LASTEXITCODE) { throw 'Baseline check failed' }
-$json = cargo run --offline --locked -q -p cyberspine-localmodel --example score --features llama-http -- --qwen-benchmark --llama
-$status = $LASTEXITCODE
-if (!$json) { throw 'No evidence emitted' }
-$report = $json | ConvertFrom-Json
-$json | Out-File -Encoding utf8 -NoClobber qwen-run.json
-$report.usage
-$report.benchmark
-if ($status) { throw $report.abort_reason }
-```
-
-Stop the server with Ctrl+C. Expect `source` to be `llama_loopback`,
-26 scored ticks and 26 attempts if each tick reaches inference. Check
-`budget_pass` even if the process exits successfully. Compare the results
-with the in-process fake on the same corpus.
-
-The adapter requests native `/completion` with temperature zero, seed 42,
-a JSON schema and exactly `content`, `stop`, `truncated`, `tokens_evaluated`
-and `tokens_predicted`. Missing, zero or malformed counts invalidate the
-completion. No credentials, redirects, proxies or external fallback are
-used. The prompt states the rule, so this tests synthetic instruction
-following. Real model quality, server flags and response compatibility,
-token semantics with caching, Windows latency, memory, foreground impact,
-logging and cancellation remain unverified. No model or server was run
-for this change.
 
 ## Regression evidence
 
@@ -265,8 +217,9 @@ loop tests cover numeric oscillation, repeated samples and retry caps.
 
 ## Adapter choice
 
-Use the [llama.cpp server native completion contract](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
-for a single non-streaming JSON completion with a constrained grammar.
+Use the [llama.cpp server native completion contract](https://github.com/ggml-org/llama.cpp/blob/b8075/tools/server/README.md)
+for one non-streaming completion with a constrained grammar and a JSON
+transport envelope.
 This avoids chat role templates and tool dispatch for the first experiment.
 Reuse workspace serde 1.0.230 and serde_json 1.0.157 (both maintained,
 MIT OR Apache-2.0, already locked) for typed serialization and strict
