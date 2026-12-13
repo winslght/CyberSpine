@@ -11,9 +11,11 @@ use cyberspine_agent::{
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_core::Availability;
+use cyberspine_core::review::Status;
 use cyberspine_ipc::{
-    ConsoleShutdown, DismissalHandler, DismissalRejectReason, DismissalRequest, ReadServer,
-    StoppableListener,
+    ConsoleShutdown, DismissalActionKind, DismissalHandler, DismissalRejectReason,
+    DismissalRequest, Listener, PendingReviewItem, ReadServer, ReviewExpiryBucket,
+    ReviewFeedProvider, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -28,7 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -183,22 +185,26 @@ fn bind(
 
 type Host = ResidentController<Vec<DropAudit>>;
 
-struct DesktopDismissals<F> {
+struct DesktopReviews<F> {
     host: Arc<Mutex<Host>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     observe: F,
 }
 
-impl<F> DismissalHandler for DesktopDismissals<F>
+impl<F> DesktopReviews<F>
 where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
-    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason> {
+    fn with_live_reviews<T>(
+        &self,
+        use_reviews: impl FnOnce(
+            &mut Host,
+            &mut WorkspaceReviews,
+            i64,
+        ) -> Result<T, DismissalRejectReason>,
+    ) -> Result<T, DismissalRejectReason> {
         use DismissalRejectReason::{Denied, Unavailable};
 
-        if request.action_kind.as_str() != ACTION_OPEN_WORKSPACE {
-            return Err(Denied);
-        }
         let reviews = self.reviews.as_ref().ok_or(Unavailable)?;
         // Polling takes the same locks in this order.
         let mut host = self.host.lock().map_err(|_| Unavailable)?;
@@ -220,19 +226,80 @@ where
         {
             return Err(Unavailable);
         }
-        // Use the resident clock for expiry and cooldown, including on retries.
-        reviews
-            .dismiss(request.proposal_id, now.unix_ms)
-            .map_err(|error| match error {
-                Error::Rejected => Denied,
-                _ => Unavailable,
-            })?;
-        host.record_dismissal(ACTION_OPEN_WORKSPACE, now.unix_ms);
-        drop(reviews);
-        drop(host);
+        use_reviews(&mut host, &mut reviews, now.unix_ms)
+    }
+}
+
+impl<F> DismissalHandler for DesktopReviews<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason> {
+        use DismissalRejectReason::{Denied, Unavailable};
+
+        if request.action_kind.as_str() != ACTION_OPEN_WORKSPACE {
+            return Err(Denied);
+        }
+        self.with_live_reviews(|host, reviews, now| {
+            // Use the resident clock for expiry and cooldown, including on retries.
+            reviews
+                .dismiss(request.proposal_id, now)
+                .map_err(|error| match error {
+                    Error::Rejected => Denied,
+                    _ => Unavailable,
+                })?;
+            host.record_dismissal(ACTION_OPEN_WORKSPACE, now);
+            Ok(())
+        })?;
         let _ = writeln!(stderr().lock(), "Desktop review dismissal recorded");
         Ok(())
     }
+}
+
+impl<F> ReviewFeedProvider for DesktopReviews<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
+        self.with_live_reviews(|_, reviews, now| {
+            let current = reviews
+                .current_review(now)
+                .map_err(|_| DismissalRejectReason::Unavailable)?;
+            // WorkspaceReviews holds at most one review, within the feed limit.
+            let Some(review) = current else {
+                return Ok(Vec::new());
+            };
+            let Status::Pending { remaining } = review.status else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![PendingReviewItem {
+                proposal_id: review.identity.proposal_id,
+                action_kind: DismissalActionKind::OpenWorkspace,
+                expiry_bucket: if remaining <= Duration::from_secs(60) {
+                    ReviewExpiryBucket::OneMinuteOrLess
+                } else {
+                    ReviewExpiryBucket::OverOneMinute
+                },
+            }])
+        })
+        .ok()
+    }
+}
+
+fn attach_reviews<L: Listener>(
+    server: ReadServer<L>,
+    host: Arc<Mutex<Host>>,
+    reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
+    observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
+) -> ReadServer<L> {
+    let desktop = Arc::new(DesktopReviews {
+        host,
+        reviews,
+        observe,
+    });
+    server
+        .with_dismissal_handler(desktop.clone())
+        .with_review_feed_provider(desktop)
 }
 
 fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
@@ -292,11 +359,7 @@ where
     let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
     let observe = || Some((clock()?, session()));
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
-    let server = server.with_dismissal_handler(Arc::new(DesktopDismissals {
-        host: Arc::clone(&host),
-        reviews: reviews.clone(),
-        observe,
-    }));
+    let server = attach_reviews(server, Arc::clone(&host), reviews.clone(), observe);
     let stop_listener = AtomicBool::new(false);
     let start = Instant::now();
     let (poll_result, listener_result) = thread::scope(|scope| {
@@ -427,11 +490,11 @@ mod workspace_review_tests {
     #[cfg(unix)]
     mod dismissals {
         use super::*;
-        use crate::desktop_resident::DesktopDismissals;
+        use crate::desktop_resident::attach_reviews;
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
             Client, DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest,
-            Server,
+            PendingReviewItem, ReviewExpiryBucket, Server,
         };
         use cyberspine_store::Store;
         use std::{
@@ -487,11 +550,12 @@ mod workspace_review_tests {
                 server: Server,
                 observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
             ) -> Server {
-                server.with_dismissal_handler(Arc::new(DesktopDismissals {
-                    host: self.host.clone(),
-                    reviews: Some(self.reviews.clone()),
+                attach_reviews(
+                    server,
+                    self.host.clone(),
+                    Some(self.reviews.clone()),
                     observe,
-                }))
+                )
             }
 
             fn poll(&self, ms: i64) {
@@ -530,8 +594,27 @@ mod workspace_review_tests {
                 move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
             });
             let ui = Client::open_ui(&scratch.0).unwrap();
-            let dismiss = || exchange(&server, || ui.dismiss(desktop.request));
+            // The client rejects feed items with any additional wire fields.
+            let items = exchange(&server, || ui.pending_reviews()).unwrap();
+            assert_eq!(
+                items,
+                [PendingReviewItem {
+                    proposal_id: desktop.request.proposal_id,
+                    action_kind: DismissalActionKind::OpenWorkspace,
+                    expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
+                }]
+            );
+            let dismiss = || {
+                exchange(&server, || {
+                    ui.dismiss(DismissalRequest {
+                        proposal_id: items[0].proposal_id,
+                        action_kind: items[0].action_kind,
+                        ..desktop.request
+                    })
+                })
+            };
             assert_eq!(dismiss(), Some(DismissalReply::Ack));
+            assert_eq!(exchange(&server, || ui.pending_reviews()), Some(Vec::new()));
             elapsed.store(10_000, Ordering::Relaxed);
             assert_eq!(
                 dismiss(),
@@ -579,15 +662,41 @@ mod workspace_review_tests {
         }
 
         #[test]
+        fn review_feed_uses_resident_clock_at_the_expiry_boundary() {
+            let scratch = Scratch::new();
+            let desktop = Desktop::new(&scratch.0);
+            let elapsed = Arc::new(AtomicI64::new(1_000));
+            let server = desktop.attach(endpoint(&scratch), {
+                let elapsed = elapsed.clone();
+                move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
+            });
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let feed = || exchange(&server, || ui.pending_reviews());
+            let expected = Some(vec![PendingReviewItem {
+                proposal_id: desktop.request.proposal_id,
+                action_kind: DismissalActionKind::OpenWorkspace,
+                expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
+            }]);
+            assert_eq!(feed(), expected);
+            elapsed.store(1_000 + REVIEW_MS - 1, Ordering::Relaxed);
+            assert_eq!(feed(), expected);
+            elapsed.store(1_000 + REVIEW_MS, Ordering::Relaxed);
+            assert_eq!(feed(), Some(Vec::new()));
+        }
+
+        #[test]
         fn rejected_dismissals_leave_the_review_and_cooldown_unchanged() {
             use DismissalRejectReason::{Denied, Unavailable};
 
             let scratch = Scratch::new();
             let desktop = Desktop::new(&scratch.0);
-            let server = endpoint(&scratch);
+            let server = attach_reviews(endpoint(&scratch), desktop.host.clone(), None, || {
+                Some((at(2_000), Session::Unlocked))
+            });
             let ui = Client::open_ui(&scratch.0).unwrap();
             let empty = exchange(&server, || ui.dismiss(desktop.request));
             assert_eq!(empty, Some(DismissalReply::Rejected(Unavailable)));
+            assert_eq!(exchange(&server, || ui.pending_reviews()), None);
 
             let session = Arc::new(Mutex::new(Session::Unlocked));
             let server = desktop.attach(server, {
@@ -631,15 +740,19 @@ mod workspace_review_tests {
             }
 
             let dismiss = || exchange(&server, || ui.dismiss(desktop.request));
+            let feed = || exchange(&server, || ui.pending_reviews());
             *session.lock().unwrap() = Session::Locked;
             assert_eq!(dismiss(), Some(DismissalReply::Rejected(Denied)));
+            assert_eq!(feed(), None);
             *session.lock().unwrap() = Session::Unknown;
             assert_eq!(dismiss(), Some(DismissalReply::Rejected(Unavailable)));
+            assert_eq!(feed(), None);
             *session.lock().unwrap() = Session::Unlocked;
             let mut host = desktop.host.lock().unwrap();
             host.pause(at(2_000), Pause::Full);
             drop(host);
             assert_eq!(dismiss(), Some(DismissalReply::Rejected(Denied)));
+            assert_eq!(feed(), None);
 
             let review = desktop
                 .reviews

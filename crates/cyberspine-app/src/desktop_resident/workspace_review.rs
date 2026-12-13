@@ -6,7 +6,7 @@ use cyberspine_agent::{
     Error,
     resident::workspace::{IdentityError, WorkspaceIdentity},
 };
-use cyberspine_core::review::{Identity, Status};
+use cyberspine_core::review::{Identity, Status, WorkspaceReview};
 use cyberspine_policy::Policy;
 use std::{
     num::NonZeroU128,
@@ -187,18 +187,24 @@ impl WorkspaceReviews {
         Ok(())
     }
 
+    /// Read the checked review for the challenge held by this resident.
+    pub fn current_review(&self, now: i64) -> Result<Option<WorkspaceReview>, Error> {
+        self.pending
+            .as_ref()
+            .map(|pending| self.book.workspace_review(&pending.challenge, now))
+            .transpose()
+            .map_err(dismissal_error)
+    }
+
     /// Close the exact live review held by the desktop resident.
     pub fn dismiss(&mut self, proposal_id: u128, now: i64) -> Result<(), Error> {
-        let pending = self.pending.as_ref().ok_or(Error::Rejected)?;
-        let review = self
-            .book
-            .workspace_review(&pending.challenge, now)
-            .map_err(dismissal_error)?;
+        let review = self.current_review(now)?.ok_or(Error::Rejected)?;
         if review.identity.proposal_id != proposal_id
             || !matches!(review.status, Status::Pending { .. })
         {
             return Err(Error::Rejected);
         }
+        let pending = self.pending.as_ref().ok_or(Error::Rejected)?;
         self.book
             .dismiss(&pending.challenge, now)
             .map_err(dismissal_error)?;
