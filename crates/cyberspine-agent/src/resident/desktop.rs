@@ -6,6 +6,7 @@ use cyberspine_cognition::wake_gate::{
     CoalescedCount, DesktopSignals, WakeDecision, WakeExplanation, WakeGate, WakeRequest,
 };
 use cyberspine_core::PrivacyLevel;
+use cyberspine_resident::JobAdmission;
 use cyberspine_sensing::desktop::DesktopAdapter;
 use cyberspine_sensing::desktop::{FOREGROUND_APP, FOREGROUND_SOURCE, IDLE_SOURCE, IDLE_STATE};
 pub use cyberspine_sensing::desktop::{PollSelection, PollSource, PollUnavailable};
@@ -304,6 +305,18 @@ impl<A: AuditSink> ResidentController<A> {
         self.desktop.as_mut().map_or_else(Vec::new, |desktop| {
             desktop.outbox.pending.drain(..).collect()
         })
+    }
+
+    /// Consume the active foreground rule's edge immediately after a poll.
+    /// The wake gate requires both a foreground change and active idle state.
+    pub fn take_active_foreground_review(&mut self, session: Session) -> Result<bool, Error> {
+        let selection = self.desktop_selection();
+        let has_edge = !self.drain_escalation_intents().is_empty();
+        Ok(has_edge
+            && self.policy.job_admission(session) == JobAdmission::Open
+            && selection.foreground
+            && selection.idle
+            && !self.agent.state()?.sensitive.is_lockdown())
     }
 
     pub(super) fn is_desktop_source(&self, id: SourceId) -> bool {
