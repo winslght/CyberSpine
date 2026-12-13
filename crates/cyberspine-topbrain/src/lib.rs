@@ -1,5 +1,6 @@
 //! Advisory planning and disclosure-gated Chat Completions transports.
 mod brief;
+pub mod deepseek;
 mod endpoint;
 mod http;
 mod transport;
