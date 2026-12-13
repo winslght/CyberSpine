@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 use cyberspine_actions::{ActionProposal, Approval, ApprovalBook, OpenWorkspace};
+use cyberspine_journal::episode::{
+    EpisodeId, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError,
+};
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, Policy, hex_digest};
 use std::path::{Path, PathBuf};
 
@@ -46,6 +49,24 @@ pub enum Refusal {
     InvalidDirectory,
     OutsideRoots,
     Opener(OpenError),
+}
+
+/// The resident supplies a live episode associated with the proposal and trusted time.
+pub struct EpisodeAttempt<'a> {
+    pub journal: &'a mut EpisodeJournal,
+    pub id: EpisodeId,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EpisodeExecutionError {
+    /// The episode journal requires a Unix time at or after the epoch.
+    InvalidTime,
+    /// The action attempt already returned. Preserve its result if write-back fails.
+    Journal {
+        error: WriteError,
+        outcome: Result<(), Refusal>,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -97,6 +118,40 @@ impl<O: Opener> Executor<O> {
 
     pub fn drain_audit(&mut self) -> Vec<AuditRecord> {
         std::mem::take(&mut self.audit)
+    }
+
+    /// Run one confirmed attempt and record its own receipt against the resident's episode.
+    /// `Completed` means the trusted opener accepted this dispatch. A journal error
+    /// occurs after the attempt and carries its outcome for the caller's audit handling.
+    /// Retrying journal write-back must never redispatch the action.
+    pub fn execute_for_episode(
+        &mut self,
+        book: &mut ApprovalBook,
+        approval: Approval,
+        candidate: &ActionProposal,
+        policy: &Policy,
+        attempt: EpisodeAttempt<'_>,
+    ) -> Result<Result<(), Refusal>, EpisodeExecutionError> {
+        let unix_ms =
+            u64::try_from(attempt.now_ms).map_err(|_| EpisodeExecutionError::InvalidTime)?;
+        let (outcome, receipt) =
+            self.execute_with_receipt(book, approval, candidate, policy, attempt.now_ms);
+        // The receipt is constructed here from this open_workspace attempt. The
+        // caller never supplies an outcome or receipt to attach to the episode.
+        let limb_outcome = match receipt.outcome() {
+            OutcomeCode::DispatchAccepted => LimbOutcome::Completed,
+            OutcomeCode::DispatchFailed => LimbOutcome::Failed,
+            OutcomeCode::Refused => LimbOutcome::NotRun,
+        };
+        attempt
+            .journal
+            .record_limb_receipt(
+                attempt.id,
+                MinuteBucket::from_unix_ms(unix_ms),
+                limb_outcome,
+            )
+            .map_err(|error| EpisodeExecutionError::Journal { error, outcome })?;
+        Ok(outcome)
     }
 
     /// Dispatch through the confirmed path and summarize the result of that attempt.

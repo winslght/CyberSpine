@@ -9,4 +9,5 @@ repository.workspace = true
 
 [dependencies]
 cyberspine-actions = { path = "../cyberspine-actions" }
+cyberspine-journal = { path = "../cyberspine-journal" }
 cyberspine-policy = { path = "../cyberspine-policy" }

@@ -1,5 +1,6 @@
 use super::*;
 use cyberspine_actions::{IdentityDigests, ProposalId, Registry, Source};
+use cyberspine_journal::episode::{Stage, StageState};
 use std::num::NonZeroU128;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -123,6 +124,48 @@ impl Case {
             .recover_approval(&self.snapshot, NONCE, 4)
             .unwrap()
     }
+
+    fn episode_attempt(
+        &mut self,
+        approval: Approval,
+        now_ms: i64,
+        journal: &mut EpisodeJournal,
+        id: EpisodeId,
+    ) -> Result<Result<(), Refusal>, EpisodeExecutionError> {
+        self.executor.execute_for_episode(
+            &mut self.book,
+            approval,
+            &self.snapshot,
+            &self.policy,
+            EpisodeAttempt {
+                journal,
+                id,
+                now_ms,
+            },
+        )
+    }
+
+    fn assert_episode_refusal(&mut self, approval: Approval, now_ms: i64) {
+        let mut journal = EpisodeJournal::default();
+        let id = journal.start().unwrap();
+        assert_eq!(
+            self.episode_attempt(approval, now_ms, &mut journal, id),
+            Ok(Err(Refusal::Authorization))
+        );
+        assert_eq!(limb_stage(&journal), limb_outcome(LimbOutcome::NotRun));
+        assert!(self.executor.opener.calls.is_empty());
+    }
+}
+
+fn limb_stage(journal: &EpisodeJournal) -> StageState {
+    journal.rows().next_back().unwrap().stage(Stage::Executed)
+}
+
+fn limb_outcome(outcome: LimbOutcome) -> StageState {
+    StageState::LimbOutcome {
+        bucket: MinuteBucket::from_unix_ms(0),
+        outcome,
+    }
 }
 
 #[test]
@@ -145,16 +188,14 @@ fn opens_canonical_directory_once_even_with_recovered_handle() {
 #[test]
 fn exclusive_expiry() {
     let (mut case, approval) = setup("root");
-    case.attempt(approval, 10, Err(Refusal::Authorization));
-    assert!(case.executor.opener.calls.is_empty());
+    case.assert_episode_refusal(approval, 10);
 }
 
 #[test]
 fn changed_policy() {
     let (mut case, approval) = setup("root");
     case.policy.approved_workspaces.clear();
-    case.attempt(approval, 4, Err(Refusal::Authorization));
-    assert!(case.executor.opener.calls.is_empty());
+    case.assert_episode_refusal(approval, 4);
 }
 
 #[test]
@@ -169,8 +210,93 @@ fn wrong_registration() {
 fn candidate_must_match_token_even_when_registration_matches_candidate() {
     let (mut case, approval) = setup("root");
     case.snapshot.expires_at_ms += 1;
-    case.attempt(approval, 4, Err(Refusal::Authorization));
+    case.assert_episode_refusal(approval, 4);
+}
+
+#[test]
+fn episode_records_one_canonical_open_and_a_refused_replay() {
+    let (mut case, approval) = setup("root/project");
+    let retry_same_episode = case.second_handle();
+    let retry_other_episode = case.second_handle();
+    let mut journal = EpisodeJournal::default();
+    let id = journal.start().unwrap();
+    assert_eq!(
+        case.episode_attempt(approval, 5, &mut journal, id),
+        Ok(Ok(()))
+    );
+    assert_eq!(limb_stage(&journal), limb_outcome(LimbOutcome::Completed));
+    assert_eq!(
+        journal.rows().next().unwrap().stage(Stage::Result),
+        StageState::Unknown
+    );
+
+    assert_eq!(
+        case.episode_attempt(retry_same_episode, 6, &mut journal, id),
+        Err(EpisodeExecutionError::Journal {
+            error: WriteError::ConflictingObservation,
+            outcome: Err(Refusal::Authorization),
+        })
+    );
+    assert_eq!(limb_stage(&journal), limb_outcome(LimbOutcome::Completed));
+
+    let retry = journal.start().unwrap();
+    assert_eq!(
+        case.episode_attempt(retry_other_episode, 7, &mut journal, retry),
+        Ok(Err(Refusal::Authorization))
+    );
+    assert_eq!(limb_stage(&journal), limb_outcome(LimbOutcome::NotRun));
+    assert_eq!(
+        case.executor.opener.calls,
+        [case.base.join("root/project").canonicalize().unwrap()]
+    );
+}
+
+#[test]
+fn episode_distinguishes_dispatch_failure_from_an_unverified_opener() {
+    for (error, disposition) in [
+        (OpenError::DispatchFailed, LimbOutcome::Failed),
+        (OpenError::IdentityUnverified, LimbOutcome::NotRun),
+    ] {
+        let (mut case, approval) = setup("root");
+        case.executor.opener.error = Some(error);
+        let mut journal = EpisodeJournal::default();
+        let id = journal.start().unwrap();
+        assert_eq!(
+            case.episode_attempt(approval, 5, &mut journal, id),
+            Ok(Err(Refusal::Opener(error)))
+        );
+        assert_eq!(limb_stage(&journal), limb_outcome(disposition));
+        assert_eq!(case.executor.opener.calls.len(), 1);
+    }
+}
+
+#[test]
+fn invalid_episode_time_stops_before_dispatch() {
+    let (mut case, approval) = setup("root");
+    let mut journal = EpisodeJournal::default();
+    let id = journal.start().unwrap();
+    assert_eq!(
+        case.episode_attempt(approval, -1, &mut journal, id),
+        Err(EpisodeExecutionError::InvalidTime)
+    );
     assert!(case.executor.opener.calls.is_empty());
+    assert_eq!(limb_stage(&journal), StageState::Unknown);
+}
+
+#[test]
+fn journal_error_preserves_an_accepted_dispatch() {
+    let (mut case, approval) = setup("root");
+    let mut journal = EpisodeJournal::default();
+    let foreign_id = EpisodeJournal::default().start().unwrap();
+    assert_eq!(
+        case.episode_attempt(approval, 5, &mut journal, foreign_id),
+        Err(EpisodeExecutionError::Journal {
+            error: WriteError::UnknownEpisode,
+            outcome: Ok(()),
+        })
+    );
+    assert_eq!(case.executor.opener.calls.len(), 1);
+    assert_eq!(journal.rows().count(), 0);
 }
 
 #[test]
