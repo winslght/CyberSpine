@@ -1,5 +1,5 @@
 use cyberspine_cognition::wake_gate::{
-    Activity, CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
+    Activity, CoarseContext, CoarseDecision, Connectivity, Power, SessionLock, WakeReason,
 };
 use cyberspine_cognition::*;
 use cyberspine_core::{Availability, ContextSnapshot, Fact, Hypothesis, PrivacyLevel};
@@ -121,18 +121,22 @@ fn setup() -> (CognitionLoop, Mind, Brain) {
 fn public_coarse_decision_resolves_competing_constraints() {
     let unknown = CoarseContext::default();
     let locked_on_battery = CoarseContext {
-        activity: Activity::Locked,
+        activity: Activity::Active,
+        session_lock: SessionLock::Locked,
+        connectivity: Connectivity::Online,
         power: Power::Battery,
-        ..unknown
     };
-    let offline = CoarseContext {
-        connectivity: Connectivity::Offline,
+    let unlocked_on_battery = CoarseContext {
+        session_lock: SessionLock::Unlocked,
         ..locked_on_battery
     };
 
     for (context, urgent, confidence, decision, code) in [
         (
-            offline,
+            CoarseContext {
+                connectivity: Connectivity::Offline,
+                ..unknown
+            },
             false,
             99,
             CoarseDecision::Defer,
@@ -150,26 +154,124 @@ fn public_coarse_decision_resolves_competing_constraints() {
             true,
             99,
             CoarseDecision::Suppress,
-            "battery_threshold",
+            "locked_suppressed",
         ),
         (
             locked_on_battery,
+            true,
+            1_000,
+            CoarseDecision::Suppress,
+            "locked_suppressed",
+        ),
+        (
+            CoarseContext {
+                connectivity: Connectivity::Offline,
+                ..locked_on_battery
+            },
+            true,
+            1_000,
+            CoarseDecision::Suppress,
+            "locked_suppressed",
+        ),
+        (
+            CoarseContext {
+                activity: Activity::Locked,
+                ..unlocked_on_battery
+            },
+            true,
+            1_000,
+            CoarseDecision::Suppress,
+            "locked_suppressed",
+        ),
+        (
+            unlocked_on_battery,
+            true,
+            99,
+            CoarseDecision::Suppress,
+            "battery_threshold",
+        ),
+        (
+            unlocked_on_battery,
             true,
             100,
             CoarseDecision::AllowEscalation,
             "coarse_context_clear",
         ),
         (
-            unknown,
-            false,
-            0,
+            CoarseContext {
+                session_lock: SessionLock::Unknown,
+                ..unlocked_on_battery
+            },
+            true,
+            100,
             CoarseDecision::AllowEscalation,
-            "coarse_context_clear",
+            "session_lock_unknown",
         ),
     ] {
         let (actual, reason) = context.decide_escalation(urgent, confidence);
         assert_eq!((actual, reason.code()), (decision, code));
     }
+}
+
+#[test]
+fn urgent_escalation_stays_local_while_locked_and_resumes_after_unlock() {
+    let (mut state, mut mind, mut brain) = setup();
+    let current = snapshot("high");
+    let (step, explanation) = state
+        .step_with_context(
+            0,
+            &current,
+            &mut mind,
+            &mut brain,
+            CoarseContext {
+                session_lock: SessionLock::Locked,
+                ..CoarseContext::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(step.outcome, Outcome::Suppressed);
+    assert_eq!(explanation.unwrap().reason(), WakeReason::LockedSuppressed);
+    assert_eq!(brain.calls, 0);
+    assert_eq!(state.summary(), Some("Load changed"));
+
+    let (step, explanation) = state
+        .step_with_context(
+            1,
+            &current,
+            &mut mind,
+            &mut brain,
+            CoarseContext {
+                session_lock: SessionLock::Unlocked,
+                ..CoarseContext::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert!(matches!(step.outcome, Outcome::Escalated(_)));
+    assert_eq!(explanation, None);
+    assert_eq!(brain.calls, 1);
+}
+
+#[test]
+fn escalation_with_unknown_session_reports_the_missing_observation() {
+    let (mut state, mut mind, mut brain) = setup();
+    let (step, explanation) = state
+        .step_with_context(
+            0,
+            &snapshot("high"),
+            &mut mind,
+            &mut brain,
+            CoarseContext::default(),
+            true,
+        )
+        .unwrap();
+    assert!(matches!(step.outcome, Outcome::Escalated(_)));
+    assert_eq!(brain.calls, 1);
+    assert_eq!(
+        explanation.unwrap().reason(),
+        WakeReason::SessionLockUnknown
+    );
 }
 
 #[test]

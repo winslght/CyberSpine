@@ -14,6 +14,7 @@ pub enum WakeReason {
     IdleIntervalReady,
     OfflineDeferred,
     LockedSuppressed,
+    SessionLockUnknown,
     LongIdleSuppressed,
     BatteryThreshold,
     CoarseContextClear,
@@ -42,6 +43,7 @@ impl WakeReason {
             IdleIntervalReady,
             OfflineDeferred,
             LockedSuppressed,
+            SessionLockUnknown,
             LongIdleSuppressed,
             BatteryThreshold,
             CoarseContextClear,
@@ -92,7 +94,11 @@ impl WakeReason {
             ),
             LockedSuppressed => (
                 "locked_suppressed",
-                "Suppressed a non-urgent escalation while locked",
+                "Suppressed escalation while the session was locked",
+            ),
+            SessionLockUnknown => (
+                "session_lock_unknown",
+                "Coarse context permits escalation with the session lock state unknown",
             ),
             LongIdleSuppressed => (
                 "long_idle_suppressed",
@@ -167,6 +173,7 @@ impl WakeExplanation {
             self.reason,
             WakeReason::OfflineDeferred
                 | WakeReason::LockedSuppressed
+                | WakeReason::SessionLockUnknown
                 | WakeReason::LongIdleSuppressed
                 | WakeReason::BatteryThreshold
         ) {

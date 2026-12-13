@@ -1,5 +1,5 @@
 use super::*;
-use crate::wake_gate::{CoarseContext, WakeExplanation};
+use crate::wake_gate::{CoarseContext, CoarseDecision, WakeExplanation};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -102,6 +102,7 @@ impl CognitionLoop {
     }
 
     /// Caller supplies time. Only validated results advance the summary.
+    /// Use `step_with_context` to supply a session lock observation and receive the gate reason.
     pub fn step(
         &mut self,
         now: TimestampMs,
@@ -172,8 +173,10 @@ impl CognitionLoop {
                         Outcome::Suppressed
                     }
                     _ => {
-                        explanation = context.escalation_hold(urgent, escalation.confidence_milli);
-                        if explanation.is_some() {
+                        let (decision, gate_explanation) =
+                            context.escalation_check(urgent, escalation.confidence_milli);
+                        explanation = gate_explanation;
+                        if decision != CoarseDecision::AllowEscalation {
                             Outcome::Suppressed
                         } else {
                             let request = TopBrainRequest {
