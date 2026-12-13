@@ -19,6 +19,7 @@ cyberspine-journal = { path = "../cyberspine-journal" }
 cyberspine-localmodel = { path = "../cyberspine-localmodel" }
 cyberspine-policy = { path = "../cyberspine-policy" }
 cyberspine-sensing-win = { path = "../cyberspine-sensing-win" }
+cyberspine-topbrain = { path = "../cyberspine-topbrain" }
 serde_json.workspace = true
 
 [[bin]]
@@ -31,5 +32,4 @@ cyberspine-store = { path = "../cyberspine-store" }
 rusqlite.workspace = true
 cyberspine-actions = { path = "../cyberspine-actions" }
 cyberspine-executor = { path = "../cyberspine-executor" }
-cyberspine-topbrain = { path = "../cyberspine-topbrain" }
 cyberspine-ui = { path = "../cyberspine-ui" }

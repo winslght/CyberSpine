@@ -1,17 +1,40 @@
 use cyberspine_cognition::wake_gate::{
     CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
 };
+use cyberspine_core::Availability;
+use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
 use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
 use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
 use cyberspine_sensing_win::{
     PowerSource, WifiConnectivity, WifiUnknownReason, poll_power, poll_wifi_connectivity,
 };
+use cyberspine_topbrain::{
+    Adapter, Advice, Api, BriefPlan, Cancellation, Clock, EnvHttp, Error, EscalationBrief,
+    GatedProvider, Judgment, ProviderId, TimeoutMs,
+};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const WIFI: &str = "win.wifi";
 const POWER: &str = "win.power";
+const TOP_BRAIN_TIMEOUT_MS: u32 = 10_000;
+
+#[derive(Clone, Copy)]
+struct LoopClock {
+    unix_ms: i64,
+    started: Instant,
+}
+
+impl Clock for LoopClock {
+    fn now_ms(&self) -> i64 {
+        self.unix_ms.saturating_add(self.elapsed_ms() as i64)
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut sense_power = false;
@@ -47,16 +70,77 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         permissions.enable(opt_in);
     }
 
-    if report(&permissions, MinuteBucket::from_unix_ms(now_ms as u64)).is_err() {
-        eprintln!("Loop could not record its journal episode");
-        return ExitCode::FAILURE;
+    let clock = LoopClock {
+        unix_ms: now_ms,
+        started: Instant::now(),
+    };
+    let wifi = gated_wifi(&permissions, poll_wifi_connectivity);
+    let power = permissions.is_enabled(POWER).then(poll_power);
+    match report(
+        wifi,
+        power,
+        clock,
+        |brief| {
+            // This identity belongs to the single route loaded for this invocation.
+            let mut adapter = EnvHttp::from_env(ProviderId(1))?.into_adapter(
+                clock,
+                Cancellation::default(),
+                TimeoutMs(TOP_BRAIN_TIMEOUT_MS),
+            );
+            with_disclosure_gate(&mut adapter, |provider| provider.plan_brief(brief))
+        },
+        |line| println!("{line}"),
+    ) {
+        Ok(status) => status,
+        Err(_) => {
+            eprintln!("Loop could not record its journal episode");
+            ExitCode::FAILURE
+        }
     }
-    ExitCode::SUCCESS
 }
 
-fn report(permissions: &SensorPermissionRegistry, bucket: MinuteBucket) -> Result<(), WriteError> {
-    let wifi = gated_wifi(permissions, poll_wifi_connectivity);
-    let power = permissions.is_enabled(POWER).then(poll_power);
+fn with_disclosure_gate<T>(
+    adapter: &mut Adapter<T, LoopClock>,
+    plan: impl FnOnce(&mut GatedProvider<'_, T, LoopClock>) -> Result<BriefPlan, Error>,
+) -> Result<BriefPlan, Error> {
+    plan(&mut GatedProvider {
+        provider: adapter,
+        sensitive: &TaintSet::default(),
+        approve: &mut |review| {
+            review.api == Api::ChatCompletions
+                && serde_json::from_slice::<serde_json::Value>(review.payload).is_ok_and(|body| {
+                    let fields = [
+                        &body["model"],
+                        &body["messages"][0]["content"],
+                        &body["messages"][1]["content"],
+                    ];
+                    TaintSet::allows_plan(|gate| {
+                        fields.iter().all(|field| {
+                            field.as_str().is_some_and(|text| {
+                                !text.is_empty()
+                                    && text
+                                        .lines()
+                                        .all(|line| gate.check_text(line) == Verdict::Allow)
+                            })
+                        })
+                    })
+                })
+        },
+        // The validated result below drives the episode and payload-free report.
+        audit: &mut |_| {},
+        on_block: &mut |_| {},
+    })
+}
+
+fn report(
+    wifi: Option<WifiConnectivity>,
+    power: Option<PowerSource>,
+    clock: LoopClock,
+    consult: impl FnOnce(&EscalationBrief) -> Result<BriefPlan, Error>,
+    mut emit: impl FnMut(String),
+) -> Result<ExitCode, WriteError> {
+    let now_ms = clock.now_ms();
+    let bucket = MinuteBucket::from_unix_ms(now_ms as u64);
     // Connectivity is scoped to the local Wi-Fi link for this probe.
     let (wifi_label, connectivity) = match wifi {
         Some(WifiConnectivity::Connected) => ("connected", Connectivity::Online),
@@ -93,25 +177,75 @@ fn report(permissions: &SensorPermissionRegistry, bucket: MinuteBucket) -> Resul
     };
     let audit = WakeAudit::from_decision(Some(wake), audit_reason, WakeModelState::RulesOnly);
 
+    let observed = connectivity != Connectivity::Unknown || coarse_power != Power::Unknown;
+    let availability = if observed {
+        Availability::Observed
+    } else if matches!(wifi, Some(WifiConnectivity::Unknown(reason)) if reason != WifiUnknownReason::Unsupported)
+        || (cfg!(windows) && matches!(power, Some(PowerSource::Unknown)))
+    {
+        Availability::TemporarilyUnavailable
+    } else {
+        Availability::Unavailable
+    };
     let mut journal = EpisodeJournal::default();
     let id = journal.start()?;
-    if connectivity != Connectivity::Unknown || coarse_power != Power::Unknown {
+    if observed {
         journal.record(id, bucket, Code::Sensed)?;
     }
     journal.record(id, bucket, code)?;
-    journal.record_limb_receipt(id, bucket, LimbOutcome::NotRun)?;
+    let outcome = (decision == CoarseDecision::AllowEscalation).then(|| {
+        EscalationBrief::for_current_context(
+            availability,
+            Judgment::AssessUncertainty,
+            now_ms,
+            now_ms.saturating_add(EscalationBrief::MAX_LIFETIME_MS),
+        )
+        .map_err(|_| Error::InvalidInput)
+        .and_then(|brief| consult(&brief))
+    });
+    let finished = MinuteBucket::from_unix_ms(clock.now_ms() as u64);
+    let (top_brain, status) = match &outcome {
+        None => ("skipped(local-gate)", ExitCode::SUCCESS),
+        Some(Ok(_)) => {
+            // A validated reply confirms the brief was sent. Failed calls leave both
+            // stages unknown because the transport may have failed before sending.
+            journal.record(id, bucket, Code::BriefSent)?;
+            journal.record(id, finished, Code::PlanReceived)?;
+            ("advisory-received", ExitCode::SUCCESS)
+        }
+        Some(Err(Error::NotConfigured)) => ("not-connected", ExitCode::SUCCESS),
+        Some(Err(_)) => ("failed", ExitCode::FAILURE),
+    };
+    journal.record_limb_receipt(id, finished, LimbOutcome::NotRun)?;
 
     for row in journal.rows() {
-        // The journal has no top-brain absence code. Label that gap in the episode report.
-        println!(
+        emit(format!(
             "wifi={wifi_label} power={power_label} decision={label} coarse-reason={} \
-             wake-audit=present [{audit}] top-brain:not-connected limb:not-wired \
+             wake-audit=present [{audit}] top-brain:{top_brain} limb:not-wired \
              journal=in-memory [{row}]",
             reason.code()
-        );
+        ));
     }
-    println!("decision={label} stage=local-gate");
-    Ok(())
+    emit(format!("decision={label} stage=local-gate"));
+    match outcome {
+        Some(Ok(plan)) => {
+            let reviews = plan
+                .recommendations
+                .iter()
+                .filter(|&&kind| kind == Advice::ReviewEvidence)
+                .count();
+            let total = plan.recommendations.len();
+            let asks = total - reviews;
+            emit(format!(
+                "decision=advisory stage=top-brain recommendations={total} review_evidence={reviews} ask_user={asks}"
+            ));
+        }
+        Some(Err(error)) if error != Error::NotConfigured => {
+            emit(format!("top-brain:failed reason={error:?}"));
+        }
+        _ => {}
+    }
+    Ok(status)
 }
 
 fn gated_wifi(
@@ -124,6 +258,183 @@ fn gated_wifi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cyberspine_topbrain::{ApprovedDispatch, Origin, Route, Scheme, Transport, TransportError};
+    use serde_json::{Value, json};
+
+    struct FakeTransport {
+        origin: Origin,
+        requests: Vec<Value>,
+        reply: Option<Result<Vec<u8>, TransportError>>,
+    }
+
+    impl Transport for FakeTransport {
+        fn route(&self) -> Route<'_> {
+            Route::Direct(ProviderId(1), &self.origin)
+        }
+
+        fn send(&mut self, dispatch: ApprovedDispatch<'_>) -> Result<Vec<u8>, TransportError> {
+            dispatch.deliver(
+                Route::Direct(ProviderId(1), &self.origin),
+                |_, bytes, _, _| {
+                    self.requests.push(serde_json::from_slice(bytes).unwrap());
+                    self.reply.take().expect("only one request")
+                },
+            )
+        }
+    }
+
+    fn test_clock() -> LoopClock {
+        LoopClock {
+            unix_ms: 60_000,
+            started: Instant::now(),
+        }
+    }
+
+    fn fake_call(reply: Result<Vec<u8>, TransportError>) -> (ExitCode, Vec<String>, Vec<Value>) {
+        let origin = Origin::new(Scheme::Https, "provider.test", 443).unwrap();
+        let clock = test_clock();
+        let mut adapter = Adapter {
+            recipient: ProviderId(1),
+            origin: origin.clone(),
+            api: Api::ChatCompletions,
+            model: "fixture-model".into(),
+            transport: FakeTransport {
+                origin,
+                requests: Vec::new(),
+                reply: Some(reply),
+            },
+            clock,
+            cancel: Cancellation::default(),
+            timeout: TimeoutMs(TOP_BRAIN_TIMEOUT_MS),
+        };
+        let mut lines = Vec::new();
+        let status = report(
+            Some(WifiConnectivity::Connected),
+            Some(PowerSource::Ac),
+            clock,
+            |brief| {
+                with_disclosure_gate(&mut adapter, |provider| {
+                    provider.plan_brief_via_transport(brief)
+                })
+            },
+            |line| lines.push(line),
+        )
+        .unwrap();
+        (status, lines, adapter.transport.requests)
+    }
+
+    fn response(recommendations: &[&str]) -> Vec<u8> {
+        json!({
+            "id": "private-response-canary",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": json!({
+                        "authority": "no_execution_authority",
+                        "recommendations": recommendations
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn escalate_sends_one_minimized_brief_and_reports_only_advice_counts() {
+        let (status, lines, requests) = fake_call(Ok(response(&["ask_user", "review_evidence"])));
+        assert_eq!(status, ExitCode::SUCCESS);
+        let [request] = requests.as_slice() else {
+            panic!("expected one reviewed request");
+        };
+        assert_eq!(
+            request["messages"][1]["content"],
+            "changes=unknown context=observed judgment=assess_uncertainty"
+        );
+        assert_eq!(request["stream"], false);
+        assert_eq!(request["store"], false);
+        assert!(!request.to_string().contains("win."));
+        assert!(lines[0].contains("brief_sent=BriefSent@"));
+        assert!(lines[0].contains("plan_received=PlanReceived@"));
+        assert!(lines[0].contains("executed=NotRun@"));
+        assert_eq!(
+            lines[2],
+            "decision=advisory stage=top-brain recommendations=2 review_evidence=1 ask_user=1"
+        );
+        let output = lines.join("\n");
+        for private in [
+            "private-response-canary",
+            "assess_uncertainty",
+            "fixture-model",
+        ] {
+            assert!(!output.contains(private));
+        }
+    }
+
+    #[test]
+    fn quiet_and_deferred_never_consult_the_endpoint() {
+        for (wifi, power, decision) in [
+            (
+                None,
+                Some(PowerSource::Battery { level_bucket: None }),
+                "suppress",
+            ),
+            (Some(WifiConnectivity::NotConnected), None, "defer"),
+        ] {
+            let mut lines = Vec::new();
+            let status = report(
+                wifi,
+                power,
+                test_clock(),
+                |_| panic!("endpoint consulted"),
+                |line| lines.push(line),
+            )
+            .unwrap();
+            assert_eq!(status, ExitCode::SUCCESS);
+            assert!(lines[0].contains("top-brain:skipped(local-gate)"));
+            assert!(lines[0].contains("brief_sent=Unknown | plan_received=Unknown"));
+            assert_eq!(lines[1], format!("decision={decision} stage=local-gate"));
+            assert_eq!(lines.len(), 2);
+        }
+    }
+
+    #[test]
+    fn call_failures_keep_the_episode_without_a_top_brain_decision() {
+        for (reply, error) in [
+            (Err(TransportError::HttpStatus), "HttpStatus"),
+            (Err(TransportError::Timeout), "Timeout"),
+            (Ok(b"private-response-canary".to_vec()), "InvalidEnvelope"),
+            (Ok(response(&["open_workspace"])), "ForbiddenAction"),
+        ] {
+            let (status, lines, requests) = fake_call(reply);
+            assert_eq!(status, ExitCode::FAILURE);
+            assert_eq!(requests.len(), 1);
+            assert!(lines[0].contains("journal=in-memory"));
+            assert!(lines[0].contains("brief_sent=Unknown | plan_received=Unknown"));
+            assert!(lines[0].contains("executed=NotRun@"));
+            assert_eq!(lines[2], format!("top-brain:failed reason={error}"));
+            let output = lines.join("\n");
+            for private in [
+                "private-response-canary",
+                "open_workspace",
+                "stage=top-brain",
+            ] {
+                assert!(!output.contains(private));
+            }
+        }
+    }
+
+    #[test]
+    fn disclosure_block_stops_transport_and_keeps_the_episode() {
+        // Match a field in the shaped request outside the model and brief strings.
+        let (status, lines, requests) =
+            TaintSet::new(vec!["priority".into()]).during_plan(|| fake_call(Ok(response(&[]))));
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(requests.is_empty());
+        assert!(lines[0].contains("journal=in-memory"));
+        assert_eq!(lines[2], "top-brain:failed reason=DisclosureBlocked");
+    }
 
     #[test]
     fn power_opt_in_does_not_poll_denied_wifi() {

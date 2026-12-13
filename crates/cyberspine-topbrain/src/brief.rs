@@ -71,6 +71,24 @@ impl EscalationBrief {
     pub const MAX_COUNT_PER_KIND: u8 = 16;
     pub const MAX_LIFETIME_MS: TimestampMs = PLAN_WINDOW_MS;
 
+    /// Ask about current context when the caller has no change history.
+    pub fn for_current_context(
+        context: Availability,
+        judgment: Judgment,
+        created_at_ms: TimestampMs,
+        expires_at_ms: TimestampMs,
+    ) -> Result<Self, BriefError> {
+        let brief = Self {
+            changes: Vec::new(),
+            context,
+            judgment,
+            created_at_ms,
+            expires_at_ms,
+        };
+        brief.validate(created_at_ms)?;
+        Ok(brief)
+    }
+
     pub fn builder(
         context: Availability,
         judgment: Judgment,
@@ -88,9 +106,6 @@ impl EscalationBrief {
 
     /// Recheck freshness at use. The deadline is exclusive.
     pub fn validate(&self, now_ms: TimestampMs) -> Result<(), BriefError> {
-        if self.changes.is_empty() {
-            return Err(BriefError::MissingChanges);
-        }
         if !matches!(
             self.expires_at_ms.checked_sub(self.created_at_ms),
             Some(1..=Self::MAX_LIFETIME_MS)
@@ -111,6 +126,9 @@ impl EscalationBrief {
     pub fn summary_line(&self, now_ms: TimestampMs) -> Result<String, BriefError> {
         self.validate(now_ms)?;
         let mut line = String::from("changes=");
+        if self.changes.is_empty() {
+            line.push_str("unknown");
+        }
         for (index, (kind, count)) in self.changes.iter().enumerate() {
             if index > 0 {
                 line.push(',');
@@ -161,6 +179,9 @@ impl EscalationBriefBuilder {
     }
 
     pub fn build(self, now_ms: TimestampMs) -> Result<EscalationBrief, BriefError> {
+        if self.0.changes.is_empty() {
+            return Err(BriefError::MissingChanges);
+        }
         self.0.validate(now_ms)?;
         Ok(self.0)
     }
