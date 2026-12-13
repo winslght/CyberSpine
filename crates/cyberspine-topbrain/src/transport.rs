@@ -31,6 +31,11 @@ pub enum TransportError {
     Offline,
     Timeout,
     Cancelled,
+    InvalidEnvelope,
+    TooLarge,
+    HttpStatus,
+    MissingCredential,
+    InvalidCredential,
 }
 
 /// Host-assigned identity for one fixed destination and account, independent
@@ -281,6 +286,11 @@ fn dispatch_once(
         TransportError::Offline => Error::Offline,
         TransportError::Timeout => Error::Timeout,
         TransportError::Cancelled => Error::Cancelled,
+        TransportError::InvalidEnvelope => Error::InvalidEnvelope,
+        TransportError::TooLarge => Error::TooLarge,
+        TransportError::HttpStatus => Error::HttpStatus,
+        TransportError::MissingCredential => Error::MissingCredential,
+        TransportError::InvalidCredential => Error::InvalidCredential,
     })
 }
 
@@ -289,6 +299,21 @@ fn dispatch_once(
 pub enum DispatchAudit {
     ResponseReceived(TimestampMs),
     Failed(TimestampMs),
+}
+
+fn dispatch_audited(
+    dispatch: ApprovedDispatch<'_>,
+    transport: &mut impl Transport,
+    at: TimestampMs,
+    audit: &mut dyn FnMut(DispatchAudit),
+) -> Result<Vec<u8>, Error> {
+    let result = dispatch_once(&mut Some(dispatch), transport);
+    audit(if result.is_ok() {
+        DispatchAudit::ResponseReceived(at)
+    } else {
+        DispatchAudit::Failed(at)
+    });
+    result
 }
 
 /// Sole dispatch entry point. The trusted host supplies session taints and
@@ -335,24 +360,80 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
             &body,
             self.approve,
         )?;
-        let mut pending = Some(ApprovedDispatch {
+        let dispatch = ApprovedDispatch {
             approval,
             budget: &budget,
             cancel: &a.cancel,
             scope: &input.scope,
             created_ms: input.created_ms,
-        });
-        let result = dispatch_once(&mut pending, &mut a.transport);
-        (self.audit)(if result.is_ok() {
-            DispatchAudit::ResponseReceived(at)
-        } else {
-            DispatchAudit::Failed(at)
-        });
+        };
+        let result = dispatch_audited(dispatch, &mut a.transport, at, self.audit);
         let now = check()?;
         let plan = parse_response(a.api, &result?, &input, now)?;
         if check()? >= plan.expires_at_ms {
             return Err(Error::Expired);
         }
+        Ok(plan)
+    }
+}
+
+impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
+    /// Review and send one fresh, coarse brief over the fixed loopback route.
+    pub fn plan_brief(&mut self, brief: &EscalationBrief) -> Result<BriefPlan, Error> {
+        let at = self.provider.clock.now_ms();
+        self.sensitive
+            .during_plan(|| self.plan_brief_once(brief, at))
+            .inspect_err(|error| {
+                if *error == Error::DisclosureBlocked {
+                    (self.on_block)(at);
+                }
+            })
+    }
+
+    fn plan_brief_once(
+        &mut self,
+        brief: &EscalationBrief,
+        at: TimestampMs,
+    ) -> Result<BriefPlan, Error> {
+        let a = &*self.provider;
+        if a.api != Api::ChatCompletions {
+            return Err(Error::InvalidInput);
+        }
+        if !(1..=60_000).contains(&a.timeout.0) {
+            return Err(Error::InvalidBudget);
+        }
+        let budget = Budget {
+            clock: &a.clock,
+            start: a.clock.elapsed_ms(),
+            timeout_ms: u64::from(a.timeout.0),
+        };
+        let expiry = brief.expires_at_ms();
+        let check = || {
+            if a.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            budget.remaining()?;
+            let now = a.clock.now_ms();
+            if now < at || now >= expiry {
+                return Err(Error::Expired);
+            }
+            Ok(())
+        };
+        check()?;
+        let scope = PlanScope::current();
+        let body = wire::shape_brief(&a.model, brief, at)?;
+        let approval = Approval::seal(a.recipient, &a.origin, a.api, expiry, &body, self.approve)?;
+        let dispatch = ApprovedDispatch {
+            approval,
+            budget: &budget,
+            cancel: &a.cancel,
+            scope: &scope,
+            created_ms: at,
+        };
+        let result = dispatch_audited(dispatch, &mut http::BriefSink(&a.transport), at, self.audit);
+        check()?;
+        let plan = wire::parse_brief(&result?, expiry)?;
+        check()?;
         Ok(plan)
     }
 }
