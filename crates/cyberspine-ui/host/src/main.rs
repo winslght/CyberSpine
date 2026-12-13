@@ -3,7 +3,7 @@ mod desktop;
 
 #[cfg(windows)]
 fn main() {
-    desktop::run();
+    desktop::run(None);
 }
 
 #[cfg(not(windows))]

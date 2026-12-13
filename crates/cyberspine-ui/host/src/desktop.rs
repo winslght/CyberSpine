@@ -1,6 +1,11 @@
+use std::future::poll_fn;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::time::Instant;
 
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
+use cyberspine_ui::resident_status::ResidentStatusInput;
+use cyberspine_ui::status_poller::StatusPoller;
 use cyberspine_ui::status_window::{StatusWindowCard, StatusWindowSource};
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
@@ -88,11 +93,72 @@ fn render_card(card: StatusWindowCard, tokens: FluentTokens) -> Div {
         .child(surface)
 }
 
+type StatusReader = Box<dyn FnMut() -> Option<ResidentStatusInput> + Send>;
+
+// Keep only the newest completion if the UI has yet to process a redraw.
+#[derive(Default)]
+struct StatusUpdates {
+    latest: Option<StatusWindowSource>,
+    waker: Option<Waker>,
+}
+
+struct StatusPolling {
+    // Drop the GPUI task before joining the worker during view teardown.
+    _updates: Task<()>,
+    _poller: StatusPoller,
+}
+
+impl StatusPolling {
+    fn start(read: StatusReader, cx: &mut Context<StatusWindow>) -> std::io::Result<Self> {
+        let updates = Arc::new(Mutex::new(StatusUpdates::default()));
+        let poller = StatusPoller::start(read, {
+            let updates = Arc::clone(&updates);
+            move |source| {
+                let waker = {
+                    let mut updates = updates.lock().unwrap();
+                    updates.latest = Some(source);
+                    updates.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        })?;
+        let task = cx.spawn(async move |view, cx| {
+            loop {
+                let source = poll_fn(|cx| {
+                    let mut updates = updates.lock().unwrap();
+                    if let Some(source) = updates.latest.take() {
+                        Poll::Ready(source)
+                    } else {
+                        updates.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let updated = view.update(cx, |view, cx| {
+                    if view.source != source {
+                        view.source = source;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            _updates: task,
+            _poller: poller,
+        })
+    }
+}
+
 struct StatusWindow {
     opaque: bool,
-    // Replace on each resident update or disconnect, then notify the view.
     source: StatusWindowSource,
     expiry: Option<(Instant, Task<()>)>,
+    _polling: Option<StatusPolling>,
 }
 
 impl Render for StatusWindow {
@@ -139,7 +205,7 @@ impl Render for StatusWindow {
     }
 }
 
-pub fn run() {
+pub fn run(read_status: Option<StatusReader>) {
     let force_opaque = std::env::args_os().any(|arg| arg == "--opaque");
     gpui_kit::application().run(move |cx| {
         let opaque = force_opaque || !mica_supported();
@@ -162,10 +228,18 @@ pub fn run() {
             cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
+                let polling = read_status.and_then(|read| match StatusPolling::start(read, cx) {
+                    Ok(polling) => Some(polling),
+                    Err(error) => {
+                        eprintln!("Could not start resident status worker: {error}");
+                        None
+                    }
+                });
                 StatusWindow {
                     opaque,
                     source: StatusWindowSource::default(),
                     expiry: None,
+                    _polling: polling,
                 }
             })
         })
