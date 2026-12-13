@@ -4,6 +4,8 @@ pub use cyberspine_mcp::{
 pub use cyberspine_ui::situation::SituationStatus;
 use serde::{Deserialize, Serialize};
 
+use crate::escalation_draft::{self, EscalationDraftSummary};
+
 pub(super) const METHOD: &str = "coarse_resident_status";
 pub(super) const MAX_RESPONSE: usize = 512;
 
@@ -25,6 +27,12 @@ pub struct UiResidentStatus {
     pub last_episode_kind: Option<EpisodeKind>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "situation")]
     pub situation: Option<SituationStatus>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "escalation_draft"
+    )]
+    pub escalation_draft: Option<EscalationDraftSummary>,
 }
 
 impl From<UiResidentStatus> for CoarseResidentStatus {

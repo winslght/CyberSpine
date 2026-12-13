@@ -54,6 +54,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
     };
     let resident = client.ui_resident_status();
     let situation = resident.as_ref().and_then(|status| status.situation);
+    let escalation_draft = resident.as_ref().and_then(|status| status.escalation_draft);
     let status = resident.map(|status| ResidentStatusInput {
         state: match status.state {
             ResidentState::Running => UiResidentState::Running,
@@ -92,6 +93,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
     StatusWindowInput {
         status,
         situation,
+        escalation_draft,
         reviews,
         daily_focus,
     }

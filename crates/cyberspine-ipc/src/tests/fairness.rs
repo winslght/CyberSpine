@@ -74,6 +74,7 @@ fn server() -> ReadServer<QueuedPairs> {
         review_feed: None,
         daily_focus: None,
         situation: None,
+        escalation_draft: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     }
