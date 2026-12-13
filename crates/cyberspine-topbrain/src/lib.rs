@@ -1,11 +1,16 @@
 //! Advisory planning and disclosure-gated Chat Completions transports.
 mod brief;
 pub mod deepseek;
+mod draft_handoff;
 mod endpoint;
 mod http;
 mod transport;
 mod wire;
 pub use brief::*;
+pub use draft_handoff::{
+    DraftAge, DraftCategory, DraftDuration, DraftHandoff, DraftHandoffError, DraftReason,
+    MAX_DRAFT_HANDOFF_BYTES, build_draft_handoff,
+};
 pub use endpoint::{API_KEY_ENV, BASE_URL_ENV, EnvHttp, MODEL_ENV};
 pub use http::{LoopbackHttp, SecretProvider};
 pub use transport::*;
