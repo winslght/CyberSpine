@@ -1,26 +1,31 @@
 //! Unverified Windows transport. The trusted launcher supplies the interactive
-//! user SID, independent installation tokens and the server identity check.
+//! user SID and independent installation tokens.
 use super::*;
 pub use crate::pipe::BindPipeError;
+mod discovery;
+mod verifier;
+pub use discovery::{PublishedUiToken, publish_ui_token, read_ui_token};
 use std::{
     cell::Cell,
     fs::{File, OpenOptions},
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr::{null, null_mut},
     sync::Arc,
     thread::sleep,
 };
+pub use verifier::resident_image_verifier;
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        SECURITY_ATTRIBUTES,
+        GetTokenInformation, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
@@ -32,6 +37,7 @@ use windows_sys::Win32::{
         SetNamedPipeHandleState,
     },
     System::RemoteDesktop::ProcessIdToSessionId,
+    System::Threading::OpenProcessToken,
 };
 
 pub type Server = ReadServer<PipeListener>;
@@ -52,6 +58,39 @@ fn report_error(_operation: &'static str, error: io::Error) -> io::Error {
         error.raw_os_error()
     );
     error
+}
+
+// The returned SID borrows the TokenUser buffer for the callback only.
+fn with_process_user<T>(
+    process: HANDLE,
+    use_sid: impl FnOnce(PSID) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut token = null_mut();
+    // SAFETY: caller supplies a live process handle and token is writable.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned a new owned handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    const WORDS: usize =
+        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
+    let mut user = [0usize; WORDS];
+    let mut len = 0;
+    // SAFETY: user is writable and aligned for TOKEN_USER, with space for the SID.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut len,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful TokenUser call returns TOKEN_USER with a SID in user.
+    use_sid(unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
 
 pub struct PipeListener {
@@ -278,19 +317,25 @@ fn disconnect(file: &File) -> io::Result<()> {
 
 pub struct PipePath {
     name: String,
-    verify_server: fn(&File) -> io::Result<()>,
+    verify_server: Box<ServerVerifier>,
 }
+
+type ServerVerifier = dyn Fn(&File) -> io::Result<()> + Send + Sync;
 
 impl Client {
     /// The callback must authenticate the resident on this handle before
     /// any token is sent. Never select a role from untrusted request data.
-    pub fn open_pipe(role: Role, token: Token, verify_server: fn(&File) -> io::Result<()>) -> Self {
+    pub fn open_pipe(
+        role: Role,
+        token: Token,
+        verify_server: impl Fn(&File) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             role,
             timeout: FRAME_TIMEOUT,
             endpoint: PipePath {
                 name: pipe::name(role, &token),
-                verify_server,
+                verify_server: Box::new(verify_server),
             },
             token,
         }
