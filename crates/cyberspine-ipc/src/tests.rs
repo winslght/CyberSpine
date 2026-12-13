@@ -7,6 +7,8 @@ use std::{
     sync::mpsc,
 };
 
+#[path = "ask_ui/tests.rs"]
+mod ask_ui;
 #[cfg(unix)]
 mod fairness;
 
@@ -95,10 +97,14 @@ impl Connection {
         let input = request.map(|request| {
             let mut frame = Vec::new();
             write_frame(&mut frame, &request, MAX_REQUEST).unwrap();
-            io::Cursor::new(frame)
+            frame
         });
+        Self::with_input(input, events)
+    }
+
+    fn with_input(input: Option<Vec<u8>>, events: &mpsc::Sender<ConnectionEvent>) -> Self {
         Self {
-            input,
+            input: input.map(io::Cursor::new),
             output: Vec::new(),
             events: events.clone(),
             release: None,

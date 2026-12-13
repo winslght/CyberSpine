@@ -186,6 +186,7 @@ dependencies = [
  "cyberspine-core",
  "cyberspine-mcp",
  "cyberspine-store",
+ "cyberspine-ui",
  "getrandom",
  "libc",
  "rusqlite",

@@ -53,6 +53,14 @@ pub struct AskSubmission {
     pub request_id: AskRequestId,
     pub query: AskQuery,
     pub deadline_ms: u64,
+    expires_at_ms: u64,
+}
+
+impl AskSubmission {
+    /// Use the same monotonic clock as the original submission.
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.expires_at_ms.saturating_sub(now_ms)
+    }
 }
 
 /// Retire this dispatch on its original connection. If it has already
@@ -72,6 +80,23 @@ pub struct AskAnswer {
     pub fields_dropped: usize,
 }
 
+impl AskAnswer {
+    fn is_displayable(&self) -> bool {
+        // Newlines and tabs are ordinary formatting. Reject other controls
+        // and bidi/format marks.
+        self.text.len() <= MAX_ANSWER_BYTES
+            && !self.text.trim().is_empty()
+            && !self.text.chars().any(|c| {
+                (c.is_control() && c != '\n' && c != '\t')
+                    || matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                    )
+            })
+    }
+}
+
 impl fmt::Debug for AskAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AskAnswer")
@@ -85,6 +110,7 @@ impl fmt::Debug for AskAnswer {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AskReply {
     Answered(AskAnswer),
+    Malformed,
     Denied,
     Busy,
     TimedOut,
@@ -273,6 +299,7 @@ impl AskState {
             request_id,
             query: query.clone(),
             deadline_ms,
+            expires_at_ms,
         };
         self.phase = AskPhase::Submitting {
             request_id,
@@ -340,26 +367,12 @@ impl AskState {
         }
 
         self.phase = match reply {
-            AskReply::Answered(answer) => {
-                // `\n` and `\t` are ordinary answer formatting (the app layer
-                // allows them too); other controls and bidi/format marks are not.
-                if answer.text.len() > MAX_ANSWER_BYTES
-                    || answer.text.trim().is_empty()
-                    || answer.text.chars().any(|c| {
-                        (c.is_control() && c != '\n' && c != '\t')
-                            || matches!(
-                                c,
-                                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                                    | '\u{2066}'..='\u{2069}' | '\u{feff}'
-                            )
-                    })
-                {
-                    self.phase = AskPhase::InvalidAnswer {
-                        draft: std::mem::take(draft),
-                    };
-                    return Err(AskError::InvalidAnswer);
-                }
-                AskPhase::Answered(answer)
+            AskReply::Answered(answer) if answer.is_displayable() => AskPhase::Answered(answer),
+            AskReply::Answered(_) | AskReply::Malformed => {
+                self.phase = AskPhase::InvalidAnswer {
+                    draft: std::mem::take(draft),
+                };
+                return Err(AskError::InvalidAnswer);
             }
             AskReply::Denied => AskPhase::Denied,
             AskReply::Busy => AskPhase::Busy,

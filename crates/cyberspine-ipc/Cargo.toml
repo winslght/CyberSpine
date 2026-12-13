@@ -14,6 +14,7 @@ cyberspine-agent = { path = "../cyberspine-agent" }
 cyberspine-core = { path = "../cyberspine-core" }
 cyberspine-store = { path = "../cyberspine-store" }
 cyberspine-mcp = { path = "../cyberspine-mcp" }
+cyberspine-ui = { path = "../cyberspine-ui" }
 serde.workspace = true
 serde_json.workspace = true
 getrandom = "0.4.4"
