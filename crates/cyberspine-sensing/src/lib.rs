@@ -1,10 +1,10 @@
 //! Sensor contracts and time-window integration.
 //!
-//! Platform adapters own operating-system calls. This crate owns the common
-//! descriptor, enable/disable semantics, health reporting, and fact-only
-//! aggregation that must remain testable without Windows.
+//! Operating-system calls live behind platform-specific modules. The common
+//! sensor contracts, polling policy and fact aggregation are portable.
 
 pub mod coalescing;
+pub mod desktop;
 pub mod measurement;
 
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};

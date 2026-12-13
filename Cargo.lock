@@ -265,6 +265,7 @@ dependencies = [
  "cyberspine-core",
  "serde",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

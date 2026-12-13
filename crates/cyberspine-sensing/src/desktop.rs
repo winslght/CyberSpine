@@ -1,0 +1,234 @@
+//! Change-only foreground and idle facts for a caller-owned desktop poll loop.
+
+use crate::coalescing::{CoalesceError, Coalescer};
+use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
+use serde_json::{Value, json};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::WindowsPollSource;
+
+const MAX_APP_BYTES: usize = 128;
+const FOREGROUND_APP: &str = "foreground_app";
+const IDLE_STATE: &str = "idle_state";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PollUnavailable {
+    TemporarilyUnavailable,
+    Unavailable,
+}
+
+impl From<PollUnavailable> for Availability {
+    fn from(error: PollUnavailable) -> Self {
+        match error {
+            PollUnavailable::TemporarilyUnavailable => Self::TemporarilyUnavailable,
+            PollUnavailable::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+/// Supplies local samples on request. Calls must be independent and synchronous.
+pub trait PollSource {
+    /// Return the foreground process image basename.
+    fn foreground_app(&mut self) -> Result<String, PollUnavailable>;
+    /// Return elapsed whole seconds since input in the caller's session.
+    fn idle_seconds(&mut self) -> Result<u32, PollUnavailable>;
+}
+
+/// Per-poll permission to call each sampler. Both capabilities start off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollSelection {
+    pub foreground: bool,
+    pub idle: bool,
+}
+
+pub struct DesktopAdapter<S> {
+    source: S,
+    foreground: Coalescer,
+    last_foreground_availability: Option<Availability>,
+    last_idle: Option<Result<IdleBucket, PollUnavailable>>,
+    idle_after_seconds: u32,
+    away_after_seconds: u32,
+    last_poll_ms: Option<TimestampMs>,
+    poll_sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IdleBucket {
+    Active,
+    Idle,
+    Away,
+}
+
+impl IdleBucket {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Idle => "idle",
+            Self::Away => "away",
+        }
+    }
+}
+
+impl<S: PollSource> DesktopAdapter<S> {
+    /// Thresholds are inclusive and must satisfy `0 < idle < away`.
+    pub fn new(
+        source: S,
+        foreground_window_ms: i64,
+        idle_after_seconds: u32,
+        away_after_seconds: u32,
+    ) -> Result<Self, CoalesceError> {
+        if idle_after_seconds == 0 || idle_after_seconds >= away_after_seconds {
+            return Err(CoalesceError::InvalidConfig);
+        }
+        Ok(Self {
+            source,
+            foreground: Coalescer::new(foreground_window_ms, 1, 1)?,
+            last_foreground_availability: None,
+            last_idle: None,
+            idle_after_seconds,
+            away_after_seconds,
+            last_poll_ms: None,
+            poll_sequence: 0,
+        })
+    }
+
+    /// Supply a nondecreasing monotonic clock for coalescing and a Unix
+    /// timestamp for facts. Facts record transitions, so silence has no
+    /// freshness meaning. Poll with the relevant selection off at a collection
+    /// gap to discard its comparison state, or drop the adapter at session end.
+    pub fn poll(
+        &mut self,
+        monotonic_ms: TimestampMs,
+        observed_at_ms: TimestampMs,
+        enabled: PollSelection,
+    ) -> Result<Vec<Fact>, CoalesceError> {
+        if self.last_poll_ms.is_some_and(|last| monotonic_ms < last) {
+            return Err(CoalesceError::ClockRegressed);
+        }
+        self.last_poll_ms = Some(monotonic_ms);
+        self.poll_sequence = self.poll_sequence.saturating_add(1);
+        let mut facts = Vec::new();
+
+        if enabled.foreground {
+            if let Some(fact) = self.poll_foreground(monotonic_ms, observed_at_ms)? {
+                facts.push(fact);
+            }
+        } else {
+            self.foreground.clear_samples();
+            self.last_foreground_availability = None;
+        }
+
+        if enabled.idle {
+            if let Some(fact) = self.poll_idle(observed_at_ms) {
+                facts.push(fact);
+            }
+        } else {
+            self.last_idle = None;
+        }
+        Ok(facts)
+    }
+
+    fn poll_foreground(
+        &mut self,
+        monotonic_ms: TimestampMs,
+        observed_at_ms: TimestampMs,
+    ) -> Result<Option<Fact>, CoalesceError> {
+        let app = self
+            .source
+            .foreground_app()
+            .and_then(|app| sanitize_app(&app).ok_or(PollUnavailable::TemporarilyUnavailable));
+        let app = match app {
+            Ok(app) => app,
+            Err(error) => {
+                // A failed sample invalidates even a pending observation from
+                // an earlier window. Publish each availability change once.
+                self.foreground.clear_samples();
+                let availability = error.into();
+                let previous = self.last_foreground_availability.replace(availability);
+                return Ok((previous != Some(availability))
+                    .then(|| self.fact(FOREGROUND_APP, observed_at_ms, availability, json!({}))));
+            }
+        };
+
+        let fact = self.fact(
+            FOREGROUND_APP,
+            observed_at_ms,
+            Availability::Observed,
+            json!({"app": app}),
+        );
+        self.foreground.push(monotonic_ms, &fact)?;
+        Ok(self.foreground.pop().map(|emission| {
+            self.last_foreground_availability = Some(Availability::Observed);
+            emission.fact
+        }))
+    }
+
+    fn poll_idle(&mut self, observed_at_ms: TimestampMs) -> Option<Fact> {
+        let state = self.source.idle_seconds().map(|seconds| {
+            if seconds >= self.away_after_seconds {
+                IdleBucket::Away
+            } else if seconds >= self.idle_after_seconds {
+                IdleBucket::Idle
+            } else {
+                IdleBucket::Active
+            }
+        });
+        if self.last_idle.replace(state) == Some(state) {
+            return None;
+        }
+        let (availability, payload) = match state {
+            Ok(bucket) => (Availability::Observed, json!({"bucket": bucket.as_str()})),
+            Err(error) => (error.into(), json!({})),
+        };
+        Some(self.fact(IDLE_STATE, observed_at_ms, availability, payload))
+    }
+
+    fn fact(
+        &self,
+        kind: &str,
+        observed_at_ms: TimestampMs,
+        availability: Availability,
+        payload: Value,
+    ) -> Fact {
+        let source = format!("win.{kind}");
+        Fact {
+            id: format!("{source}:{observed_at_ms}:{}", self.poll_sequence),
+            source,
+            kind: kind.into(),
+            observed_at_ms,
+            valid_until_ms: None,
+            privacy: if kind == FOREGROUND_APP {
+                PrivacyLevel::Sensitive
+            } else {
+                PrivacyLevel::Internal
+            },
+            availability,
+            dedupe_key: None,
+            payload,
+        }
+    }
+}
+
+fn sanitize_app(image: &str) -> Option<String> {
+    let basename = image.rsplit(['\\', '/']).next()?;
+    let mut app = String::new();
+    for ch in basename.chars().filter(|ch| !ch.is_control()) {
+        if app.len() + ch.len_utf8() > MAX_APP_BYTES {
+            break;
+        }
+        app.push(ch);
+    }
+    let app = app.trim();
+    if app.is_empty()
+        || matches!(app, "." | "..")
+        || app.contains([':', '<', '>', '"', '|', '?', '*'])
+    {
+        return None;
+    }
+    Some(app.to_owned())
+}
+
+#[cfg(test)]
+mod tests;
