@@ -5,7 +5,7 @@ mod resident;
 
 #[cfg(windows)]
 fn main() {
-    desktop::run(Some(Box::new(resident::read_status)));
+    desktop::run();
 }
 
 #[cfg(not(windows))]
