@@ -8,6 +8,7 @@ pub mod preview;
 pub mod resident_status;
 pub mod settings_confirmation;
 pub mod shell;
+pub mod status_poller;
 pub mod status_window;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
