@@ -14,6 +14,7 @@ pub mod synthetic;
 pub mod workspace;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
+use cyberspine_core::TimestampMs;
 use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_mcp::ResidentStatus;
 pub use cyberspine_resident::Session;
@@ -232,6 +233,12 @@ impl<A: AuditSink> ResidentController<A> {
         // its answer must be withheld, paraphrase included.
         self.ask_epoch = Arc::new(());
         Ok(())
+    }
+
+    /// Record an already-confirmed dismissal from the trusted local host.
+    /// Use the proposal's action kind and the same wall clock as the poll loop.
+    pub fn record_dismissal(&mut self, action_kind: &str, now: TimestampMs) {
+        self.agent.cognition.record_dismissal(action_kind, now);
     }
 
     pub fn policy(&self) -> &Resident {
