@@ -1,10 +1,13 @@
 use cyberspine_core::PrivacyLevel::{Internal, Public, Restricted, Sensitive};
-use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry, UnknownSensor};
+use cyberspine_policy::sensor_permissions::{
+    SESSION_SENSOR_ID, SensorOptIn, SensorPermissionRegistry, UnknownSensor,
+};
 
 #[test]
 fn declared_sensors_start_off_and_list_their_fact_fields() {
     let registry = SensorPermissionRegistry::default();
     let expected: &[(_, _, &[&str])] = &[
+        ("win.session", Internal, &["state"]),
         ("win.session_lock", Internal, &["locked"]),
         ("win.idle_time", Internal, &["idle_ms"]),
         ("win.foreground_app", Sensitive, &["app"]),
@@ -95,8 +98,8 @@ fn unknown_ids_cannot_acquire_or_affect_permission() {
 }
 
 #[test]
-fn caller_cannot_lower_the_wifi_or_power_privacy_floor() {
-    for id in ["win.wifi", "win.power"] {
+fn caller_cannot_lower_coarse_sensor_privacy_floors() {
+    for id in ["win.wifi", "win.power", "win.session"] {
         for (reported, expected) in [
             (Public, Internal),
             (Internal, Internal),
@@ -109,4 +112,21 @@ fn caller_cannot_lower_the_wifi_or_power_privacy_floor() {
             );
         }
     }
+}
+
+#[test]
+fn session_poll_requires_its_own_active_opt_in() {
+    let mut registry = SensorPermissionRegistry::default();
+    let must_not_poll = || -> &'static str { panic!("denied session sensor was polled") };
+    assert_eq!(registry.poll_session(must_not_poll), None);
+    for id in ["win.wifi", "win.power", "win.session_lock"] {
+        registry.enable(SensorOptIn::record_explicit(id, 100).unwrap());
+        assert_eq!(registry.poll_session(must_not_poll), None);
+    }
+
+    registry.enable(SensorOptIn::record_explicit(SESSION_SENSOR_ID, 101).unwrap());
+    assert_eq!(registry.poll_session(|| "unknown"), Some("unknown"));
+
+    registry.disable(SESSION_SENSOR_ID).unwrap();
+    assert_eq!(registry.poll_session(must_not_poll), None);
 }

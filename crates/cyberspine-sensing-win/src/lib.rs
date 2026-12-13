@@ -1,5 +1,6 @@
 //! Poll-only sensors for the resident agent. No collection until enabled.
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
+pub use cyberspine_sensing::desktop::{SessionLock, poll_session_lock};
 use cyberspine_sensing::{Sensor, SensorDescriptor, SensorHealth, SensorRegistry};
 use serde_json::Value;
 use std::sync::{
