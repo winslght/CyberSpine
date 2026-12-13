@@ -573,12 +573,16 @@ fn reopened_registry_must_match_at_review_recovery_and_consumption() {
         assert_ne!(altered.binding(NONCE), challenge.binding);
         let mut registry = Registry::new(revision);
         registry
-            .register(snapshot.action.clone(), identities)
+            .register_named(snapshot.action.clone(), identities, "Replacement Workspace")
             .unwrap();
         ApprovalBook::open(db.path(), registry, 20).unwrap()
     });
     for book in &mut changed {
         assert_eq!(book.pending(&challenge), Err(Error::BindingMismatch));
+        assert_eq!(
+            book.workspace_confirmation(&challenge, 12),
+            Err(Error::BindingMismatch)
+        );
         assert!(matches!(
             book.approve(&challenge, 12),
             Err(Error::BindingMismatch)

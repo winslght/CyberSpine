@@ -255,6 +255,95 @@ fn changed_identity_same_pair() {
     run(Scenario::ChangeIdentity);
 }
 
+#[test]
+fn local_proposal_card_projects_only_registered_label_and_expiry_bucket() {
+    use ui::card::{CardInput, CardStatus, ConfirmationCard, ExpiryBucket};
+    use ui::review::ReviewModel;
+
+    let pair = OpenWorkspace::new("sensitive_canary", "restricted_canary").unwrap();
+    let identities = IdentityDigests {
+        target: [0x9a; 32],
+        opener: [0xab; 32],
+    };
+    let mut registry = Registry::new(7);
+    for invalid in [
+        "/raw-path-canary/workspace",
+        r"C:\raw-path-canary\workspace",
+        "name\nApprove",
+        "name\u{202e}",
+        " .. ",
+    ] {
+        assert_eq!(
+            registry.register_named(pair.clone(), identities, invalid),
+            Err(Error::InvalidDisplayName)
+        );
+    }
+    registry
+        .register_named(pair.clone(), identities, "  Research 工作区  ")
+        .unwrap();
+    assert_eq!(
+        registry.register_named(pair.clone(), identities, "Replacement"),
+        Err(Error::DuplicatePair)
+    );
+    let policy = Policy {
+        approved_workspaces: [pair.workspace_id.as_str().to_owned()].into(),
+        ..Policy::default()
+    };
+    let mut book = ApprovalBook::new(registry, 1000).unwrap();
+    let deadline = 60_123;
+    book.port(&policy, Source::LocalMind, ID, 0, deadline)
+        .propose(pair)
+        .unwrap();
+    let challenge = book.request_confirmation(ID, NONCE, 100).unwrap();
+    let origin = Instant::now();
+    let mut model = ReviewModel::default();
+
+    for (now, status, bucket, approve) in [
+        (
+            100,
+            CardStatus::Pending,
+            ExpiryBucket::OneMinuteOrMore,
+            false,
+        ),
+        (
+            1100,
+            CardStatus::Pending,
+            ExpiryBucket::UnderOneMinute,
+            true,
+        ),
+        (
+            50_124,
+            CardStatus::Pending,
+            ExpiryBucket::UnderTenSeconds,
+            true,
+        ),
+        (deadline, CardStatus::Expired, ExpiryBucket::Expired, false),
+    ] {
+        let input = book.workspace_confirmation(&challenge, now).unwrap();
+        let at = origin + Duration::from_millis(now as u64);
+        let review = model.project(input.review, at, true).unwrap();
+        let card = ConfirmationCard::project(CardInput::Review {
+            review: &review,
+            workspace_display_name: input.display_name,
+        });
+        assert_eq!(card.status, status);
+        assert_eq!(card.target_label(), Some("Research 工作区"));
+        assert_eq!(card.expiry, Some(bucket));
+        assert_eq!(card.affordances.approve_enabled, approve);
+        let rendered = format!("{card:?}");
+        for private in [
+            "sensitive_canary",
+            "restricted_canary",
+            "raw-path-canary",
+            "proposal_hash",
+            "remaining",
+            "60123",
+        ] {
+            assert!(!rendered.contains(private), "{rendered}");
+        }
+    }
+}
+
 /// No executor or filesystem. Feed only the agent's public snapshot to the UI.
 #[test]
 fn in_memory_confirmation_projection() {
