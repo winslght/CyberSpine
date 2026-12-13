@@ -1,3 +1,5 @@
+mod top_brain;
+
 use crate::coarse_sensing::{CoarseSignals, POWER, TransitionDetector, WIFI, permission_status};
 use crate::mcp_stdio::{clock, session};
 use cyberspine_agent::{
@@ -8,6 +10,7 @@ use cyberspine_agent::{
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
+use cyberspine_core::Availability;
 use cyberspine_ipc::{
     ConsoleShutdown, DismissalHandler, DismissalRejectReason, DismissalRequest, ReadServer,
     StoppableListener,
@@ -32,7 +35,7 @@ use std::{
 const USAGE: &str =
     "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
 
 struct Options {
     selected: PollSelection,
@@ -41,6 +44,7 @@ struct Options {
     endpoint: String,
     approvals: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
+    deepseek_approval: Option<Availability>,
 }
 
 impl Options {
@@ -58,6 +62,7 @@ impl Options {
             endpoint: String::new(),
             approvals: None,
             workspaces: Vec::new(),
+            deepseek_approval: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -72,6 +77,15 @@ impl Options {
                     display_name: args.next()?.clone(),
                     path: PathBuf::from(args.next()?),
                 }),
+                #[cfg(windows)]
+                "--approve-deepseek-brief" if options.deepseek_approval.is_none() => {
+                    options.deepseek_approval = Some(match args.next()?.as_str() {
+                        "observed" => Availability::Observed,
+                        "temporarily_unavailable" => Availability::TemporarilyUnavailable,
+                        "unavailable" => Availability::Unavailable,
+                        _ => return None,
+                    });
+                }
                 #[cfg(windows)]
                 "--sense-foreground" => options.selected.foreground = true,
                 #[cfg(windows)]
@@ -256,6 +270,7 @@ where
         sense_power,
         approvals,
         workspaces,
+        mut deepseek_approval,
         ..
     } = options;
     let mut permissions = SensorPermissionRegistry::default();
@@ -298,14 +313,21 @@ where
                 selected.idle,
                 permission_status(&permissions)
             );
+            if deepseek_approval.is_none() {
+                top_brain::report_idle(initial_clock.unix_ms);
+            }
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
                     poll(&host, start, selected, reviews.as_deref())?;
                     let signals = CoarseSignals::poll(&permissions);
+                    let now = clock().ok_or(Error::Unavailable)?;
+                    if let Some(approved) = deepseek_approval.take() {
+                        top_brain::consult_once(&host, now, approved, signals.availability());
+                    }
                     signals.emit_transitions(
                         &mut detector,
                         start.elapsed().as_millis() as i64,
-                        clock().ok_or(Error::Unavailable)?.unix_ms,
+                        now.unix_ms,
                         |line| println!("{line}"),
                     );
                     thread::sleep(POLL_INTERVAL);

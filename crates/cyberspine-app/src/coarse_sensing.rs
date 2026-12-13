@@ -1,6 +1,8 @@
-use cyberspine_core::TimestampMs;
+use cyberspine_core::{Availability, TimestampMs};
 use cyberspine_policy::sensor_permissions::SensorPermissionRegistry;
-use cyberspine_sensing_win::{PowerSource, WifiConnectivity, poll_power, poll_wifi_connectivity};
+use cyberspine_sensing_win::{
+    PowerSource, WifiConnectivity, WifiUnknownReason, poll_power, poll_wifi_connectivity,
+};
 
 // Use the workspace detector source in place to keep the app's dependency list fixed.
 #[path = "../../cyberspine-sensing/src"]
@@ -39,6 +41,22 @@ impl CoarseSignals {
                     PowerSource::Battery { .. } => PowerState::Battery,
                     PowerSource::Unknown => PowerState::Unknown,
                 }),
+        }
+    }
+
+    pub fn availability(&self) -> Availability {
+        if matches!(
+            self.wifi,
+            Some(WifiConnectivity::Connected | WifiConnectivity::NotConnected)
+        ) || matches!(self.power, Some(PowerState::Ac | PowerState::Battery))
+        {
+            Availability::Observed
+        } else if matches!(self.wifi, Some(WifiConnectivity::Unknown(reason)) if reason != WifiUnknownReason::Unsupported)
+            || (cfg!(windows) && self.power == Some(PowerState::Unknown))
+        {
+            Availability::TemporarilyUnavailable
+        } else {
+            Availability::Unavailable
         }
     }
 
@@ -88,7 +106,7 @@ pub(super) fn permission_status(permissions: &SensorPermissionRegistry) -> Strin
 mod tests {
     use super::*;
     use cyberspine_policy::sensor_permissions::SensorOptIn;
-    use cyberspine_sensing_win::{BatteryLevelBucket, WifiUnknownReason};
+    use cyberspine_sensing_win::BatteryLevelBucket;
 
     const BATTERY: PowerSource = PowerSource::Battery {
         level_bucket: Some(BatteryLevelBucket::Low),

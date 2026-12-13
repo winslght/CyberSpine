@@ -269,6 +269,7 @@ fn print_help() {
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
          cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
+         --approve-deepseek-brief AVAILABILITY (Windows)   Approve one DeepSeek assessment with unknown changes and Wi-Fi/power availability equal to observed, temporarily_unavailable, or unavailable.\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads and fake UI Ask (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
