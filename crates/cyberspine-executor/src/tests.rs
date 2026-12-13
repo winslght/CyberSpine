@@ -37,6 +37,64 @@ const DIGESTS: IdentityDigests = IdentityDigests {
     opener: [2; 32],
 };
 
+#[test]
+fn workspace_opener_refuses_invalid_directories() {
+    let (case, _) = setup("root/project");
+    let missing = case.base.join("missing");
+    let file = std::env::current_exe().unwrap();
+    for path in [Path::new("relative"), &missing, &file] {
+        assert_eq!(verified_directory(path), Err(OpenError::IdentityUnverified));
+        assert_eq!(WindowsOpener.open(path), Err(OpenError::IdentityUnverified));
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn non_windows_workspace_opener_refuses_an_existing_directory() {
+    let directory = std::env::current_dir().unwrap();
+    assert_eq!(
+        WindowsOpener.open(&directory),
+        Err(OpenError::IdentityUnverified)
+    );
+}
+
+#[test]
+fn shell_dispatch_requires_a_result_greater_than_32() {
+    for result in [-1, 0, 2, 5, 32] {
+        assert_eq!(
+            shell_dispatch_result(result),
+            Err(OpenError::DispatchFailed)
+        );
+    }
+    assert_eq!(shell_dispatch_result(33), Ok(()));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opens a temporary workspace in the interactive Windows desktop"]
+fn confirmed_windows_open_workspace_opens_explorer() {
+    let (mut case, approval) = setup("root/project");
+    let target = case.base.join("root/Explorer workspace");
+    std::fs::rename(case.base.join("root/project"), &target).unwrap();
+    let mut executor = Executor::register(
+        case.snapshot.action.clone(),
+        &target,
+        &[case.base.join("root")],
+        WindowsOpener,
+    )
+    .unwrap();
+    let (outcome, receipt) =
+        executor.execute_with_receipt(&mut case.book, approval, &case.snapshot, &case.policy, 5);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(receipt.outcome(), OutcomeCode::DispatchAccepted);
+
+    println!(
+        "Verify Explorer shows {} and then press Enter.",
+        target.display()
+    );
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
 fn setup(target: &str) -> (Case, Approval) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let base = std::env::temp_dir().join(format!(

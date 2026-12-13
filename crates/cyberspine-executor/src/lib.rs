@@ -1,5 +1,5 @@
-//! Trusted resident-side simulation. No process launch or transport.
-#![forbid(unsafe_code)]
+//! Trusted resident-side dispatch of confirmed workspace actions.
+#![deny(unsafe_code)]
 
 use cyberspine_actions::{ActionProposal, Approval, ApprovalBook, OpenWorkspace};
 use cyberspine_journal::episode::{
@@ -24,22 +24,37 @@ pub trait Opener {
 }
 
 #[cfg(any(windows, test))]
+/// Dispatches a verified workspace directory to the Windows shell.
 pub struct WindowsOpener;
+
+#[cfg(windows)]
+mod windows;
 
 #[cfg(any(windows, test))]
 impl Opener for WindowsOpener {
+    #[cfg(windows)]
+    fn open(&mut self, target: &Path) -> Result<(), OpenError> {
+        windows::open(target, &verified_directory(target)?)
+    }
+
+    #[cfg(not(windows))]
     fn open(&mut self, _: &Path) -> Result<(), OpenError> {
         Err(OpenError::IdentityUnverified)
     }
 }
 
-#[test]
-fn windows_opener_refuses_unverified_identity() {
-    let opener: &mut dyn Opener = &mut WindowsOpener;
-    assert_eq!(
-        opener.open(Path::new(r"C:\fixture")),
-        Err(OpenError::IdentityUnverified)
-    );
+#[cfg(any(windows, test))]
+fn verified_directory(target: &Path) -> Result<PathBuf, OpenError> {
+    directory(target).map_err(|_| OpenError::IdentityUnverified)
+}
+
+#[cfg(any(windows, test))]
+fn shell_dispatch_result(result: isize) -> Result<(), OpenError> {
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(OpenError::DispatchFailed)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
