@@ -18,7 +18,7 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 2);
     assert!(stdout.starts_with(
-        "wifi=unavailable(denied) power=Unavailable(denied) decision=allow-escalation coarse-reason=coarse_context_clear "
+        "wifi=unavailable(denied) power=Unavailable(denied) decision=allow-escalation coarse-reason=session_lock_unknown "
     ));
     assert!(stdout.contains(
         "wake-audit=present [source=rules-only decision=escalate latency=unknown reason=unknown]"
@@ -58,7 +58,7 @@ fn opting_in_to_power_still_reports_unknown_on_unsupported_platforms() {
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with(
-        "wifi=unavailable(denied) power=Unknown decision=allow-escalation coarse-reason=coarse_context_clear "
+        "wifi=unavailable(denied) power=Unknown decision=allow-escalation coarse-reason=session_lock_unknown "
     ));
 }
 
