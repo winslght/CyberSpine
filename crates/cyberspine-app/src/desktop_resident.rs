@@ -54,10 +54,16 @@ fn run(selected: PollSelection) -> Result<(), Error> {
         } else {
             Session::Unknown
         };
+        let previous = host.desktop_status().wake_decision;
         let admitted =
             host.poll_with_session(clock()?, start.elapsed().as_millis() as i64, session)?;
         if admitted != 0 {
             println!("Desktop facts admitted: {admitted}");
+        }
+        if let Some(wake) = host.desktop_status().wake_decision
+            && Some(wake) != previous
+        {
+            println!("Desktop wake {} ({})", wake.decision(), wake.code());
         }
         thread::sleep(POLL_INTERVAL);
     }

@@ -136,6 +136,21 @@ sensor, null). No fact ID, source string, payload or diagnostic crosses that
 boundary. The Vec sink is for in-memory use. Accepted facts retain the agent's
 normal ledger audit. No IPC or application entry point uses this controller yet.
 
+### Desktop wake decisions
+
+With Windows desktop sensing opted in, the resident passes each completed
+desktop poll batch to cognition's deterministic WakeGate. The gate uses the
+current idle bucket and the presence of a newly admitted foreground event.
+It carries the idle sample across uninterrupted polling and drops it on
+collection gaps or idle disable. Empty batches advance the gate's dwell timer.
+Paused residents and locked or unknown sessions remain quiet. Missing idle
+evidence is quiet, including foreground-only opt-in.
+
+The resident's local desktop status holds one decision and a fixed reason
+code. The Windows serve loop prints only changes. An escalate decision marks
+a local reevaluation opportunity. UI and MCP display and any escalation
+action are future work.
+
 ### Crash recovery
 
 The host saves `policy().lifecycle_snapshot()` and verifies it before restart.
