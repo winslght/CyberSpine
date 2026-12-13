@@ -1,4 +1,76 @@
-//! Presentation of a day of focus buckets supplied by the resident.
+//! Presentation of daily focus durations and recorded activity counts.
+
+use std::fmt;
+
+/// A count already capped by the source. The cap represents 99 or more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DailyFocusCountBucket(u8);
+
+impl DailyFocusCountBucket {
+    const CAP: u8 = 99;
+
+    /// Values above the source cap are invalid.
+    pub fn from_capped_count(count: u8) -> Option<Self> {
+        (count <= Self::CAP).then_some(Self(count))
+    }
+}
+
+impl fmt::Display for DailyFocusCountBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == Self::CAP {
+            f.write_str("99+")
+        } else {
+            fmt::Display::fmt(&self.0, f)
+        }
+    }
+}
+
+/// Evidence available for today's recorded activity counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DailyFocusCountsInput {
+    /// The source reported no records for the day.
+    NoData,
+    /// The counts could not be obtained.
+    Unknown,
+    Recorded {
+        sensed: DailyFocusCountBucket,
+        quiet: DailyFocusCountBucket,
+        escalated: DailyFocusCountBucket,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DailyFocusCountsKind {
+    NoData,
+    Unknown,
+    Recorded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DailyFocusCountsLine {
+    pub kind: DailyFocusCountsKind,
+    pub text: String,
+}
+
+/// Render the recorded counts as a single line for the status window.
+pub fn daily_focus_counts_line(input: DailyFocusCountsInput) -> DailyFocusCountsLine {
+    let (kind, text) = match input {
+        DailyFocusCountsInput::NoData => (DailyFocusCountsKind::NoData, "今天暂无记录。".into()),
+        DailyFocusCountsInput::Unknown => (
+            DailyFocusCountsKind::Unknown,
+            "暂时无法读取今天的计数。".into(),
+        ),
+        DailyFocusCountsInput::Recorded {
+            sensed,
+            quiet,
+            escalated,
+        } => (
+            DailyFocusCountsKind::Recorded,
+            format!("今天记录到感知{sensed}轮、安静{quiet}次、升级{escalated}次。"),
+        ),
+    };
+    DailyFocusCountsLine { kind, text }
+}
 
 /// The bucket of a positive, conservatively credited duration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +173,51 @@ pub fn daily_focus_sentence(input: DailyFocusInput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_counts_no_data_has_its_own_state_and_line() {
+        let line = daily_focus_counts_line(DailyFocusCountsInput::NoData);
+        assert_eq!(line.kind, DailyFocusCountsKind::NoData);
+        assert_eq!(line.text, "今天暂无记录。");
+    }
+
+    #[test]
+    fn daily_counts_unknown_has_its_own_state_and_line() {
+        let line = daily_focus_counts_line(DailyFocusCountsInput::Unknown);
+        assert_eq!(line.kind, DailyFocusCountsKind::Unknown);
+        assert_eq!(line.text, "暂时无法读取今天的计数。");
+    }
+
+    #[test]
+    fn daily_counts_render_recorded_zeros() {
+        let zero = DailyFocusCountBucket::from_capped_count(0).unwrap();
+        let line = daily_focus_counts_line(DailyFocusCountsInput::Recorded {
+            sensed: zero,
+            quiet: zero,
+            escalated: zero,
+        });
+        assert_eq!(line.kind, DailyFocusCountsKind::Recorded);
+        assert_eq!(line.text, "今天记录到感知0轮、安静0次、升级0次。");
+    }
+
+    #[test]
+    fn daily_counts_render_each_bucket_independently() {
+        let capped = DailyFocusCountBucket::from_capped_count(99).unwrap();
+        let exact = DailyFocusCountBucket::from_capped_count(98).unwrap();
+        let small = DailyFocusCountBucket::from_capped_count(2).unwrap();
+        let line = daily_focus_counts_line(DailyFocusCountsInput::Recorded {
+            sensed: capped,
+            quiet: exact,
+            escalated: small,
+        });
+        assert_eq!(line.kind, DailyFocusCountsKind::Recorded);
+        assert_eq!(line.text, "今天记录到感知99+轮、安静98次、升级2次。");
+    }
+
+    #[test]
+    fn daily_count_bucket_rejects_values_above_the_source_cap() {
+        assert_eq!(DailyFocusCountBucket::from_capped_count(100), None);
+    }
 
     #[test]
     fn no_data_is_explicit() {
