@@ -1,9 +1,11 @@
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod resident;
 
 #[cfg(windows)]
 fn main() {
-    desktop::run(None);
+    desktop::run(Some(Box::new(resident::read_status)));
 }
 
 #[cfg(not(windows))]
