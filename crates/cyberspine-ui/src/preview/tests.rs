@@ -36,7 +36,7 @@ fn fixture_cycle_projects_only_safe_labels_and_resets_focus() {
     assert!(locked.contains("History unavailable"));
     assert!(!locked.contains("workspace"));
     preview.key("tab", false, false, now);
-    assert_eq!(preview.cursor, Focus::Timeline);
+    assert_eq!(preview.shell.view(now).unwrap().focused, Focus::Timeline);
     assert!(!preview.key("escape", false, false, now));
     preview.key("f6", false, false, now);
     assert_eq!(preview.frame(now).rows, initial);
@@ -60,11 +60,12 @@ fn approval_requires_fresh_focus_and_explicit_chord() {
     }
     assert!(preview.frame(ready).rows.join("").contains("▶ Approve"));
     assert!(!preview.key("enter", false, false, ready));
+    assert!(!preview.key("space", false, false, ready));
     assert!(!preview.key("enter", true, true, ready));
     assert_eq!(preview.last, None);
     preview.key("enter", true, false, ready);
     assert_eq!(preview.last, Some(Decision::Approve));
-    assert_eq!(preview.cursor, Focus::Status);
+    assert_eq!(preview.shell.view(ready).unwrap().focused, Focus::Status);
     let text = preview.frame(ready).rows.join("");
     assert!(!text.contains("local_mind"));
     assert!(text.contains("top_brain"));
@@ -83,7 +84,6 @@ fn reverse_navigation_deny_and_dismiss_leave_history_alone() {
     assert_eq!(preview.last, Some(Decision::Deny));
     assert!(!preview.frame(now).rows.join("").contains("top_brain"));
     preview.key("tab", false, false, now);
-    assert!(!preview.key("enter", false, false, now));
     preview.key("escape", false, false, now);
     assert_eq!(preview.last, Some(Decision::Dismiss));
     let frame = preview.frame(now);
@@ -98,7 +98,7 @@ fn expired_focus_does_not_transfer_to_next_review() {
     preview.key("tab", false, false, now);
     let expiry = now + Duration::from_secs(60);
     assert!(!preview.key("enter", true, false, expiry));
-    assert_eq!(preview.cursor, Focus::Status);
+    assert_eq!(preview.shell.view(expiry).unwrap().focused, Focus::Status);
     assert_eq!(preview.last, None);
     assert!(preview.frame(expiry).rows.join("").contains("top_brain"));
     assert!(!preview.frame(expiry + Duration::from_secs(60)).ticking);

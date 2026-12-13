@@ -104,26 +104,31 @@ pub struct DecisionIntent {
     pub decision: Decision,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
+    #[default]
     Status,
     Control(Identity, Decision),
     Timeline,
     Health,
 }
 
+impl Focus {
+    fn review(self) -> Option<Identity> {
+        match self {
+            Self::Control(id, _) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
     CtrlEnter,
-    ActivateFocusedDeny,
+    Enter,
+    Space,
     Escape,
 }
-
-pub const SHORTCUTS: [(Shortcut, Decision); 3] = [
-    (Shortcut::CtrlEnter, Decision::Approve),
-    (Shortcut::ActivateFocusedDeny, Decision::Deny),
-    (Shortcut::Escape, Decision::Dismiss),
-];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ShellView<'a> {
@@ -132,6 +137,7 @@ pub struct ShellView<'a> {
     pub health: Health,
     pub cards: Vec<ReviewView>,
     pub timeline: &'a [TimelineEntry],
+    pub focused: Focus,
     pub focus_order: Vec<Focus>,
     pub reduced_motion: bool,
 }
@@ -169,7 +175,7 @@ impl Card {
 pub struct Shell {
     status: Option<(u64, Resident, Health)>,
     cards: BTreeMap<u128, Card>,
-    focused: Option<Identity>,
+    focused: Focus,
     timeline: Vec<TimelineEntry>,
     reduced_motion: bool,
 }
@@ -242,41 +248,99 @@ impl Shell {
             next.insert(id, card);
         }
         self.cards = next;
-        self.focus(self.focused, now);
+        self.set_focus(self.focused, now);
         true
     }
 
-    /// None on focus loss. Lock clears focus and hides all decision controls.
+    /// Card-level focus starts on Dismiss. Pass None on focus loss.
     pub fn focus(&mut self, requested: Option<Identity>, now: Instant) {
+        self.set_focus(
+            requested.map_or(Focus::Status, |id| Focus::Control(id, Decision::Dismiss)),
+            now,
+        );
+    }
+
+    /// Report the exact focused control. Unavailable controls fall back to Status.
+    pub fn set_focus(&mut self, requested: Focus, now: Instant) {
         let locked = matches!(self.status, Some((_, Resident::Locked, _)));
-        let requested = if locked { None } else { requested };
-        self.focused = None;
+        let requested_id = if locked { None } else { requested.review() };
+        self.focused = if requested.review().is_some() {
+            Focus::Status
+        } else {
+            requested
+        };
         for card in self.cards.values_mut() {
-            if card.pending(now, requested).is_some() && requested == Some(card.review.identity) {
-                self.focused = requested;
+            if let Some(view) = card.pending(now, requested_id)
+                && requested_id == Some(view.identity)
+            {
+                if requested == Focus::Control(view.identity, Decision::Approve)
+                    && matches!(view.state, ReviewState::Pending(v) if !v.approve_enabled)
+                {
+                    card.pending(now, None);
+                } else {
+                    self.focused = requested;
+                }
             }
         }
     }
 
-    /// Dispatch against the exact focused card and recheck its deadline and focus age.
+    /// Status starts focused. Enter and Space activate the focused Dismiss or
+    /// Deny control. Keyboard approval requires Ctrl+Enter on a focused card
+    /// after the approval delay. Escape dismisses the focused review.
+    pub fn shortcut(&mut self, key: Shortcut, now: Instant) -> Option<DecisionIntent> {
+        let Focus::Control(id, focused) = self.focused else {
+            return None;
+        };
+        let decision = match key {
+            Shortcut::CtrlEnter => Decision::Approve,
+            Shortcut::Escape => Decision::Dismiss,
+            Shortcut::Enter | Shortcut::Space if focused != Decision::Approve => focused,
+            Shortcut::Enter | Shortcut::Space => return None,
+        };
+        self.decide(id, decision, now)
+    }
+
+    /// A review window close dismisses its exact review even after focus loss.
+    pub fn close_review(&mut self, identity: Identity, now: Instant) -> Option<DecisionIntent> {
+        self.finish_review(identity, Decision::Dismiss, now)
+    }
+
+    /// Dispatch an explicit button action on the focused card.
     pub fn decide(
         &mut self,
         identity: Identity,
         decision: Decision,
         now: Instant,
     ) -> Option<DecisionIntent> {
-        if self.focused != Some(identity) {
+        if self.focused.review() != Some(identity) {
+            return None;
+        }
+        self.finish_review(identity, decision, now)
+    }
+
+    fn finish_review(
+        &mut self,
+        identity: Identity,
+        decision: Decision,
+        now: Instant,
+    ) -> Option<DecisionIntent> {
+        if matches!(self.status, Some((_, Resident::Locked, _))) {
             return None;
         }
         let card = self.cards.get_mut(&identity.proposal_id)?;
-        let ReviewState::Pending(view) = card.pending(now, self.focused)?.state else {
+        if card.review.identity != identity {
+            return None;
+        }
+        let ReviewState::Pending(view) = card.pending(now, self.focused.review())?.state else {
             return None;
         };
         if decision == Decision::Approve && !view.approve_enabled {
             return None;
         }
         card.retired = true;
-        self.focused = None;
+        if self.focused.review() == Some(identity) {
+            self.focused = Focus::Status;
+        }
         Some(DecisionIntent { identity, decision })
     }
 
@@ -287,7 +351,7 @@ impl Shell {
         let mut focus_order = vec![Focus::Status];
         if resident != Resident::Locked {
             for card in self.cards.values_mut() {
-                if let Some(view) = card.pending(now, self.focused) {
+                if let Some(view) = card.pending(now, self.focused.review()) {
                     let id = view.identity;
                     focus_order.push(Focus::Control(id, Decision::Dismiss));
                     focus_order.push(Focus::Control(id, Decision::Deny));
@@ -299,12 +363,16 @@ impl Shell {
             }
         }
         focus_order.extend([Focus::Timeline, Focus::Health]);
+        if !focus_order.contains(&self.focused) {
+            self.focused = Focus::Status;
+        }
         Some(ShellView {
             sequence,
             resident,
             health,
             cards,
             timeline: &self.timeline,
+            focused: self.focused,
             focus_order,
             reduced_motion: self.reduced_motion,
         })

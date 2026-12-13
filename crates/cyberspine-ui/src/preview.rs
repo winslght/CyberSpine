@@ -2,7 +2,7 @@
 use crate::confirmation::review::ReviewState;
 use crate::confirmation::{ActionKind, TargetClass};
 use crate::shell::{
-    AuditInput, AuditKind, Decision, Focus, Health, Resident, SHORTCUTS, Shell, Shortcut, Snapshot,
+    AuditInput, AuditKind, Decision, Focus, Health, Resident, Shell, Shortcut, Snapshot,
 };
 use cyberspine_core::Availability;
 use cyberspine_core::review::{Identity, Requester, Status, WorkspaceReview};
@@ -98,7 +98,6 @@ fn label(decision: Decision) -> &'static str {
 pub struct Preview {
     scene: usize,
     shell: Shell,
-    cursor: Focus,
     last: Option<Decision>,
 }
 
@@ -112,77 +111,48 @@ impl Preview {
         Self {
             scene: 0,
             shell: fixture(0, now),
-            cursor: Focus::Status,
             last: None,
         }
     }
 
-    fn select(&mut self, target: Focus, now: Instant) {
-        self.cursor = target;
-        self.shell.focus(
-            match target {
-                Focus::Control(id, _) => Some(id),
-                _ => None,
-            },
-            now,
-        );
-    }
-
     pub fn blur(&mut self, now: Instant) {
-        self.select(Focus::Status, now);
-    }
-
-    fn order(&mut self, now: Instant) -> Vec<Focus> {
-        let order = self.shell.view(now).expect("fixture loaded").focus_order;
-        if !order.contains(&self.cursor) {
-            self.blur(now);
-        }
-        order
+        self.shell.set_focus(Focus::Status, now);
     }
 
     /// The adapter excludes held keys, character input and unrelated modifiers.
     pub fn key(&mut self, key: &str, ctrl: bool, shift: bool, now: Instant) -> bool {
-        let order = self.order(now);
         let shortcut = match (key, ctrl, shift) {
             ("f6", false, false) => {
                 self.scene = (self.scene + 1) % SCENES.len();
                 self.shell = fixture(self.scene, now);
                 self.last = None;
-                self.blur(now);
                 return true;
             }
             ("tab", false, _) => {
-                let index = order.iter().position(|f| *f == self.cursor).unwrap_or(0);
+                let view = self.shell.view(now).expect("fixture loaded");
+                let order = view.focus_order;
+                let index = order.iter().position(|f| *f == view.focused).unwrap_or(0);
                 let delta = if shift { order.len() - 1 } else { 1 };
-                self.select(order[(index + delta) % order.len()], now);
+                self.shell
+                    .set_focus(order[(index + delta) % order.len()], now);
                 return true;
             }
             ("enter", true, false) => Shortcut::CtrlEnter,
             ("escape", false, false) => Shortcut::Escape,
-            ("enter" | "space", false, false)
-                if matches!(self.cursor, Focus::Control(_, Decision::Deny)) =>
-            {
-                Shortcut::ActivateFocusedDeny
-            }
+            ("enter", false, false) => Shortcut::Enter,
+            ("space", false, false) => Shortcut::Space,
             _ => return false,
         };
-        let Focus::Control(id, _) = self.cursor else {
+        let Some(intent) = self.shell.shortcut(shortcut, now) else {
             return false;
         };
-        let Some((_, decision)) = SHORTCUTS.iter().find(|(key, _)| *key == shortcut) else {
-            return false;
-        };
-        if let Some(intent) = self.shell.decide(id, *decision, now) {
-            self.last = Some(intent.decision);
-            self.blur(now);
-        }
+        self.last = Some(intent.decision);
         true
     }
 
     pub fn frame(&mut self, now: Instant) -> Frame {
-        self.order(now);
         let view = self.shell.view(now).expect("fixture loaded");
-        let marker = |focus| if self.cursor == focus { "▶ " } else { "" };
+        let marker = |focus| if view.focused == focus { "▶ " } else { "" };
         let mut rows = vec![format!(
             "{}{:?}   ·   Reduced motion {}",
             marker(Focus::Status),
