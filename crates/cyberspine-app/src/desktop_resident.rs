@@ -6,7 +6,10 @@ use cyberspine_agent::{
     Error, ResidentController,
     resident::{
         Clock, DropAudit, PendingReviews, Session, SourceId,
-        desktop::{POLL_INTERVAL, PerceptionTickAge, PollSelection, SituationSignals},
+        desktop::{
+            EscalationDraftAvailability, POLL_INTERVAL, PerceptionTickAge, PollSelection,
+            SituationSignals,
+        },
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
@@ -17,10 +20,11 @@ use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
     ConsoleShutdown, DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
-    DismissalRejectReason, DismissalRequest, EscalationDraftCategory, EscalationDraftProvider,
-    EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, Listener,
-    PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer,
-    ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
+    DismissalRejectReason, DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider,
+    EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
+    EscalationDraftSummary, EscalationDurationBucket, Listener, PendingReviewItem,
+    PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket,
+    ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -236,7 +240,11 @@ where
 
     fn live_idle_host(&self) -> Option<(MutexGuard<'_, Host>, Clock)> {
         let host = self.host.lock().ok()?;
-        let (now, session) = (self.observe)()?;
+        let now = Self::live_idle_clock(&host, (self.observe)()?)?;
+        Some((host, now))
+    }
+
+    fn live_idle_clock(host: &Host, (now, session): (Clock, Session)) -> Option<Clock> {
         let policy = host.policy();
         if session != Session::Unlocked
             || policy.recovery().is_some()
@@ -246,7 +254,7 @@ where
         {
             return None;
         }
-        Some((host, now))
+        Some(now)
     }
 }
 
@@ -376,17 +384,18 @@ where
     }
 }
 
-struct DesktopHeartbeat<F> {
-    host: Arc<Mutex<Host>>,
-    monotonic_ms: F,
+struct DesktopStatusProviders<F, M> {
+    desktop: Arc<DesktopProviders<F>>,
+    monotonic_ms: M,
 }
 
-impl<F> PerceptionHeartbeatProvider for DesktopHeartbeat<F>
+impl<F, M> PerceptionHeartbeatProvider for DesktopStatusProviders<F, M>
 where
-    F: Fn() -> i64 + Send + Sync,
+    F: Send + Sync,
+    M: Fn() -> i64 + Send + Sync,
 {
     fn perception_freshness(&self) -> Option<PerceptionFreshness> {
-        let host = self.host.try_lock().ok()?;
+        let host = self.desktop.host.try_lock().ok()?;
         let policy = host.policy();
         if policy.recovery().is_some()
             || !(policy.may_collect(SourceId::ForegroundApp)
@@ -403,6 +412,39 @@ where
     }
 }
 
+impl<F, M> DraftAbsenceReasonProvider for DesktopStatusProviders<F, M>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+    M: Fn() -> i64 + Send + Sync,
+{
+    fn draft_absence_reason(&self) -> Option<DraftAbsenceReason> {
+        use EscalationDraftAvailability as Availability;
+
+        let observation = (self.desktop.observe)()?;
+        let monotonic_ms = (self.monotonic_ms)();
+        let availability = match self.desktop.host.try_lock() {
+            Ok(host) => {
+                let now = DesktopProviders::<F>::live_idle_clock(&host, observation)?;
+                let age = host.perception_tick_age(monotonic_ms)?;
+                match host.desktop_status().escalation_draft_availability(now) {
+                    // A retained draft has its own deadline. Only a recent poll
+                    // can establish that an empty holder is current.
+                    Availability::None if age.is_stale() => Availability::Unknown,
+                    availability => availability,
+                }
+            }
+            Err(_) => Availability::Unreadable,
+        };
+        Some(match availability {
+            Availability::Present => DraftAbsenceReason::Present,
+            Availability::None => DraftAbsenceReason::NoDraft,
+            Availability::Expired => DraftAbsenceReason::Expired,
+            Availability::Unreadable => DraftAbsenceReason::Unreadable,
+            Availability::Unknown => DraftAbsenceReason::Unknown,
+        })
+    }
+}
+
 fn attach_desktop_providers<L: Listener>(
     server: ReadServer<L>,
     host: Arc<Mutex<Host>>,
@@ -410,21 +452,22 @@ fn attach_desktop_providers<L: Listener>(
     observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
     monotonic_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> ReadServer<L> {
-    let heartbeat = Arc::new(DesktopHeartbeat {
-        host: Arc::clone(&host),
-        monotonic_ms,
-    });
     let desktop = Arc::new(DesktopProviders {
         host,
         reviews,
         observe,
+    });
+    let status = Arc::new(DesktopStatusProviders {
+        desktop: desktop.clone(),
+        monotonic_ms,
     });
     server
         .with_dismissal_handler(desktop.clone())
         .with_review_feed_provider(desktop.clone())
         .with_daily_focus_provider(desktop.clone())
         .with_situation_provider(desktop.clone())
-        .with_perception_heartbeat_provider(heartbeat)
+        .with_perception_heartbeat_provider(status.clone())
+        .with_draft_absence_reason_provider(status)
         .with_escalation_draft_provider(desktop)
 }
 
@@ -637,14 +680,16 @@ mod tests {
     #[cfg(unix)]
     mod unix_ipc {
         use super::*;
-        use crate::desktop_resident::{DesktopHeartbeat, StopListener, attach_desktop_providers};
+        use crate::desktop_resident::{
+            DesktopProviders, DesktopStatusProviders, StopListener, attach_desktop_providers,
+        };
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
             Client, DailyFocusSummary, DismissalActionKind, DismissalRejectReason, DismissalReply,
-            DismissalRequest, DurationBucket, EscalationDraftCategory, EscalationDraftReason,
-            EscalationDraftSummary, EscalationDurationBucket, InterruptionBucket,
-            PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider,
-            ReviewExpiryBucket, Server, SituationStatus,
+            DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider, DurationBucket,
+            EscalationDraftCategory, EscalationDraftReason, EscalationDraftSummary,
+            EscalationDurationBucket, InterruptionBucket, PendingReviewItem, PerceptionFreshness,
+            PerceptionHeartbeatProvider, ReviewExpiryBucket, Server, SituationStatus,
         };
         use cyberspine_store::Store;
         use std::{
@@ -836,8 +881,12 @@ mod tests {
                 Host::new(at(0), None, Duration::ZERO, vec![]).unwrap(),
             ));
             let elapsed = AtomicI64::new(0);
-            let heartbeat = DesktopHeartbeat {
-                host: host.clone(),
+            let heartbeat = DesktopStatusProviders {
+                desktop: Arc::new(DesktopProviders {
+                    host: host.clone(),
+                    reviews: None,
+                    observe: || Some((at(0), Session::Unlocked)),
+                }),
                 monotonic_ms: || elapsed.load(Ordering::Relaxed),
             };
             assert_eq!(heartbeat.perception_freshness(), None);
@@ -869,6 +918,76 @@ mod tests {
             }
             let _busy = host.lock().unwrap();
             assert_eq!(heartbeat.perception_freshness(), None);
+        }
+
+        #[test]
+        fn draft_absence_provider_preserves_resident_buckets_and_unavailable_reads() {
+            use DraftAbsenceReason::{Expired, NoDraft, Present, Unknown, Unreadable};
+
+            let host = Arc::new(Mutex::new(focus_host()));
+            let now = Mutex::new(Some((at(0), Session::Unlocked)));
+            let elapsed = AtomicI64::new(0);
+            let status = DesktopStatusProviders {
+                desktop: Arc::new(DesktopProviders {
+                    host: host.clone(),
+                    reviews: None,
+                    observe: || *now.lock().unwrap(),
+                }),
+                monotonic_ms: || elapsed.load(Ordering::Relaxed),
+            };
+            let reason = || status.draft_absence_reason().unwrap_or_default();
+            assert_eq!(reason(), Unknown);
+
+            let offline = CoarseSignals {
+                wifi: Some(WifiConnectivity::NotConnected),
+                power: Some(PowerState::Battery),
+            }
+            .situation_signals();
+            let poll = |ms| {
+                poll_at(
+                    &mut host.lock().unwrap(),
+                    at(ms),
+                    ms,
+                    Session::Unlocked,
+                    offline,
+                    None,
+                )
+                .unwrap();
+            };
+            poll(0);
+            assert_eq!(reason(), NoDraft);
+            elapsed.store(5_000, Ordering::Relaxed);
+            assert_eq!(reason(), Unknown);
+            elapsed.store(0, Ordering::Relaxed);
+
+            for mode in [Pause::Sensing, Pause::Full] {
+                host.lock().unwrap().pause(at(0), mode);
+                assert_eq!(reason(), Unknown);
+                host.lock().unwrap().resume(at(0));
+            }
+
+            for ms in [1_000, 2_000, 3_000] {
+                poll(ms);
+            }
+            *now.lock().unwrap() = None;
+            assert_eq!(reason(), Unknown);
+            *now.lock().unwrap() = Some((at(3_000), Session::Unlocked));
+            assert_eq!(reason(), Unknown); // Monotonic clock behind the last poll.
+            elapsed.store(62_000, Ordering::Relaxed);
+            assert_eq!(reason(), Present);
+            *now.lock().unwrap() = Some((at(1_803_000), Session::Unlocked));
+            assert_eq!(reason(), Expired);
+
+            {
+                let _busy = host.lock().unwrap();
+                assert_eq!(reason(), Unreadable);
+            }
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = host.lock().unwrap();
+                panic!("poison the resident status lock");
+            }));
+            assert!(poisoned.is_err());
+            assert_eq!(reason(), Unreadable);
         }
 
         #[test]
@@ -998,7 +1117,15 @@ mod tests {
             )
             .unwrap();
             let server =
-                attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe, || 0);
+                attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe, {
+                    let current = current.clone();
+                    move || {
+                        current
+                            .lock()
+                            .unwrap()
+                            .map_or(0, |(now, _)| now.unix_ms - at(0).unix_ms)
+                    }
+                });
             let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -1008,7 +1135,9 @@ mod tests {
                         .unwrap();
                 });
                 let _stop = StopListener(&stop);
-                assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, None);
+                let status = ui.ui_resident_status().unwrap();
+                assert_eq!(status.escalation_draft, None);
+                assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Unknown);
 
                 let offline = CoarseSignals {
                     wifi: Some(WifiConnectivity::NotConnected),
@@ -1027,7 +1156,12 @@ mod tests {
                     .unwrap();
                     *current.lock().unwrap() = Some((at(ms), Session::Unlocked));
                 };
-                for ms in [0, 1_000, 2_000] {
+                poll(0);
+                assert_eq!(
+                    ui.ui_resident_status().unwrap().draft_absence_reason,
+                    DraftAbsenceReason::NoDraft
+                );
+                for ms in [1_000, 2_000] {
                     poll(ms);
                 }
                 let draft = Some(EscalationDraftSummary {
@@ -1044,6 +1178,7 @@ mod tests {
                     Some(SituationStatus::UnjudgedStaleTelemetry)
                 );
                 assert_eq!(status.escalation_draft, draft);
+                assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Present);
 
                 *current.lock().unwrap() = None;
                 assert!(ui.ui_resident_status().is_none());
@@ -1052,7 +1187,9 @@ mod tests {
                 *current.lock().unwrap() = Some((at(1_801_999), Session::Unlocked));
                 assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, draft);
                 *current.lock().unwrap() = Some((at(1_802_000), Session::Unlocked));
-                assert_eq!(ui.ui_resident_status().unwrap().escalation_draft, None);
+                let status = ui.ui_resident_status().unwrap();
+                assert_eq!(status.escalation_draft, None);
+                assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Expired);
             });
         }
 
