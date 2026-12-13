@@ -147,10 +147,12 @@ snapshot privacy, expiry and evidence and refuse dedupe keys.
 
 ## Deadlines and audit
 
-Both sides allow three seconds per incoming frame by default. The server
-starts on request read after accept and the client starts on response read
-after writing. `with_frame_timeout(Duration)` overrides the budget on each
-side. One monotonic clock spans all four length bytes and all body bytes.
+The client and sequential server allow three seconds per incoming frame by
+default. Concurrent serving caps the unauthenticated request frame at
+500 ms. `with_frame_timeout(Duration)` can lower that cap and sets the
+ordinary frame budget on the client and sequential server. The server clock
+starts on request read, and the client clock starts on response read after
+writing. One monotonic clock spans all four length bytes and all body bytes.
 Before each read, including retries after interruption, pass the remaining
 budget to the transport. Unix sets the kernel read timeout. Check elapsed time again on return.
 A byte arriving at or after expiry fails even if it completes the frame.
@@ -158,21 +160,30 @@ Kernel timer rounding and scheduling can delay wakeup. No late frame is
 dispatched. The server drops a failed connection before recording rejection.
 Writes retain a three-second per-operation limit.
 
-`serve` and `serve_n` handle up to four connections concurrently. UI can
-occupy at most two worker slots, including while reading a frame or running
-an Ask. The server closes excess UI connections unread at admission. The
-client sees a transport failure. Since the server never reads the frame,
-there is no request audit row or replay entry for the shed connection.
-Concurrent serving checks MCP first when both endpoints are ready. If all
-four slots are occupied, connections wait in the transport backlog. This
-reserves capacity for MCP against UI saturation without imposing a latency
-bound on the provider, audit, or transport. An unwinding connection worker
-releases its slots and emits `ipc_serve_failed` with a fixed subject.
-`serve_one` handles one connection at a time and checks UI first.
+`serve` and `serve_n` reserve two worker slots for each role on dual
+endpoints, from frame read through response. Concurrent serving starts
+with MCP priority and prefers the other endpoint after each accept,
+including after a shed. When both endpoints remain ready, each gets one
+of every two accept turns. Availability within an endpoint depends on its
+own load and transport backlog. The Windows adapter has one pipe instance
+per role. The single-endpoint legacy server queues at its four-worker limit.
 
-The serve loop handles one connection at a time. An Ask delays later
-connections while the handler waits for the provider. The requested
-budget is capped at 30 seconds and starts at handler entry. Frame I/O,
+The server closes accepted connections unread when their role is saturated.
+`ReadServer::shed_connections(role)` exposes a cumulative, process-local
+count of these closes. It carries only the endpoint role and count, and
+requires no audit write per shed. Kernel-level refusals occur before this
+counter. A shed client sees a transport failure. A typed `Busy` needs an
+authenticated, replay-checked Ask. Reading an excess connection to issue
+that reply would consume pre-auth capacity during overload. The unread
+close leaves the request audit and replay guard untouched.
+
+The fairness bound covers accept turns and the pre-auth frame clock.
+Provider work, audit I/O, transport queues and OS scheduling can add time.
+An unwinding connection worker releases its slot and emits
+`ipc_serve_failed` with a fixed subject.
+`serve_one` handles one connection at a time and checks UI first.
+In that mode an Ask delays later connections while the handler waits.
+The requested budget is capped at 30 seconds and starts at handler entry. Frame I/O,
 resident and audit work, and scheduling can add time.
 The client waits for the Ask response frame for the requested deadline
 plus five seconds after writing the request.

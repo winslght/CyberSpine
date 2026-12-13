@@ -142,6 +142,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
+            shed: Default::default(),
         })
     }
 
@@ -158,6 +159,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
+            shed: Default::default(),
         })
     }
 }
@@ -212,7 +214,7 @@ impl FrameStream for UnixStream {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::*;
     use std::{
@@ -260,8 +262,24 @@ pub mod test_support {
         }
     }
 
+    pub(crate) fn streams() -> io::Result<(PipeStream, PipeStream)> {
+        let (server_input, client_output) = pipe()?;
+        let (client_input, server_output) = pipe()?;
+        let stream = |input, output| PipeStream {
+            input,
+            output,
+            remaining: Cell::new(FRAME_TIMEOUT),
+        };
+        Ok((
+            stream(server_input, server_output),
+            stream(client_input, client_output),
+        ))
+    }
+
+    #[cfg(feature = "test-support")]
     pub struct PairedStream(Role, Mutex<Option<PipeStream>>);
 
+    #[cfg(feature = "test-support")]
     impl Connector for PairedStream {
         type Stream = PipeStream;
 
@@ -274,6 +292,7 @@ pub mod test_support {
         }
     }
 
+    #[cfg(feature = "test-support")]
     impl Listener for PairedStream {
         type Stream = PipeStream;
 
@@ -291,33 +310,25 @@ pub mod test_support {
 
     /// Exercise one framed exchange over two real anonymous Unix pipes.
     /// Filesystem endpoint and token provisioning are outside this fixture.
+    #[cfg(feature = "test-support")]
     pub fn pair(role: Role) -> io::Result<(ReadServer<PairedStream>, ReadClient<PairedStream>)> {
-        let (server_input, client_output) = pipe()?;
-        let (client_input, server_output) = pipe()?;
-        let endpoint = |input, output| {
-            PairedStream(
-                role,
-                Mutex::new(Some(PipeStream {
-                    input,
-                    output,
-                    remaining: Cell::new(FRAME_TIMEOUT),
-                })),
-            )
-        };
+        let (server, client) = streams()?;
+        let endpoint = |stream| PairedStream(role, Mutex::new(Some(stream)));
         let mcp_token = [1; 32];
         let ui_token = [2; 32];
         Ok((
             ReadServer {
-                listener: endpoint(server_input, server_output),
+                listener: endpoint(server),
                 token: mcp_token,
                 ui_token: Some(ui_token),
                 timeout: FRAME_TIMEOUT,
                 audit: Mutex::new(Store::open_in_memory().map_err(io::Error::other)?),
                 ask: None,
                 seen_asks: Mutex::new(Default::default()),
+                shed: Default::default(),
             },
             ReadClient {
-                endpoint: endpoint(client_input, client_output),
+                endpoint: endpoint(client),
                 role,
                 timeout: FRAME_TIMEOUT,
                 token: match role {
@@ -343,8 +354,8 @@ impl Listener for SocketListener {
         self.accept_with_priority(Role::Ui)
     }
 
-    fn accept_for_serve(&self) -> io::Result<(Role, UnixStream)> {
-        self.accept_with_priority(Role::Mcp)
+    fn accept_for_serve(&self, preferred: Role) -> io::Result<(Role, UnixStream)> {
+        self.accept_with_priority(preferred)
     }
 }
 

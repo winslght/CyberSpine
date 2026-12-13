@@ -5,7 +5,10 @@ use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
 use cyberspine_store::Store;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::{
     io::{self, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -31,7 +34,7 @@ const VERSION: u8 = 1;
 const MAX_REQUEST: usize = 2048;
 const MAX_SEEN_ASK_IDS: usize = 1024;
 const MAX_CONCURRENT: usize = 4;
-const MAX_CONCURRENT_UI: usize = 2;
+const MAX_CONCURRENT_PER_ROLE: usize = MAX_CONCURRENT / 2;
 pub const MAX_ASK_QUERY_BYTES: usize = 1024;
 pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
@@ -157,6 +160,7 @@ pub trait AskHandler: Send + Sync {
 }
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub trait FrameStream: Read + Write {
     fn set_remaining(&self, remaining: Duration) -> io::Result<()>;
@@ -244,6 +248,13 @@ pub enum Role {
 }
 
 impl Role {
+    fn other(self) -> Self {
+        match self {
+            Self::Mcp => Self::Ui,
+            Self::Ui => Self::Mcp,
+        }
+    }
+
     fn actor(self) -> &'static str {
         match self {
             Self::Mcp => "mcp",
@@ -253,7 +264,7 @@ impl Role {
 }
 
 struct Permits {
-    state: Mutex<usize>,
+    available: Mutex<usize>,
     freed: std::sync::Condvar,
 }
 
@@ -262,25 +273,23 @@ struct Permit<'a>(&'a Permits);
 impl Permits {
     fn new(n: usize) -> Self {
         Self {
-            state: Mutex::new(n),
+            available: Mutex::new(n),
             freed: std::sync::Condvar::new(),
         }
     }
 
     fn acquire(&self) -> Permit<'_> {
-        let mut available = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while *available == 0 {
-            available = self
-                .freed
-                .wait(available)
-                .unwrap_or_else(|e| e.into_inner());
-        }
+        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self
+            .freed
+            .wait_while(available, |available| *available == 0)
+            .unwrap_or_else(|e| e.into_inner());
         *available -= 1;
         Permit(self)
     }
 
     fn try_acquire(&self) -> Option<Permit<'_>> {
-        let mut available = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
         *available = available.checked_sub(1)?;
         Some(Permit(self))
     }
@@ -288,7 +297,7 @@ impl Permits {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut available = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self.0.available.lock().unwrap_or_else(|e| e.into_inner());
         *available += 1;
         self.0.freed.notify_one();
     }
@@ -299,8 +308,8 @@ pub trait Listener {
     type Stream: FrameStream;
     fn accept(&self) -> io::Result<(Role, Self::Stream)>;
 
-    /// Concurrent serving can prioritize MCP when both roles are ready.
-    fn accept_for_serve(&self) -> io::Result<(Role, Self::Stream)> {
+    /// Concurrent serving prefers the specified endpoint when both are ready.
+    fn accept_for_serve(&self, _preferred: Role) -> io::Result<(Role, Self::Stream)> {
         self.accept()
     }
 
@@ -317,6 +326,7 @@ pub struct ReadServer<L> {
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
+    shed: [AtomicU64; 2],
 }
 
 enum Method {
@@ -332,6 +342,11 @@ impl<L: Listener> ReadServer<L> {
         self
     }
 
+    /// Cumulative unread closes at worker admission, scoped to this server.
+    pub fn shed_connections(&self, role: Role) -> u64 {
+        self.shed[role as usize].load(Ordering::Relaxed)
+    }
+
     /// Attach the Ui Ask handler. Without one, Ui `ask` is Unavailable.
     /// `serve` handles connections concurrently (bounded), so a slow
     /// Ask cannot starve MCP reads; `serve_one` stays sequential.
@@ -345,9 +360,10 @@ impl<L: Listener> ReadServer<L> {
         stream: &mut L::Stream,
         role: Role,
         peer: &PeerIdentity,
+        timeout: Duration,
         now: impl Fn() -> Instant,
     ) -> io::Result<Method> {
-        let bytes = read_frame(stream, MAX_REQUEST, self.timeout, now)?;
+        let bytes = read_frame(stream, MAX_REQUEST, timeout, now)?;
         let request: Request =
             serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
         let expected = match role {
@@ -448,7 +464,7 @@ impl<L: Listener> ReadServer<L> {
     ) -> io::Result<()> {
         let (role, stream) = self.listener.accept()?;
         let peer = self.listener.identity(&stream);
-        self.handle(role, stream, peer, agent, now)
+        self.handle(role, stream, peer, agent, self.timeout, now)
     }
 
     fn handle(
@@ -457,9 +473,10 @@ impl<L: Listener> ReadServer<L> {
         mut stream: L::Stream,
         peer: PeerIdentity,
         agent: &AgentProvider,
+        timeout: Duration,
         now: impl Fn() -> Instant,
     ) -> io::Result<()> {
-        let method = match self.authorize(&mut stream, role, &peer, now) {
+        let method = match self.authorize(&mut stream, role, &peer, timeout, now) {
             Ok(method) => method,
             Err(err) => {
                 drop(stream);
@@ -512,10 +529,9 @@ impl<L: Listener> ReadServer<L> {
         Ok(())
     }
 
-    /// Handle at most four connections at once, with at most two for Ui.
-    /// Accept stays single-threaded. Excess Ui connections are closed unread
-    /// at admission. When all four slots are occupied, accept waits for one
-    /// to free and connections remain unread in the transport backlog.
+    /// Handle at most four connections at once, with two slots per role on
+    /// dual endpoints. Accept alternates preference and closes a connection
+    /// unread when its role has no worker available.
     pub fn serve(&self, agent: &AgentProvider) -> io::Result<()>
     where
         L: Sync,
@@ -539,32 +555,40 @@ impl<L: Listener> ReadServer<L> {
         L: Sync,
         L::Stream: Send,
     {
-        let permits = Permits::new(MAX_CONCURRENT);
-        let ui_permits = Permits::new(MAX_CONCURRENT_UI);
+        let dual_role = self.ui_token.is_some();
+        let mcp_limit = if dual_role {
+            MAX_CONCURRENT_PER_ROLE
+        } else {
+            MAX_CONCURRENT
+        };
+        let permits = [
+            Permits::new(mcp_limit),
+            Permits::new(MAX_CONCURRENT_PER_ROLE),
+        ];
+        let timeout = self.timeout.min(PRE_AUTH_TIMEOUT);
         std::thread::scope(|scope| {
             let mut accepted = 0usize;
+            let mut preferred = Role::Mcp;
             loop {
                 if count.is_some_and(|c| accepted >= c) {
                     break;
                 }
-                // Acquire before accept: when saturated, new peers stay
-                // in the backlog instead of being read pre-auth.
-                let permit = permits.acquire();
-                let (role, stream) = self.listener.accept_for_serve()?;
+                // The single-endpoint legacy server still queues at capacity.
+                let legacy_permit = (!dual_role).then(|| permits[Role::Mcp as usize].acquire());
+                let (role, stream) = self.listener.accept_for_serve(preferred)?;
                 accepted += 1;
-                let ui_permit = match role {
-                    Role::Mcp => None,
-                    Role::Ui => match ui_permits.try_acquire() {
-                        Some(permit) => Some(permit),
-                        None => continue,
-                    },
+                preferred = role.other();
+                let Some(permit) = legacy_permit.or_else(|| permits[role as usize].try_acquire())
+                else {
+                    drop(stream);
+                    self.shed[role as usize].fetch_add(1, Ordering::Relaxed);
+                    continue;
                 };
                 scope.spawn(move || {
                     let _permit = permit;
-                    let _ui_permit = ui_permit;
                     let result = catch_unwind(AssertUnwindSafe(move || {
                         let peer = self.listener.identity(&stream);
-                        self.handle(role, stream, peer, agent, Instant::now)
+                        self.handle(role, stream, peer, agent, timeout, Instant::now)
                     }));
                     if !matches!(result, Ok(Ok(()))) {
                         let _ = writeln!(
