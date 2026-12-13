@@ -352,4 +352,47 @@ impl Ledger {
         }
         records
     }
+
+    /// Project bounded recall in recall order into one line per record.
+    /// Each line contains only the kind, age bucket, and recorded stage.
+    /// A summary's age is measured from compaction, and an action result's
+    /// presence says nothing about success or failure.
+    ///
+    /// A zero limit returns no lines. With a positive limit, an empty recall
+    /// returns one status line. Like recall, this is not disclosure approval.
+    pub fn recall_brief(&self, now_ms: u64, clearance: Label, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let records = self.recall(now_ms, clearance, limit);
+        if records.is_empty() {
+            return vec!["No records recalled.".to_owned()];
+        }
+
+        records
+            .into_iter()
+            .map(|record| {
+                let (kind, stage) = match record.content {
+                    Content::Episode { kind, .. } => {
+                        let kind = match kind {
+                            Kind::Fact => "fact",
+                            Kind::Hypothesis => "hypothesis",
+                            Kind::Proposal => "proposal",
+                            Kind::Approval => "approval",
+                            Kind::ActionResult => "action result",
+                        };
+                        (kind, "recorded")
+                    }
+                    Content::Summary { .. } => ("summary", "compacted"),
+                };
+                let age = match now_ms.saturating_sub(record.at_ms) {
+                    0..=59_999 => "under 1 min",
+                    60_000..=3_599_999 => "1–59 min",
+                    3_600_000..=86_399_999 => "1–23 h",
+                    _ => "1 day or older",
+                };
+                format!("{kind} | {age} | {stage}")
+            })
+            .collect()
+    }
 }
