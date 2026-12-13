@@ -1,10 +1,12 @@
-//! Advisory only. No credentials, execution, or network implementation.
+//! Advisory planning and a bounded, loopback-only Chat Completions transport.
 mod brief;
+mod http;
 mod transport;
 mod wire;
 pub use brief::*;
+pub use http::{LoopbackHttp, SecretProvider};
 pub use transport::*;
-pub use wire::{Api, parse_response, shape_request};
+pub use wire::{Api, BriefPlan, parse_response, shape_request};
 
 pub use cyberspine_cognition::{Advice, Claim, TopBrainResponse as Plan};
 use cyberspine_cognition::{Limits, PLAN_WINDOW_MS, TopBrainRequest};
@@ -22,6 +24,10 @@ pub enum Error {
     StaleEvidence,
     TooLarge,
     InvalidEnvelope,
+    ProviderRefusal,
+    HttpStatus,
+    MissingCredential,
+    InvalidCredential,
     InvalidPlan,
     ForbiddenAction,
     Expired,

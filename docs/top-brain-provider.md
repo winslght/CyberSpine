@@ -1,10 +1,39 @@
 # Top-brain provider spike
 
-This M0 experiment runs entirely in memory. Run `cargo test -p cyberspine-topbrain`.
-It uses existing workspace serde dependencies and synthetic fixtures. No HTTP
-client, login, credential storage, resident wiring or limb dispatch is included.
-The two wire formats are deliberately narrow test profiles. Live compatibility,
-cost, performance and account eligibility remain unverified.
+Run `cargo test -p cyberspine-topbrain`. The cited projection experiment runs
+in memory. Task 091 adds a separate brief-only, loopback HTTP path. Both use
+existing workspace serde dependencies and synthetic fixtures. Live
+compatibility, cost, performance and account eligibility remain unverified.
+
+## Brief-only loopback Chat Completions
+
+`GatedProvider::plan_brief` takes an `EscalationBrief` and uses the existing
+local review, single-use dispatch and audit hooks. The user message is the
+gated summary line with coarse change counts, context availability and
+requested judgment. The remaining request fields are the configured model,
+fixed system instructions, `store: false`, `stream: false` and JSON-object
+response format. Brief timestamps stay local. Callers get ordered
+`Advice` values with the brief's local expiry.
+
+`LoopbackHttp` uses standard library TCP on a fixed IPv4 address
+(`127.0.0.1`) and an explicit port. It sends one
+`POST /v1/chat/completions` with a JSON body up to 4 KiB. The injected
+`SecretProvider` supplies a borrowed bearer token for the approved provider
+and origin, with a 2 KiB token limit. Use a synthetic token for loopback
+validation. The key travels in the Authorization header. Debug, errors and
+audit omit key and response text. The total operation runs within the
+configured monotonic budget and the brief's lifetime.
+
+The narrow HTTP profile accepts HTTP/1.1 status 200, a JSON content type and
+one Content-Length. It caps response headers at 8 KiB and the body at 32 KiB.
+Redirects, transfer encodings and content encodings fail closed. A valid
+reply contains one stopped assistant choice. Its JSON content must declare
+`no_execution_authority` and include zero to two distinct recommendations
+from `review_evidence` and `ask_user`. Malformed, oversized, refused,
+incomplete and tool-bearing replies return category-only errors.
+
+The test server binds to an ephemeral IPv4 loopback port. Live-provider
+testing, TLS, account integration and resident wiring are future work.
 
 ## Access decision
 
@@ -22,7 +51,7 @@ Changing endpoints requires a new disclosure decision.
 
 ## What would leave the PC
 
-Nothing leaves in this spike. The resident must gate a fresh context
+The cited projection experiment keeps its fixtures in memory. The resident must gate a fresh context
 snapshot, authorize the recipient and separately review derived text and
 fact kinds for disclosure before constructing a projection. The [disclosure
 gate](disclosure-gate.md) checks the question, kinds and model ID. It cannot

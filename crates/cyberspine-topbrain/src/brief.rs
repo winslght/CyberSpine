@@ -133,6 +133,10 @@ impl EscalationBrief {
         }
         Ok(line)
     }
+
+    pub(crate) fn expires_at_ms(&self) -> TimestampMs {
+        self.expires_at_ms
+    }
 }
 
 #[must_use]
