@@ -56,6 +56,7 @@ fn pending_uses_the_review_focus_gate_and_buckets_remaining_time() {
         let view = model.project(review, start + elapsed, true).unwrap();
         let card = project(&view, Some("Research 工作区"));
         assert_eq!(card.status, CardStatus::Pending);
+        assert_eq!(card.status.label_zh_cn(), "等待确认");
         assert_eq!(card.kind, Some(ActionKind::OpenWorkspace));
         assert_eq!(card.target_label(), Some("Research 工作区"));
         assert_eq!(card.expiry, Some(expiry));
@@ -125,14 +126,19 @@ fn terminal_outcomes_have_no_decision_affordances() {
             .project(snapshot(Status::Closed(outcome)), Instant::now(), true)
             .unwrap();
         let card = project(&view, None);
-        let (status, expiry) = if outcome == Outcome::Expired {
-            (CardStatus::Expired, Some(ExpiryBucket::Expired))
-        } else {
-            (CardStatus::AlreadyDecided(outcome), None)
+        let (status, expiry) = match outcome {
+            Outcome::Expired => (CardStatus::Expired, Some(ExpiryBucket::Expired)),
+            Outcome::Dismissed => (CardStatus::Dismissed, None),
+            _ => (CardStatus::AlreadyDecided(outcome), None),
         };
         assert_eq!(card.status, status);
         assert_eq!(card.kind, Some(ActionKind::OpenWorkspace));
         assert_eq!(card.expiry, expiry);
         assert_eq!(card.affordances, Affordances::default());
+        match outcome {
+            Outcome::Approved => assert_eq!(card.status.label_zh_cn(), "确认已处理"),
+            Outcome::Dismissed => assert_eq!(card.status.label_zh_cn(), "已忽略"),
+            _ => {}
+        }
     }
 }

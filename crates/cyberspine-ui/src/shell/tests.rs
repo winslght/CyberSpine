@@ -222,7 +222,17 @@ fn each_gesture_emits_only_one_intent_and_never_writes_audit() {
         shell.focus(Some(id), when);
         assert_eq!(shell.decide(id, decision, when), None);
         let view = shell.view(when).unwrap();
-        assert!(view.cards.is_empty());
+        if decision == Decision::Dismiss {
+            assert_eq!(
+                view.cards,
+                [ReviewView {
+                    identity: id,
+                    state: ReviewState::Closed(Outcome::Dismissed),
+                }]
+            );
+        } else {
+            assert!(view.cards.is_empty());
+        }
         assert!(view.timeline.is_empty());
     }
 }
@@ -377,7 +387,55 @@ fn escape_and_window_close_dismiss_only_the_target_review() {
     let view = shell.view(ready).unwrap();
     assert_eq!(view.resident, Resident::Running);
     assert_eq!(view.focused, Focus::Status);
-    assert!(view.cards.is_empty());
+    for (card, review) in view.cards.iter().zip([a, b]) {
+        assert_eq!(card.identity, review.identity);
+        assert_eq!(card.state, ReviewState::Closed(Outcome::Dismissed));
+    }
+    assert_eq!(view.cards.len(), 2);
+    assert_eq!(
+        view.focus_order,
+        [Focus::Status, Focus::Timeline, Focus::Health]
+    );
+}
+
+#[test]
+fn dismissed_identity_stays_terminal_while_a_new_review_can_be_approved() {
+    let now = Instant::now();
+    let ready = now + MIN_FOCUSED_AGE;
+    let [old, fresh] = [pending(1), pending(2)];
+    let mut shell = Shell::default();
+    shell.apply(snapshot(1, &[old]), now);
+    shell.focus(Some(old.identity), now);
+    let view = shell.view(ready).unwrap();
+    assert!(
+        view.focus_order
+            .contains(&Focus::Control(old.identity, Decision::Approve))
+    );
+    assert!(shell.shortcut(Shortcut::Escape, ready).is_some());
+
+    shell.apply(snapshot(2, &[]), ready);
+    assert_eq!(
+        shell.view(ready).unwrap().cards[0].state,
+        ReviewState::Closed(Outcome::Dismissed)
+    );
+    shell.apply(snapshot(3, &[old, fresh]), ready);
+    shell.focus(Some(old.identity), ready);
+    assert_eq!(shell.decide(old.identity, Decision::Approve, ready), None);
+    assert_eq!(shell.close_review(old.identity, ready), None);
+    let view = shell.view(ready).unwrap();
+    assert_eq!(view.cards[0].state, ReviewState::Closed(Outcome::Dismissed));
+    assert_eq!(view.cards[1].identity, fresh.identity);
+    assert!(matches!(view.cards[1].state, ReviewState::Pending(_)));
+
+    shell.focus(Some(fresh.identity), ready);
+    assert_eq!(shell.shortcut(Shortcut::CtrlEnter, ready), None);
+    assert_eq!(
+        shell.shortcut(Shortcut::CtrlEnter, ready + MIN_FOCUSED_AGE),
+        Some(DecisionIntent {
+            identity: fresh.identity,
+            decision: Decision::Approve
+        }),
+    );
 }
 
 mod settings {

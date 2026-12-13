@@ -20,6 +20,7 @@ pub enum CardStatus {
     NoPending,
     Unavailable,
     Pending,
+    Dismissed,
     Expired,
     AlreadyDecided(Outcome),
 }
@@ -30,6 +31,7 @@ impl CardStatus {
             Self::NoPending => "No pending reviews",
             Self::Unavailable => "Pending reviews unavailable",
             Self::Pending => "Awaiting review",
+            Self::Dismissed => "Review dismissed",
             Self::Expired => "Review expired",
             Self::AlreadyDecided(_) => "Review already decided",
         }
@@ -40,6 +42,7 @@ impl CardStatus {
             Self::NoPending => "暂无待确认动作",
             Self::Unavailable => "待确认动作状态不可用",
             Self::Pending => "等待确认",
+            Self::Dismissed => "已忽略",
             Self::Expired => "确认已过期",
             Self::AlreadyDecided(_) => "确认已处理",
         }
@@ -104,6 +107,9 @@ impl<'a> ConfirmationCard<'a> {
                 Some(ExpiryBucket::Expired),
                 Affordances::default(),
             ),
+            ReviewState::Closed(Outcome::Dismissed) => {
+                (CardStatus::Dismissed, None, Affordances::default())
+            }
             ReviewState::Closed(outcome) => (
                 CardStatus::AlreadyDecided(*outcome),
                 None,
