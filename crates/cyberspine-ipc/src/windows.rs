@@ -1,6 +1,7 @@
 //! Unverified Windows transport. The trusted launcher supplies the interactive
 //! user SID, independent installation tokens and the server identity check.
 use super::*;
+pub use crate::pipe::BindPipeError;
 use std::{
     cell::Cell,
     fs::{File, OpenOptions},
@@ -71,14 +72,22 @@ fn session(pid: u32) -> Option<u32> {
 impl Server {
     /// Supply a trusted user SID and two independent 32-byte random tokens
     /// persisted by the launcher. Both endpoints grant access to the same SID.
-    pub fn bind_pipe(sid: &str, mcp: Token, ui: Token, audit: Store) -> io::Result<Self> {
+    /// If a role's first instance cannot be claimed due to an ownership
+    /// conflict, this returns [`BindPipeError::AlreadyRunning`] immediately.
+    pub fn bind_pipe(
+        sid: &str,
+        mcp: Token,
+        ui: Token,
+        audit: Store,
+    ) -> Result<Self, BindPipeError> {
         if authenticated(&mcp, &ui) {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         audit
             .verify_audit_chain()
             .map_err(|_| io::Error::other("Invalid IPC audit"))?;
-        let server_session = session(std::process::id()).ok_or(io::ErrorKind::PermissionDenied)?;
+        let server_session = session(std::process::id())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
         diagnostic!("pipe server_session={server_session}");
         let acl = pipe::user_acl(sid)?;
         let endpoints = [
@@ -101,7 +110,7 @@ impl Server {
     }
 }
 
-fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
+fn create(acl: &str, role: Role, token: &Token) -> Result<Arc<File>, BindPipeError> {
     let acl: Vec<_> = acl.encode_utf16().chain([0]).collect();
     let path: Vec<_> = pipe::name(role, token).encode_utf16().chain([0]).collect();
     let mut descriptor = null_mut();
@@ -115,10 +124,9 @@ fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
             null_mut(),
         ) == 0
         {
-            return Err(report_error(
-                "ConvertSecurityDescriptor",
-                io::Error::last_os_error(),
-            ));
+            return Err(
+                report_error("ConvertSecurityDescriptor", io::Error::last_os_error()).into(),
+            );
         }
         let attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -140,7 +148,10 @@ fn create(acl: &str, role: Role, token: &Token) -> io::Result<Arc<File>> {
         // SAFETY: release the converted descriptor once, even on create failure.
         LocalFree(descriptor);
         if handle == INVALID_HANDLE_VALUE {
-            return Err(report_error("CreateNamedPipeW", error));
+            return Err(pipe::classify_first_instance_error(report_error(
+                "CreateNamedPipeW",
+                error,
+            )));
         }
         // SAFETY: transfer sole ownership of the valid pipe handle to File.
         Ok(Arc::new(File::from_raw_handle(handle)))
@@ -287,6 +298,8 @@ impl Connector for PipePath {
             {
                 Ok(file) => break file,
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    // This is a client open. The existing instance can become
+                    // available again within the frame deadline.
                     if let Err(timeout) = pause(start, FRAME_TIMEOUT) {
                         diagnostic!("pipe operation=open reason=deadline win32={ERROR_PIPE_BUSY}");
                         return Err(timeout);
@@ -449,7 +462,6 @@ impl Drop for Connection {
 mod tests {
     use super::*;
     use cyberspine_agent::Agent;
-    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
     struct AuditDirectory(std::path::PathBuf);
@@ -486,7 +498,10 @@ mod tests {
         let sid = std::env::var("CYBERSPINE_TEST_USER_SID").unwrap();
         let (mcp, ui) = tokens();
         let bind = |other| Server::bind_pipe(&sid, mcp, other, Store::open_in_memory().unwrap());
-        assert!(matches!(bind(mcp), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(matches!(
+            bind(mcp),
+            Err(BindPipeError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -497,8 +512,8 @@ mod tests {
         let dir = AuditDirectory(dir);
         let path = dir.0.join("audit.db");
         let server = Server::bind_pipe(&sid, mcp, ui, Store::open(&path).unwrap()).unwrap();
-        assert!(matches!(bind(ui), Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)));
-        diagnostic!("pipe first_instance reason=occupied win32={ERROR_ACCESS_DENIED}");
+        assert!(matches!(bind(ui), Err(BindPipeError::AlreadyRunning(_))));
+        diagnostic!("pipe first_instance reason=already_running");
         let ui_client = Client::open_pipe(Role::Ui, ui, same_process);
         let mcp_client = Client::open_pipe(Role::Mcp, mcp, same_process);
         let (done, finished) = std::sync::mpsc::channel();
