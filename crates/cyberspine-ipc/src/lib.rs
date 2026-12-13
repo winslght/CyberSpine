@@ -21,9 +21,9 @@ mod ask_ui;
 pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
-    CoarseResidentStatus, DraftAbsenceReason, EpisodeKind, PendingProposalCountBucket,
-    PerceptionFreshness, PerceptionHeartbeatProvider, ResidentState, SituationProvider,
-    SituationStatus, UiResidentStatus,
+    CoarseResidentStatus, DraftAbsenceReason, DraftAbsenceReasonProvider, EpisodeKind,
+    PendingProposalCountBucket, PerceptionFreshness, PerceptionHeartbeatProvider, ResidentState,
+    SituationProvider, SituationStatus, UiResidentStatus,
 };
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
@@ -387,6 +387,7 @@ pub struct ReadServer<L> {
     situation: Option<Arc<dyn SituationProvider>>,
     escalation_draft: Option<Arc<dyn EscalationDraftProvider>>,
     perception_heartbeat: Option<Arc<dyn PerceptionHeartbeatProvider>>,
+    draft_absence_reason: Option<Arc<dyn DraftAbsenceReasonProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -466,6 +467,15 @@ impl<L: Listener> ReadServer<L> {
         provider: Arc<dyn PerceptionHeartbeatProvider>,
     ) -> Self {
         self.perception_heartbeat = Some(provider);
+        self
+    }
+
+    /// Attach the resident's draft absence reason provider for the authenticated Ui status read.
+    pub fn with_draft_absence_reason_provider(
+        mut self,
+        provider: Arc<dyn DraftAbsenceReasonProvider>,
+    ) -> Self {
+        self.draft_absence_reason = Some(provider);
         self
     }
 
@@ -653,7 +663,13 @@ impl<L: Listener> ReadServer<L> {
                                 coarse_status::read_perception_freshness(provider, timeout, &now)
                             })
                             .unwrap_or_default(),
-                        draft_absence_reason: DraftAbsenceReason::Unknown,
+                        draft_absence_reason: self
+                            .draft_absence_reason
+                            .as_deref()
+                            .map(|provider| {
+                                coarse_status::read_draft_absence_reason(provider, timeout, &now)
+                            })
+                            .unwrap_or_default(),
                     })
                 })
             }
@@ -875,7 +891,7 @@ impl<C: Connector> ReadClient<C> {
         self.ui_resident_status().map(Into::into)
     }
 
-    /// Ui-role status read with the resident's judgment, draft summary and perception freshness.
+    /// Ui-role status read with the resident's judgment, draft status, and perception freshness.
     pub fn ui_resident_status(&self) -> Option<UiResidentStatus> {
         if self.role != Role::Ui {
             return None;

@@ -161,6 +161,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,
+        draft_absence_reason: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     };
@@ -451,6 +452,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,
+        draft_absence_reason: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };
@@ -701,6 +703,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,
+        draft_absence_reason: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };

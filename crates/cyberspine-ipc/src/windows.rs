@@ -155,6 +155,7 @@ impl Server {
             situation: None,
             escalation_draft: None,
             perception_heartbeat: None,
+            draft_absence_reason: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })

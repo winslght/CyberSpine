@@ -48,6 +48,34 @@ pub(super) fn read_perception_freshness(
     }
 }
 
+/// Supplies the resident's current draft absence reason for the authenticated
+/// Ui status read. Read a cached projection without blocking, and return None
+/// if the projection is unavailable.
+pub trait DraftAbsenceReasonProvider: Send + Sync {
+    fn draft_absence_reason(&self) -> Option<DraftAbsenceReason>;
+}
+
+pub(super) fn read_draft_absence_reason(
+    provider: &dyn DraftAbsenceReasonProvider,
+    timeout: Duration,
+    now: &impl Fn() -> Instant,
+) -> DraftAbsenceReason {
+    let start = now();
+    match catch_unwind(AssertUnwindSafe(|| provider.draft_absence_reason())) {
+        Ok(reason) if now().saturating_duration_since(start) < timeout => {
+            reason.unwrap_or_default()
+        }
+        Ok(_) => DraftAbsenceReason::Unknown,
+        Err(payload) => {
+            // A custom panic payload may itself panic when dropped.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(payload);
+            }
+            DraftAbsenceReason::Unknown
+        }
+    }
+}
+
 /// Ui-only extension of the existing coarse status projection.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

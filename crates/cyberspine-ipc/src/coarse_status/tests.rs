@@ -191,6 +191,85 @@ fn failed_heartbeat_reads_use_unknown() {
     );
 }
 
+struct DraftAbsence(Option<DraftAbsenceReason>);
+
+impl DraftAbsenceReasonProvider for DraftAbsence {
+    fn draft_absence_reason(&self) -> Option<DraftAbsenceReason> {
+        self.0
+    }
+}
+
+#[test]
+fn ui_status_preserves_draft_absence_buckets_and_uses_unknown_without_data() {
+    use DraftAbsenceReason::{Expired, NoDraft, Present, Unknown, Unreadable};
+    for (provider, expected) in [
+        (None, Unknown),
+        (Some(DraftAbsence(None)), Unknown),
+        (Some(DraftAbsence(Some(Unknown))), Unknown),
+        (Some(DraftAbsence(Some(Present))), Present),
+        (Some(DraftAbsence(Some(NoDraft))), NoDraft),
+        (Some(DraftAbsence(Some(Expired))), Expired),
+        (Some(DraftAbsence(Some(Unreadable))), Unreadable),
+    ] {
+        let (mut server, client) = pair(Role::Ui).unwrap();
+        if let Some(provider) = provider {
+            server = server.with_draft_absence_reason_provider(Arc::new(provider));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (role, stream) = server.listener.accept().unwrap();
+                let peer = server.listener.identity(&stream);
+                server
+                    .handle(
+                        role,
+                        stream,
+                        peer,
+                        Reads::CoarseStatus(&Resident),
+                        server.timeout,
+                        Instant::now,
+                    )
+                    .unwrap();
+            });
+            assert_eq!(
+                client.ui_resident_status().unwrap().draft_absence_reason,
+                expected,
+            );
+        });
+    }
+}
+
+#[test]
+fn failed_draft_absence_reads_use_unknown() {
+    struct Panicking;
+
+    impl DraftAbsenceReasonProvider for Panicking {
+        fn draft_absence_reason(&self) -> Option<DraftAbsenceReason> {
+            panic!("test provider panicked");
+        }
+    }
+
+    let timeout = Duration::from_millis(10);
+    assert_eq!(
+        read_draft_absence_reason(&Panicking, timeout, &Instant::now),
+        DraftAbsenceReason::Unknown,
+    );
+
+    let simulated_time = Cell::new(Instant::now());
+    let now = || {
+        let time = simulated_time.get();
+        simulated_time.set(time + timeout);
+        time
+    };
+    assert_eq!(
+        read_draft_absence_reason(
+            &DraftAbsence(Some(DraftAbsenceReason::NoDraft)),
+            timeout,
+            &now
+        ),
+        DraftAbsenceReason::Unknown,
+    );
+}
+
 #[test]
 fn wire_status_omits_an_absent_assessment_and_accepts_only_coarse_codes() {
     let mut reply = json!({
@@ -350,13 +429,25 @@ fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
         }
     }
 
+    #[derive(Default)]
+    struct DraftAbsenceSpy(AtomicBool);
+
+    impl DraftAbsenceReasonProvider for DraftAbsenceSpy {
+        fn draft_absence_reason(&self) -> Option<DraftAbsenceReason> {
+            self.0.store(true, Ordering::Relaxed);
+            Some(DraftAbsenceReason::NoDraft)
+        }
+    }
+
     for role in [Role::Mcp, Role::Ui] {
         let (server, mut client) = pair(role).unwrap();
         let heartbeat = Arc::new(HeartbeatSpy::default());
+        let draft_absence = Arc::new(DraftAbsenceSpy::default());
         let server = server
             .with_situation_provider(Arc::new(MustNotRun))
             .with_escalation_draft_provider(Arc::new(MustNotRun))
-            .with_perception_heartbeat_provider(heartbeat.clone());
+            .with_perception_heartbeat_provider(heartbeat.clone())
+            .with_draft_absence_reason_provider(draft_absence.clone());
         client.token = [1; 32]; // Valid MCP token only.
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -377,5 +468,6 @@ fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
             assert!(client.request(METHOD).is_none());
         });
         assert!(!heartbeat.0.load(Ordering::Relaxed));
+        assert!(!draft_absence.0.load(Ordering::Relaxed));
     }
 }
