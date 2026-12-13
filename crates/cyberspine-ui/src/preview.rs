@@ -1,4 +1,5 @@
 //! Keyboard preview. The standalone host starts without a resident snapshot.
+use crate::confirmation::card::CardStatus;
 use crate::confirmation::review::ReviewState;
 use crate::confirmation::{ActionKind, TargetClass};
 use crate::shell::episode::LatestEpisode;
@@ -96,7 +97,7 @@ impl Preview {
             return Frame {
                 rows: [
                     format!("{}Not connected", marker(Focus::Status)),
-                    "No pending reviews".into(),
+                    CardStatus::Unavailable.label().into(),
                     format!(
                         "{}Audit history   /   History unavailable",
                         marker(Focus::Timeline)
@@ -122,7 +123,7 @@ impl Preview {
         if view.resident == Resident::Locked {
             rows.push("Reviews hidden while locked".into());
         } else if view.cards.is_empty() {
-            rows.push("No pending reviews".into());
+            rows.push(CardStatus::NoPending.label().into());
         }
         for card in &view.cards {
             let ReviewState::Pending(pending) = &card.state else {

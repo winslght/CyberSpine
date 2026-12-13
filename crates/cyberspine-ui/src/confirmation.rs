@@ -1,4 +1,5 @@
 //! Local confirmation intent only. No agent credentials or execution authority.
+pub mod card;
 #[path = "confirmation/review.rs"]
 pub mod review;
 
