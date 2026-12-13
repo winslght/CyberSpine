@@ -155,11 +155,20 @@ Before each read, including retries after interruption, pass the remaining
 budget to the transport. Unix sets the kernel read timeout. Check elapsed time again on return.
 A byte arriving at or after expiry fails even if it completes the frame.
 Kernel timer rounding and scheduling can delay wakeup. No late frame is
-dispatched. The server drops a failed connection before recording rejection,
-then accepts the next request. It polls both sockets, preferring UI when
-both are ready. This bounds a single slow sender's impact on request intake.
-It does not bound queueing, connect, provider work, audit latency, floods or
-total response write time. Writes retain a three-second per-operation limit.
+dispatched. The server drops a failed connection before recording rejection.
+Writes retain a three-second per-operation limit.
+
+`serve` and `serve_n` handle up to four connections concurrently. UI can
+occupy at most two worker slots, including while reading a frame or running
+an Ask. The server closes excess UI connections unread at admission. The
+client sees a transport failure. Since the server never reads the frame,
+there is no request audit row or replay entry for the shed connection.
+Concurrent serving checks MCP first when both endpoints are ready. If all
+four slots are occupied, connections wait in the transport backlog. This
+reserves capacity for MCP against UI saturation without imposing a latency
+bound on the provider, audit, or transport. An unwinding connection worker
+releases its slots and emits `ipc_serve_failed` with a fixed subject.
+`serve_one` handles one connection at a time and checks UI first.
 
 The serve loop handles one connection at a time. An Ask delays later
 connections while the handler waits for the provider. The requested
@@ -171,7 +180,8 @@ plus five seconds after writing the request.
 The resident IPC server verifies the hash chain in private `ipc-audit.db`
 at startup. It writes `ipc_accepted` before dispatch, `ipc_rejected` for
 `deadline`, `authentication` or `invalid_request`, and `ipc_interrupted`
-for response write failure. Audit failure stops service. The actor is the
+for response write failure. Audit failure withholds dispatch when the
+acceptance row cannot be written. The actor is the
 endpoint role (`ui` or `mcp`). On rejection this identifies the targeted
 channel only, since a peer may be unauthenticated. Older details remain
 JSON null. New details contain only `pid`, `session_id` (PID lookup),

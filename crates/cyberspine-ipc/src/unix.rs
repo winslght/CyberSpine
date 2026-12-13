@@ -340,11 +340,25 @@ impl Listener for SocketListener {
     }
 
     fn accept(&self) -> io::Result<(Role, UnixStream)> {
+        self.accept_with_priority(Role::Ui)
+    }
+
+    fn accept_for_serve(&self) -> io::Result<(Role, UnixStream)> {
+        self.accept_with_priority(Role::Mcp)
+    }
+}
+
+impl SocketListener {
+    fn accept_with_priority(&self, preferred: Role) -> io::Result<(Role, UnixStream)> {
         let Some(ui) = &self.ui else {
             return Ok((Role::Mcp, bounded(self.mcp.socket.accept()?.0)?));
         };
-        let mut fds = [&ui.socket, &self.mcp.socket].map(|socket| libc::pollfd {
-            fd: socket.as_raw_fd(),
+        let mut endpoints = [(Role::Ui, ui), (Role::Mcp, &self.mcp)];
+        if preferred == Role::Mcp {
+            endpoints.swap(0, 1);
+        }
+        let mut fds = endpoints.map(|(_, endpoint)| libc::pollfd {
+            fd: endpoint.socket.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         });
@@ -357,13 +371,11 @@ impl Listener for SocketListener {
                 }
                 return Err(err);
             }
-            let (role, endpoint) = if fds[0].revents & libc::POLLIN != 0 {
-                (Role::Ui, ui)
-            } else if fds[1].revents & libc::POLLIN != 0 {
-                (Role::Mcp, &self.mcp)
-            } else {
-                return Err(io::Error::other("IPC listener unavailable"));
-            };
+            let (role, endpoint) = fds
+                .iter()
+                .zip(endpoints)
+                .find_map(|(fd, endpoint)| (fd.revents & libc::POLLIN != 0).then_some(endpoint))
+                .ok_or_else(|| io::Error::other("IPC listener unavailable"))?;
             return Ok((role, bounded(endpoint.socket.accept()?.0)?));
         }
     }

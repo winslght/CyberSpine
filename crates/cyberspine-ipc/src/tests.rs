@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
+    sync::mpsc,
 };
 
 struct Queue(RefCell<VecDeque<(Role, Peer)>>);
@@ -51,6 +52,273 @@ impl Write for Peer {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+struct Connections(Mutex<mpsc::Receiver<(Role, Connection)>>);
+
+impl Listener for Connections {
+    type Stream = Connection;
+
+    fn accept(&self) -> io::Result<(Role, Connection)> {
+        self.0
+            .lock()
+            .unwrap()
+            .recv()
+            .map_err(|_| io::ErrorKind::UnexpectedEof.into())
+    }
+
+    fn identity(&self, _: &Connection) -> PeerIdentity {
+        PeerIdentity {
+            boundary: admission::Boundary::UnixSocket,
+            ..PeerIdentity::default()
+        }
+    }
+}
+
+enum ConnectionEvent {
+    Started,
+    Closed(Vec<u8>),
+}
+
+struct Connection {
+    input: Option<io::Cursor<Vec<u8>>>,
+    output: Vec<u8>,
+    events: mpsc::Sender<ConnectionEvent>,
+    release: Option<mpsc::Receiver<()>>,
+}
+
+impl Connection {
+    fn new(request: Option<Request>, events: &mpsc::Sender<ConnectionEvent>) -> Self {
+        let input = request.map(|request| {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &request, MAX_REQUEST).unwrap();
+            io::Cursor::new(frame)
+        });
+        Self {
+            input,
+            output: Vec::new(),
+            events: events.clone(),
+            release: None,
+        }
+    }
+}
+
+impl FrameStream for Connection {
+    fn set_remaining(&self, _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.input.as_mut().expect("fixture read panic").read(bytes)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(release) = self.release.take() {
+            self.events.send(ConnectionEvent::Started).unwrap();
+            let _ = release.recv();
+        }
+        self.output.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self
+            .events
+            .send(ConnectionEvent::Closed(std::mem::take(&mut self.output)));
+    }
+}
+
+fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connection)>) {
+    let (incoming, waiting) = mpsc::channel();
+    let server = ReadServer {
+        listener: Connections(Mutex::new(waiting)),
+        token: [1; 32],
+        ui_token: Some([2; 32]),
+        timeout: FRAME_TIMEOUT,
+        audit: Mutex::new(Store::open_in_memory().unwrap()),
+        ask: None,
+        seen_asks: Mutex::default(),
+    };
+    (server, incoming)
+}
+
+fn sensor_request() -> Request {
+    Request {
+        version: VERSION,
+        token: [1; 32],
+        method: "sensor_status".into(),
+        query: None,
+        include_context: false,
+        deadline_ms: None,
+        request_id: None,
+    }
+}
+
+fn connection_reply(event: ConnectionEvent) -> View {
+    let ConnectionEvent::Closed(frame) = event else {
+        panic!("expected a response frame");
+    };
+    let mut reader = io::Cursor::new(frame);
+    let mut header = [0; 4];
+    reader.read_exact(&mut header).unwrap();
+    let payload = &reader.get_ref()[4..];
+    assert_eq!(payload.len(), u32::from_be_bytes(header) as usize);
+    let response: Response = serde_json::from_slice(payload).unwrap();
+    assert_eq!(response.version, VERSION);
+    response.result
+}
+
+#[test]
+fn four_slow_ui_asks_leave_capacity_for_mcp() {
+    struct Slow(mpsc::Sender<ConnectionEvent>);
+    impl AskHandler for Slow {
+        fn ask(&self, _: AskRequest) -> AskReply {
+            self.0.send(ConnectionEvent::Started).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            AskReply::Answered {
+                text: "ok".into(),
+                context_used: false,
+                fields_dropped: 0,
+            }
+        }
+    }
+
+    let (server, incoming) = concurrent_server();
+    let (ui, ui_events) = mpsc::channel();
+    let (mcp, mcp_events) = mpsc::channel();
+    let server = server.with_ask_handler(Arc::new(Slow(ui.clone())));
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    for request_id in 1..=4 {
+        let ask = Request {
+            version: VERSION,
+            token: [2; 32],
+            method: "ask".into(),
+            query: Some("how is power".into()),
+            include_context: false,
+            deadline_ms: Some(5000),
+            request_id: Some(request_id),
+        };
+        incoming
+            .send((Role::Ui, Connection::new(Some(ask), &ui)))
+            .ok()
+            .unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(|| server.serve_n(&provider, 5));
+        // Observe all four arriving or being shed before introducing MCP.
+        let admission_started = Instant::now();
+        let mut started = 0;
+        let mut shed = 0;
+        for _ in 0..4 {
+            let remaining = Duration::from_secs(1).saturating_sub(admission_started.elapsed());
+            match ui_events.recv_timeout(remaining) {
+                Ok(ConnectionEvent::Started) => started += 1,
+                Ok(ConnectionEvent::Closed(frame)) if frame.is_empty() => shed += 1,
+                _ => break,
+            }
+        }
+
+        let read_started = Instant::now();
+        incoming
+            .send((Role::Mcp, Connection::new(Some(sensor_request()), &mcp)))
+            .ok()
+            .unwrap();
+        drop(incoming);
+        let response = mcp_events.recv_timeout(Duration::from_secs(2)).unwrap();
+        let read_elapsed = read_started.elapsed();
+        assert!(
+            matches!(connection_reply(response), View::SensorStatus(status) if status.is_empty())
+        );
+        assert!(
+            read_elapsed < Duration::from_millis(300),
+            "MCP read took {read_elapsed:?}"
+        );
+        assert_eq!((started, shed), (2, 2));
+        serving.join().unwrap().unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                connection_reply(ui_events.try_recv().unwrap()),
+                View::AskAnswered { .. }
+            ));
+        }
+    });
+    assert_eq!(agent.verify_audit().unwrap(), 1);
+    assert_eq!(
+        server.audit.lock().unwrap().verify_audit_chain().unwrap(),
+        3
+    );
+    assert_eq!(server.seen_asks.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn connection_panic_is_isolated_and_all_worker_slots_return() {
+    let (server, incoming) = concurrent_server();
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let (panicking, _) = mpsc::channel();
+    incoming
+        .send((Role::Ui, Connection::new(None, &panicking)))
+        .ok()
+        .unwrap();
+    let (valid, observed) = mpsc::channel();
+    let mut releases = Vec::new();
+    for role in [Role::Mcp, Role::Mcp, Role::Ui, Role::Ui] {
+        let (release, wait) = mpsc::channel();
+        let request = match role {
+            Role::Mcp => sensor_request(),
+            Role::Ui => Request {
+                token: [2; 32],
+                method: "probe".into(),
+                ..sensor_request()
+            },
+        };
+        let mut connection = Connection::new(Some(request), &valid);
+        connection.release = Some(wait);
+        incoming.send((role, connection)).ok().unwrap();
+        releases.push(release);
+    }
+    drop(incoming);
+
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(|| server.serve_n(&provider, 5));
+        // Two MCP reads and two Ui probes must reach response writes together.
+        // Release blocked writes before asserting, even if a slot leaked.
+        let full_capacity = (0..4).all(|_| {
+            matches!(
+                observed.recv_timeout(Duration::from_secs(2)),
+                Ok(ConnectionEvent::Started)
+            )
+        });
+        drop(releases);
+        serving.join().unwrap().unwrap();
+        assert!(full_capacity, "worker slot leaked after connection panic");
+        let mut reads = 0;
+        let mut probes = 0;
+        for _ in 0..4 {
+            match connection_reply(observed.try_recv().unwrap()) {
+                View::SensorStatus(status) if status.is_empty() => reads += 1,
+                View::Ready => probes += 1,
+                _ => panic!("unexpected response"),
+            }
+        }
+        assert_eq!((reads, probes), (2, 2));
+    });
+    assert_eq!(agent.verify_audit().unwrap(), 2);
+    assert_eq!(
+        server.audit.lock().unwrap().verify_audit_chain().unwrap(),
+        4
+    );
 }
 
 #[test]

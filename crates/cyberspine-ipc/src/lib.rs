@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::{
     io::{self, Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +31,7 @@ const VERSION: u8 = 1;
 const MAX_REQUEST: usize = 2048;
 const MAX_SEEN_ASK_IDS: usize = 1024;
 const MAX_CONCURRENT: usize = 4;
+const MAX_CONCURRENT_UI: usize = 2;
 pub const MAX_ASK_QUERY_BYTES: usize = 1024;
 pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
@@ -255,7 +257,7 @@ struct Permits {
     freed: std::sync::Condvar,
 }
 
-struct Permit(Arc<Permits>);
+struct Permit<'a>(&'a Permits);
 
 impl Permits {
     fn new(n: usize) -> Self {
@@ -265,7 +267,7 @@ impl Permits {
         }
     }
 
-    fn acquire(self: &Arc<Self>) -> Permit {
+    fn acquire(&self) -> Permit<'_> {
         let mut available = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while *available == 0 {
             available = self
@@ -274,11 +276,17 @@ impl Permits {
                 .unwrap_or_else(|e| e.into_inner());
         }
         *available -= 1;
-        Permit(Arc::clone(self))
+        Permit(self)
+    }
+
+    fn try_acquire(&self) -> Option<Permit<'_>> {
+        let mut available = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *available = available.checked_sub(1)?;
+        Some(Permit(self))
     }
 }
 
-impl Drop for Permit {
+impl Drop for Permit<'_> {
     fn drop(&mut self) {
         let mut available = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         *available += 1;
@@ -290,6 +298,11 @@ impl Drop for Permit {
 pub trait Listener {
     type Stream: FrameStream;
     fn accept(&self) -> io::Result<(Role, Self::Stream)>;
+
+    /// Concurrent serving can prioritize MCP when both roles are ready.
+    fn accept_for_serve(&self) -> io::Result<(Role, Self::Stream)> {
+        self.accept()
+    }
 
     fn identity(&self, _stream: &Self::Stream) -> PeerIdentity {
         PeerIdentity::default()
@@ -469,12 +482,9 @@ impl<L: Listener> ReadServer<L> {
             Method::Ask(request) => Some(match &self.ask {
                 None => View::Unavailable,
                 Some(handler) => {
-                    // A panicking handler must not kill the serve loop or
-                    // leak its payload; the answer is simply withheld.
+                    // Withhold the answer when the handler unwinds.
                     let handler = Arc::clone(handler);
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handler.ask(request)
-                    })) {
+                    match catch_unwind(AssertUnwindSafe(|| handler.ask(request))) {
                         Ok(AskReply::Answered {
                             text,
                             context_used,
@@ -502,11 +512,10 @@ impl<L: Listener> ReadServer<L> {
         Ok(())
     }
 
-    /// Bounded concurrent serving: at most MAX_CONCURRENT connections
-    /// are handled at once, so one slow Ask (up to its 30s deadline)
-    /// cannot head-of-line block MCP reads. Excess connections wait in
-    /// the listen backlog unread (no pre-auth buffering) until a slot
-    /// frees. Accept stays single-threaded; only handling is parallel.
+    /// Handle at most four connections at once, with at most two for Ui.
+    /// Accept stays single-threaded. Excess Ui connections are closed unread
+    /// at admission. When all four slots are occupied, accept waits for one
+    /// to free and connections remain unread in the transport backlog.
     pub fn serve(&self, agent: &AgentProvider) -> io::Result<()>
     where
         L: Sync,
@@ -515,7 +524,8 @@ impl<L: Listener> ReadServer<L> {
         self.serve_inner(agent, None)
     }
 
-    /// Like `serve`, but returns after handling `count` connections.
+    /// Like `serve`, but returns after accepting `count` connections, including
+    /// any shed at admission, and waiting for their workers to finish.
     pub fn serve_n(&self, agent: &AgentProvider, count: usize) -> io::Result<()>
     where
         L: Sync,
@@ -529,29 +539,42 @@ impl<L: Listener> ReadServer<L> {
         L: Sync,
         L::Stream: Send,
     {
-        let permits = Arc::new(Permits::new(MAX_CONCURRENT));
+        let permits = Permits::new(MAX_CONCURRENT);
+        let ui_permits = Permits::new(MAX_CONCURRENT_UI);
         std::thread::scope(|scope| {
-            let mut handled = 0usize;
+            let mut accepted = 0usize;
             loop {
-                if count.is_some_and(|c| handled >= c) {
+                if count.is_some_and(|c| accepted >= c) {
                     break;
                 }
                 // Acquire before accept: when saturated, new peers stay
                 // in the backlog instead of being read pre-auth.
                 let permit = permits.acquire();
-                let (role, stream) = match self.listener.accept() {
-                    Ok(pair) => pair,
-                    Err(err) => return Err(err),
+                let (role, stream) = self.listener.accept_for_serve()?;
+                accepted += 1;
+                let ui_permit = match role {
+                    Role::Mcp => None,
+                    Role::Ui => match ui_permits.try_acquire() {
+                        Some(permit) => Some(permit),
+                        None => continue,
+                    },
                 };
-                let peer = self.listener.identity(&stream);
-                handled += 1;
                 scope.spawn(move || {
                     let _permit = permit;
-                    if self
-                        .handle(role, stream, peer, agent, Instant::now)
-                        .is_err()
-                    {
-                        eprintln!("actor=ipc action=ipc_serve_failed subject=connection");
+                    let _ui_permit = ui_permit;
+                    let result = catch_unwind(AssertUnwindSafe(move || {
+                        let peer = self.listener.identity(&stream);
+                        self.handle(role, stream, peer, agent, Instant::now)
+                    }));
+                    if !matches!(result, Ok(Ok(()))) {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "actor=ipc action=ipc_serve_failed subject=connection"
+                        );
+                        // A custom panic payload may itself panic when dropped.
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(result))) {
+                            std::mem::forget(payload);
+                        }
                     }
                 });
             }
