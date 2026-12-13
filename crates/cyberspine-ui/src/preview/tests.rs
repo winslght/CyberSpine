@@ -247,7 +247,8 @@ fn reverse_navigation_deny_and_dismiss_leave_history_alone() {
     assert_eq!(preview.last, Some(Decision::Dismiss));
     let frame = preview.frame(now);
     assert!(!frame.ticking);
-    assert!(frame.rows.contains(&history));
+    assert_eq!(frame.rows[1], "已忽略");
+    assert_eq!(frame.rows[2], history);
 }
 
 #[test]

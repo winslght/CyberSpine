@@ -6,7 +6,7 @@ use crate::confirmation::review::{ReviewModel, ReviewState, ReviewView};
 use crate::settings_confirmation::{
     ConfirmationAudit, ConfirmationHandler, DenyReason, SettingsIntent, SettingsReview,
 };
-use cyberspine_core::review::{Identity, WorkspaceReview};
+use cyberspine_core::review::{Identity, Outcome, WorkspaceReview};
 use cyberspine_core::{Availability, TimestampMs};
 use episode::LatestEpisode;
 use std::collections::BTreeMap;
@@ -200,18 +200,21 @@ pub struct ShellView<'a> {
 
 struct Card {
     review: WorkspaceReview,
-    model: ReviewModel,
-    retired: bool,
+    state: CardState,
+}
+
+enum CardState {
+    Reviewing(ReviewModel),
+    Dismissed,
+    Retired,
 }
 
 impl Card {
     fn pending(&mut self, now: Instant, focused: Option<Identity>) -> Option<ReviewView> {
-        if self.retired {
+        let CardState::Reviewing(model) = &mut self.state else {
             return None;
-        }
-        let view = self
-            .model
-            .project(self.review, now, focused == Some(self.review.identity));
+        };
+        let view = model.project(self.review, now, focused == Some(self.review.identity));
         if matches!(
             view,
             Some(ReviewView {
@@ -221,7 +224,7 @@ impl Card {
         ) {
             view
         } else {
-            self.retired = true;
+            self.state = CardState::Retired;
             None
         }
     }
@@ -324,18 +327,28 @@ impl Shell {
         self.latest_episode = latest_episode;
         self.reduced_motion = snapshot.reduced_motion;
         self.timeline = recent_audit(snapshot.audit);
-        let mut next = BTreeMap::new();
+        // Keep local dismissals for this shell session, even after the resident
+        // drops them from its snapshot. A later stale review cannot reopen them.
+        let mut next: BTreeMap<_, _> = self
+            .cards
+            .extract_if(.., |_, card| matches!(card.state, CardState::Dismissed))
+            .collect();
         for &review in snapshot.reviews {
             let id = review.identity.proposal_id;
+            if next
+                .get(&id)
+                .is_some_and(|card| matches!(card.state, CardState::Dismissed))
+            {
+                continue;
+            }
             let mut card = self.cards.remove(&id).unwrap_or_else(|| Card {
                 review,
-                model: ReviewModel::default(),
-                retired: false,
+                state: CardState::Reviewing(ReviewModel::default()),
             });
             card.review = review;
             // Ambiguous IDs cannot receive a gesture.
             if next.contains_key(&id) {
-                card.retired = true;
+                card.state = CardState::Retired;
             }
             next.insert(id, card);
         }
@@ -433,7 +446,10 @@ impl Shell {
         if decision == Decision::Approve && !view.approve_enabled {
             return None;
         }
-        card.retired = true;
+        card.state = match decision {
+            Decision::Dismiss => CardState::Dismissed,
+            Decision::Approve | Decision::Deny => CardState::Retired,
+        };
         if self.focused.review() == Some(identity) {
             self.focused = Focus::Status;
         }
@@ -447,6 +463,13 @@ impl Shell {
         let mut focus_order = vec![Focus::Status];
         if resident != Resident::Locked {
             for card in self.cards.values_mut() {
+                if matches!(card.state, CardState::Dismissed) {
+                    cards.push(ReviewView {
+                        identity: card.review.identity,
+                        state: ReviewState::Closed(Outcome::Dismissed),
+                    });
+                    continue;
+                }
                 if let Some(view) = card.pending(now, self.focused.review()) {
                     let id = view.identity;
                     focus_order.push(Focus::Control(id, Decision::Dismiss));

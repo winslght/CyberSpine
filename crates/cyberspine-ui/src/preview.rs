@@ -1,5 +1,5 @@
 //! Keyboard preview. The standalone host starts without a resident snapshot.
-use crate::confirmation::card::CardStatus;
+use crate::confirmation::card::{CardInput, CardStatus, ConfirmationCard};
 use crate::confirmation::review::ReviewState;
 use crate::confirmation::{ActionKind, TargetClass};
 use crate::shell::episode::LatestEpisode;
@@ -125,10 +125,17 @@ impl Preview {
         } else if view.cards.is_empty() {
             rows.push(CardStatus::NoPending.label().into());
         }
-        for card in &view.cards {
-            let ReviewState::Pending(pending) = &card.state else {
+        let mut ticking = false;
+        for review in &view.cards {
+            let ReviewState::Pending(pending) = &review.state else {
+                let card = ConfirmationCard::project(CardInput::Review {
+                    review,
+                    workspace_display_name: None,
+                });
+                rows.push(card.status.label_zh_cn().into());
                 continue;
             };
+            ticking = true;
             rows.push(format!(
                 "{}   ·   {:?} risk   ·   {}   ·   {}s",
                 match (pending.summary.action, pending.summary.target) {
@@ -136,14 +143,14 @@ impl Preview {
                         "Open registered workspace",
                 },
                 pending.summary.risk,
-                card.requester(),
+                review.requester(),
                 pending.remaining.as_secs_f64().ceil()
             ));
             let controls = view
                 .focus_order
                 .iter()
                 .filter_map(|&focus| match focus {
-                    Focus::Control(id, decision) if id == card.identity => {
+                    Focus::Control(id, decision) if id == review.identity => {
                         Some(format!("{}{}", marker(focus), label(decision)))
                     }
                     _ => None,
@@ -177,10 +184,7 @@ impl Preview {
             ));
         }
         rows.extend(view.latest_episode.lines());
-        Frame {
-            rows,
-            ticking: !view.cards.is_empty(),
-        }
+        Frame { rows, ticking }
     }
 }
 
