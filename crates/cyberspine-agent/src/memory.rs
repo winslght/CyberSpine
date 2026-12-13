@@ -2,8 +2,9 @@
 //! identifier, model input, or global audit chain position crosses this boundary.
 use cyberspine_core::PrivacyLevel;
 use cyberspine_memory::{Authority, Content, DigestRef, Kind, Label, Ledger};
+use cyberspine_sensing::activity::WorkSessionEvent;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const WINDOW: u64 = 128;
 const TTL_MS: u64 = 300_000;
@@ -28,6 +29,7 @@ pub struct Observation {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Evidence {
+    WorkSession(WorkSessionEvent),
     Episode {
         kind: Kind,
         source: Authority,
@@ -50,7 +52,10 @@ struct Window {
 }
 
 #[derive(Default)]
-pub(super) struct Memory(BTreeMap<PrivacyLevel, Window>);
+pub(super) struct Memory {
+    windows: BTreeMap<PrivacyLevel, Window>,
+    work_sessions: VecDeque<Observation>,
+}
 
 fn label(privacy: PrivacyLevel) -> Label {
     match privacy {
@@ -62,15 +67,37 @@ fn label(privacy: PrivacyLevel) -> Label {
 }
 
 impl Memory {
-    /// The current resident records only fresh fact admissions. Use the
-    /// latest admission in each visible window, even if recall folded it.
+    pub(super) fn record_work_session(&mut self, at: i64, event: WorkSessionEvent) {
+        let Ok(at_ms) = u64::try_from(at) else {
+            return;
+        };
+        if self.work_sessions.len() == LIMIT {
+            self.work_sessions.pop_front();
+        }
+        self.work_sessions.push_back(Observation {
+            privacy: PrivacyLevel::Internal,
+            at_ms,
+            expires_ms: at_ms + TTL_MS,
+            evidence: Evidence::WorkSession(event),
+        });
+    }
+
+    /// Use the latest admission in each visible window, even if recall folded it.
     pub(super) fn latest_episode_kind(
         &self,
         now: u64,
         clearance: PrivacyLevel,
     ) -> Result<Option<Kind>, super::Error> {
         let mut has_episode = false;
-        for (_, w) in self.0.range(..=clearance) {
+        if clearance >= PrivacyLevel::Internal
+            && let Some(record) = self.work_sessions.back()
+        {
+            if now < record.at_ms {
+                return Err(super::Error::Unavailable);
+            }
+            has_episode = now < record.expires_ms;
+        }
+        for (_, w) in self.windows.range(..=clearance) {
             if w.degraded || now < w.last_admission || w.last_pass.is_some_and(|last| now < last) {
                 return Err(super::Error::Unavailable);
             }
@@ -82,7 +109,7 @@ impl Memory {
     // Called only after a fresh fact_admitted transaction commits. A chain
     // hash or global row ID would let hidden admissions perturb public output.
     pub(super) fn admitted(&mut self, at: i64, privacy: PrivacyLevel) {
-        let w = self.0.entry(privacy).or_default();
+        let w = self.windows.entry(privacy).or_default();
         let Ok(now) = u64::try_from(at) else {
             w.degraded = true;
             return;
@@ -122,7 +149,8 @@ impl Memory {
     // Exclusive owner, one bounded pass per label per injected instant.
     // The core checks expiry and requires BATCH originals aged at least AGE_MS.
     pub(super) fn maintain(&mut self, now: u64) {
-        for (&privacy, w) in &mut self.0 {
+        self.work_sessions.retain(|record| now < record.expires_ms);
+        for (&privacy, w) in &mut self.windows {
             if w.last_pass == Some(now) {
                 continue;
             }
@@ -143,10 +171,19 @@ impl Memory {
     pub(super) fn view(&self, now: u64, clearance: PrivacyLevel, limit: usize) -> MemoryView {
         let limit = limit.min(LIMIT);
         let mut records = Vec::new();
+        if clearance >= PrivacyLevel::Internal {
+            records.extend(
+                self.work_sessions
+                    .iter()
+                    .rev()
+                    .filter(|record| record.at_ms <= now && now < record.expires_ms)
+                    .cloned(),
+            );
+        }
         let mut degraded = false;
         // At most three admitted labels, each with <= WINDOW live entries
         // and a core MAX_SCAN ceiling. Merge only permitted prefixes.
-        for (&privacy, w) in self.0.range(..=clearance) {
+        for (&privacy, w) in self.windows.range(..=clearance) {
             degraded |= w.degraded;
             for r in w.ledger.recall(now, label(privacy), limit) {
                 let evidence = match &r.content {
@@ -193,7 +230,7 @@ mod tests {
                 memory.admitted(at as i64, privacy);
             }
         }
-        for (privacy, w) in &memory.0 {
+        for (privacy, w) in &memory.windows {
             // A full expiry sweep fits in one core scan, even with no folds.
             let pass = w
                 .ledger
@@ -211,7 +248,7 @@ mod tests {
                 .records
                 .is_empty()
         );
-        for (privacy, w) in &mut memory.0 {
+        for (privacy, w) in &mut memory.windows {
             let pass = w
                 .ledger
                 .pass(label(*privacy), TTL_MS + WINDOW, AGE_MS, BATCH)
