@@ -1,5 +1,7 @@
 //! Host-supplied menu state for the Windows notification area.
 
+pub mod status;
+
 #[cfg(windows)]
 pub mod windows;
 
