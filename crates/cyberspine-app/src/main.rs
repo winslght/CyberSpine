@@ -266,8 +266,8 @@ fn print_help() {
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
-         cyberspine --agent --serve --ipc DIR [--approvals DB]   Run the resident with a Unix socket\n  \
-         cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle]   Run the Windows resident with launcher-provisioned named pipes\n  \
+         cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
+         cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads and fake UI Ask (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \

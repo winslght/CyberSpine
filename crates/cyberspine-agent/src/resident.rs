@@ -11,6 +11,7 @@ mod settings;
 pub use mind::Metered;
 pub use settings::{ConfirmationWitness, Consent, Settings, SettingsReview};
 pub mod synthetic;
+pub mod workspace;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
 use cyberspine_disclosure::{TaintSet, Verdict};

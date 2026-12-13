@@ -6,6 +6,7 @@ use cyberspine_agent::{
         desktop::{POLL_INTERVAL, PollSelection},
     },
 };
+use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_ipc::{ConsoleShutdown, ReadServer, StoppableListener};
 use std::{
     path::{Path, PathBuf},
@@ -18,18 +19,17 @@ use std::{
     time::Instant,
 };
 
-mod workspace_review;
-use workspace_review::WorkspaceReviews;
-
 #[cfg(unix)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB]";
+const USAGE: &str =
+    "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--workspace LABEL ABS_DIR]";
 
 struct Options {
     selected: PollSelection,
     endpoint: String,
     approvals: Option<PathBuf>,
+    workspaces: Vec<WorkspaceRegistration>,
 }
 
 impl Options {
@@ -41,6 +41,7 @@ impl Options {
 
         let mut endpoint = None;
         let mut approvals = None;
+        let mut workspaces = Vec::new();
         #[allow(unused_mut)]
         let mut selected = PollSelection::default();
         let mut args = args.iter();
@@ -52,6 +53,10 @@ impl Options {
                 "--approvals" if approvals.is_none() => {
                     approvals = Some(PathBuf::from(args.next()?));
                 }
+                "--workspace" => workspaces.push(WorkspaceRegistration {
+                    display_name: args.next()?.clone(),
+                    path: PathBuf::from(args.next()?),
+                }),
                 #[cfg(windows)]
                 "--sense-foreground" => selected.foreground = true,
                 #[cfg(windows)]
@@ -63,6 +68,7 @@ impl Options {
             selected,
             endpoint: endpoint?,
             approvals,
+            workspaces,
         })
     }
 }
@@ -72,6 +78,7 @@ pub fn serve(args: &[String]) -> ExitCode {
         selected,
         endpoint,
         approvals,
+        workspaces,
     }) = Options::parse(args)
     else {
         eprintln!("{USAGE}");
@@ -92,7 +99,13 @@ pub fn serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match run(server, &shutdown, selected, approvals.as_deref()) {
+    match run(
+        server,
+        &shutdown,
+        selected,
+        approvals.as_deref(),
+        &workspaces,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("Desktop resident stopped after a local error");
@@ -159,6 +172,7 @@ fn run<L>(
     shutdown: &ConsoleShutdown,
     selected: PollSelection,
     approvals: Option<&Path>,
+    workspaces: &[WorkspaceRegistration],
 ) -> Result<(), Error>
 where
     L: StoppableListener + Sync,
@@ -170,7 +184,7 @@ where
     )?));
     let mut reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
-        .and_then(|path| WorkspaceReviews::open(path).ok());
+        .and_then(|path| WorkspaceReviews::open(path, workspaces).ok());
     let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, || {
         Some((clock()?, session()))
@@ -254,4 +268,256 @@ fn poll_at(
         reviews.observe(clock.unix_ms, edge)?;
     }
     Ok(admitted)
+}
+
+#[cfg(test)]
+mod workspace_review_tests {
+    use super::{Host, poll_at};
+    use cyberspine_agent::resident::{
+        Clock, PendingReviews, Session,
+        desktop::{PollSelection, PollSource, PollUnavailable},
+        workspace::{IdentityError, WorkspaceIdentity},
+    };
+    use cyberspine_app::workspace_review::{
+        WorkspaceBlocked, WorkspaceRegistration, WorkspaceReviews,
+    };
+    use cyberspine_core::review::{Identity, Outcome, Status};
+    use cyberspine_mcp::Provider;
+    use cyberspine_store::approvals::{Ledger, Transition};
+    use std::{
+        collections::VecDeque,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicI64, Ordering},
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const REVIEW_MS: i64 = 60_000;
+
+    struct Samples(VecDeque<&'static str>);
+
+    impl PollSource for Samples {
+        fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+            Ok(self.0.pop_front().unwrap().into())
+        }
+
+        fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+            Ok(0)
+        }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let scratch = Self(std::env::temp_dir().join(format!(
+                "cyberspine-workspace-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            )));
+            std::fs::create_dir(&scratch.0).unwrap();
+            scratch
+        }
+
+        fn register_directory(&self) -> WorkspaceRegistration {
+            let path = self.0.join("workspace");
+            std::fs::create_dir(&path).unwrap();
+            WorkspaceRegistration {
+                display_name: "Workspace".into(),
+                path,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn gated_foreground_episodes_create_one_review_per_cooldown() {
+        let initial = super::clock().unwrap();
+        let scratch = Scratch::new();
+        let path = scratch.0.join("approval.db");
+        let mut reviews = WorkspaceReviews::open(&path, &[]).unwrap();
+        let host = Arc::new(Mutex::new(
+            Host::start_with_desktop(
+                initial,
+                vec![],
+                Samples(
+                    [
+                        "A.exe", "B.exe", "B.exe", "C.exe", "C.exe", "D.exe", "E.exe",
+                    ]
+                    .into(),
+                ),
+                PollSelection {
+                    foreground: true,
+                    idle: true,
+                },
+            )
+            .unwrap(),
+        ));
+        let elapsed = Arc::new(AtomicI64::new(0));
+        let at = move |ms| Clock {
+            unix_ms: initial.unix_ms + ms,
+            ..initial
+        };
+        let provider = Host::read_provider_with_approvals(
+            &host,
+            Some(PendingReviews::open(&path).unwrap()),
+            {
+                let elapsed = elapsed.clone();
+                move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
+            },
+        )
+        .unwrap();
+        let ledger = Ledger::open(&path).unwrap();
+        for (ms, expected, proposed) in [
+            (0, "zero", 0),
+            (1_000, "one", 1),
+            (2_000, "one", 1),
+            (3_000, "one", 1),
+            (4_000, "one", 1),
+            (1_000 + REVIEW_MS, "zero", 1),
+            (2_000 + REVIEW_MS, "one", 2),
+        ] {
+            poll_at(
+                &mut host.lock().unwrap(),
+                at(ms),
+                ms,
+                Session::Unlocked,
+                Some(&mut reviews),
+            )
+            .unwrap();
+            elapsed.store(ms, Ordering::Relaxed);
+            let status = provider.coarse_resident_status().unwrap();
+            assert_eq!(
+                serde_json::to_value(status).unwrap()["pending_proposal_count_bucket"],
+                expected,
+                "poll at {ms}"
+            );
+            assert_eq!(
+                ledger
+                    .records()
+                    .unwrap()
+                    .iter()
+                    .filter(|record| matches!(
+                        record.metadata.transition,
+                        Transition::Proposed { .. }
+                    ))
+                    .count(),
+                proposed,
+                "poll at {ms}",
+            );
+        }
+    }
+
+    fn assert_blocked(reviews: &mut WorkspaceReviews, now: i64, reason: WorkspaceBlocked) {
+        let view = reviews.confirmation(now).unwrap().unwrap();
+        assert_eq!(view.blocked, Some(reason));
+        assert!(view.confirmation.display_name.is_none());
+        assert!(matches!(
+            view.confirmation.review.status,
+            Status::Pending { .. }
+        ));
+        let shown = view.confirmation.review.identity;
+        assert!(matches!(
+            reviews.approve(shown, now),
+            Err(cyberspine_agent::Error::Rejected)
+        ));
+    }
+
+    #[test]
+    fn unregistered_workspace_stays_disabled() {
+        let scratch = Scratch::new();
+        let _unregistered = scratch.register_directory();
+        let mut reviews = WorkspaceReviews::open(&scratch.0.join("approvals.db"), &[]).unwrap();
+        reviews.observe(1, true).unwrap();
+        assert_blocked(&mut reviews, 2, WorkspaceBlocked::Unregistered);
+    }
+
+    #[test]
+    fn duplicate_registration_stays_disabled() {
+        let scratch = Scratch::new();
+        let entry = scratch.register_directory();
+        let duplicate = WorkspaceRegistration {
+            display_name: entry.display_name.clone(),
+            path: entry.path.clone(),
+        };
+        let mut reviews =
+            WorkspaceReviews::open(&scratch.0.join("approvals.db"), &[entry, duplicate]).unwrap();
+        reviews.observe(1, true).unwrap();
+        assert_blocked(&mut reviews, 2, WorkspaceBlocked::Ambiguous);
+    }
+
+    fn show_registered(reviews: &mut WorkspaceReviews) -> Identity {
+        reviews.observe(1, true).unwrap();
+        let view = reviews.confirmation(2).unwrap().unwrap();
+        assert_eq!(view.blocked, None);
+        assert_eq!(view.confirmation.display_name, Some("Workspace"));
+        view.confirmation.review.identity
+    }
+
+    #[test]
+    fn vanished_path_disables_pending_approval() {
+        let scratch = Scratch::new();
+        let entry = scratch.register_directory();
+        let mut reviews = WorkspaceReviews::open(
+            &scratch.0.join("approvals.db"),
+            std::slice::from_ref(&entry),
+        )
+        .unwrap();
+        let shown = show_registered(&mut reviews);
+        std::fs::remove_dir(&entry.path).unwrap();
+        // A stale card also fails when the host sends approval without a fresh read.
+        assert!(matches!(
+            reviews.approve(shown, 3),
+            Err(cyberspine_agent::Error::Rejected)
+        ));
+        assert_blocked(
+            &mut reviews,
+            4,
+            WorkspaceBlocked::Directory(IdentityError::Missing),
+        );
+    }
+
+    #[test]
+    fn replacement_at_same_path_changes_digest_and_disables_pending_approval() {
+        let scratch = Scratch::new();
+        let entry = scratch.register_directory();
+        let original = WorkspaceIdentity::read(&entry.path).unwrap();
+        assert_eq!(
+            WorkspaceIdentity::read(&entry.path).unwrap().digest(),
+            original.digest()
+        );
+        let mut reviews = WorkspaceReviews::open(
+            &scratch.0.join("approvals.db"),
+            std::slice::from_ref(&entry),
+        )
+        .unwrap();
+        show_registered(&mut reviews);
+        std::fs::rename(&entry.path, scratch.0.join("original")).unwrap();
+        std::fs::create_dir(&entry.path).unwrap();
+        let replacement = WorkspaceIdentity::read(&entry.path).unwrap();
+        assert_eq!(original.canonical_path(), replacement.canonical_path());
+        assert_ne!(original.digest(), replacement.digest());
+        assert_blocked(
+            &mut reviews,
+            3,
+            WorkspaceBlocked::Directory(IdentityError::Changed),
+        );
+
+        // A fresh registration of the replacement can be explicitly approved.
+        let mut fresh = WorkspaceReviews::open(&scratch.0.join("fresh.db"), &[entry]).unwrap();
+        let shown = show_registered(&mut fresh);
+        fresh.approve(shown, 3).unwrap();
+        let view = fresh.confirmation(4).unwrap().unwrap();
+        assert_eq!(
+            view.confirmation.review.status,
+            Status::Closed(Outcome::Approved)
+        );
+    }
 }
