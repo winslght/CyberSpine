@@ -1,6 +1,8 @@
 //! Advisory only. No credentials, execution, or network implementation.
+mod brief;
 mod transport;
 mod wire;
+pub use brief::*;
 pub use transport::*;
 pub use wire::{Api, parse_response, shape_request};
 
