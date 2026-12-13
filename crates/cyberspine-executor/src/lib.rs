@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenError {
     IdentityUnverified,
+    DispatchFailed,
 }
 
 pub trait Opener {

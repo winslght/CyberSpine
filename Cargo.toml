@@ -12,6 +12,7 @@ members = [
   "crates/cyberspine-disclosure",
   "crates/cyberspine-diagnostics",
   "crates/cyberspine-executor",
+  "crates/cyberspine-executor-win",
   "crates/cyberspine-policy",
   "crates/cyberspine-context",
   "crates/cyberspine-cognition",
