@@ -2,16 +2,19 @@
 #[cfg(any(windows, test))]
 mod limits;
 mod process;
+mod receipt;
 mod stdio;
+pub use receipt::{DurationBucket, LimbKind, OutcomeCode, OutcomeReceipt};
 pub use stdio::Workspace;
 
+use receipt::ReceiptDetails;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::Path,
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,7 @@ pub enum AuditEvent {
 pub struct Report {
     audit: Vec<SessionState>,
     events: Vec<AuditEvent>,
+    receipt: Option<ReceiptDetails>,
     pub stdout_bytes: usize,
     pub stderr_bytes: u64,
     pub stderr_complete: bool,
@@ -97,6 +101,7 @@ impl Report {
         Self {
             events: Vec::new(),
             audit: vec![SessionState::Starting],
+            receipt: None,
             stdout_bytes: 0,
             stderr_bytes: 0,
             stderr_complete: false,
@@ -121,6 +126,14 @@ impl Report {
         &self.events
     }
 
+    /// Return the final turn summary with the limb kind supplied by the caller.
+    pub fn receipt(&self, limb: LimbKind) -> OutcomeReceipt {
+        self.receipt
+            .as_ref()
+            .expect("public reports are finalized")
+            .for_limb(limb)
+    }
+
     pub fn state(&self) -> SessionState {
         *self.audit.last().expect("sessions start in Starting")
     }
@@ -137,7 +150,7 @@ impl Report {
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, started: Instant) {
         if self.state() != SessionState::Closing {
             return;
         }
@@ -154,6 +167,11 @@ impl Report {
             Ok(_) => SessionState::Closed,
             Err(reason) => SessionState::Failed(reason),
         });
+        self.receipt = Some(ReceiptDetails::new(
+            self.outcome,
+            started.elapsed(),
+            SystemTime::now(),
+        ));
     }
 }
 
@@ -209,9 +227,10 @@ pub struct Turn<'a> {
 
 /// Protocol-only driver for injected transports. Use Workspace::run for processes.
 pub fn run(mut peer: impl Transport, turn: Turn<'_>, handler: &mut impl Handler) -> Report {
-    let deadline = Instant::now().checked_add(turn.timeout);
+    let started = Instant::now();
+    let deadline = started.checked_add(turn.timeout);
     let mut report = run_inner(&mut peer, turn, handler, deadline);
-    report.finish();
+    report.finish(started);
     report
 }
 
@@ -479,26 +498,34 @@ fn permission(
 
 #[cfg(test)]
 mod tests {
-    use super::{Cleanup, Failure, Report, SessionState::*, Stop};
+    use super::{Cleanup, Failure, Instant, LimbKind, OutcomeCode, Report, SessionState::*, Stop};
 
     #[test]
     fn terminal_states_absorb_late_events_and_repeated_close() {
-        for (cleanup, terminal) in [
-            (Cleanup::Reaped, Closed),
-            (Cleanup::Failed, Failed(Failure::Cleanup)),
+        for (cleanup, terminal, outcome) in [
+            (Cleanup::Reaped, Closed, OutcomeCode::Completed),
+            (
+                Cleanup::Failed,
+                Failed(Failure::Cleanup),
+                OutcomeCode::Failed,
+            ),
         ] {
+            let started = Instant::now();
             let mut report = Report::starting();
             report.transition(Ready);
             report.transition(Busy);
             report.outcome = Ok(Stop::EndTurn);
             report.transition(Closing);
             report.cleanup = cleanup;
-            report.finish();
+            report.finish(started);
             assert_eq!(report.state(), terminal);
             if cleanup == Cleanup::Failed {
                 assert_eq!(report.outcome, Err(Failure::Cleanup));
             }
-            report.finish();
+            let receipt = report.receipt(LimbKind::Codex);
+            assert_eq!(receipt.outcome, outcome);
+            report.finish(started);
+            assert_eq!(report.receipt(LimbKind::Codex), receipt);
             for late in [
                 Starting,
                 Ready,

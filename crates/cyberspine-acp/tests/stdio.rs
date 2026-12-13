@@ -306,6 +306,19 @@ fn main() {
         };
         assert_eq!(report.state(), terminal, "{mode}: {report:?}");
         assert_eq!(report.audit(), [Starting, Ready, Busy, Closing, terminal]);
+        let receipt = report.receipt(LimbKind::Codex);
+        assert_eq!(
+            receipt.outcome,
+            match mode {
+                "crash" => OutcomeCode::Unknown,
+                "stall" => OutcomeCode::Timeout,
+                "flood" | "oversize" => OutcomeCode::Failed,
+                "cancel" | "late" | "ignore" => OutcomeCode::Cancelled,
+                _ => OutcomeCode::Completed,
+            },
+            "{mode}"
+        );
+        let line = receipt.to_string();
         let audit = format!("{report:?}");
         for marker in [
             "private",
@@ -317,6 +330,7 @@ fn main() {
             "xxxxxxxx",
         ] {
             assert!(!audit.contains(marker));
+            assert!(!line.contains(marker));
         }
         use AuditEvent::*;
         assert_eq!(report.events().last(), Some(&Termination(Cleanup::Reaped)));

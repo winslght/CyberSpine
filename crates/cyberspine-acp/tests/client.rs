@@ -109,6 +109,10 @@ fn cancellation_during_policy_overrides_allow() {
     let flag = AtomicBool::new(false);
     let (report, sent) = drive(script(), &flag, &mut Policy(Some(&flag)));
     assert_eq!(report.outcome, Err(Failure::Cancelled));
+    assert_eq!(
+        report.receipt(LimbKind::Agy).outcome,
+        OutcomeCode::Cancelled
+    );
     assert!(!report.cancel_confirmed);
     assert_eq!(sent[3]["result"]["outcome"], json!({"outcome":"cancelled"}));
     assert_eq!(sent[4]["method"], "session/cancel");
@@ -142,6 +146,27 @@ fn invalid_peer_stops_and_redacts() {
     assert_eq!(report.audit(), [Starting, Closing, Failed(Failure::Remote)]);
     assert_eq!(report.outcome, Err(Failure::Remote));
     assert!(!format!("{report:?}").contains("secret"));
+}
+
+#[test]
+fn final_response_must_verify_the_receipt_outcome() {
+    for (stop, expected) in [
+        ("end_turn", OutcomeCode::Completed),
+        ("max_tokens", OutcomeCode::Failed),
+        ("max_turn_requests", OutcomeCode::Failed),
+        ("refusal", OutcomeCode::Failed),
+        ("cancelled", OutcomeCode::Cancelled),
+        ("unrecognized-payload", OutcomeCode::Unknown),
+    ] {
+        let mut frames = script();
+        frames[3]["result"]["stopReason"] = json!(stop);
+        let (mut report, _) = drive(frames, &AtomicBool::new(false), &mut Deny);
+        let receipt = report.receipt(LimbKind::Agy);
+        assert_eq!(receipt.outcome, expected);
+        assert!(!receipt.to_string().contains("unrecognized-payload"));
+        report.outcome = Ok(Stop::EndTurn);
+        assert_eq!(report.receipt(LimbKind::Agy), receipt);
+    }
 }
 
 #[test]
