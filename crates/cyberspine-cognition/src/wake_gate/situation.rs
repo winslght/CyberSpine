@@ -6,6 +6,7 @@ use cyberspine_core::TimestampMs;
 
 const ADVERSE_SAMPLES: u8 = 3;
 const RECOVERY_SAMPLES: u8 = 2;
+const DRAFT_COOLDOWN_MS: TimestampMs = 60_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SituationDecision {
@@ -74,6 +75,20 @@ pub struct SituationAssessment {
     pub reason: SituationReason,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SustainedDuration {
+    UnderOneMinute,
+    OneMinuteOrMore,
+}
+
+/// Local advice about whether a situation warrants attention.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EscalationDraft {
+    pub situation: SituationDecision,
+    pub reason: SituationReason,
+    pub duration: SustainedDuration,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Episode {
     #[default]
@@ -87,7 +102,9 @@ pub struct SituationJudge {
     latest_ms: Option<TimestampMs>,
     episode: Episode,
     adverse_samples: u8,
+    adverse_since_ms: Option<TimestampMs>,
     recovery_samples: u8,
+    last_draft_ms: Option<TimestampMs>,
 }
 
 impl SituationJudge {
@@ -122,6 +139,39 @@ impl SituationJudge {
             SituationTelemetry::Sample { context, .. } => Ok(context),
         };
         self.judge(now, context, dismissal_cooldown_active)
+    }
+
+    /// Advance the existing judgment and return advisory data on its escalation edge.
+    /// A draft cooldown spans episodes. An edge during cooldown emits nothing,
+    /// and sustained recovery is required before another edge can occur.
+    /// As with `step_with_telemetry`, report collection gaps as missing or stale.
+    pub fn step_with_telemetry_and_draft(
+        &mut self,
+        now: TimestampMs,
+        telemetry: SituationTelemetry,
+        dismissal_cooldown_active: bool,
+    ) -> (SituationAssessment, Option<EscalationDraft>) {
+        let assessment = self.step_with_telemetry(now, telemetry, dismissal_cooldown_active);
+        if assessment.decision != SituationDecision::Escalate
+            || self
+                .last_draft_ms
+                .is_some_and(|last| now.saturating_sub(last) < DRAFT_COOLDOWN_MS)
+        {
+            return (assessment, None);
+        }
+        let draft = self.adverse_since_ms.map(|since| {
+            self.last_draft_ms = Some(now);
+            EscalationDraft {
+                situation: assessment.decision,
+                reason: assessment.reason,
+                duration: if now.saturating_sub(since) < 60_000 {
+                    SustainedDuration::UnderOneMinute
+                } else {
+                    SustainedDuration::OneMinuteOrMore
+                },
+            }
+        });
+        (assessment, draft)
     }
 
     fn judge(
@@ -163,6 +213,7 @@ impl SituationJudge {
 
         let (decision, reason) = if matches!(blocker, Some((_, WakeReason::OfflineDeferred))) {
             self.recovery_samples = 0;
+            self.adverse_since_ms.get_or_insert(now);
             self.adverse_samples = (self.adverse_samples + 1).min(ADVERSE_SAMPLES);
             match self.episode {
                 Episode::Escalated => (Watch, AlreadyEscalated),
@@ -180,6 +231,7 @@ impl SituationJudge {
             }
         } else {
             self.adverse_samples = 0;
+            self.adverse_since_ms = None;
             if self.episode != Episode::Quiet {
                 self.recovery_samples += 1;
                 if self.recovery_samples == RECOVERY_SAMPLES {
@@ -202,6 +254,7 @@ impl SituationJudge {
         reason: SituationReason,
     ) -> SituationAssessment {
         self.adverse_samples = 0;
+        self.adverse_since_ms = None;
         self.recovery_samples = 0;
         if self.episode == Episode::Watching {
             self.episode = Episode::Quiet;

@@ -1,6 +1,7 @@
 use cyberspine_cognition::wake_gate::situation::{
+    EscalationDraft,
     SituationDecision::{Escalate, Quiet, Unjudged, Watch},
-    SituationJudge, SituationTelemetry,
+    SituationJudge, SituationReason, SituationTelemetry, SustainedDuration,
 };
 use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, Power, SessionLock};
 use cyberspine_cognition::{CognitionLoop, Limits};
@@ -16,6 +17,102 @@ const OFFLINE: CoarseContext = CoarseContext {
     connectivity: Connectivity::Offline,
     ..ONLINE
 };
+
+fn sample(now: i64, context: CoarseContext) -> SituationTelemetry {
+    SituationTelemetry::Sample {
+        context,
+        valid_until_ms: now + 60_001,
+    }
+}
+
+#[test]
+fn draft_emits_once_on_sustained_offline_and_rearms_after_recovery() {
+    let mut judge = SituationJudge::default();
+    for (now, context, expected) in [
+        (0, OFFLINE, Watch),
+        (1, OFFLINE, Watch),
+        (2, OFFLINE, Escalate),
+        (59_997, OFFLINE, Watch),
+        (59_998, ONLINE, Watch),
+        (59_999, ONLINE, Quiet),
+        (60_000, OFFLINE, Watch),
+        (60_001, OFFLINE, Watch),
+        (60_002, OFFLINE, Escalate),
+    ] {
+        let (assessment, draft) =
+            judge.step_with_telemetry_and_draft(now, sample(now, context), false);
+        assert_eq!(assessment.decision, expected);
+        assert_eq!(
+            draft,
+            (expected == Escalate).then_some(EscalationDraft {
+                situation: Escalate,
+                reason: SituationReason::OfflineSustained,
+                duration: SustainedDuration::UnderOneMinute,
+            })
+        );
+    }
+}
+
+#[test]
+fn draft_cooldown_suppresses_a_new_episode_without_queueing_a_draft() {
+    let mut judge = SituationJudge::default();
+    for (now, context, expected, emits) in [
+        (0, OFFLINE, Watch, false),
+        (1, OFFLINE, Watch, false),
+        (2, OFFLINE, Escalate, true),
+        (3, ONLINE, Watch, false),
+        (4, ONLINE, Quiet, false),
+        (5, OFFLINE, Watch, false),
+        (6, OFFLINE, Watch, false),
+        (60_001, OFFLINE, Escalate, false),
+        (60_002, OFFLINE, Watch, false),
+    ] {
+        let (assessment, draft) =
+            judge.step_with_telemetry_and_draft(now, sample(now, context), false);
+        assert_eq!(assessment.decision, expected);
+        assert_eq!(draft.is_some(), emits);
+    }
+}
+
+#[test]
+fn draft_excludes_spikes_and_streaks_interrupted_by_untrusted_telemetry() {
+    for (interruption, expected) in [
+        (sample(2, ONLINE), Watch),
+        (
+            sample(
+                2,
+                CoarseContext {
+                    session_lock: SessionLock::Locked,
+                    ..OFFLINE
+                },
+            ),
+            Quiet,
+        ),
+        (sample(2, CoarseContext::default()), Unjudged),
+        (SituationTelemetry::Empty, Unjudged),
+        (SituationTelemetry::Unavailable, Unjudged),
+        (
+            SituationTelemetry::Sample {
+                context: OFFLINE,
+                valid_until_ms: 2,
+            },
+            Unjudged,
+        ),
+    ] {
+        let mut judge = SituationJudge::default();
+        for (now, telemetry, expected) in [
+            (0, sample(0, OFFLINE), Watch),
+            (1, sample(1, OFFLINE), Watch),
+            (2, interruption, expected),
+            (3, sample(3, OFFLINE), Watch),
+            (4, sample(4, OFFLINE), Watch),
+        ] {
+            let (assessment, draft) = judge.step_with_telemetry_and_draft(now, telemetry, false);
+            assert_eq!(assessment.decision, expected);
+            assert_eq!(draft, None);
+        }
+    }
+}
 
 #[test]
 fn sustained_offline_escalates_once_until_sustained_recovery() {
@@ -170,15 +267,23 @@ fn existing_dismissal_cooldown_keeps_a_sustained_episode_at_watch_until_expiry()
     let kind = "open_workspace";
     cognition.record_dismissal(kind, 0);
     for (now, expected) in [
+        (0, (Watch, "offline_observed")),
         (1, (Watch, "offline_observed")),
-        (2, (Watch, "offline_observed")),
         (3, (Watch, "dismissal_cooldown")),
         (59_999, (Watch, "dismissal_cooldown")),
         (60_000, (Escalate, "offline_sustained")),
         (60_001, (Watch, "already_escalated")),
     ] {
-        let assessment = judge.step(now, OFFLINE, !cognition.allows_proposal(kind, now));
+        let (assessment, draft) = judge.step_with_telemetry_and_draft(
+            now,
+            sample(now, OFFLINE),
+            !cognition.allows_proposal(kind, now),
+        );
         assert_eq!((assessment.decision, assessment.reason.code()), expected);
+        assert_eq!(
+            draft.map(|draft| draft.duration),
+            (now == 60_000).then_some(SustainedDuration::OneMinuteOrMore),
+        );
     }
 }
 
