@@ -5,6 +5,11 @@ use cyberspine_actions::{ActionProposal, Approval, ApprovalBook, OpenWorkspace};
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, Policy, hex_digest};
 use std::path::{Path, PathBuf};
 
+mod receipt;
+pub use receipt::{
+    ActionKindCode, ExecutionReceipt, OutcomeCode, Reversibility, UndoIntent, UndoKindCode,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenError {
     IdentityUnverified,
@@ -92,6 +97,19 @@ impl<O: Opener> Executor<O> {
 
     pub fn drain_audit(&mut self) -> Vec<AuditRecord> {
         std::mem::take(&mut self.audit)
+    }
+
+    /// Dispatch through the confirmed path and summarize the result of that attempt.
+    pub fn execute_with_receipt(
+        &mut self,
+        book: &mut ApprovalBook,
+        approval: Approval,
+        candidate: &ActionProposal,
+        policy: &Policy,
+        now_ms: i64,
+    ) -> (Result<(), Refusal>, ExecutionReceipt) {
+        let outcome = self.execute(book, approval, candidate, policy, now_ms);
+        (outcome, ExecutionReceipt::open_workspace(now_ms, outcome))
     }
 
     /// Pass the exact displayed snapshot and current trusted time and policy.

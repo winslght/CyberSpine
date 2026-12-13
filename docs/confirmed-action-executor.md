@@ -40,6 +40,23 @@ accept one from a bridge.
    The queue is volatile and separate from the book's consumption audit.
    Process loss or a panicking adapter can lose a result.
 
+## Execution receipt and undo intent
+
+`execute_with_receipt` returns the result and a fixed-size receipt from one
+confirmed executor attempt. It records the action code, the supplied attempt
+time rounded down to a minute bucket, an outcome code and reversibility. The
+receipt carries no target identifier, digest, path, title, command text or
+approval. `DispatchAccepted` records the configured opener's return value.
+`NotReversible` covers accepted workspace opens and refusals before dispatch.
+`Unknown` covers dispatch failures, where side effects may be uncertain.
+
+`UndoIntent::from_receipt` requires both an accepted outcome and an executor-
+established undo kind. The current executor defines zero undo kinds, so all
+current receipts return `None`. Any future intent is proposal input. The
+resident must resolve the exact parameters, apply current policy, assign an
+expiry and obtain fresh user confirmation. An intent carries no authority to
+dispatch or reuse the original approval.
+
 ## Directory checks and v2 integration
 
 Registration canonicalizes all existing absolute directories with
