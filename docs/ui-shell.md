@@ -22,6 +22,14 @@ audit feed cannot establish that nothing happened.
 
 ## Rendering and input
 
+Call `Shell::apply_with_status` with the snapshot, optional wake explanation
+and optional pending-escalation count. Pass a stable wake-gate code and a
+pre-reviewed, payload-free line. Display `ShellView::wake_line` and
+`ShellView::pending_escalations_line` in the status area. The shell bounds the
+wake line to 120 UTF-8 bytes and uses a fixed fallback for missing, unknown,
+blank or unusable explanations. A missing escalation count displays as unknown.
+Reported counts display as 0, 1, 2–5 or 6+.
+
 Use only the [existing review projection](ui-confirmation-model.md) for
 cards. Use fixed localized labels for audit categories. Pass only audit ID,
 timestamp and action label. Unknown labels become Other. The 32 highest
