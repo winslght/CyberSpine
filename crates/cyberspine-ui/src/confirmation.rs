@@ -14,6 +14,14 @@ pub enum ActionKind {
     OpenWorkspace,
 }
 
+impl ActionKind {
+    pub fn description_zh_cn(self) -> &'static str {
+        match self {
+            Self::OpenWorkspace => "打开已登记的工作区",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetClass {
     RegisteredWorkspace,

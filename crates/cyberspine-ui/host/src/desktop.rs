@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::{CardInput, ConfirmationCard};
 use cyberspine_ui::confirmation::review::ReviewState;
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
@@ -83,14 +82,10 @@ fn render_card(card: StatusWindowCard, tokens: FluentTokens, dismiss: Option<But
                 .id("pending-confirmation")
                 .role(Role::Status)
                 .aria_label(title)
-                .children(card.kind.map(|kind| {
-                    text(
-                        typography.body_strong,
-                        match kind {
-                            ActionKind::OpenWorkspace => "打开已登记的工作区",
-                        },
-                    )
-                }))
+                .children(
+                    card.kind
+                        .map(|kind| text(typography.body_strong, kind.description_zh_cn())),
+                )
                 .child(
                     text(typography.body, card.status.label_zh_cn())
                         .text_color(color(tokens.colors.text_secondary)),
