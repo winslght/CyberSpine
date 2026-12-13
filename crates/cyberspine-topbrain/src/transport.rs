@@ -398,6 +398,7 @@ impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
             |transport, dispatch, audit| {
                 dispatch_audited(dispatch, &mut http::BriefSink(transport), at, audit)
             },
+            wire::parse_brief,
         )
     }
 }
@@ -414,6 +415,7 @@ impl<C: Clock> GatedProvider<'_, EnvHttp, C> {
             |transport, dispatch| {
                 dispatch_once(&mut Some(dispatch), &mut endpoint::BriefSink(transport))
             },
+            wire::parse_brief,
         )
     }
 }
@@ -430,28 +432,34 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
             at,
             |adapter| wire::shape_brief(&adapter.model, brief, at),
             |transport, dispatch| dispatch_once(&mut Some(dispatch), transport),
+            wire::parse_brief,
         )
     }
 }
 
 impl<T, C: Clock> GatedProvider<'_, T, C> {
-    pub(crate) fn plan_validated_brief(
+    pub(crate) fn plan_validated_brief<R>(
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
         shape: impl FnOnce(&Adapter<T, C>) -> Result<serde_json::Value, Error>,
         send: impl FnOnce(&mut T, ApprovedDispatch<'_>) -> Result<Vec<u8>, Error>,
-    ) -> Result<BriefPlan, Error> {
-        let result = self.plan_brief_with(brief, at, shape, |transport, dispatch, _| {
-            send(transport, dispatch)
-        });
+        parse: impl FnOnce(&[u8], TimestampMs) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let result = self.plan_brief_with(
+            brief,
+            at,
+            shape,
+            |transport, dispatch, _| send(transport, dispatch),
+            parse,
+        );
         (self.audit)(match &result {
             Ok(_) => DispatchAudit::ResponseReceived(at),
             Err(kind) => DispatchAudit::BriefFailed { at, kind: *kind },
         });
         result
     }
-    fn plan_brief_with(
+    fn plan_brief_with<R>(
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
@@ -461,9 +469,10 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
             ApprovedDispatch<'_>,
             &mut dyn FnMut(DispatchAudit),
         ) -> Result<Vec<u8>, Error>,
-    ) -> Result<BriefPlan, Error> {
+        parse: impl FnOnce(&[u8], TimestampMs) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         self.sensitive
-            .during_plan(|| self.plan_brief_once(brief, at, shape, send))
+            .during_plan(|| self.plan_brief_once(brief, at, shape, send, parse))
             .inspect_err(|error| {
                 if *error == Error::DisclosureBlocked {
                     (self.on_block)(at);
@@ -471,7 +480,7 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
             })
     }
 
-    fn plan_brief_once(
+    fn plan_brief_once<R>(
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
@@ -481,7 +490,8 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
             ApprovedDispatch<'_>,
             &mut dyn FnMut(DispatchAudit),
         ) -> Result<Vec<u8>, Error>,
-    ) -> Result<BriefPlan, Error> {
+        parse: impl FnOnce(&[u8], TimestampMs) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let a = &mut *self.provider;
         if a.api != Api::ChatCompletions {
             return Err(Error::InvalidInput);
@@ -519,9 +529,9 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         };
         let result = send(&mut a.transport, dispatch, self.audit);
         check()?;
-        let plan = wire::parse_brief(&result?, expiry)?;
+        let reply = parse(&result?, expiry)?;
         check()?;
-        Ok(plan)
+        Ok(reply)
     }
 }
 

@@ -2,7 +2,10 @@
 
 mod session;
 
-pub use session::{WorkSessionEvent, WorkSessionTracker};
+pub use session::{
+    DailyFocusSummary, InterruptionBucket, WorkSessionEvent, WorkSessionTracker,
+    summarize_daily_focus,
+};
 
 use cyberspine_core::TimestampMs;
 use serde::Serialize;
@@ -35,12 +38,26 @@ pub enum DurationBucket {
 }
 
 impl DurationBucket {
+    const ONE_MINUTE_MS: u64 = 60_000;
+    const FIVE_MINUTES_MS: u64 = 300_000;
+    const THIRTY_MINUTES_MS: u64 = 1_800_000;
+
     fn from_millis(duration_ms: u64) -> Self {
         match duration_ms {
-            0..60_000 => Self::UnderMinute,
-            60_000..300_000 => Self::OneToFiveMinutes,
-            300_000..1_800_000 => Self::FiveToThirtyMinutes,
+            ..Self::ONE_MINUTE_MS => Self::UnderMinute,
+            ..Self::FIVE_MINUTES_MS => Self::OneToFiveMinutes,
+            ..Self::THIRTY_MINUTES_MS => Self::FiveToThirtyMinutes,
             _ => Self::ThirtyMinutesOrMore,
+        }
+    }
+
+    /// Minimum duration of a positive-length episode in this bucket.
+    fn episode_minimum_ms(self) -> u64 {
+        match self {
+            Self::UnderMinute => 1,
+            Self::OneToFiveMinutes => Self::ONE_MINUTE_MS,
+            Self::FiveToThirtyMinutes => Self::FIVE_MINUTES_MS,
+            Self::ThirtyMinutesOrMore => Self::THIRTY_MINUTES_MS,
         }
     }
 }

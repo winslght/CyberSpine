@@ -102,6 +102,19 @@ fn call(
     key: Option<&str>,
     transport: impl Transport,
 ) -> (Result<Outcome, Error>, Vec<Vec<u8>>, Vec<DispatchAudit>) {
+    call_with(now, transport, |gate| {
+        gate.plan_deepseek_brief_with_env(brief, |name| {
+            assert_eq!(name, "DEEPSEEK_API_KEY");
+            key.map(OsString::from)
+        })
+    })
+}
+
+fn call_with<T: Transport, R>(
+    now: TimestampMs,
+    transport: T,
+    consult: impl FnOnce(&mut GatedProvider<'_, T, FixedClock>) -> Result<R, Error>,
+) -> (Result<R, Error>, Vec<Vec<u8>>, Vec<DispatchAudit>) {
     let mut adapter = Adapter {
         recipient: ProviderId(1),
         origin: origin(),
@@ -114,7 +127,7 @@ fn call(
     };
     let mut reviewed = Vec::new();
     let mut audits = Vec::new();
-    let result = GatedProvider {
+    let result = consult(&mut GatedProvider {
         provider: &mut adapter,
         sensitive: &TaintSet::default(),
         approve: &mut |review| {
@@ -123,12 +136,104 @@ fn call(
         },
         audit: &mut |event| audits.push(event),
         on_block: &mut |_| panic!("unexpected disclosure refusal"),
-    }
-    .plan_deepseek_brief_with_env(brief, |name| {
-        assert_eq!(name, "DEEPSEEK_API_KEY");
-        key.map(OsString::from)
     });
     (result, reviewed, audits)
+}
+
+#[test]
+fn summary_path_returns_only_bounded_plain_text_and_local_expiry() {
+    let brief = brief();
+    let text = "The evidence is limited. 当前上下文可用。";
+    let mut reply = completion();
+    reply["choices"][0]["message"]["content"] = json!(json!({"summary": text}).to_string());
+    let body = serde_json::to_vec(&reply).unwrap();
+    let (result, reviewed, audits) = call_with(
+        0,
+        FakeTransport(|_: &Request<'_>| Response {
+            status: 200,
+            body: body.clone(),
+        }),
+        |gate| gate.summarize_deepseek_brief_with_env(&brief, |_| Some("test-only".into())),
+    );
+    let summary = result.unwrap().unwrap();
+    assert_eq!(summary, parse_brief_summary(&body, &brief).unwrap());
+    assert_eq!(summary.text(), text);
+    assert_eq!(summary.expires_at_ms(), brief.expires_at_ms());
+    assert!(!format!("{summary:?}").contains(text));
+    assert_eq!(audits, [DispatchAudit::ResponseReceived(0)]);
+    let request: Value = serde_json::from_slice(&reviewed[0]).unwrap();
+    let rules = request["messages"][0]["content"].as_str().unwrap();
+    assert!(rules.contains("\"summary\""));
+    assert!(rules.contains(&BriefSummary::MAX_BYTES.to_string()));
+
+    let boundary = "é".repeat(BriefSummary::MAX_BYTES / 'é'.len_utf8());
+    reply["choices"][0]["message"]["content"] = json!(json!({"summary": boundary}).to_string());
+    let summary = parse_brief_summary(&serde_json::to_vec(&reply).unwrap(), &brief).unwrap();
+    assert_eq!(summary.text(), boundary);
+}
+
+#[test]
+fn inadmissible_summary_replies_fail_with_payload_free_audit() {
+    let brief = brief();
+    let mut reply = completion();
+    for (draft, expected) in [
+        (
+            json!({"summary": "x".repeat(BriefSummary::MAX_BYTES + 1)}),
+            Error::TooLarge,
+        ),
+        (json!({"summary": ""}), Error::EmptySummary),
+        (json!({"summary": " \u{3000} "}), Error::EmptySummary),
+        (
+            json!({"summary": "observed\ncontext"}),
+            Error::SummaryControlCharacter,
+        ),
+        (
+            json!({"summary": "observed\u{202e} context"}),
+            Error::SummaryControlCharacter,
+        ),
+        (
+            json!({"summary": "limited evidence", "action": "review_evidence"}),
+            Error::InvalidPlan,
+        ),
+        (
+            json!({"summary": "limited evidence", "command": null}),
+            Error::InvalidPlan,
+        ),
+        (
+            json!({"summary": "limited evidence", "tool_calls": []}),
+            Error::InvalidPlan,
+        ),
+        (
+            json!({"summary": "limited evidence", "authority": "execute"}),
+            Error::InvalidPlan,
+        ),
+    ] {
+        reply["choices"][0]["message"]["content"] = json!(draft.to_string());
+        let body = serde_json::to_vec(&reply).unwrap();
+        let (result, _, audits) = call_with(
+            0,
+            FakeTransport(|_: &Request<'_>| Response {
+                status: 200,
+                body: body.clone(),
+            }),
+            |gate| gate.summarize_deepseek_brief_with_env(&brief, |_| Some("test-only".into())),
+        );
+        assert_eq!(result, Err(expected));
+        assert_eq!(
+            audits,
+            [DispatchAudit::BriefFailed {
+                at: 0,
+                kind: expected
+            }]
+        );
+    }
+
+    reply["choices"][0]["message"]["content"] = json!(r#"{"summary":"limited evidence"}"#);
+    reply["choices"][0]["message"]["tool_calls"] = json!([{}]);
+    assert_eq!(
+        parse_brief_summary(&serde_json::to_vec(&reply).unwrap(), &brief),
+        Err(Error::ForbiddenAction),
+    );
 }
 
 #[test]

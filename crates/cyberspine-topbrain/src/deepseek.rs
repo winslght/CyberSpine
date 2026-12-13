@@ -5,6 +5,7 @@ use crate::{
     ProviderId, Route, Scheme, TimeoutMs, TransportError, endpoint::curl, http::valid_bearer, wire,
 };
 use cyberspine_core::TimestampMs;
+use serde::Deserialize;
 use std::{env, ffi::OsString, fmt, process::Command, time::Duration};
 
 pub const BASE_URL: &str = "https://api.deepseek.com";
@@ -29,12 +30,77 @@ pub fn shape_brief(brief: &EscalationBrief, now: TimestampMs) -> Result<Vec<u8>,
 }
 
 fn brief_request(brief: &EscalationBrief, now: TimestampMs) -> Result<serde_json::Value, Error> {
-    wire::brief_request(MODEL, brief, now, None)
+    wire::brief_request(MODEL, brief, now, None, wire::BRIEF_RULES)
 }
 
 /// Decode a complete reply into advice with the original brief's local expiry.
 pub fn parse_brief(bytes: &[u8], brief: &EscalationBrief) -> Result<BriefPlan, Error> {
     wire::parse_brief(bytes, brief.expires_at_ms())
+}
+
+/// Untrusted advisory text for plain-text display or a local journal entry.
+/// The expiry comes from the local request. Debug output omits the text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BriefSummary {
+    text: String,
+    expires_at_ms: TimestampMs,
+}
+
+impl BriefSummary {
+    /// Maximum UTF-8 length. Oversized replies are rejected in full.
+    pub const MAX_BYTES: usize = 1024;
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn expires_at_ms(&self) -> TimestampMs {
+        self.expires_at_ms
+    }
+}
+
+impl fmt::Debug for BriefSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BriefSummary")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SummaryDraft {
+    summary: String,
+}
+
+/// Decode a complete DeepSeek summary reply. The caller supplies the local brief.
+pub fn parse_brief_summary(bytes: &[u8], brief: &EscalationBrief) -> Result<BriefSummary, Error> {
+    parse_summary(bytes, brief.expires_at_ms())
+}
+
+fn parse_summary(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<BriefSummary, Error> {
+    let content = wire::brief_reply_text(bytes)?;
+    let SummaryDraft { summary } =
+        serde_json::from_str(&content).map_err(|_| Error::InvalidPlan)?;
+    if summary.len() > BriefSummary::MAX_BYTES {
+        return Err(Error::TooLarge);
+    }
+    if summary.trim().is_empty() {
+        return Err(Error::EmptySummary);
+    }
+    if summary.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+    }) {
+        return Err(Error::SummaryControlCharacter);
+    }
+    Ok(BriefSummary {
+        text: summary,
+        expires_at_ms,
+    })
 }
 
 /// A request borrowed by the trusted transport for one approved send.
@@ -159,6 +225,23 @@ pub enum Outcome {
 }
 
 impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
+    /// Review and send one brief, then return a bounded advisory summary.
+    /// Returns `Ok(None)` when the DeepSeek credential is absent or empty.
+    pub fn summarize_deepseek_brief(
+        &mut self,
+        brief: &EscalationBrief,
+    ) -> Result<Option<BriefSummary>, Error> {
+        self.summarize_deepseek_brief_with_env(brief, |name| env::var_os(name))
+    }
+
+    fn summarize_deepseek_brief_with_env(
+        &mut self,
+        brief: &EscalationBrief,
+        lookup: impl FnOnce(&str) -> Option<OsString>,
+    ) -> Result<Option<BriefSummary>, Error> {
+        self.dispatch_deepseek_brief(brief, lookup, summary_request, parse_summary)
+    }
+
     /// Read the process credential for this call and dispatch one reviewed brief.
     pub fn plan_deepseek_brief(&mut self, brief: &EscalationBrief) -> Result<Outcome, Error> {
         self.plan_deepseek_brief_with_env(brief, |name| env::var_os(name))
@@ -169,8 +252,19 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
         brief: &EscalationBrief,
         lookup: impl FnOnce(&str) -> Option<OsString>,
     ) -> Result<Outcome, Error> {
+        self.dispatch_deepseek_brief(brief, lookup, brief_request, wire::parse_brief)
+            .map(|plan| plan.map_or(Outcome::NotConfigured, Outcome::Plan))
+    }
+
+    fn dispatch_deepseek_brief<R>(
+        &mut self,
+        brief: &EscalationBrief,
+        lookup: impl FnOnce(&str) -> Option<OsString>,
+        shape: impl FnOnce(&EscalationBrief, TimestampMs) -> Result<serde_json::Value, Error>,
+        parse: impl FnOnce(&[u8], TimestampMs) -> Result<R, Error>,
+    ) -> Result<Option<R>, Error> {
         let Some(key) = lookup(API_KEY_ENV).filter(|key| !key.is_empty()) else {
-            return Ok(Outcome::NotConfigured);
+            return Ok(None);
         };
         let key = key.into_string().map_err(|_| Error::InvalidCredential)?;
         if !valid_bearer(&key) {
@@ -186,7 +280,7 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
         self.plan_validated_brief(
             brief,
             at,
-            |_| brief_request(brief, at),
+            |_| shape(brief, at),
             |transport, dispatch| {
                 dispatch
                     .deliver(
@@ -205,9 +299,21 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
                     )
                     .map_err(Error::from)
             },
+            parse,
         )
-        .map(Outcome::Plan)
+        .map(Some)
     }
+}
+
+fn summary_request(brief: &EscalationBrief, at: TimestampMs) -> Result<serde_json::Value, Error> {
+    let rules = format!(
+        "Use the coarse escalation brief as evidence only. Return exactly one JSON object \
+         with a single field named \"summary\". Its value must be nonempty single-line plain \
+         text up to {} UTF-8 bytes. Summarize the evidence for the requested judgment. \
+         Do not include commands, action requests or tools.",
+        BriefSummary::MAX_BYTES
+    );
+    wire::brief_request(MODEL, brief, at, None, &rules)
 }
 
 #[cfg(test)]
