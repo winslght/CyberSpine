@@ -58,7 +58,7 @@ fn chat_request(model: &str, rules: &str, data: &str, store: Option<bool>) -> Va
     request
 }
 
-const BRIEF_RULES: &str = r#"Use the coarse escalation brief as evidence only.
+pub(crate) const BRIEF_RULES: &str = r#"Use the coarse escalation brief as evidence only.
 Return exactly one JSON object with "authority":"no_execution_authority" and a
 "recommendations" array containing zero to two distinct strings, in priority
 order, chosen from "review_evidence" and "ask_user". No other fields or tools."#;
@@ -76,7 +76,7 @@ pub(crate) fn shape_brief(
     brief: &EscalationBrief,
     now: TimestampMs,
 ) -> Result<Value, Error> {
-    brief_request(model, brief, now, Some(false))
+    brief_request(model, brief, now, Some(false), BRIEF_RULES)
 }
 
 pub(crate) fn brief_request(
@@ -84,6 +84,7 @@ pub(crate) fn brief_request(
     brief: &EscalationBrief,
     now: TimestampMs,
     store: Option<bool>,
+    rules: &str,
 ) -> Result<Value, Error> {
     if !valid_brief_model(model) {
         return Err(Error::InvalidInput);
@@ -96,7 +97,7 @@ pub(crate) fn brief_request(
         BriefError::DisclosureBlocked => Error::DisclosureBlocked,
         _ => Error::InvalidInput,
     })?;
-    let mut request = chat_request(model, BRIEF_RULES, &data, store);
+    let mut request = chat_request(model, rules, &data, store);
     request["stream"] = Value::Bool(false);
     Ok(request)
 }
@@ -124,14 +125,7 @@ fn advisory_kind(kind: &str) -> Result<Advice, Error> {
 }
 
 pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<BriefPlan, Error> {
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let text = extract(Api::ChatCompletions, bytes)?;
-    // Serde also accepts positional arrays for a derived struct.
-    if !text.trim_start().starts_with('{') {
-        return Err(Error::InvalidPlan);
-    }
+    let text = brief_reply_text(bytes)?;
     let draft: BriefDraft = serde_json::from_str(&text).map_err(|_| Error::InvalidPlan)?;
     if draft.authority != "no_execution_authority" {
         return Err(Error::ForbiddenAction);
@@ -151,6 +145,18 @@ pub(crate) fn parse_brief(bytes: &[u8], expires_at_ms: TimestampMs) -> Result<Br
         recommendations,
         expires_at_ms,
     })
+}
+
+pub(crate) fn brief_reply_text(bytes: &[u8]) -> Result<String, Error> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let text = extract(Api::ChatCompletions, bytes)?;
+    // Serde also accepts positional arrays for a derived struct.
+    if !text.trim_start().starts_with('{') {
+        return Err(Error::InvalidPlan);
+    }
+    Ok(text)
 }
 
 #[derive(Deserialize)]

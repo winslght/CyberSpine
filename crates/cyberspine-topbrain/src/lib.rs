@@ -34,6 +34,8 @@ pub enum Error {
     MissingCredential,
     InvalidCredential,
     InvalidPlan,
+    EmptySummary,
+    SummaryControlCharacter,
     ForbiddenAction,
     Expired,
     InvalidBudget,
