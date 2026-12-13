@@ -22,7 +22,8 @@ pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, PerceptionFreshness,
-    ResidentState, SituationProvider, SituationStatus, UiResidentStatus,
+    PerceptionHeartbeatProvider, ResidentState, SituationProvider, SituationStatus,
+    UiResidentStatus,
 };
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
@@ -385,6 +386,7 @@ pub struct ReadServer<L> {
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
     situation: Option<Arc<dyn SituationProvider>>,
     escalation_draft: Option<Arc<dyn EscalationDraftProvider>>,
+    perception_heartbeat: Option<Arc<dyn PerceptionHeartbeatProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -455,6 +457,15 @@ impl<L: Listener> ReadServer<L> {
         provider: Arc<dyn EscalationDraftProvider>,
     ) -> Self {
         self.escalation_draft = Some(provider);
+        self
+    }
+
+    /// Attach the resident's perception heartbeat provider for the authenticated Ui status read.
+    pub fn with_perception_heartbeat_provider(
+        mut self,
+        provider: Arc<dyn PerceptionHeartbeatProvider>,
+    ) -> Self {
+        self.perception_heartbeat = Some(provider);
         self
     }
 
@@ -596,7 +607,7 @@ impl<L: Listener> ReadServer<L> {
         timeout: Duration,
         now: impl Fn() -> Instant,
     ) -> io::Result<()> {
-        let method = match self.authorize(&mut stream, role, &peer, timeout, now) {
+        let method = match self.authorize(&mut stream, role, &peer, timeout, &now) {
             Ok(method) => method,
             Err(err) => {
                 drop(stream);
@@ -635,7 +646,13 @@ impl<L: Listener> ReadServer<L> {
                             .escalation_draft
                             .as_ref()
                             .and_then(|provider| provider.escalation_draft()),
-                        perception_freshness: PerceptionFreshness::Unknown,
+                        perception_freshness: self
+                            .perception_heartbeat
+                            .as_deref()
+                            .map(|provider| {
+                                coarse_status::read_perception_freshness(provider, timeout, &now)
+                            })
+                            .unwrap_or_default(),
                     })
                 })
             }
@@ -857,7 +874,7 @@ impl<C: Connector> ReadClient<C> {
         self.ui_resident_status().map(Into::into)
     }
 
-    /// Ui-role status read with the resident's optional judgment and draft summary.
+    /// Ui-role status read with the resident's judgment, draft summary and perception freshness.
     pub fn ui_resident_status(&self) -> Option<UiResidentStatus> {
         if self.role != Role::Ui {
             return None;

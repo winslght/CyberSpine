@@ -4,6 +4,10 @@ pub use cyberspine_mcp::{
 pub use cyberspine_ui::resident_status::PerceptionFreshness;
 pub use cyberspine_ui::situation::SituationStatus;
 use serde::{Deserialize, Serialize};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::{Duration, Instant},
+};
 
 use crate::escalation_draft::{self, EscalationDraftSummary};
 
@@ -14,6 +18,34 @@ pub(super) const MAX_RESPONSE: usize = 512;
 /// read. Return None when there is no current assessment to report.
 pub trait SituationProvider: Send + Sync {
     fn situation(&self) -> Option<SituationStatus>;
+}
+
+/// Supplies the resident's current perception freshness bucket for the
+/// authenticated Ui status read. Read a cached projection without blocking,
+/// and return None if the projection is unavailable.
+pub trait PerceptionHeartbeatProvider: Send + Sync {
+    fn perception_freshness(&self) -> Option<PerceptionFreshness>;
+}
+
+pub(super) fn read_perception_freshness(
+    provider: &dyn PerceptionHeartbeatProvider,
+    timeout: Duration,
+    now: &impl Fn() -> Instant,
+) -> PerceptionFreshness {
+    let start = now();
+    match catch_unwind(AssertUnwindSafe(|| provider.perception_freshness())) {
+        Ok(freshness) if now().saturating_duration_since(start) < timeout => {
+            freshness.unwrap_or_default()
+        }
+        Ok(_) => PerceptionFreshness::Unknown,
+        Err(payload) => {
+            // A custom panic payload may itself panic when dropped.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(payload);
+            }
+            PerceptionFreshness::Unknown
+        }
+    }
 }
 
 /// Ui-only extension of the existing coarse status projection.
