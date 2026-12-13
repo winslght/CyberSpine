@@ -6,6 +6,8 @@ use cyberspine_core::review::Outcome;
 pub enum CardInput<'review, 'name> {
     Unavailable,
     NoPending,
+    /// The resident reports pending reviews without providing a specific review.
+    PendingSummary,
     Review {
         review: &'review ReviewView,
         /// Registered display name for this exact review, when available.
@@ -73,6 +75,7 @@ impl<'a> ConfirmationCard<'a> {
         let (review, name) = match input {
             CardInput::Unavailable => return Self::without_review(CardStatus::Unavailable),
             CardInput::NoPending => return Self::without_review(CardStatus::NoPending),
+            CardInput::PendingSummary => return Self::without_review(CardStatus::Pending),
             CardInput::Review {
                 review,
                 workspace_display_name,
