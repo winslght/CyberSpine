@@ -183,7 +183,9 @@ fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
         &service,
         &mut host,
         crate::synthetic::CLOCK,
-        cyberspine_agent::resident::Session::Unlocked,
+        // Synthetic demo: no OS session adapter yet; a real adapter must
+        // bump the epoch on every lock/unlock transition.
+        cyberspine_agent::resident::SessionContext::unlocked(0),
         "how is the synthetic power level",
         true,
         deadline,

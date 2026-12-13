@@ -220,10 +220,26 @@ impl TaintSet {
         Self(values.into())
     }
 
+    /// True when an empty entry is present: the explicit lockdown state.
+    /// Callers must fail admission before snapshot/inference, not after.
+    pub fn is_lockdown(&self) -> bool {
+        self.0.iter().any(|needle| needle.trim().is_empty())
+    }
+
     /// Substring taint check for long text (answers) that `check_text`
     /// would reject on length alone. An empty entry matches everything.
+    /// Matching is normalized (case-folded, zero-width/BiDi stripped,
+    /// whitespace collapsed) so trivial respellings cannot evade it.
+    /// This is defense-in-depth only; paraphrase defense is pre-inference
+    /// exclusion plus taint-epoch invalidation in the resident.
     pub fn contains_taint(&self, text: &str) -> bool {
-        self.0.iter().any(|needle| text.contains(needle.as_str()))
+        if self.is_lockdown() {
+            return true;
+        }
+        let folded = normalize_taint(text);
+        self.0
+            .iter()
+            .any(|needle| folded.contains(&normalize_taint(needle)))
     }
 
     pub fn with_gate<R>(&self, check: impl FnOnce(&DisclosureGate<'_>) -> R) -> R {
@@ -284,6 +300,27 @@ impl PlanScope {
                     .all(|(saved, set)| saved.ptr_eq(&std::sync::Arc::downgrade(&set.0)))
         })
     }
+}
+
+fn normalize_taint(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.extend(ch.to_lowercase());
+    }
+    out
 }
 
 #[cfg(test)]

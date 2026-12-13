@@ -7,7 +7,7 @@
 //! Q&A model adapter implements `AskProvider` later without changing the
 //! gate/audit/single-flight rules below.
 
-use cyberspine_agent::resident::{AskTicket, AuditSink, Clock, ResidentController, Session};
+use cyberspine_agent::resident::{AskTicket, AuditSink, Clock, ResidentController, SessionContext};
 use cyberspine_core::{Availability, ContextSnapshot, PrivacyLevel};
 use cyberspine_disclosure::{DisclosureGate, Verdict};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,6 +224,17 @@ impl<P: AskProvider> AskService<P> {
         } else {
             query.to_owned()
         };
+        // Gate the exact rendered prompt too: per-field checks cannot see
+        // a needle reconstructed across field boundaries.
+        if ticket.is_some_and(|ticket| ticket.answer_tainted(&prompt))
+            || self
+                .sensitive
+                .iter()
+                .any(|needle| !needle.is_empty() && prompt.contains(needle.as_str()))
+        {
+            self.record("denied", context_used, dropped, start);
+            return AskOutcome::Denied;
+        }
         if Instant::now() >= deadline {
             self.record("timed_out", context_used, dropped, start);
             return AskOutcome::TimedOut;
@@ -295,12 +306,12 @@ pub fn ask_resident<P: AskProvider, A: AuditSink>(
     service: &AskService<P>,
     host: &mut ResidentController<A>,
     clock: Clock,
-    session: Session,
+    context: SessionContext,
     query: &str,
     include_context: bool,
     deadline: Instant,
 ) -> AskOutcome {
-    let Ok(ticket) = host.begin_ask(clock, session) else {
+    let Ok(ticket) = host.begin_ask(clock, context) else {
         return AskOutcome::Unavailable;
     };
     let outcome = service.ask_inner(query, include_context, deadline, Some(&ticket), || {
@@ -313,7 +324,7 @@ pub fn ask_resident<P: AskProvider, A: AuditSink>(
         AskOutcome::TimedOut => "timed_out",
         AskOutcome::Unavailable => "unavailable",
     };
-    if host.finish_ask(clock, ticket, tag).is_err() {
+    if host.finish_ask(clock, context, ticket, tag).is_err() {
         return AskOutcome::Unavailable;
     }
     outcome
@@ -648,7 +659,7 @@ mod tests {
                 &service,
                 &mut host,
                 CLOCK,
-                Session::Unlocked,
+                SessionContext::unlocked(0),
                 "tell me private-canary",
                 true,
                 deadline(),
@@ -660,7 +671,7 @@ mod tests {
             &service,
             &mut host,
             CLOCK,
-            Session::Unlocked,
+            SessionContext::unlocked(0),
             "how is power",
             true,
             deadline(),
@@ -685,7 +696,7 @@ mod tests {
                 &service,
                 &mut host,
                 CLOCK,
-                Session::Unlocked,
+                SessionContext::unlocked(0),
                 "how is power",
                 false,
                 deadline(),
@@ -706,7 +717,7 @@ mod tests {
                 &service,
                 &mut host,
                 CLOCK,
-                Session::Unlocked,
+                SessionContext::unlocked(0),
                 "how is power",
                 false,
                 deadline(),
@@ -714,9 +725,79 @@ mod tests {
             AskOutcome::Unavailable
         );
         // Pause between begin and finish: ticket is stale, answer withheld.
-        let ticket = host.begin_ask(CLOCK, Session::Unlocked).unwrap();
+        let ticket = host.begin_ask(CLOCK, SessionContext::unlocked(0)).unwrap();
         host.pause(CLOCK, Pause::Full);
-        assert!(host.finish_ask(CLOCK, ticket, "answered").is_err());
+        assert!(
+            host.finish_ask(CLOCK, SessionContext::unlocked(0), ticket, "answered")
+                .is_err()
+        );
         host.verify_empty_audit_details().unwrap();
+    }
+
+    #[test]
+    fn ask_ticket_invalidated_by_taint_lock_and_replay() {
+        use crate::synthetic::{CANARY, CLOCK, start};
+        let mut host = start().unwrap();
+        // Taint tightened mid-flight: finish must withhold.
+        let ticket = host.begin_ask(CLOCK, SessionContext::unlocked(7)).unwrap();
+        // Single-flight slot: a second ticket is refused while one is live.
+        assert!(host.begin_ask(CLOCK, SessionContext::unlocked(7)).is_err());
+        host.set_sensitive(vec![CANARY.to_owned()]).unwrap();
+        assert!(
+            host.finish_ask(CLOCK, SessionContext::unlocked(7), ticket, "answered")
+                .is_err()
+        );
+        // Lock/unlock cycle mid-flight (epoch bump) invalidates.
+        let ticket = host.begin_ask(CLOCK, SessionContext::unlocked(7)).unwrap();
+        assert!(
+            host.finish_ask(CLOCK, SessionContext::unlocked(8), ticket, "answered")
+                .is_err()
+        );
+        // Locked at finish invalidates even with the same epoch value.
+        let ticket = host.begin_ask(CLOCK, SessionContext::unlocked(8)).unwrap();
+        assert!(
+            host.finish_ask(CLOCK, SessionContext::locked(8), ticket, "answered")
+                .is_err()
+        );
+        // A clean ticket still finishes admitted exactly once.
+        let ticket = host.begin_ask(CLOCK, SessionContext::unlocked(8)).unwrap();
+        host.finish_ask(CLOCK, SessionContext::unlocked(8), ticket, "answered")
+            .unwrap();
+        host.verify_empty_audit_details().unwrap();
+    }
+
+    #[test]
+    fn ask_lockdown_and_denial_audit_are_bounded() {
+        use crate::synthetic::{CLOCK, start};
+        let mut host = start().unwrap();
+        host.set_sensitive(vec![String::new()]).unwrap();
+        let before = host.verify_audit().unwrap();
+        for _ in 0..3 {
+            assert!(host.begin_ask(CLOCK, SessionContext::unlocked(0)).is_err());
+        }
+        // Three lockdown denials coalesce into one audit row.
+        assert_eq!(host.verify_audit().unwrap(), before + 1);
+        host.verify_empty_audit_details().unwrap();
+    }
+
+    #[test]
+    fn normalized_answer_taint_is_refused() {
+        use crate::synthetic::{CANARY, CLOCK, start};
+        let mut host = start().unwrap();
+        host.set_sensitive(vec![CANARY.to_owned()]).unwrap();
+        // Case change + zero-width split must not evade the answer gate.
+        let service = AskService::new(BadAnswer("echo Private\u{200b}-CANARY"), vec![]);
+        assert_eq!(
+            ask_resident(
+                &service,
+                &mut host,
+                CLOCK,
+                SessionContext::unlocked(0),
+                "how is power",
+                false,
+                deadline(),
+            ),
+            AskOutcome::Unavailable
+        );
     }
 }

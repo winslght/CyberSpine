@@ -22,7 +22,7 @@ pub use cyberspine_scheduler::{Job, JobId, JobKind, MissedRun, Schedule};
 pub use cyberspine_sensing::{Sensor, SensorDescriptor};
 pub use jobs::JobOutcome;
 pub use projection::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
 #[derive(Debug, PartialEq, Eq)]
@@ -46,9 +46,46 @@ impl AuditSink for Vec<DropAudit> {
 
 /// Opaque Ask admission ticket. Exposes gate verdicts only; the sensitive
 /// values themselves never leave the resident.
+/// How long an unfinished Ask ticket may hold the single-flight slot.
+/// After this, a new `begin_ask` may supersede it and `finish_ask` on the
+/// old ticket is stale. Provider deadlines should stay well below this.
+pub const ASK_TICKET_TTL_MS: i64 = 300_000;
+/// Admission denials are audited at most once per this interval, so lock
+/// probing is observable without letting a flood fsync the ledger.
+const ASK_DENIAL_AUDIT_INTERVAL_MS: i64 = 60_000;
+
+/// Trusted OS session state at call time. The adapter must bump `epoch`
+/// on every lock/unlock transition so an Ask cannot finish admitted
+/// across a lock boundary even if the session is unlocked again by then.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SessionContext {
+    pub session: Session,
+    pub epoch: u64,
+}
+
+impl SessionContext {
+    pub fn unlocked(epoch: u64) -> Self {
+        Self {
+            session: Session::Unlocked,
+            epoch,
+        }
+    }
+    pub fn locked(epoch: u64) -> Self {
+        Self {
+            session: Session::Locked,
+            epoch,
+        }
+    }
+}
+
 pub struct AskTicket {
     stamp: generation::Stamp,
     taint: TaintSet,
+    id: u64,
+    controller: Arc<()>,
+    epoch: Arc<()>,
+    session_epoch: u64,
+    issued_at_ms: i64,
 }
 
 impl AskTicket {
@@ -76,6 +113,13 @@ pub struct ResidentController<A: AuditSink> {
     settings: Settings,
     generations: generation::Generations,
     pending: settings::Pending,
+    /// Rotated on taint replacement and on leaving Running, so a ticket
+    /// issued before either change can never finish admitted (no ABA).
+    ask_epoch: Arc<()>,
+    ask_controller: Arc<()>,
+    ask_active: Option<(u64, i64)>,
+    ask_next_id: u64,
+    ask_last_denial_audit_ms: Option<i64>,
 }
 
 impl<A: AuditSink> ResidentController<A> {
@@ -158,6 +202,11 @@ impl<A: AuditSink> ResidentController<A> {
             scheduler: Scheduler::new(std::num::NonZeroUsize::MAX, None),
             bindings: BTreeMap::new(),
             audit,
+            ask_epoch: Arc::new(()),
+            ask_controller: Arc::new(()),
+            ask_active: None,
+            ask_next_id: 1,
+            ask_last_denial_audit_ms: None,
         };
         host.pending.started = clock.unix_ms;
         // A stalled audit must leave emergency stop and narrowing available.
@@ -167,7 +216,11 @@ impl<A: AuditSink> ResidentController<A> {
     }
 
     pub fn set_sensitive(&mut self, values: Vec<String>) -> Result<(), Error> {
-        self.agent.set_sensitive(values)
+        self.agent.set_sensitive(values)?;
+        // Sensitivity changed: any in-flight Ask read the old rules and
+        // its answer must be withheld, paraphrase included.
+        self.ask_epoch = Arc::new(());
+        Ok(())
     }
 
     pub fn policy(&self) -> &Resident {
@@ -187,6 +240,9 @@ impl<A: AuditSink> ResidentController<A> {
             for epoch in self.generations.sources.values_mut() {
                 *epoch = Default::default();
             }
+            // Pause/resume must not resurrect an Ask ticket (ABA), even
+            // when no source epochs exist to rotate.
+            self.ask_epoch = Arc::new(());
         }
     }
 
@@ -357,32 +413,89 @@ impl<A: AuditSink> ResidentController<A> {
     }
 
     /// Begin an explicit Ask: only while Running with an unlocked session.
-    /// The ticket carries the live taint set and the generation stamp;
-    /// `finish_ask` re-checks both before an answer may be delivered, so a
-    /// pause or settings/source change during provider work withholds it.
-    pub fn begin_ask(&mut self, clock: Clock, session: Session) -> Result<AskTicket, Error> {
+    /// `context.epoch` is supplied by the trusted OS adapter and must bump
+    /// on every lock/unlock transition; the ticket binds it, the live taint
+    /// epoch, the generation stamp and a single-use controller slot.
+    /// `finish_ask` re-checks all of them before an answer may be
+    /// delivered. Denials leave a rate-limited audit row.
+    pub fn begin_ask(&mut self, clock: Clock, context: SessionContext) -> Result<AskTicket, Error> {
         self.apply(clock, Command::Tick);
-        if session != Session::Unlocked || self.policy.state() != State::Running {
+        if self
+            .ask_active
+            .is_some_and(|(_, issued)| clock.unix_ms.saturating_sub(issued) > ASK_TICKET_TTL_MS)
+        {
+            self.ask_active = None;
+        }
+        let taint = self.agent.state()?.sensitive.clone();
+        if context.session != Session::Unlocked
+            || self.policy.state() != State::Running
+            || self.ask_active.is_some()
+            || taint.is_lockdown()
+        {
+            self.audit_ask_denial(clock);
             return Err(Error::Rejected);
         }
+        let id = self.ask_next_id;
+        self.ask_next_id = self.ask_next_id.wrapping_add(1).max(1);
+        self.ask_active = Some((id, clock.unix_ms));
         Ok(AskTicket {
             stamp: self.generations.capture(),
-            taint: self.agent.state()?.sensitive.clone(),
+            taint,
+            id,
+            controller: Arc::clone(&self.ask_controller),
+            epoch: Arc::clone(&self.ask_epoch),
+            session_epoch: context.epoch,
+            issued_at_ms: clock.unix_ms,
         })
     }
 
+    fn audit_ask_denial(&mut self, clock: Clock) {
+        let due = self
+            .ask_last_denial_audit_ms
+            .is_none_or(|last| clock.unix_ms.saturating_sub(last) >= ASK_DENIAL_AUDIT_INTERVAL_MS);
+        if !due {
+            return;
+        }
+        self.ask_last_denial_audit_ms = Some(clock.unix_ms);
+        // Best-effort: a broken ledger must not turn a denial into an
+        // admission, and the caller still sees Rejected either way.
+        if let Ok(mut state) = self.agent.state() {
+            let _ = state.store.append_audit(
+                clock.unix_ms,
+                "agent",
+                "ask_unavailable",
+                "local_mind",
+                serde_json::Value::Null,
+            );
+        }
+    }
+
     /// Record the Ask outcome in the hash-chained Store audit (payload-free:
-    /// outcome in the action tag, null detail) and re-validate admission.
-    /// Err means the answer must be withheld, including on audit failure.
+    /// outcome in the action tag, null detail) and re-validate admission:
+    /// still Running, still unlocked in the same session epoch, taint and
+    /// generation unchanged, ticket is the controller's active single-use
+    /// slot and unexpired. Err means the answer must be withheld,
+    /// including on audit failure.
     pub fn finish_ask(
         &mut self,
         clock: Clock,
+        context: SessionContext,
         ticket: AskTicket,
         outcome: &'static str,
     ) -> Result<(), Error> {
         self.apply(clock, Command::Tick);
-        let admitted =
-            self.policy.state() == State::Running && self.generations.current(&ticket.stamp);
+        let slot_matches = self.ask_active.is_some_and(|(id, _)| id == ticket.id);
+        if slot_matches {
+            self.ask_active = None;
+        }
+        let admitted = self.policy.state() == State::Running
+            && context.session == Session::Unlocked
+            && context.epoch == ticket.session_epoch
+            && Arc::ptr_eq(&self.ask_controller, &ticket.controller)
+            && Arc::ptr_eq(&self.ask_epoch, &ticket.epoch)
+            && slot_matches
+            && clock.unix_ms.saturating_sub(ticket.issued_at_ms) <= ASK_TICKET_TTL_MS
+            && self.generations.current(&ticket.stamp);
         let action = match (admitted, outcome) {
             (false, _) => "ask_stale",
             (true, "answered") => "ask_answered",
