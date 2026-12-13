@@ -36,6 +36,29 @@ timestamp and action label. Unknown labels become Other. The 32 highest
 distinct audit IDs appear newest first, regardless of wall-clock changes.
 The last row for a duplicate ID wins. A new snapshot replaces the timeline.
 
+## Latest closed-loop episode
+
+Pass the latest episode with `Shell::apply_with_episode` and render
+`ShellView::latest_episode.lines()`. The episode follows the same sequence
+as the rest of the snapshot. A newer snapshot without episode data clears
+the previous episode. Before the first snapshot, the preview shows “No
+data (not connected)”. Use “Loop not run yet” only when the source can
+affirm that the loop has yet to run.
+
+The task 092 journal projection is public, but the UI crate has no
+journal dependency. The UI model mirrors its eight stages, from
+`sensed` through `result`. A caller with both types can select the latest
+row in journal creation order and pass only its stage states. Map each
+stage independently. An absent observation stays Unknown, including when a
+later stage has been observed. Complete describes stage coverage. Failed,
+stopped and denied outcomes retain their own labels. The view carries
+no timestamps, identifiers or payloads.
+
+The standalone GPUI preview starts disconnected. Live resident episode
+delivery is pending.
+
+## Keyboard and review controls
+
 Start focus on status. Follow `focus_order` for Tab and reverse it for
 Shift+Tab. Cards sort by proposal ID and offer dismiss, deny and then
 approve once enabled. Report exact control focus with `set_focus` and
