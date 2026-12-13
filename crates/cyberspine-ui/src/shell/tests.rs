@@ -40,7 +40,11 @@ fn snapshots_replace_state_but_stale_and_duplicate_are_inert() {
     first.resident = Resident::Quiet;
     first.health.sensing = Availability::TemporarilyUnavailable;
     first.reduced_motion = true;
-    assert!(shell.apply(first, now));
+    let wake = WakeExplanationInput {
+        reason_code: "no_wake_requested",
+        line: "Stayed quiet because no wake was due.",
+    };
+    assert!(shell.apply_with_status(first, Some(wake), Some(2), now));
     shell.focus(Some(reviews[0].identity), now);
     for seq in [2, 3] {
         assert!(!shell.apply(snapshot(seq, &[]), now + Duration::from_secs(10)));
@@ -50,6 +54,9 @@ fn snapshots_replace_state_but_stale_and_duplicate_are_inert() {
     assert_eq!(view.resident, Resident::Quiet);
     assert!(view.health.degraded());
     assert!(view.reduced_motion);
+    assert_eq!(view.wake_reason_code, Some("no_wake_requested"));
+    assert_eq!(view.wake_line, "Stayed quiet because no wake was due.");
+    assert_eq!(view.pending_escalations_line, "Pending escalations · 2–5");
     assert_eq!(view.cards.len(), 1);
     assert!(
         shell
@@ -68,6 +75,71 @@ fn snapshots_replace_state_but_stale_and_duplicate_are_inert() {
     assert!(!view.health.degraded());
     assert!(!view.reduced_motion);
     assert!(view.cards.is_empty());
+    assert_eq!(view.wake_reason_code, None);
+    assert_eq!(view.wake_line, "Wake decision reason unavailable.");
+    assert_eq!(
+        view.pending_escalations_line,
+        "Pending escalations · unknown"
+    );
+}
+
+#[test]
+fn absent_unknown_or_unusable_explanations_show_the_same_fallback() {
+    let now = Instant::now();
+    let mut shell = Shell::default();
+    let inputs = [
+        None,
+        Some(("unknown", "Unrecognized explanation")),
+        Some(("future_reason", "Unrecognized explanation")),
+        Some(("", "Explanation without a code")),
+        Some(("foreground_changed", " \t ")),
+        Some(("foreground_changed", "First line\u{2028}Second line")),
+    ];
+    for (sequence, input) in inputs.into_iter().enumerate() {
+        let wake = input.map(|(reason_code, line)| WakeExplanationInput { reason_code, line });
+        assert!(shell.apply_with_status(snapshot(sequence as u64, &[]), wake, None, now));
+        let view = shell.view(now).unwrap();
+        assert_eq!(view.wake_reason_code, None);
+        assert_eq!(view.wake_line, "Wake decision reason unavailable.");
+    }
+}
+
+#[test]
+fn overlong_wake_line_stops_at_a_utf8_boundary() {
+    let now = Instant::now();
+    let mut shell = Shell::default();
+    let prefix = "a".repeat(WAKE_LINE_MAX_BYTES - 1);
+    let input = format!("{prefix}界 and the rest of the line");
+    let wake = WakeExplanationInput {
+        reason_code: "foreground_changed",
+        line: &input,
+    };
+    assert!(shell.apply_with_status(snapshot(1, &[]), Some(wake), None, now));
+    let view = shell.view(now).unwrap();
+    assert_eq!(view.wake_reason_code, Some("foreground_changed"));
+    assert_eq!(view.wake_line, prefix);
+}
+
+#[test]
+fn pending_escalations_display_coarse_counts() {
+    let now = Instant::now();
+    let mut shell = Shell::default();
+    let counts = [
+        (None, "unknown"),
+        (Some(0), "0"),
+        (Some(1), "1"),
+        (Some(2), "2–5"),
+        (Some(5), "2–5"),
+        (Some(6), "6+"),
+        (Some(usize::MAX), "6+"),
+    ];
+    for (sequence, (count, label)) in counts.into_iter().enumerate() {
+        assert!(shell.apply_with_status(snapshot(sequence as u64, &[]), None, count, now));
+        assert_eq!(
+            shell.view(now).unwrap().pending_escalations_line,
+            format!("Pending escalations · {label}")
+        );
+    }
 }
 
 #[test]

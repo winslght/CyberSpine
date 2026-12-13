@@ -90,6 +90,56 @@ pub struct Snapshot<'a> {
     pub reduced_motion: bool,
 }
 
+/// A stable wake-gate code and a pre-reviewed, payload-free display line.
+pub struct WakeExplanationInput<'a> {
+    pub reason_code: &'a str,
+    pub line: &'a str,
+}
+
+const WAKE_LINE_MAX_BYTES: usize = 120;
+const WAKE_FALLBACK: &str = "Wake decision reason unavailable.";
+
+impl WakeExplanationInput<'_> {
+    fn project(self) -> Option<(&'static str, String)> {
+        // Keep the portable shell independent of the producer's types.
+        const KNOWN_CODES: &[&str] = &[
+            "idle_state_unavailable",
+            "urgent_request",
+            "scheduled_request",
+            "no_wake_requested",
+            "away_deferred",
+            "idle_rate_limited",
+            "idle_foreground_deferred",
+            "foreground_changed",
+            "active_with_deferred_requests",
+            "idle_interval_ready",
+        ];
+        let code = KNOWN_CODES
+            .iter()
+            .copied()
+            .find(|&code| code == self.reason_code)?;
+        let line = self.line.trim();
+        let line = line[..line.floor_char_boundary(WAKE_LINE_MAX_BYTES)].trim_end();
+        if line.is_empty()
+            || line.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return None;
+        }
+        Some((code, line.to_owned()))
+    }
+}
+
+fn pending_escalations_line(count: usize) -> &'static str {
+    match count {
+        0 => "Pending escalations · 0",
+        1 => "Pending escalations · 1",
+        2..=5 => "Pending escalations · 2–5",
+        _ => "Pending escalations · 6+",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Approve,
@@ -135,6 +185,9 @@ pub struct ShellView<'a> {
     pub sequence: u64,
     pub resident: Resident,
     pub health: Health,
+    pub wake_reason_code: Option<&'static str>,
+    pub wake_line: &'a str,
+    pub pending_escalations_line: &'static str,
     pub cards: Vec<ReviewView>,
     pub timeline: &'a [TimelineEntry],
     pub focused: Focus,
@@ -174,6 +227,8 @@ impl Card {
 #[derive(Default)]
 pub struct Shell {
     status: Option<(u64, Resident, Health)>,
+    wake_explanation: Option<(&'static str, String)>,
+    pending_escalations_line: Option<&'static str>,
     cards: BTreeMap<u128, Card>,
     focused: Focus,
     timeline: Vec<TimelineEntry>,
@@ -221,8 +276,20 @@ impl Shell {
         review.finish(outcome, end)
     }
 
-    /// Ignore stale and duplicate snapshots before touching any presentation state.
+    /// Apply a snapshot with unavailable wake and escalation information.
     pub fn apply(&mut self, snapshot: Snapshot<'_>, now: Instant) -> bool {
+        self.apply_with_status(snapshot, None, None, now)
+    }
+
+    /// Replace the snapshot and its status details together. A missing count
+    /// means unavailable. Stale and duplicate snapshots leave the view intact.
+    pub fn apply_with_status(
+        &mut self,
+        snapshot: Snapshot<'_>,
+        wake_explanation: Option<WakeExplanationInput<'_>>,
+        pending_escalations: Option<usize>,
+        now: Instant,
+    ) -> bool {
         if self
             .status
             .is_some_and(|(seq, ..)| seq >= snapshot.sequence)
@@ -230,6 +297,8 @@ impl Shell {
             return false;
         }
         self.status = Some((snapshot.sequence, snapshot.resident, snapshot.health));
+        self.wake_explanation = wake_explanation.and_then(WakeExplanationInput::project);
+        self.pending_escalations_line = pending_escalations.map(pending_escalations_line);
         self.reduced_motion = snapshot.reduced_motion;
         self.timeline = recent_audit(snapshot.audit);
         let mut next = BTreeMap::new();
@@ -370,6 +439,14 @@ impl Shell {
             sequence,
             resident,
             health,
+            wake_reason_code: self.wake_explanation.as_ref().map(|(code, _)| *code),
+            wake_line: self
+                .wake_explanation
+                .as_ref()
+                .map_or(WAKE_FALLBACK, |(_, line)| line.as_str()),
+            pending_escalations_line: self
+                .pending_escalations_line
+                .unwrap_or("Pending escalations · unknown"),
             cards,
             timeline: &self.timeline,
             focused: self.focused,
