@@ -1,6 +1,7 @@
 //! Presentation only. No telemetry payloads, policy, approval tokens or IPC.
 use cyberspine_core::{Availability, RiskLevel, TimestampMs};
 
+pub mod ask;
 pub mod confirmation;
 pub mod preview;
 pub mod settings_confirmation;

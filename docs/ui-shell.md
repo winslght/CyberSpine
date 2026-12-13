@@ -72,6 +72,29 @@ available. Newest timestamps come first with input order breaking ties.
 Render elapsed whole minutes or Future for clock skew. No exact timestamp
 is included in a row.
 
+## Portable Ask
+
+Bind the Ask surface to `cyberspine_ui::ask::AskState`. Use `compose` to
+start or edit a draft. Context starts off for each new draft. `submit`
+returns the exact query, context choice and deadline budget for dispatch
+and moves the model into `Submitting`. Supply nonzero, increasing request
+IDs and associate each completion with the ID from its submission. Keep
+IDs unique across model replacement if old callbacks can reach the new
+model.
+
+Use one monotonic millisecond source. Read the countdown with
+`remaining_ms` and call `expire` on timer updates and before handling
+input or completions. `receive_reply` also checks the deadline, so a reply
+at or after it cannot reach the display even if the timer runs late.
+Cancellation and local timeout stop waiting for the answer. The resident
+may still finish, and discarded replies increment a counter.
+
+Render answer text and context counters only from `AskPhase::Answered`.
+The model refuses blank answers, answers over 8192 UTF-8 bytes, and answers
+with control or directional-formatting characters, including newlines and
+tabs. A refused answer leaves the request waiting until expiry or another
+explicit transition. Other outcomes use fixed local labels.
+
 ## Unverified Windows host work
 
 Build and run GPUI on an interactive Windows desktop. Verify IME composition,
