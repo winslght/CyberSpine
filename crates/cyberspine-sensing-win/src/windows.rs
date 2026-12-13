@@ -1,11 +1,9 @@
 use super::{Kind, Session, TimestampMs, normalize};
-use serde_json::{Value, json};
-use std::ptr::null_mut;
+use serde_json::Value;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
     System::{
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
-        RemoteDesktop::*,
         SystemInformation::{GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{
             GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -20,7 +18,11 @@ use windows_sys::Win32::{
 
 pub(super) fn sample(kind: Kind, session: &Session, now: TimestampMs) -> Option<Value> {
     match kind {
-        Kind::Lock => lock().map(|locked| json!({"locked": locked})),
+        #[cfg(windows)]
+        Kind::Lock => cyberspine_sensing::desktop::session_locked()
+            .map(|locked| serde_json::json!({"locked": locked})),
+        #[cfg(not(windows))]
+        Kind::Lock => None,
         Kind::Foreground => foreground(),
         Kind::Idle => {
             let mut info = LASTINPUTINFO {
@@ -96,37 +98,4 @@ fn foreground() -> Option<Value> {
         }
     }
     normalize::foreground(path.get(..len as usize)?)
-}
-
-fn lock() -> Option<bool> {
-    let mut buffer = null_mut();
-    let mut bytes = 0;
-    // SAFETY: WTS allocates the current session's WTSSessionInfoEx buffer.
-    // Validate size and union level before reading, then release on every path.
-    unsafe {
-        if WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
-            WTSSessionInfoEx,
-            &mut buffer,
-            &mut bytes,
-        ) == 0
-            || buffer.is_null()
-        {
-            return None;
-        }
-        let info = buffer.cast::<WTSINFOEXW>();
-        let result = if bytes as usize >= size_of::<WTSINFOEXW>() && (*info).Level == 1 {
-            let data = &(*info).Data.WTSInfoExLevel1;
-            match (data.SessionState == WTSActive, data.SessionFlags as u32) {
-                (true, WTS_SESSIONSTATE_LOCK) => Some(true),
-                (true, WTS_SESSIONSTATE_UNLOCK) => Some(false),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        WTSFreeMemory(buffer.cast());
-        result
-    }
 }

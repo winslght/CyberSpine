@@ -1,5 +1,7 @@
 mod ask;
 mod composition;
+#[cfg(windows)]
+mod desktop_resident;
 #[cfg(unix)]
 mod resident_ipc;
 mod synthetic;
@@ -97,6 +99,15 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        #[cfg(windows)]
+        Some("--agent") if args.get(1).is_some_and(|arg| arg == "--serve") => {
+            desktop_resident::serve(&args[2..])
+        }
+        #[cfg(not(windows))]
+        Some("--agent") if args.get(1).is_some_and(|arg| arg == "--serve") => {
+            eprintln!("Desktop resident serve mode requires Windows");
+            ExitCode::from(2)
         }
         #[cfg(unix)]
         Some("--agent") if args.len() > 1 => resident(&args[1..]),
@@ -238,6 +249,7 @@ fn print_help() {
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
+         cyberspine --agent --serve [--sense-foreground] [--sense-idle]   Run the desktop resident (Windows)\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads and fake UI Ask (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \

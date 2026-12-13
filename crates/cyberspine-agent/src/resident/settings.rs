@@ -217,39 +217,48 @@ impl<A: AuditSink> ResidentController<A> {
             }
         };
         if let Some(revision) = reviewed {
-            // Mixed snapshots are atomic and require the widening gate.
-            let shared = self.agent.state.clone();
-            let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
-            self.pending.flush(&mut state.store)?;
-            // Watch enabled caches before a grant can publish. A crash in
-            // a mixed change must also cover the previously enabled set.
-            let sources: Vec<_> = SOURCES
-                .iter()
-                .filter(|(_, source)| next.collects(*source))
-                .map(|(id, _)| self.bindings[id].as_str())
-                .collect();
-            self.pending.degraded = true;
-            state.store.arm_revocation_guard(clock.unix_ms, &sources)?;
-            self.pending.degraded = false;
-            if let Err(error) = state
-                .store
-                .commit_settings_widening(clock.unix_ms, revision)
-            {
-                let _ = state.store.append_audit(
-                    clock.unix_ms,
-                    "agent",
-                    "settings_rejected",
-                    "commit_failure",
-                    serde_json::Value::Null,
-                );
-                return Err(error.into());
-            }
-            self.publish(&mut state, clock, next);
-            // A mixed snapshot can also revoke sources.
-            let _ = self.pending.flush(&mut state.store);
+            self.commit_widening(clock, next, revision)?;
         } else {
             self.narrow(clock, next, RevocationOutcome::NonWidening);
         }
+        Ok(())
+    }
+
+    pub(super) fn commit_widening(
+        &mut self,
+        clock: Clock,
+        next: Settings,
+        revision: SettingsRevision,
+    ) -> Result<(), Error> {
+        let shared = self.agent.state.clone();
+        let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
+        self.pending.flush(&mut state.store)?;
+        // Watch enabled caches before a grant can publish. A crash in
+        // a mixed change must also cover the previously enabled set.
+        let sources: Vec<_> = SOURCES
+            .iter()
+            .filter(|(_, source)| next.collects(*source))
+            .map(|(id, _)| self.bindings[id].as_str())
+            .collect();
+        self.pending.degraded = true;
+        state.store.arm_revocation_guard(clock.unix_ms, &sources)?;
+        self.pending.degraded = false;
+        if let Err(error) = state
+            .store
+            .commit_settings_widening(clock.unix_ms, revision)
+        {
+            let _ = state.store.append_audit(
+                clock.unix_ms,
+                "agent",
+                "settings_rejected",
+                "commit_failure",
+                serde_json::Value::Null,
+            );
+            return Err(error.into());
+        }
+        self.publish(&mut state, clock, next);
+        // A mixed snapshot can also revoke sources.
+        let _ = self.pending.flush(&mut state.store);
         Ok(())
     }
 
@@ -282,7 +291,9 @@ impl<A: AuditSink> ResidentController<A> {
             }
             let name = &self.bindings[&id];
             let _ = self.policy.apply(clock, Command::SetEnabled(id, enabled));
-            assert!(self.agent.registry.set_enabled(name, enabled));
+            if !self.is_desktop_source(id) {
+                assert!(self.agent.registry.set_enabled(name, enabled));
+            }
             state
                 .registrations
                 .get_mut(name)
@@ -294,6 +305,7 @@ impl<A: AuditSink> ResidentController<A> {
                 self.pending.purges.insert(name.clone());
             }
         }
+        self.clear_disabled_desktop();
         if disabled {
             // Neither episodes nor cognition summaries carry reliable provenance.
             state.memory = Default::default();

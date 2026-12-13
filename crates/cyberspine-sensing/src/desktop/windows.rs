@@ -1,7 +1,9 @@
 use super::{PollSource, PollUnavailable};
+use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::{
+        RemoteDesktop::*,
         SystemInformation::GetTickCount,
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
@@ -75,6 +77,41 @@ fn foreground_basename() -> Option<String> {
         .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
         .next()?;
     String::from_utf16(basename).ok()
+}
+
+/// Return lock state for the calling session only when it is active.
+pub fn session_locked() -> Option<bool> {
+    let mut buffer = null_mut();
+    let mut bytes = 0;
+    // SAFETY: WTS allocates the current session's WTSSessionInfoEx buffer.
+    // Validate size and union level before reading, then release on every path.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        ) == 0
+            || buffer.is_null()
+        {
+            return None;
+        }
+        let info = buffer.cast::<WTSINFOEXW>();
+        let result = if bytes as usize >= size_of::<WTSINFOEXW>() && (*info).Level == 1 {
+            let data = &(*info).Data.WTSInfoExLevel1;
+            let interactive = data.SessionId != 0 && data.SessionState == WTSActive;
+            match (interactive, data.SessionFlags as u32) {
+                (true, WTS_SESSIONSTATE_LOCK) => Some(true),
+                (true, WTS_SESSIONSTATE_UNLOCK) => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        WTSFreeMemory(buffer.cast());
+        result
+    }
 }
 
 #[cfg(test)]

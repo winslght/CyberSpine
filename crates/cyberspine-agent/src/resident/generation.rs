@@ -75,7 +75,7 @@ impl<A: AuditSink> ResidentController<A> {
 
     pub fn begin_source(&mut self, clock: Clock, id: SourceId) -> Result<SourceCallback, Error> {
         self.apply(clock, Command::Tick);
-        if !self.policy.may_collect(id) {
+        if self.is_desktop_source(id) || !self.policy.may_collect(id) {
             return Err(Error::Rejected);
         }
         Ok(SourceCallback {

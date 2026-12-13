@@ -7,11 +7,13 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::WindowsPollSource;
+pub use windows::{WindowsPollSource, session_locked};
 
 const MAX_APP_BYTES: usize = 128;
-const FOREGROUND_APP: &str = "foreground_app";
-const IDLE_STATE: &str = "idle_state";
+pub const FOREGROUND_APP: &str = "foreground_app";
+pub const IDLE_STATE: &str = "idle_state";
+pub const FOREGROUND_SOURCE: &str = "win.foreground_app";
+pub const IDLE_SOURCE: &str = "win.idle_state";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PollUnavailable {
@@ -34,6 +36,16 @@ pub trait PollSource {
     fn foreground_app(&mut self) -> Result<String, PollUnavailable>;
     /// Return elapsed whole seconds since input in the caller's session.
     fn idle_seconds(&mut self) -> Result<u32, PollUnavailable>;
+}
+
+impl<S: PollSource + ?Sized> PollSource for Box<S> {
+    fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+        (**self).foreground_app()
+    }
+
+    fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+        (**self).idle_seconds()
+    }
 }
 
 /// Per-poll permission to call each sampler. Both capabilities start off.
@@ -96,8 +108,7 @@ impl<S: PollSource> DesktopAdapter<S> {
 
     /// Supply a nondecreasing monotonic clock for coalescing and a Unix
     /// timestamp for facts. Facts record transitions, so silence has no
-    /// freshness meaning. Poll with the relevant selection off at a collection
-    /// gap to discard its comparison state, or drop the adapter at session end.
+    /// freshness meaning. Clear comparison state at collection gaps.
     pub fn poll(
         &mut self,
         monotonic_ms: TimestampMs,
@@ -110,24 +121,31 @@ impl<S: PollSource> DesktopAdapter<S> {
         self.last_poll_ms = Some(monotonic_ms);
         self.poll_sequence = self.poll_sequence.saturating_add(1);
         let mut facts = Vec::new();
+        self.clear_unselected(enabled);
 
-        if enabled.foreground {
-            if let Some(fact) = self.poll_foreground(monotonic_ms, observed_at_ms)? {
-                facts.push(fact);
-            }
-        } else {
+        if enabled.foreground
+            && let Some(fact) = self.poll_foreground(monotonic_ms, observed_at_ms)?
+        {
+            facts.push(fact);
+        }
+
+        if enabled.idle
+            && let Some(fact) = self.poll_idle(observed_at_ms)
+        {
+            facts.push(fact);
+        }
+        Ok(facts)
+    }
+
+    /// Forget samples for capabilities outside `retained` without polling.
+    pub fn clear_unselected(&mut self, retained: PollSelection) {
+        if !retained.foreground {
             self.foreground.clear_samples();
             self.last_foreground_availability = None;
         }
-
-        if enabled.idle {
-            if let Some(fact) = self.poll_idle(observed_at_ms) {
-                facts.push(fact);
-            }
-        } else {
+        if !retained.idle {
             self.last_idle = None;
         }
-        Ok(facts)
     }
 
     fn poll_foreground(
@@ -192,10 +210,14 @@ impl<S: PollSource> DesktopAdapter<S> {
         availability: Availability,
         payload: Value,
     ) -> Fact {
-        let source = format!("win.{kind}");
+        let source = if kind == FOREGROUND_APP {
+            FOREGROUND_SOURCE
+        } else {
+            IDLE_SOURCE
+        };
         Fact {
             id: format!("{source}:{observed_at_ms}:{}", self.poll_sequence),
-            source,
+            source: source.into(),
             kind: kind.into(),
             observed_at_ms,
             valid_until_ms: None,

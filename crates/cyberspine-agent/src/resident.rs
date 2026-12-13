@@ -1,4 +1,5 @@
 //! Synchronous host. No collector or provider can run between commands.
+pub mod desktop;
 mod generation;
 pub use generation::SourceCallback;
 mod jobs;
@@ -109,6 +110,7 @@ pub struct ResidentController<A: AuditSink> {
     scheduler: Scheduler,
     policy: Resident,
     bindings: BTreeMap<SourceId, String>,
+    desktop: Option<desktop::Desktop>,
     audit: A,
     settings: Settings,
     generations: generation::Generations,
@@ -201,6 +203,7 @@ impl<A: AuditSink> ResidentController<A> {
             // simultaneous one-shots due to the scheduler's batch limit.
             scheduler: Scheduler::new(std::num::NonZeroUsize::MAX, None),
             bindings: BTreeMap::new(),
+            desktop: None,
             audit,
             ask_epoch: Arc::new(()),
             ask_controller: Arc::new(()),
@@ -237,6 +240,9 @@ impl<A: AuditSink> ResidentController<A> {
         let _ = self.policy.apply(clock, command);
         // Pause/resume invalidates outstanding reads even at the same settings revision.
         if was_running && self.policy.state() != State::Running {
+            if let Some(desktop) = &mut self.desktop {
+                desktop.clear();
+            }
             for epoch in self.generations.sources.values_mut() {
                 *epoch = Default::default();
             }
@@ -310,12 +316,23 @@ impl<A: AuditSink> ResidentController<A> {
     }
 
     pub fn poll(&mut self, clock: Clock) -> Result<usize, Error> {
+        self.poll_with_session(clock, 0, Session::Unknown)
+    }
+
+    /// Drive the normal collection loop with fresh trusted session state and
+    /// a monotonic millisecond clock. The legacy poll path has no session proof.
+    pub fn poll_with_session(
+        &mut self,
+        clock: Clock,
+        monotonic_ms: i64,
+        session: Session,
+    ) -> Result<usize, Error> {
         self.apply(clock, Command::Tick);
+        let mut inserted = self.poll_desktop(clock, monotonic_ms, session)?;
         if self.policy.state() != State::Running {
-            return Ok(0);
+            return Ok(inserted);
         }
         let stamp = self.generations.capture();
-        let mut inserted = 0;
         for (name, facts) in self.agent.registry.collect_batches(clock.unix_ms) {
             self.generations.check(&stamp)?;
             let id = self
