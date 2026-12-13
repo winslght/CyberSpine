@@ -18,7 +18,7 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), 2);
     assert!(stdout.starts_with(
-        "wifi=unavailable(denied) power=Unavailable(denied) decision=allow-escalation coarse-reason=session_lock_unknown "
+        "wifi=unavailable(denied) power=Unavailable(denied) idle=off decision=allow-escalation coarse-reason=session_lock_unknown "
     ));
     assert!(stdout.contains(
         "wake-audit=present [source=rules-only decision=escalate latency=unknown reason=unknown]"
@@ -58,24 +58,51 @@ fn opting_in_to_power_still_reports_unknown_on_unsupported_platforms() {
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.starts_with(
-        "wifi=unavailable(denied) power=Unknown decision=allow-escalation coarse-reason=session_lock_unknown "
+        "wifi=unavailable(denied) power=Unknown idle=off decision=allow-escalation coarse-reason=session_lock_unknown "
     ));
 }
 
 #[cfg(not(windows))]
 #[test]
-fn wifi_opt_in_respects_registry_and_is_independent_of_power() {
-    use cyberspine_policy::sensor_permissions::SensorPermissionRegistry;
+fn sensor_opt_ins_are_independent_and_combinable() {
+    use cyberspine_policy::sensor_permissions::{IDLE_SENSOR_ID, SensorPermissionRegistry};
 
     let wifi = if SensorPermissionRegistry::declaration("win.wifi").is_ok() {
         "unavailable(unsupported)"
     } else {
         "unavailable(denied)"
     };
-    for (flags, power) in [
-        (&["--sense-wifi"][..], "Unavailable(denied)"),
-        (&["--sense-wifi", "--sense-power"][..], "Unknown"),
-        (&["--sense-power", "--sense-wifi"][..], "Unknown"),
+    let idle = if SensorPermissionRegistry::declaration(IDLE_SENSOR_ID).is_ok() {
+        "unavailable(unsupported)"
+    } else {
+        "unavailable(denied)"
+    };
+    for (flags, wifi, power, idle) in [
+        (&["--sense-wifi"][..], wifi, "Unavailable(denied)", "off"),
+        (
+            &["--sense-wifi", "--sense-power"][..],
+            wifi,
+            "Unknown",
+            "off",
+        ),
+        (
+            &["--sense-power", "--sense-wifi"][..],
+            wifi,
+            "Unknown",
+            "off",
+        ),
+        (
+            &["--sense-idle"][..],
+            "unavailable(denied)",
+            "Unavailable(denied)",
+            idle,
+        ),
+        (
+            &["--sense-wifi", "--sense-idle", "--sense-power"][..],
+            wifi,
+            "Unknown",
+            idle,
+        ),
     ] {
         let output = child().args(flags).output().unwrap();
         assert!(output.status.success());
@@ -83,7 +110,7 @@ fn wifi_opt_in_respects_registry_and_is_independent_of_power() {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(stdout.lines().count(), 2);
         assert!(
-            stdout.starts_with(&format!("wifi={wifi} power={power} ")),
+            stdout.starts_with(&format!("wifi={wifi} power={power} idle={idle} decision=")),
             "{stdout}"
         );
     }
