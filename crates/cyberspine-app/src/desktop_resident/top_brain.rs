@@ -6,7 +6,7 @@ use cyberspine_disclosure::TaintSet;
 use cyberspine_topbrain::{
     Adapter, Cancellation, Clock, DispatchAudit, Error, EscalationBrief, GatedProvider, Judgment,
     ProviderId, TimeoutMs,
-    deepseek::{self, Outcome, Transport},
+    deepseek::{self, BriefSummary, Transport},
 };
 use std::{
     io::{Write, stderr, stdout},
@@ -42,9 +42,9 @@ enum Audit {
 
 pub(super) fn report_idle(now: i64) {
     if std::env::var_os(deepseek::API_KEY_ENV).is_none_or(|key| key.is_empty()) {
-        report_audit(Audit::NotConfigured(now));
+        report_audit(&Audit::NotConfigured(now));
     } else {
-        let _ = writeln!(stdout().lock(), "Desktop top brain status=Idle");
+        let _ = writeln!(stdout().lock(), "Desktop top brain status=NotConnected");
     }
 }
 
@@ -63,21 +63,23 @@ pub(super) fn consult_once(
         Cancellation::default(),
         TIMEOUT,
     );
-    let outcome = consult(
+    consult(
         &mut adapter,
         approved,
         observed,
         || admit(host, now, session()),
-        report_audit,
+        |event| report_audit(&event),
     );
-    if let Ok(Outcome::Plan(plan)) = outcome {
-        let _ = writeln!(
-            stdout().lock(),
-            "Desktop top brain advice={:?} expires_at_ms={}",
-            plan.recommendations,
-            plan.expires_at_ms
-        );
-    }
+}
+
+fn journal_summary(summary: &BriefSummary) {
+    // The adapter validates the single-line text. This entry is advisory output only.
+    let _ = writeln!(
+        stdout().lock(),
+        "Desktop top brain journal=untrusted-advisory expires_at_ms={} text={}",
+        summary.expires_at_ms(),
+        summary.text()
+    );
 }
 
 fn admit(host: &Mutex<Host>, now: ResidentClock, session: Session) -> bool {
@@ -93,7 +95,7 @@ fn consult<T: Transport, C: Clock>(
     observed: Availability,
     mut admit: impl FnMut() -> bool,
     mut record: impl FnMut(Audit),
-) -> Result<Outcome, Error> {
+) {
     let at = adapter.clock.now_ms();
     let mut adapter_audited = false;
     let result = EscalationBrief::for_current_context(
@@ -122,21 +124,21 @@ fn consult<T: Transport, C: Clock>(
             },
             on_block: &mut |_| {},
         }
-        .plan_deepseek_brief(&brief)
+        .summarize_deepseek_brief(&brief)
     });
 
     // Credential and configuration checks can return before the adapter's audit hook.
-    if !adapter_audited {
-        match result {
-            Ok(Outcome::NotConfigured) => record(Audit::NotConfigured(at)),
-            Err(kind) => record(Audit::Dispatch(DispatchAudit::BriefFailed { at, kind })),
-            Ok(Outcome::Plan(_)) => {}
+    match result {
+        Ok(Some(summary)) => journal_summary(&summary),
+        Ok(None) if !adapter_audited => record(Audit::NotConfigured(at)),
+        Err(kind) if !adapter_audited => {
+            record(Audit::Dispatch(DispatchAudit::BriefFailed { at, kind }));
         }
+        _ => {}
     }
-    result
 }
 
-fn report_audit(audit: Audit) {
+fn report_audit(audit: &Audit) {
     let mut status = stdout().lock();
     match audit {
         Audit::NotConfigured(_) => {
