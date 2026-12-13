@@ -1,7 +1,7 @@
 pub use cyberspine_mcp::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
 };
-pub use cyberspine_ui::resident_status::PerceptionFreshness;
+pub use cyberspine_ui::resident_status::{DraftAbsenceReason, PerceptionFreshness};
 pub use cyberspine_ui::situation::SituationStatus;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,13 @@ pub struct UiResidentStatus {
         with = "Freshness"
     )]
     pub perception_freshness: PerceptionFreshness,
+    /// Legacy responses omit this field and decode as unknown.
+    #[serde(
+        default,
+        skip_serializing_if = "draft_absence_is_unknown",
+        with = "DraftAbsence"
+    )]
+    pub draft_absence_reason: DraftAbsenceReason,
 }
 
 fn perception_is_unknown(value: &PerceptionFreshness) -> bool {
@@ -53,6 +60,20 @@ enum Freshness {
     Unknown,
     Recent,
     Stale,
+}
+
+fn draft_absence_is_unknown(value: &DraftAbsenceReason) -> bool {
+    *value == DraftAbsenceReason::Unknown
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "DraftAbsenceReason", rename_all = "snake_case")]
+enum DraftAbsence {
+    Unknown,
+    Present,
+    NoDraft,
+    Expired,
+    Unreadable,
 }
 
 impl From<UiResidentStatus> for CoarseResidentStatus {

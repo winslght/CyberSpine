@@ -98,6 +98,7 @@ fn ui_status_preserves_resident_judgments_drafts_and_absence() {
             assert!(matches!(status.state, ResidentState::Running));
             assert_eq!(status.situation, situation.flatten());
             assert_eq!(status.escalation_draft, expected_draft);
+            assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Unknown);
         });
     }
 }
@@ -120,6 +121,7 @@ fn wire_status_omits_an_absent_assessment_and_accepts_only_coarse_codes() {
     assert_eq!(status.situation, None);
     assert_eq!(status.perception_freshness, PerceptionFreshness::Unknown);
     assert_eq!(status.escalation_draft, None);
+    assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Unknown);
     status.situation = Some(SituationStatus::UnjudgedStaleTelemetry);
     reply["result"][METHOD]["situation"] = json!("unjudged_stale_telemetry");
     assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
@@ -184,6 +186,56 @@ fn wire_perception_freshness_preserves_stale_and_rejects_raw_values() {
     assert_eq!(serde_json::to_value(status).unwrap(), reply);
     reply["perception_freshness"] = json!(5000);
     assert!(serde_json::from_value::<UiResidentStatus>(reply).is_err());
+}
+
+#[test]
+fn wire_draft_absence_reason_round_trips_only_coarse_codes() {
+    let mut reply = json!({
+        "version": VERSION,
+        "result": { METHOD: {
+            "state": "running",
+            "pending_proposal_count_bucket": "zero",
+            "last_episode_kind": null,
+            "situation": "unjudged_unavailable_telemetry",
+            "escalation_draft": {
+                "category": "escalate",
+                "reason": "offline_sustained",
+                "duration": "one_minute_or_more",
+            },
+            "perception_freshness": "recent",
+        }},
+    });
+    for (code, expected) in [
+        ("present", DraftAbsenceReason::Present),
+        ("no_draft", DraftAbsenceReason::NoDraft),
+        ("expired", DraftAbsenceReason::Expired),
+        ("unreadable", DraftAbsenceReason::Unreadable),
+        ("unknown", DraftAbsenceReason::Unknown),
+    ] {
+        reply["result"][METHOD]["draft_absence_reason"] = json!(code);
+        let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
+        let View::CoarseResidentStatus(status) = &decoded.result else {
+            panic!("expected coarse status");
+        };
+        assert_eq!(status.draft_absence_reason, expected);
+        if expected == DraftAbsenceReason::Unknown {
+            reply["result"][METHOD]
+                .as_object_mut()
+                .unwrap()
+                .remove("draft_absence_reason");
+        }
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
+        assert!(serde_json::to_vec(&decoded).unwrap().len() <= MAX_RESPONSE);
+    }
+
+    for invalid in [
+        json!("disk error"),
+        json!({"detail": "disk error"}),
+        json!(7),
+    ] {
+        reply["result"][METHOD]["draft_absence_reason"] = invalid;
+        assert!(serde_json::from_value::<Response>(reply.clone()).is_err());
+    }
 }
 
 #[test]

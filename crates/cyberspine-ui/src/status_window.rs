@@ -118,7 +118,8 @@ mod tests {
     use crate::confirmation::card::CardStatus;
     use crate::confirmation::card::feed::{ReviewItemId, ReviewRemainingBucket};
     use crate::resident_status::{
-        LastEpisodeKind, PendingProposalBucket, PerceptionFreshness, ResidentState,
+        DraftAbsenceReason, LastEpisodeKind, PendingProposalBucket, PerceptionFreshness,
+        ResidentState,
     };
 
     const STATUS: ResidentStatusInput = ResidentStatusInput {
@@ -126,13 +127,15 @@ mod tests {
         pending_proposals: PendingProposalBucket::Zero,
         last_episode: LastEpisodeKind::Fact,
         perception_freshness: PerceptionFreshness::Unknown,
+        draft_absence_reason: DraftAbsenceReason::Unknown,
     };
 
     #[test]
-    fn expired_resident_snapshot_displays_disconnected_over_perception_stale() {
+    fn expired_resident_snapshot_displays_disconnected_over_reported_status() {
         let now = Instant::now();
         let input = ResidentStatusInput {
             perception_freshness: PerceptionFreshness::Stale,
+            draft_absence_reason: DraftAbsenceReason::Expired,
             ..STATUS
         };
         let source = StatusWindowSource::received(
@@ -150,6 +153,14 @@ mod tests {
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[3],
             "感知 · 未连接"
+        );
+        assert_eq!(
+            source.resident(now, FluentTheme::Light).lines[4],
+            "草案 · 已过期"
+        );
+        assert_eq!(
+            source.resident(deadline, FluentTheme::Light).lines[4],
+            "草案 · 未连接"
         );
     }
 

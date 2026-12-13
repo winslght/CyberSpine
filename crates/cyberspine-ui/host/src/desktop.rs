@@ -60,15 +60,10 @@ fn card_surface(tokens: FluentTokens) -> Div {
         .gap(spacing[2])
 }
 
-fn render_resident(
-    card: ResidentStatusCard,
-    situation: &'static str,
-    escalation_draft_line: Option<&'static str>,
-    tokens: FluentTokens,
-) -> Div {
+fn render_resident(card: ResidentStatusCard, situation: &'static str, tokens: FluentTokens) -> Div {
     let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
     let typography = tokens.typography;
-    let [status, pending, latest, perception] = card.lines;
+    let [status, pending, latest, perception, draft] = card.lines;
     div()
         .flex()
         .flex_col()
@@ -84,7 +79,7 @@ fn render_resident(
                 .child(text(typography.caption, latest).text_color(color(card.colors.muted)))
                 .child(text(typography.body, perception))
                 .child(text(typography.body, situation))
-                .children(escalation_draft_line.map(|line| text(typography.body, line))),
+                .child(text(typography.body, draft)),
         )
 }
 
@@ -261,7 +256,6 @@ impl Render for StatusWindow {
             .child(render_resident(
                 resident,
                 self.source.situation(now).sentence(),
-                self.source.escalation_draft_line(now),
                 tokens,
             ))
             .child(

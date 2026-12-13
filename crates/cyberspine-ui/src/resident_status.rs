@@ -35,6 +35,17 @@ pub enum PerceptionFreshness {
     Stale,
 }
 
+/// The resident's coarse report on draft availability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftAbsenceReason {
+    #[default]
+    Unknown,
+    Present,
+    NoDraft,
+    Expired,
+    Unreadable,
+}
+
 /// The coarse status reported by the resident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentStatusInput {
@@ -42,6 +53,7 @@ pub struct ResidentStatusInput {
     pub pending_proposals: PendingProposalBucket,
     pub last_episode: LastEpisodeKind,
     pub perception_freshness: PerceptionFreshness,
+    pub draft_absence_reason: DraftAbsenceReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +68,8 @@ pub struct ResidentStatusColors {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentStatusCard {
     pub title: &'static str,
-    /// Resident state, requests awaiting review, latest activity, and perception freshness.
-    pub lines: [&'static str; 4],
+    /// Resident state, requests awaiting review, latest activity, perception freshness, and draft availability.
+    pub lines: [&'static str; 5],
     pub colors: ResidentStatusColors,
 }
 
@@ -70,6 +82,7 @@ impl ResidentStatusCard {
                 "待审核请求 · 暂无数据",
                 "最近活动 · 暂无数据",
                 "感知 · 未连接",
+                "草案 · 未连接",
             ],
             Some(input) => [
                 match input.state {
@@ -93,6 +106,13 @@ impl ResidentStatusCard {
                     PerceptionFreshness::Unknown => "感知 · 暂不清楚是否在更新",
                     PerceptionFreshness::Recent => "感知 · 最近有更新",
                     PerceptionFreshness::Stale => "感知 · 已有一段时间未更新",
+                },
+                match input.draft_absence_reason {
+                    DraftAbsenceReason::Unknown => "草案 · 暂不清楚是否有草案",
+                    DraftAbsenceReason::Present => "草案 · 有草案",
+                    DraftAbsenceReason::NoDraft => "草案 · 没有草案",
+                    DraftAbsenceReason::Expired => "草案 · 已过期",
+                    DraftAbsenceReason::Unreadable => "草案 · 暂时读不到",
                 },
             ],
         };
@@ -119,6 +139,7 @@ mod tests {
         pending_proposals: PendingProposalBucket::Zero,
         last_episode: LastEpisodeKind::None,
         perception_freshness: PerceptionFreshness::Unknown,
+        draft_absence_reason: DraftAbsenceReason::Unknown,
     };
 
     #[test]
@@ -133,6 +154,7 @@ mod tests {
                     "待审核请求 · 暂无数据",
                     "最近活动 · 暂无数据",
                     "感知 · 未连接",
+                    "草案 · 未连接",
                 ]
             );
         }
@@ -147,6 +169,7 @@ mod tests {
                 "待审核请求 · 无",
                 "最近活动 · 无记录",
                 "感知 · 暂不清楚是否在更新",
+                "草案 · 暂不清楚是否有草案",
             ]
         );
     }
@@ -163,7 +186,7 @@ mod tests {
                 pending_proposals,
                 ..EMPTY
             };
-            let [state, pending, latest, _] =
+            let [state, pending, latest, ..] =
                 ResidentStatusCard::project(Some(input), FluentTheme::Light).lines;
             assert_eq!(state, "运行状态 · 已暂停");
             assert_eq!(pending, expected);
@@ -202,6 +225,25 @@ mod tests {
             };
             assert_eq!(
                 ResidentStatusCard::project(Some(input), FluentTheme::Light).lines[3],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn draft_line_uses_the_reported_bucket() {
+        for (draft_absence_reason, expected) in [
+            (DraftAbsenceReason::Present, "草案 · 有草案"),
+            (DraftAbsenceReason::NoDraft, "草案 · 没有草案"),
+            (DraftAbsenceReason::Expired, "草案 · 已过期"),
+            (DraftAbsenceReason::Unreadable, "草案 · 暂时读不到"),
+        ] {
+            let input = ResidentStatusInput {
+                draft_absence_reason,
+                ..EMPTY
+            };
+            assert_eq!(
+                ResidentStatusCard::project(Some(input), FluentTheme::Light).lines[4],
                 expected
             );
         }
