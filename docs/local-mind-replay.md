@@ -109,6 +109,16 @@ of at most 90 bytes with four fixed fields and no trailing newline.
 source=rules-only decision=escalate latency=unknown reason=sustained-load
 ```
 
+Callers with an actual wake outcome can use
+`WakeAudit::from_decision(decision, reason, model_state)` directly.
+Pass the final `Decision` as `Some` or use `None` when there is no decision.
+`WakeReason` supplies a fixed label, including `Unknown` when the cause
+is unknown. `WakeModelState::RulesOnly` records a rules-only evaluation,
+`WakeModelState::None` records `source=no-model` when no model ran, and
+`WakeModelState::Unknown` records `source=no-model-unknown` when model
+provenance is unknown. Construction only takes these values and always
+emits `latency=unknown`.
+
 `rules-only` means inference was skipped. `no-model-unknown` means there
 is no accepted model verdict. Its reason code distinguishes a gate that
 prevented the call, an unverified provider result, and provider failure or

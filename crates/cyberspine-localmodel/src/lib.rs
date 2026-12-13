@@ -1,4 +1,5 @@
-//! Synthetic event experiments only. Use through CognitionLoop::step.
+//! Wake audit formatting and synthetic event experiments.
+//! Run the replay harness through `CognitionLoop::step`.
 #[cfg(target_os = "linux")]
 pub mod lifecycle;
 #[cfg(feature = "llama-http")]
@@ -7,7 +8,7 @@ pub mod offline;
 mod wake_audit;
 
 use wake_audit::Reason;
-pub use wake_audit::WakeAudit;
+pub use wake_audit::{WakeAudit, WakeModelState, WakeReason};
 
 use cyberspine_cognition::{Error, Escalation, Intent, LocalMind, LocalMindInput, LocalMindOutput};
 use cyberspine_core::{Availability, PrivacyLevel, TimestampMs};
@@ -111,21 +112,21 @@ pub fn classify(request: Request) -> WakeRule {
     classify_with_reason(request).0
 }
 
-fn classify_with_reason(request: Request) -> (WakeRule, Reason) {
+fn classify_with_reason(request: Request) -> (WakeRule, WakeReason) {
     use Situation::*;
     use WakeRule::*;
     match request.availability {
         Availability::TemporarilyUnavailable => {
-            return (DecidedQuiet, Reason::TemporarilyUnavailable);
+            return (DecidedQuiet, WakeReason::TemporarilyUnavailable);
         }
-        Availability::Unavailable => return (DecidedQuiet, Reason::Unavailable),
+        Availability::Unavailable => return (DecidedQuiet, WakeReason::Unavailable),
         Availability::Observed => {}
     }
     match (request.current, request.prior) {
-        (Peak, _) => (DecidedEscalate, Reason::PeakLoad),
-        (High, Some(High)) => (DecidedEscalate, Reason::SustainedLoad),
+        (Peak, _) => (DecidedEscalate, WakeReason::PeakLoad),
+        (High, Some(High)) => (DecidedEscalate, WakeReason::SustainedLoad),
         (High | Low | Active | Idle | Locked | AppA | AppB | Temporary | Unavailable, _) => {
-            (DecidedQuiet, Reason::BelowWakeThreshold)
+            (DecidedQuiet, WakeReason::BelowWakeThreshold)
         }
     }
 }
@@ -324,13 +325,13 @@ impl Harness {
                 }
         });
         if quiet {
-            return Err(Reason::QuietHours);
+            return Err(Reason::Local(WakeReason::QuietHours));
         }
         if cfg.timeout.is_zero() || cfg.window_ms == 0 {
-            return Err(Reason::InvalidConfig);
+            return Err(Reason::Local(WakeReason::InvalidConfig));
         }
         if self.last_event.is_some_and(|last| now <= last) {
-            return Err(Reason::NonIncreasingTime);
+            return Err(Reason::Local(WakeReason::NonIncreasingTime));
         }
         for queue in [&mut self.calls, &mut self.noise] {
             while queue
@@ -474,17 +475,25 @@ impl LocalMind for Harness {
     fn perceive(&mut self, input: LocalMindInput<'_>) -> Result<LocalMindOutput, Error> {
         let request = Request::try_from(&input).inspect_err(|error| {
             let reason = if *error == Error::Privacy {
-                Reason::PrivacyBlocked
+                WakeReason::PrivacyBlocked
             } else {
-                Reason::InputRejected
+                WakeReason::InputRejected
             };
-            self.last_wake_audit = Some(WakeAudit::unknown(reason));
+            self.last_wake_audit = Some(WakeAudit::from_decision(
+                None,
+                reason,
+                WakeModelState::Unknown,
+            ));
         })?;
         let now = input.snapshot.generated_at_ms;
         let (rule, reason) = classify_with_reason(request);
         let needs_provider = self.legacy || rule == WakeRule::AmbiguousResidue;
         if needs_provider && request.privacy != PrivacyLevel::Internal {
-            self.last_wake_audit = Some(WakeAudit::unknown(Reason::PrivacyBlocked));
+            self.last_wake_audit = Some(WakeAudit::from_decision(
+                None,
+                WakeReason::PrivacyBlocked,
+                WakeModelState::Unknown,
+            ));
             return Err(Error::Privacy);
         }
         self.admit(now, needs_provider).map_err(|reason| {
@@ -501,7 +510,11 @@ impl LocalMind for Harness {
                 WakeRule::DecidedEscalate => Decision::Escalate,
                 _ => Decision::Quiet,
             };
-            self.last_wake_audit = Some(WakeAudit::rules(decision, reason));
+            self.last_wake_audit = Some(WakeAudit::from_decision(
+                Some(decision),
+                reason,
+                WakeModelState::RulesOnly,
+            ));
             Response {
                 assessment: request.current,
                 decision,

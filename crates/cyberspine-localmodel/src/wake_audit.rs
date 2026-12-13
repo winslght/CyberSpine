@@ -5,7 +5,19 @@ use std::{fmt, time::Duration};
 enum Source {
     RulesOnly,
     Model,
+    NoModel,
     NoModelUnknown,
+}
+
+/// Model provenance available to a caller that has no verified model verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeModelState {
+    /// No model ran for this decision.
+    None,
+    /// The caller evaluated the wake decision using rules alone.
+    RulesOnly,
+    /// The caller cannot establish model provenance.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,8 +27,9 @@ enum Latency {
     AtLeast1S,
 }
 
+/// Fixed, payload-free labels for a local wake decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reason {
+pub enum WakeReason {
     PeakLoad,
     SustainedLoad,
     BelowWakeThreshold,
@@ -27,16 +40,11 @@ pub(super) enum Reason {
     QuietHours,
     InvalidConfig,
     NonIncreasingTime,
-    InferenceBudget,
-    InvalidOutput,
-    InvalidOutputFallback,
-    ModelVerdict,
-    ModelUnverified,
-    ProviderFailed,
     NoiseBudget,
+    Unknown,
 }
 
-impl Reason {
+impl WakeReason {
     fn code(self) -> &'static str {
         match self {
             Self::PeakLoad => "peak-load",
@@ -49,13 +57,33 @@ impl Reason {
             Self::QuietHours => "quiet-hours",
             Self::InvalidConfig => "invalid-config",
             Self::NonIncreasingTime => "non-increasing-time",
+            Self::NoiseBudget => "noise-budget",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    Local(WakeReason),
+    InferenceBudget,
+    InvalidOutput,
+    InvalidOutputFallback,
+    ModelVerdict,
+    ModelUnverified,
+    ProviderFailed,
+}
+
+impl Reason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Local(reason) => reason.code(),
             Self::InferenceBudget => "inference-budget",
             Self::InvalidOutput => "invalid-output",
             Self::InvalidOutputFallback => "invalid-output-fallback",
             Self::ModelVerdict => "model-verdict",
             Self::ModelUnverified => "model-unverified",
             Self::ProviderFailed => "provider-failed",
-            Self::NoiseBudget => "noise-budget",
         }
     }
 }
@@ -70,12 +98,39 @@ pub struct WakeAudit {
 }
 
 impl WakeAudit {
-    pub(super) fn rules(decision: Decision, reason: Reason) -> Self {
+    /// Record a caller's wake outcome using its known model provenance.
+    ///
+    /// Pass `None` for `decision` if there is no decision to report.
+    /// The audit always uses `latency=unknown`.
+    ///
+    /// ```
+    /// use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason};
+    ///
+    /// let audit = WakeAudit::from_decision(
+    ///     Some(Decision::Quiet),
+    ///     WakeReason::BelowWakeThreshold,
+    ///     WakeModelState::RulesOnly,
+    /// );
+    /// assert_eq!(
+    ///     audit.to_string(),
+    ///     "source=rules-only decision=quiet latency=unknown reason=below-wake-threshold",
+    /// );
+    /// ```
+    pub fn from_decision(
+        decision: Option<Decision>,
+        reason: WakeReason,
+        model_state: WakeModelState,
+    ) -> Self {
+        let source = match model_state {
+            WakeModelState::None => Source::NoModel,
+            WakeModelState::RulesOnly => Source::RulesOnly,
+            WakeModelState::Unknown => Source::NoModelUnknown,
+        };
         Self {
-            source: Source::RulesOnly,
-            decision: Some(decision),
+            source,
+            decision,
             latency: None,
-            reason,
+            reason: Reason::Local(reason),
         }
     }
 
@@ -112,7 +167,7 @@ impl WakeAudit {
     pub(super) fn suppress_wake(&mut self) {
         if self.decision == Some(Decision::Escalate) {
             self.decision = Some(Decision::Quiet);
-            self.reason = Reason::NoiseBudget;
+            self.reason = Reason::Local(WakeReason::NoiseBudget);
         }
     }
 }
@@ -122,6 +177,7 @@ impl fmt::Display for WakeAudit {
         let source = match self.source {
             Source::RulesOnly => "rules-only",
             Source::Model => "model",
+            Source::NoModel => "no-model",
             Source::NoModelUnknown => "no-model-unknown",
         };
         let decision = match self.decision {
@@ -140,6 +196,33 @@ impl fmt::Display for WakeAudit {
             "source={source} decision={decision} latency={latency} reason={}",
             self.reason.code()
         )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn caller_audits_keep_provenance_and_fit_the_display_contract() {
+    for (state, source) in [
+        (WakeModelState::None, "no-model"),
+        (WakeModelState::RulesOnly, "rules-only"),
+        (WakeModelState::Unknown, "no-model-unknown"),
+    ] {
+        for (decision, code) in [
+            (None, "unknown"),
+            (Some(Decision::Quiet), "quiet"),
+            (Some(Decision::Escalate), "escalate"),
+        ] {
+            let audit =
+                WakeAudit::from_decision(decision, WakeReason::TemporarilyUnavailable, state);
+            let line = audit.to_string();
+            assert_eq!(
+                line,
+                format!(
+                    "source={source} decision={code} latency=unknown reason=temporarily-unavailable"
+                )
+            );
+            assert!(line.is_ascii() && line.len() <= 90);
+        }
     }
 }
 
