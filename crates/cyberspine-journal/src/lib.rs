@@ -1,8 +1,10 @@
-//! Bounded dispatch metadata only. Treat every record and head as sensitive.
+//! Bounded dispatch and episode metadata. Treat records and heads as sensitive.
 //! No dispatch authority, request material, or automatic tail repair.
 #![forbid(unsafe_code)]
 
 use sha2::{Digest, Sha256};
+
+pub mod episode;
 
 #[cfg(target_os = "linux")]
 mod linux;
