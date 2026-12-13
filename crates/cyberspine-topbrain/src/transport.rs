@@ -29,6 +29,7 @@ pub enum TransportError {
     Refused,
     Transient,
     Offline,
+    Unavailable,
     Timeout,
     Cancelled,
     InvalidEnvelope,
@@ -280,18 +281,25 @@ fn dispatch_once(
 ) -> Result<Vec<u8>, Error> {
     let dispatch = pending.take().ok_or(Error::Replayed)?;
     dispatch.validate(transport.route())?;
-    transport.send(dispatch).map_err(|error| match error {
-        TransportError::Refused => Error::InvalidDispatch,
-        TransportError::Transient => Error::Transient,
-        TransportError::Offline => Error::Offline,
-        TransportError::Timeout => Error::Timeout,
-        TransportError::Cancelled => Error::Cancelled,
-        TransportError::InvalidEnvelope => Error::InvalidEnvelope,
-        TransportError::TooLarge => Error::TooLarge,
-        TransportError::HttpStatus => Error::HttpStatus,
-        TransportError::MissingCredential => Error::MissingCredential,
-        TransportError::InvalidCredential => Error::InvalidCredential,
-    })
+    transport.send(dispatch).map_err(Error::from)
+}
+
+impl From<TransportError> for Error {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::Refused => Self::InvalidDispatch,
+            TransportError::Transient => Self::Transient,
+            TransportError::Offline => Self::Offline,
+            TransportError::Unavailable => Self::Unavailable,
+            TransportError::Timeout => Self::Timeout,
+            TransportError::Cancelled => Self::Cancelled,
+            TransportError::InvalidEnvelope => Self::InvalidEnvelope,
+            TransportError::TooLarge => Self::TooLarge,
+            TransportError::HttpStatus => Self::HttpStatus,
+            TransportError::MissingCredential => Self::MissingCredential,
+            TransportError::InvalidCredential => Self::InvalidCredential,
+        }
+    }
 }
 
 /// Payload-free outcome for the resident's audit journal.
@@ -386,7 +394,7 @@ impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
         self.plan_brief_with(
             brief,
             at,
-            |adapter| &adapter.model,
+            |adapter| wire::shape_brief(&adapter.model, brief, at),
             |transport, dispatch, audit| {
                 dispatch_audited(dispatch, &mut http::BriefSink(transport), at, audit)
             },
@@ -402,7 +410,7 @@ impl<C: Clock> GatedProvider<'_, EnvHttp, C> {
         self.plan_validated_brief(
             brief,
             at,
-            |adapter| adapter.transport.model(),
+            |adapter| wire::shape_brief(adapter.transport.model(), brief, at),
             |transport, dispatch| {
                 dispatch_once(&mut Some(dispatch), &mut endpoint::BriefSink(transport))
             },
@@ -420,21 +428,21 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
         self.plan_validated_brief(
             brief,
             at,
-            |adapter| &adapter.model,
+            |adapter| wire::shape_brief(&adapter.model, brief, at),
             |transport, dispatch| dispatch_once(&mut Some(dispatch), transport),
         )
     }
 }
 
 impl<T, C: Clock> GatedProvider<'_, T, C> {
-    fn plan_validated_brief(
+    pub(crate) fn plan_validated_brief(
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
-        model: impl FnOnce(&Adapter<T, C>) -> &str,
+        shape: impl FnOnce(&Adapter<T, C>) -> Result<serde_json::Value, Error>,
         send: impl FnOnce(&mut T, ApprovedDispatch<'_>) -> Result<Vec<u8>, Error>,
     ) -> Result<BriefPlan, Error> {
-        let result = self.plan_brief_with(brief, at, model, |transport, dispatch, _| {
+        let result = self.plan_brief_with(brief, at, shape, |transport, dispatch, _| {
             send(transport, dispatch)
         });
         (self.audit)(match &result {
@@ -447,7 +455,7 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
-        model: impl FnOnce(&Adapter<T, C>) -> &str,
+        shape: impl FnOnce(&Adapter<T, C>) -> Result<serde_json::Value, Error>,
         send: impl FnOnce(
             &mut T,
             ApprovedDispatch<'_>,
@@ -455,7 +463,7 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         ) -> Result<Vec<u8>, Error>,
     ) -> Result<BriefPlan, Error> {
         self.sensitive
-            .during_plan(|| self.plan_brief_once(brief, at, model, send))
+            .during_plan(|| self.plan_brief_once(brief, at, shape, send))
             .inspect_err(|error| {
                 if *error == Error::DisclosureBlocked {
                     (self.on_block)(at);
@@ -467,7 +475,7 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
-        model: impl FnOnce(&Adapter<T, C>) -> &str,
+        shape: impl FnOnce(&Adapter<T, C>) -> Result<serde_json::Value, Error>,
         send: impl FnOnce(
             &mut T,
             ApprovedDispatch<'_>,
@@ -500,7 +508,7 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         };
         check()?;
         let scope = PlanScope::current();
-        let body = wire::shape_brief(model(a), brief, at)?;
+        let body = shape(a)?;
         let approval = Approval::seal(a.recipient, &a.origin, a.api, expiry, &body, self.approve)?;
         let dispatch = ApprovedDispatch {
             approval,

@@ -40,6 +40,7 @@ pub enum Error {
     Cancelled,
     Timeout,
     Offline,
+    Unavailable,
     Transient,
     ProviderMismatch,
     InvalidDispatch,

@@ -1,0 +1,105 @@
+use crate::{Connector, ReadClient, Role, Token, VERSION, View};
+use cyberspine_core::TimestampMs;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissalActionKind {
+    OpenWorkspace,
+}
+
+impl DismissalActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenWorkspace => "open_workspace",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DismissalRequest {
+    pub proposal_id: u128,
+    pub action_kind: DismissalActionKind,
+    /// Caller-supplied Unix time in milliseconds.
+    pub timestamp_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissalRejectReason {
+    Denied,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DismissalReply {
+    Ack,
+    Rejected(DismissalRejectReason),
+}
+
+/// Handles an authenticated UI dismissal. The resident owns proposal validation
+/// and cooldown recording. Return `Ok(())` once the dismissal has been recorded.
+pub trait DismissalHandler: Send + Sync {
+    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason>;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DismissalMethod {
+    Dismiss,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DismissalFrame {
+    pub(super) version: u8,
+    pub(super) token: Token,
+    method: DismissalMethod,
+    proposal_id: String,
+    action_kind: DismissalActionKind,
+    timestamp_ms: TimestampMs,
+}
+
+impl DismissalFrame {
+    pub(super) fn into_request(self) -> Option<DismissalRequest> {
+        // A review ID is a u128. Canonical decimal text preserves every bit.
+        let bytes = self.proposal_id.as_bytes();
+        if !(1..=39).contains(&bytes.len())
+            || (bytes.len() > 1 && bytes[0] == b'0')
+            || !bytes.iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        Some(DismissalRequest {
+            proposal_id: self.proposal_id.parse().ok()?,
+            action_kind: self.action_kind,
+            timestamp_ms: self.timestamp_ms,
+        })
+    }
+}
+
+impl<C: Connector> ReadClient<C> {
+    /// Sends one confirmed dismissal over the UI endpoint. `None` means no
+    /// valid reply was received or this client does not have the UI role.
+    pub fn dismiss(&self, request: DismissalRequest) -> Option<DismissalReply> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        let frame = DismissalFrame {
+            version: VERSION,
+            token: self.token,
+            method: DismissalMethod::Dismiss,
+            proposal_id: request.proposal_id.to_string(),
+            action_kind: request.action_kind,
+            timestamp_ms: request.timestamp_ms,
+        };
+        match self.request_with(frame, self.timeout).ok()? {
+            View::DismissalAck => Some(DismissalReply::Ack),
+            View::DismissalRejected(reason) => Some(DismissalReply::Rejected(reason)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

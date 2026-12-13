@@ -139,6 +139,7 @@ impl Server {
             ui_token: Some(ui_token),
             timeout: FRAME_TIMEOUT,
             ask: None,
+            dismissal: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
@@ -156,6 +157,7 @@ impl Server {
             ui_token: None,
             timeout: FRAME_TIMEOUT,
             ask: None,
+            dismissal: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
@@ -274,10 +276,8 @@ pub mod test_support {
         ))
     }
 
-    #[cfg(feature = "test-support")]
     pub struct PairedStream(Role, Mutex<Option<PipeStream>>);
 
-    #[cfg(feature = "test-support")]
     impl Connector for PairedStream {
         type Stream = PipeStream;
 
@@ -290,7 +290,6 @@ pub mod test_support {
         }
     }
 
-    #[cfg(feature = "test-support")]
     impl Listener for PairedStream {
         type Stream = PipeStream;
 
@@ -308,7 +307,6 @@ pub mod test_support {
 
     /// Exercise one framed exchange over two real anonymous Unix pipes.
     /// Filesystem endpoint and token provisioning are outside this fixture.
-    #[cfg(feature = "test-support")]
     pub fn pair(role: Role) -> io::Result<(ReadServer<PairedStream>, ReadClient<PairedStream>)> {
         let (server, client) = streams()?;
         let endpoint = |stream| PairedStream(role, Mutex::new(Some(stream)));
@@ -322,6 +320,7 @@ pub mod test_support {
                 timeout: FRAME_TIMEOUT,
                 audit: Mutex::new(Store::open_in_memory().map_err(io::Error::other)?),
                 ask: None,
+                dismissal: None,
                 seen_asks: Mutex::new(Default::default()),
                 shed: Default::default(),
             },

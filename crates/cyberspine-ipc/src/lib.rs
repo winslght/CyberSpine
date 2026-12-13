@@ -23,6 +23,11 @@ mod coarse_status;
 pub use coarse_status::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
 };
+mod dismissal;
+use dismissal::DismissalFrame;
+pub use dismissal::{
+    DismissalActionKind, DismissalHandler, DismissalRejectReason, DismissalReply, DismissalRequest,
+};
 #[cfg(any(unix, windows))]
 mod shutdown;
 #[cfg(any(unix, windows))]
@@ -86,6 +91,13 @@ impl std::fmt::Debug for Request {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IncomingRequest {
+    Dismissal(DismissalFrame),
+    Existing(Request),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
@@ -110,6 +122,8 @@ enum View {
     AskDenied,
     AskBusy,
     AskTimedOut,
+    DismissalAck,
+    DismissalRejected(DismissalRejectReason),
 }
 
 /// One explicit user Ask over the Ui role. The handler owns gating,
@@ -348,6 +362,7 @@ pub struct ReadServer<L> {
     timeout: Duration,
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
+    dismissal: Option<Arc<dyn DismissalHandler>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -358,6 +373,7 @@ enum Method {
     Probe,
     CoarseResidentStatus,
     Ask(AskRequest),
+    Dismiss(DismissalRequest),
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +401,12 @@ impl<L: Listener> ReadServer<L> {
         self
     }
 
+    /// Attach the resident's handler for authenticated UI dismissals.
+    pub fn with_dismissal_handler(mut self, handler: Arc<dyn DismissalHandler>) -> Self {
+        self.dismissal = Some(handler);
+        self
+    }
+
     fn authorize(
         &self,
         stream: &mut L::Stream,
@@ -394,8 +416,12 @@ impl<L: Listener> ReadServer<L> {
         now: impl Fn() -> Instant,
     ) -> io::Result<Method> {
         let bytes = read_frame(stream, MAX_REQUEST, timeout, now)?;
-        let request: Request =
+        let incoming: IncomingRequest =
             serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        let (version, token) = match &incoming {
+            IncomingRequest::Dismissal(frame) => (frame.version, &frame.token),
+            IncomingRequest::Existing(request) => (request.version, &request.token),
+        };
         let expected = match role {
             Role::Mcp => &self.token,
             Role::Ui => self
@@ -403,10 +429,20 @@ impl<L: Listener> ReadServer<L> {
                 .as_ref()
                 .ok_or(io::ErrorKind::PermissionDenied)?,
         };
-        let verified = authenticated(expected, &request.token).then_some(role);
-        if !peer.admits(role, verified) || request.version != VERSION {
+        let verified = authenticated(expected, token).then_some(role);
+        if !peer.admits(role, verified) || version != VERSION {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let request = match incoming {
+            IncomingRequest::Dismissal(frame) if role == Role::Ui => {
+                return frame
+                    .into_request()
+                    .map(Method::Dismiss)
+                    .ok_or_else(|| io::ErrorKind::InvalidData.into());
+            }
+            IncomingRequest::Dismissal(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            IncomingRequest::Existing(request) => request,
+        };
         let plain = request.query.is_none()
             && !request.include_context
             && request.deadline_ms.is_none()
@@ -530,6 +566,13 @@ impl<L: Listener> ReadServer<L> {
                 .coarse_resident_status()
                 .map(View::CoarseResidentStatus),
             (Method::Probe, _) => Some(View::Ready),
+            (Method::Dismiss(request), _) => Some(match &self.dismissal {
+                Some(handler) => match handler.dismiss(request) {
+                    Ok(()) => View::DismissalAck,
+                    Err(reason) => View::DismissalRejected(reason),
+                },
+                None => View::DismissalRejected(DismissalRejectReason::Unavailable),
+            }),
             (Method::Ask(request), _) => Some(match &self.ask {
                 None => View::Unavailable,
                 Some(handler) => {
@@ -796,7 +839,7 @@ impl<C: Connector> ReadClient<C> {
         self.request_with(req, self.timeout).ok()
     }
 
-    fn request_with(&self, req: Request, timeout: Duration) -> Result<View, ClientFailure> {
+    fn request_with(&self, req: impl Serialize, timeout: Duration) -> Result<View, ClientFailure> {
         let mut stream = self.endpoint.connect().map_err(ClientFailure::transport)?;
         write_frame(&mut stream, &req, MAX_REQUEST).map_err(ClientFailure::transport)?;
         let bytes = match read_frame(&mut stream, MAX_RESPONSE, timeout, Instant::now) {

@@ -149,6 +149,7 @@ impl Server {
             audit: Mutex::new(audit),
             timeout: FRAME_TIMEOUT,
             ask: None,
+            dismissal: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
