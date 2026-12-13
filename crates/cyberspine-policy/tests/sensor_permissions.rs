@@ -1,4 +1,4 @@
-use cyberspine_core::PrivacyLevel::{Internal, Sensitive};
+use cyberspine_core::PrivacyLevel::{Internal, Public, Restricted, Sensitive};
 use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry, UnknownSensor};
 
 #[test]
@@ -13,6 +13,7 @@ fn declared_sensors_start_off_and_list_their_fact_fields() {
             Internal,
             &["ac_online", "battery_present", "battery_percent"],
         ),
+        ("win.wifi", Internal, &["wifi_connected"]),
         ("win.cpu_load", Internal, &["cpu_percent"]),
         ("win.memory_load", Internal, &["memory_percent"]),
     ];
@@ -76,7 +77,7 @@ fn opt_in_only_enables_the_bound_sensor_and_disable_removes_its_record() {
 fn unknown_ids_cannot_acquire_or_affect_permission() {
     let mut registry = SensorPermissionRegistry::default();
     registry.enable(SensorOptIn::record_explicit("win.power", 100).unwrap());
-    for id in ["", "power", "win.power ", "win.window_title", "win.wifi"] {
+    for id in ["", "power", "win.power ", "win.window_title", "win.wifi "] {
         assert_eq!(
             SensorPermissionRegistry::declaration(id),
             Err(UnknownSensor)
@@ -84,7 +85,28 @@ fn unknown_ids_cannot_acquire_or_affect_permission() {
         assert_eq!(SensorOptIn::record_explicit(id, 101), Err(UnknownSensor));
         assert_eq!(registry.disable(id), Err(UnknownSensor));
         assert_eq!(registry.active_opt_in(id), Err(UnknownSensor));
+        assert_eq!(
+            SensorPermissionRegistry::effective_privacy(id, Public),
+            Err(UnknownSensor)
+        );
         assert!(!registry.is_enabled(id));
         assert!(registry.is_enabled("win.power"));
+    }
+}
+
+#[test]
+fn caller_cannot_lower_the_wifi_or_power_privacy_floor() {
+    for id in ["win.wifi", "win.power"] {
+        for (reported, expected) in [
+            (Public, Internal),
+            (Internal, Internal),
+            (Sensitive, Sensitive),
+            (Restricted, Restricted),
+        ] {
+            assert_eq!(
+                SensorPermissionRegistry::effective_privacy(id, reported),
+                Ok(expected)
+            );
+        }
     }
 }
