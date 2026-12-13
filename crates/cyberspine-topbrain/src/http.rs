@@ -11,8 +11,15 @@ use std::{
 };
 
 const MAX_HEADERS_BYTES: u64 = 8 * 1024;
-const MAX_KEY_BYTES: usize = 2048;
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+pub(crate) fn valid_bearer(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 2048
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+}
 
 /// Trusted, local lookup for one approved route. Return a borrowed key promptly.
 pub trait SecretProvider {
@@ -75,12 +82,7 @@ impl<S: SecretProvider> Transport for BriefSink<'_, S> {
                 .secrets
                 .api_key(self.0.provider, &self.0.origin)
                 .ok_or(TransportError::MissingCredential)?;
-            if key.is_empty()
-                || key.len() > MAX_KEY_BYTES
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
-            {
+            if !valid_bearer(key) {
                 return Err(TransportError::InvalidCredential);
             }
             let port = self.0.origin.port.get();

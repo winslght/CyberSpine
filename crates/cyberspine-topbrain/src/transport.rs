@@ -294,11 +294,13 @@ fn dispatch_once(
     })
 }
 
-/// Transport outcome only. A failure does not imply that no write occurred.
+/// Payload-free outcome for the resident's audit journal.
+/// A failure does not imply that no write occurred.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DispatchAudit {
     ResponseReceived(TimestampMs),
     Failed(TimestampMs),
+    BriefFailed { at: TimestampMs, kind: Error },
 }
 
 fn dispatch_audited(
@@ -381,8 +383,52 @@ impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
     /// Review and send one fresh, coarse brief over the fixed loopback route.
     pub fn plan_brief(&mut self, brief: &EscalationBrief) -> Result<BriefPlan, Error> {
         let at = self.provider.clock.now_ms();
+        self.plan_brief_with(
+            brief,
+            at,
+            |adapter| &adapter.model,
+            |transport, dispatch, audit| {
+                dispatch_audited(dispatch, &mut http::BriefSink(transport), at, audit)
+            },
+        )
+    }
+}
+
+impl<C: Clock> GatedProvider<'_, EnvHttp, C> {
+    /// Review and send one fresh, coarse brief to the configured endpoint.
+    /// The audit hook receives one outcome after validation of the reply.
+    pub fn plan_brief(&mut self, brief: &EscalationBrief) -> Result<BriefPlan, Error> {
+        let at = self.provider.clock.now_ms();
+        let result = self.plan_brief_with(
+            brief,
+            at,
+            |adapter| adapter.transport.model(),
+            |transport, dispatch, _| {
+                dispatch_once(&mut Some(dispatch), &mut endpoint::BriefSink(transport))
+            },
+        );
+        (self.audit)(match &result {
+            Ok(_) => DispatchAudit::ResponseReceived(at),
+            Err(kind) => DispatchAudit::BriefFailed { at, kind: *kind },
+        });
+        result
+    }
+}
+
+impl<T, C: Clock> GatedProvider<'_, T, C> {
+    fn plan_brief_with(
+        &mut self,
+        brief: &EscalationBrief,
+        at: TimestampMs,
+        model: impl FnOnce(&Adapter<T, C>) -> &str,
+        send: impl FnOnce(
+            &T,
+            ApprovedDispatch<'_>,
+            &mut dyn FnMut(DispatchAudit),
+        ) -> Result<Vec<u8>, Error>,
+    ) -> Result<BriefPlan, Error> {
         self.sensitive
-            .during_plan(|| self.plan_brief_once(brief, at))
+            .during_plan(|| self.plan_brief_once(brief, at, model, send))
             .inspect_err(|error| {
                 if *error == Error::DisclosureBlocked {
                     (self.on_block)(at);
@@ -394,6 +440,12 @@ impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
+        model: impl FnOnce(&Adapter<T, C>) -> &str,
+        send: impl FnOnce(
+            &T,
+            ApprovedDispatch<'_>,
+            &mut dyn FnMut(DispatchAudit),
+        ) -> Result<Vec<u8>, Error>,
     ) -> Result<BriefPlan, Error> {
         let a = &*self.provider;
         if a.api != Api::ChatCompletions {
@@ -421,7 +473,7 @@ impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
         };
         check()?;
         let scope = PlanScope::current();
-        let body = wire::shape_brief(&a.model, brief, at)?;
+        let body = wire::shape_brief(model(a), brief, at)?;
         let approval = Approval::seal(a.recipient, &a.origin, a.api, expiry, &body, self.approve)?;
         let dispatch = ApprovedDispatch {
             approval,
@@ -430,7 +482,7 @@ impl<S: SecretProvider, C: Clock> GatedProvider<'_, LoopbackHttp<S>, C> {
             scope: &scope,
             created_ms: at,
         };
-        let result = dispatch_audited(dispatch, &mut http::BriefSink(&a.transport), at, self.audit);
+        let result = send(&a.transport, dispatch, self.audit);
         check()?;
         let plan = wire::parse_brief(&result?, expiry)?;
         check()?;
