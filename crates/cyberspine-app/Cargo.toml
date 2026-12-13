@@ -21,6 +21,7 @@ name = "cyberspine"
 path = "src/main.rs"
 
 [dev-dependencies]
+cyberspine-ipc = { path = "../cyberspine-ipc", features = ["test-support"] }
 cyberspine-store = { path = "../cyberspine-store" }
 rusqlite.workspace = true
 cyberspine-actions = { path = "../cyberspine-actions" }

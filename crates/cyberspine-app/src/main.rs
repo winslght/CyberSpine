@@ -1,5 +1,7 @@
 mod ask;
 mod composition;
+#[cfg(unix)]
+mod resident_ipc;
 mod synthetic;
 mod synthetic_stdio;
 
@@ -166,6 +168,17 @@ fn resident(args: &[String]) -> ExitCode {
         eprintln!("Cannot open agent ledger or sensor allowlist");
         return ExitCode::FAILURE;
     };
+    let server = if ipc == "--ipc-legacy" {
+        server
+    } else {
+        match resident_ipc::with_fake_ask(server) {
+            Ok(server) => server,
+            Err(_) => {
+                eprintln!("Cannot initialize resident Ask");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     if server.serve(&agent.provider()).is_err() {
         eprintln!("Agent IPC listener failed");
         return ExitCode::FAILURE;
@@ -177,8 +190,7 @@ fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
     let mut host = crate::synthetic::start()?;
     host.poll(crate::synthetic::CLOCK)?;
     host.set_sensitive(vec![crate::synthetic::CANARY.to_owned()])?;
-    // Exercise the same handler the Ui IPC role will call: split-borrow
-    // resident anchoring, not the in-process &mut shortcut.
+    // Exercise the UI IPC handler with the synthetic demo resident.
     let host = std::sync::Arc::new(std::sync::Mutex::new(host));
     let handler = ask::ResidentAskHandler::new(
         ask::AskService::new(ask::FakeAskProvider, vec![]),
@@ -226,7 +238,7 @@ fn print_help() {
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
-         cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads (Unix)\n  \
+         cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads and fake UI Ask (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \

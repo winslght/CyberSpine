@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 cyberspine-agent = { path = "../cyberspine-agent" }
 cyberspine-core = { path = "../cyberspine-core" }
