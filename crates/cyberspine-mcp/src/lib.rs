@@ -246,6 +246,11 @@ pub fn resident_status_result(status: Option<ResidentStatus>) -> CallToolResult 
     tool_result(status.map(|status| json!(status)))
 }
 
+/// Encode only the coarse resident projection or the generic refusal.
+pub fn coarse_resident_status_result(status: Option<CoarseResidentStatus>) -> CallToolResult {
+    tool_result(status.map(|status| json!(status)))
+}
+
 struct Bridge<P>(P);
 
 impl<P: Provider> Bridge<P> {
@@ -287,7 +292,11 @@ impl<P: Provider> Bridge<P> {
             return Err(ErrorData::invalid_params("No arguments accepted", None));
         }
         let result = match request.name.as_ref() {
-            COARSE_RESIDENT_STATUS => self.0.coarse_resident_status().map(|status| json!(status)),
+            COARSE_RESIDENT_STATUS => {
+                return Ok(coarse_resident_status_result(
+                    self.0.coarse_resident_status(),
+                ));
+            }
             SNAPSHOT => self.0.snapshot().and_then(|mut snapshot| {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)

@@ -430,3 +430,62 @@ fn status_refusals_are_byte_identical_to_no_opt_in() {
     assert!(host.policy().recovery().is_some());
     assert_eq!(host.verify_empty_audit_details().unwrap(), 4);
 }
+
+#[test]
+fn coarse_status_refusals_collapse_and_attempts_are_audited_without_details() {
+    use crate::resident::Session::{Locked, Unknown, Unlocked};
+    use cyberspine_mcp::{Disconnected, coarse_resident_status_result};
+
+    let ledger = Ledger::new("coarse-status-refusals");
+    ledger.sql(
+        "CREATE TRIGGER deny_coarse_status BEFORE INSERT ON audit
+         WHEN NEW.subject='coarse_resident_status' AND NEW.created_at_ms=5
+         BEGIN SELECT RAISE(ABORT,'audit-canary'); END;",
+    );
+    let mut host = ledger.launch();
+    let encode = |status| serde_json::to_vec(&coarse_resident_status_result(status)).unwrap();
+    let unavailable = encode(Disconnected.coarse_resident_status());
+    assert_eq!(
+        unavailable,
+        encode(host.test_agent().provider().coarse_resident_status())
+    );
+    assert_eq!(
+        unavailable,
+        encode(host.audited_coarse_status(at(0), Unlocked, Some(0)))
+    );
+    host.start(at(0));
+    for (tick, session, pending) in [
+        (1, Locked, Some(1)),
+        (2, Unknown, Some(2)),
+        (3, Unlocked, None),
+        (5, Unlocked, Some(0)),
+    ] {
+        assert_eq!(
+            encode(host.audited_coarse_status(at(tick), session, pending)),
+            unavailable
+        );
+    }
+    assert_ne!(
+        encode(host.audited_coarse_status(at(6), Unlocked, Some(0))),
+        unavailable
+    );
+
+    host.set_sensitive(vec![String::new()]).unwrap();
+    assert_eq!(
+        encode(host.audited_coarse_status(at(7), Unlocked, Some(0))),
+        unavailable
+    );
+    host.set_sensitive(vec![]).unwrap();
+    assert_eq!(
+        encode(host.audited_coarse_status(at(4), Unlocked, Some(0))),
+        unavailable
+    );
+    assert!(host.policy().recovery().is_some());
+
+    assert_eq!(host.verify_empty_audit_details().unwrap(), 7);
+    drop(host);
+    assert_eq!(
+        ledger.audit(),
+        [0, 1, 2, 3, 6, 7, 4].map(|at| format!("{at}/context_read/coarse_resident_status"))
+    );
+}

@@ -103,6 +103,86 @@ impl TopBrain for Brain {
 }
 
 #[test]
+fn coarse_status_provider_reads_live_resident_and_only_returns_buckets_and_labels() {
+    use crate::resident::Session;
+    use cyberspine_mcp::coarse_resident_status_result;
+
+    let (host, calls) = running(None);
+    let host = Arc::new(Mutex::new(host));
+    let observation = Arc::new(Mutex::new((at(1), Session::Unlocked, Some(0))));
+    let provider = ResidentController::coarse_status_provider(&host, {
+        let observation = Arc::clone(&observation);
+        move || Some(*observation.lock().unwrap())
+    });
+    let read = |expected: Value| {
+        let status = provider.coarse_resident_status();
+        let result = json!(coarse_resident_status_result(status));
+        assert_eq!(
+            result,
+            json!({
+                "resultType": "complete",
+                "isError": false,
+                "structuredContent": expected,
+                "content": [{"type": "text", "text": expected.to_string()}]
+            })
+        );
+        result
+    };
+    read(json!({
+        "state": "running",
+        "pending_proposal_count_bucket": "zero",
+        "last_episode_kind": null
+    }));
+
+    let at_ms = 12_345;
+    let mut fact = reading(at_ms);
+    fact.id = "private-window-title".into();
+    fact.payload = json!({"online": "/private/workspace"});
+    {
+        let mut host = host.lock().unwrap();
+        let hidden = Fact {
+            id: "hidden-fact".into(),
+            privacy: PrivacyLevel::Sensitive,
+            ..fact.clone()
+        };
+        assert!(host.admit(at(at_ms), Power, &hidden).unwrap());
+    }
+    *observation.lock().unwrap() = (at(at_ms), Session::Unlocked, Some(1));
+    read(json!({
+        "state": "running",
+        "pending_proposal_count_bucket": "one",
+        "last_episode_kind": null
+    }));
+    assert!(host.lock().unwrap().admit(at(at_ms), Power, &fact).unwrap());
+    read(json!({
+        "state": "running",
+        "pending_proposal_count_bucket": "one",
+        "last_episode_kind": "fact"
+    }));
+
+    host.lock().unwrap().pause(at(at_ms), Pause::Full);
+    let expected = json!({
+        "state": "paused",
+        "pending_proposal_count_bucket": "two_or_more",
+        "last_episode_kind": "fact"
+    });
+    *observation.lock().unwrap() = (at(at_ms), Session::Unlocked, Some(2));
+    let two = read(expected.clone());
+    *observation.lock().unwrap() = (at(at_ms), Session::Unlocked, Some(usize::MAX));
+    assert_eq!(read(expected), two);
+
+    *observation.lock().unwrap() = (at(at_ms + 300_000), Session::Unlocked, Some(0));
+    read(json!({
+        "state": "paused",
+        "pending_proposal_count_bucket": "zero",
+        "last_episode_kind": null
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(host);
+    assert!(provider.coarse_resident_status().is_none());
+}
+
+#[test]
 fn both_pauses_block_poll_push_and_providers_until_resume() {
     let (mut host, calls) = running(None);
     let (mut mind, mut brain) = (Mind::default(), Brain::default());
