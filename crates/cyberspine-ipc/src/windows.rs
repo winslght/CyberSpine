@@ -574,8 +574,7 @@ mod tests {
             assert_eq!(peer.facts.pid, Some(std::process::id()));
             assert_eq!(peer.facts.session_id, Some(actual));
             assert_eq!(peer.facts.pipe_session_id, Some(actual));
-            let Err(err) =
-                server.authorize(&mut stream, role, &peer, server.timeout, Instant::now)
+            let Err(err) = server.authorize(&mut stream, role, &peer, server.timeout, Instant::now)
             else {
                 panic!("authorization accepted a mismatched session");
             };
