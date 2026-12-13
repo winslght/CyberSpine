@@ -10,15 +10,33 @@ pub use cyberspine_sensing::desktop::{PollSelection, PollSource, PollUnavailable
 #[cfg(windows)]
 pub use cyberspine_sensing::desktop::{WindowsPollSource, session_locked};
 use cyberspine_store::Retention;
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_MS: i64 = 5_000;
 const RETENTION_INTERVAL_MS: i64 = 60_000;
+const ESCALATION_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DesktopStatus {
     pub wake_decision: Option<WakeReason>,
+    pub pending_escalations: usize,
+    /// The most recently issued sequence, including after a drain or clear.
+    pub last_escalation_sequence: Option<u64>,
+    /// Lifetime count of escalation polls after the first in a quiet-to-escalate run.
+    pub suppressed_escalation_polls: u64,
+    /// Lifetime count of pending intents discarded on pause, stop, lock or unknown session.
+    pub cleared_escalations: u64,
+    /// Lifetime count of oldest intents evicted when the outbox was full.
+    pub dropped_escalations: u64,
+}
+
+/// An in-memory wake signal for a trusted resident consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EscalationIntent {
+    pub sequence: u64,
+    pub reason: WakeReason,
+    pub resident_state: State,
 }
 
 /// The latest in-memory decision contains only this fixed reason code.
@@ -36,10 +54,15 @@ pub enum WakeReason {
 
 impl WakeReason {
     pub fn decision(self) -> &'static str {
-        match self {
-            Self::ActiveForeground | Self::Coalesced => "escalate",
-            _ => "quiet",
+        if self.is_escalation() {
+            "escalate"
+        } else {
+            "quiet"
         }
+    }
+
+    fn is_escalation(self) -> bool {
+        matches!(self, Self::ActiveForeground | Self::Coalesced)
     }
 
     pub fn code(self) -> &'static str {
@@ -56,6 +79,52 @@ impl WakeReason {
     }
 }
 
+#[derive(Default)]
+struct EscalationOutbox {
+    pending: VecDeque<EscalationIntent>,
+    escalating: bool,
+    last_sequence: Option<u64>,
+    suppressed: u64,
+    cleared: u64,
+    dropped: u64,
+}
+
+impl EscalationOutbox {
+    // Called after a batch collected while the resident is running and unlocked.
+    fn observe(&mut self, reason: WakeReason) {
+        let was_escalating = self.escalating;
+        self.escalating = reason.is_escalation();
+        if !self.escalating {
+            return;
+        }
+        if was_escalating {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+        // Refuse new edges if sequence space is exhausted. Never reuse a sequence.
+        let Some(sequence) = self.last_sequence.unwrap_or(0).checked_add(1) else {
+            return;
+        };
+        // Keep the newest 16 edges. Draining preserves their sequence order.
+        if self.pending.len() == ESCALATION_CAPACITY {
+            self.pending.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.pending.push_back(EscalationIntent {
+            sequence,
+            reason,
+            resident_state: State::Running,
+        });
+        self.last_sequence = Some(sequence);
+    }
+
+    fn fail_quiet(&mut self) {
+        self.cleared = self.cleared.saturating_add(self.pending.len() as u64);
+        self.pending.clear();
+        self.escalating = false;
+    }
+}
+
 pub(super) struct Desktop {
     adapter: DesktopAdapter<Box<dyn PollSource + Send>>,
     last_poll: Option<(i64, i64)>,
@@ -63,13 +132,19 @@ pub(super) struct Desktop {
     wake_gate: WakeGate,
     idle_sample: Option<Fact>,
     wake_decision: Option<WakeReason>,
+    outbox: EscalationOutbox,
 }
 
 impl Desktop {
-    pub(super) fn clear(&mut self) {
+    fn clear_observations(&mut self) {
         self.adapter.clear_unselected(PollSelection::default());
         self.idle_sample = None;
         self.reset_wake();
+    }
+
+    pub(super) fn fail_quiet(&mut self) {
+        self.clear_observations();
+        self.outbox.fail_quiet();
     }
 
     fn reset_wake(&mut self) {
@@ -81,18 +156,18 @@ impl Desktop {
         let signals =
             DesktopSignals::from_facts(clock.unix_ms, self.idle_sample.as_ref(), foreground);
         // This poll supplies observations. It has no scheduled or urgent request.
-        self.wake_decision = Some(
-            match self
-                .wake_gate
-                .step(monotonic_ms, signals, WakeRequest::None)
-            {
-                WakeDecision::Legacy => WakeReason::IdleUnknown,
-                WakeDecision::Quiet => WakeReason::NoWake,
-                WakeDecision::Suppressed => WakeReason::Suppressed,
-                WakeDecision::Reevaluate { coalesced: 0 } => WakeReason::ActiveForeground,
-                WakeDecision::Reevaluate { .. } => WakeReason::Coalesced,
-            },
-        );
+        let reason = match self
+            .wake_gate
+            .step(monotonic_ms, signals, WakeRequest::None)
+        {
+            WakeDecision::Legacy => WakeReason::IdleUnknown,
+            WakeDecision::Quiet => WakeReason::NoWake,
+            WakeDecision::Suppressed => WakeReason::Suppressed,
+            WakeDecision::Reevaluate { coalesced: 0 } => WakeReason::ActiveForeground,
+            WakeDecision::Reevaluate { .. } => WakeReason::Coalesced,
+        };
+        self.wake_decision = Some(reason);
+        self.outbox.observe(reason);
     }
 }
 
@@ -150,6 +225,7 @@ impl<A: AuditSink> ResidentController<A> {
             wake_gate: WakeGate::default(),
             idle_sample: None,
             wake_decision: None,
+            outbox: EscalationOutbox::default(),
         });
         if consent.foreground || consent.idle {
             let next = host
@@ -174,16 +250,33 @@ impl<A: AuditSink> ResidentController<A> {
 
     /// Local status for the trusted desktop host.
     pub fn desktop_status(&self) -> DesktopStatus {
-        let wake_decision = self.desktop.as_ref().and_then(|desktop| {
-            let enabled = self.policy.enabled(SourceId::ForegroundApp)
-                || self.policy.enabled(SourceId::IdleTime);
-            if enabled && self.policy.state() != State::Running {
-                Some(WakeReason::ResidentInactive)
-            } else {
-                desktop.wake_decision
-            }
-        });
-        DesktopStatus { wake_decision }
+        let Some(desktop) = &self.desktop else {
+            return DesktopStatus::default();
+        };
+        let enabled =
+            self.policy.enabled(SourceId::ForegroundApp) || self.policy.enabled(SourceId::IdleTime);
+        let wake_decision = if enabled && self.policy.state() != State::Running {
+            Some(WakeReason::ResidentInactive)
+        } else {
+            desktop.wake_decision
+        };
+        DesktopStatus {
+            wake_decision,
+            pending_escalations: desktop.outbox.pending.len(),
+            last_escalation_sequence: desktop.outbox.last_sequence,
+            suppressed_escalation_polls: desktop.outbox.suppressed,
+            cleared_escalations: desktop.outbox.cleared,
+            dropped_escalations: desktop.outbox.dropped,
+        }
+    }
+
+    /// Removes all pending intents in ascending sequence order. This leaves the
+    /// current edge and all counters intact. The outbox also drops its oldest
+    /// entry on overflow and clears on pause, stop, lock or unknown session.
+    pub fn drain_escalation_intents(&mut self) -> Vec<EscalationIntent> {
+        self.desktop.as_mut().map_or_else(Vec::new, |desktop| {
+            desktop.outbox.pending.drain(..).collect()
+        })
     }
 
     pub(super) fn is_desktop_source(&self, id: SourceId) -> bool {
@@ -200,6 +293,11 @@ impl<A: AuditSink> ResidentController<A> {
     pub(super) fn clear_disabled_desktop(&mut self) {
         let selection = self.desktop_selection();
         if let Some(desktop) = &mut self.desktop {
+            // Publishing settings can also pause the resident on a clock fault.
+            if self.policy.state() != State::Running {
+                desktop.fail_quiet();
+                return;
+            }
             desktop.adapter.clear_unselected(selection);
             if !selection.idle {
                 desktop.idle_sample = None;
@@ -223,7 +321,11 @@ impl<A: AuditSink> ResidentController<A> {
         let selected = selection.foreground || selection.idle;
         let blocked = session != Session::Unlocked || !selected;
         if blocked {
-            desktop.clear();
+            if session == Session::Unlocked {
+                desktop.clear_observations();
+            } else {
+                desktop.fail_quiet();
+            }
             if selected {
                 desktop.wake_decision = match session {
                     Session::Locked => Some(WakeReason::SessionLocked),
@@ -251,13 +353,13 @@ impl<A: AuditSink> ResidentController<A> {
             }
             if elapsed >= LIVE_MS || clock.unix_ms.saturating_sub(previous_wall) >= LIVE_MS {
                 // A long gap or forward wall-clock jump can expire a pending sample.
-                desktop.clear();
+                desktop.clear_observations();
             }
         }
         desktop.last_poll = Some((monotonic_ms, clock.unix_ms));
         let batch = desktop.adapter.poll(monotonic_ms, clock.unix_ms, selection);
         let Ok(batch) = batch else {
-            desktop.clear();
+            desktop.clear_observations();
             return Err(Error::Unavailable);
         };
         let mut inserted = 0;
@@ -284,7 +386,7 @@ impl<A: AuditSink> ResidentController<A> {
                 Ok(false) => {}
                 Err(error) => {
                     if let Some(desktop) = &mut self.desktop {
-                        desktop.clear();
+                        desktop.clear_observations();
                     }
                     return Err(error);
                 }
@@ -306,7 +408,6 @@ mod tests {
     use super::*;
     use crate::resident::{Pause, synthetic::CLOCK};
     use cyberspine_store::SummaryCategory;
-    use std::collections::VecDeque;
 
     #[derive(Default)]
     struct Samples {
@@ -426,7 +527,11 @@ mod tests {
         ] {
             let ms = tick * 1_000;
             assert_eq!(host.poll_with_session(at(ms), ms, session).unwrap(), 0);
-            assert_eq!(host.desktop_status().wake_decision, Some(reason));
+            let status = host.desktop_status();
+            assert_eq!(status.wake_decision, Some(reason));
+            assert_eq!(status.pending_escalations, 0);
+            assert_eq!(status.cleared_escalations, 2);
+            assert_eq!(status.last_escalation_sequence, Some(2));
             assert_eq!(reason.decision(), "quiet");
         }
         host.pause(at(13_000), Pause::Sensing);
@@ -437,6 +542,142 @@ mod tests {
             0
         );
         assert_eq!(host.desktop_status().wake_decision, Some(ResidentInactive));
+    }
+
+    #[test]
+    fn escalation_coalesces_across_a_drain_and_rearms_on_quiet() {
+        use WakeReason::*;
+
+        const CANARY: &str = "Private-Canary.exe";
+        let source = Samples {
+            apps: [CANARY, "B.exe", "B.exe", "C.exe", "C.exe"].into(),
+            idle: [0; 5].into(),
+        };
+        let mut host = ResidentController::start_with_desktop(
+            CLOCK,
+            vec![],
+            source,
+            PollSelection {
+                foreground: true,
+                idle: true,
+            },
+        )
+        .unwrap();
+        for (tick, reason, pending, sequence, suppressed) in [
+            (0, NoWake, 0, None, 0),
+            (1, ActiveForeground, 1, Some(1), 0),
+            (2, ActiveForeground, 0, Some(1), 1),
+            (3, NoWake, 0, Some(1), 1),
+            (4, ActiveForeground, 1, Some(2), 1),
+        ] {
+            let ms = tick * 1_000;
+            host.poll_with_session(at(ms), ms, Session::Unlocked)
+                .unwrap();
+            let status = host.desktop_status();
+            assert_eq!(status.wake_decision, Some(reason), "poll {tick}");
+            assert_eq!(status.pending_escalations, pending);
+            assert_eq!(status.last_escalation_sequence, sequence);
+            assert_eq!(status.suppressed_escalation_polls, suppressed);
+            assert!(!format!("{status:?}").contains(CANARY));
+            if pending == 1 {
+                assert_eq!(host.desktop_status(), status);
+                let drained = host.drain_escalation_intents();
+                assert!(!format!("{drained:?}").contains(CANARY));
+                assert_eq!(
+                    drained,
+                    [EscalationIntent {
+                        sequence: sequence.unwrap(),
+                        reason,
+                        resident_state: State::Running,
+                    }]
+                );
+                assert!(host.drain_escalation_intents().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pause_and_unknown_session_clear_pending_intents() {
+        for pause in [Some(Pause::Sensing), Some(Pause::Full), None] {
+            let source = Samples {
+                apps: ["A.exe"; 4].into(),
+                idle: [0; 4].into(),
+            };
+            let mut host = ResidentController::start_with_desktop(
+                CLOCK,
+                vec![],
+                source,
+                PollSelection {
+                    foreground: true,
+                    idle: true,
+                },
+            )
+            .unwrap();
+            for ms in [0, 1_000] {
+                host.poll_with_session(at(ms), ms, Session::Unlocked)
+                    .unwrap();
+            }
+            assert_eq!(host.desktop_status().pending_escalations, 1);
+            if let Some(mode) = pause {
+                host.pause(at(1_200), mode);
+            } else {
+                // Session loss applies before the sampling interval elapses.
+                host.poll_with_session(at(1_200), 1_200, Session::Unknown)
+                    .unwrap();
+            }
+            let status = host.desktop_status();
+            assert_eq!(status.pending_escalations, 0);
+            assert_eq!(status.last_escalation_sequence, Some(1));
+            assert_eq!(status.cleared_escalations, 1);
+            assert!(host.drain_escalation_intents().is_empty());
+            if pause.is_some() {
+                host.poll_with_session(at(1_300), 1_300, Session::Unlocked)
+                    .unwrap();
+                host.resume(at(1_400));
+            }
+            for ms in [2_000, 3_000] {
+                host.poll_with_session(at(ms), ms, Session::Unlocked)
+                    .unwrap();
+            }
+            let status = host.desktop_status();
+            assert_eq!(status.pending_escalations, 1);
+            assert_eq!(status.last_escalation_sequence, Some(2));
+
+            // Emergency revocation sees the clock rollback before shutdown.
+            host.stop(at(2_900));
+            assert_eq!(host.policy().state(), State::Stopped);
+            let status = host.desktop_status();
+            assert_eq!(status.pending_escalations, 0);
+            assert_eq!(status.cleared_escalations, 2);
+            assert!(host.drain_escalation_intents().is_empty());
+        }
+    }
+
+    #[test]
+    fn escalation_overflow_evicts_the_oldest_and_keeps_drain_order() {
+        let source = Samples::default();
+        let mut host =
+            ResidentController::start_with_desktop(CLOCK, vec![], source, PollSelection::default())
+                .unwrap();
+        let outbox = &mut host.desktop.as_mut().unwrap().outbox;
+        for _ in 0..ESCALATION_CAPACITY + 2 {
+            outbox.observe(WakeReason::ActiveForeground);
+            outbox.observe(WakeReason::NoWake);
+        }
+        let status = host.desktop_status();
+        assert_eq!(status.pending_escalations, ESCALATION_CAPACITY);
+        assert_eq!(status.dropped_escalations, 2);
+        assert_eq!(status.cleared_escalations, 0);
+        let last = ESCALATION_CAPACITY as u64 + 2;
+        assert_eq!(status.last_escalation_sequence, Some(last));
+        let sequences: Vec<_> = host
+            .drain_escalation_intents()
+            .into_iter()
+            .map(|intent| intent.sequence)
+            .collect();
+        assert_eq!(sequences, (3..=last).collect::<Vec<_>>());
+        assert_eq!(host.desktop_status().last_escalation_sequence, Some(last));
+        assert!(host.drain_escalation_intents().is_empty());
     }
 
     #[test]

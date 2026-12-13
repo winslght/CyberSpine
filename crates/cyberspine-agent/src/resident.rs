@@ -241,7 +241,7 @@ impl<A: AuditSink> ResidentController<A> {
         // Pause/resume invalidates outstanding reads even at the same settings revision.
         if was_running && self.policy.state() != State::Running {
             if let Some(desktop) = &mut self.desktop {
-                desktop.clear();
+                desktop.fail_quiet();
             }
             for epoch in self.generations.sources.values_mut() {
                 *epoch = Default::default();
