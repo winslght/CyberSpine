@@ -38,21 +38,23 @@ The last row for a duplicate ID wins. A new snapshot replaces the timeline.
 
 ## Latest closed-loop episode
 
-Pass the latest episode with `Shell::apply_with_episode` and render
-`ShellView::latest_episode.lines()`. The episode follows the same sequence
-as the rest of the snapshot. A newer snapshot without episode data clears
+When journal data is available, select the latest row in creation order
+with `journal.rows().next_back()` and pass it to
+`cyberspine_ui::shell::episode::journal_episode_lines`. Render the resulting
+lines in the status area with the same snapshot sequence as the rest of
+the status. An empty journal displays “No episode recorded”. The heading
+uses the journal's completeness. The eight stage lines use fixed labels
+and include the recorded Unix minute only when there is an observation.
+An absent execution stage displays “Not recorded”. A bare execution
+observation identifies the missing receipt. A recorded limb outcome
+displays “Completed”, “Failed”, “Unknown” or “Not run” independently of the
+journal result. The projection carries no identifiers or payloads.
+
+The existing shell snapshot accepts `LatestEpisode` through
+`Shell::apply_with_episode`. A newer snapshot without episode data clears
 the previous episode. Before the first snapshot, the preview shows “No
 data (not connected)”. Use “Loop not run yet” only when the source can
 affirm that the loop has yet to run.
-
-The task 092 journal projection is public, but the UI crate has no
-journal dependency. The UI model mirrors its eight stages, from
-`sensed` through `result`. A caller with both types can select the latest
-row in journal creation order and pass only its stage states. Map each
-stage independently. An absent observation stays Unknown, including when a
-later stage has been observed. Complete describes stage coverage. Failed,
-stopped and denied outcomes retain their own labels. The view carries
-no timestamps, identifiers or payloads.
 
 The standalone GPUI preview starts disconnected. Live resident episode
 delivery is pending.
