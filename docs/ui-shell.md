@@ -91,9 +91,11 @@ may still finish, and discarded replies increment a counter.
 
 Render answer text and context counters only from `AskPhase::Answered`.
 The model refuses blank answers, answers over 8192 UTF-8 bytes, and answers
-with control or directional-formatting characters, including newlines and
-tabs. A refused answer leaves the request waiting until expiry or another
-explicit transition. Other outcomes use fixed local labels.
+with control (other than newline/tab formatting) or directional-formatting
+characters. A refused matching answer is terminal (`AskPhase::InvalidAnswer`
+with a fixed label): the server sends one reply per request, so the model
+must not stay in `Submitting` waiting for a second reply. Other outcomes use
+fixed local labels.
 
 ## Unverified Windows host work
 

@@ -75,6 +75,10 @@ pub enum AskPhase {
     Unavailable,
     Stale,
     CancelledLocally,
+    /// The matching reply arrived but its answer failed display checks.
+    /// Terminal: the server sends one reply per request, so staying in
+    /// `Submitting` would wait for a second reply that never comes.
+    InvalidAnswer,
 }
 
 impl AskPhase {
@@ -92,6 +96,7 @@ impl AskPhase {
             Self::Unavailable => "Ask unavailable",
             Self::Stale => "Ask is stale",
             Self::CancelledLocally => "Stopped waiting. The request may still finish.",
+            Self::InvalidAnswer => "The answer could not be displayed",
         }
     }
 }
@@ -234,10 +239,12 @@ impl AskState {
 
         self.phase = match reply {
             AskReply::Answered(answer) => {
+                // `\n` and `\t` are ordinary answer formatting (the app layer
+                // allows them too); other controls and bidi/format marks are not.
                 if answer.text.len() > MAX_ANSWER_BYTES
                     || answer.text.trim().is_empty()
                     || answer.text.chars().any(|c| {
-                        c.is_control()
+                        (c.is_control() && c != '\n' && c != '\t')
                             || matches!(
                                 c,
                                 '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
@@ -245,6 +252,7 @@ impl AskState {
                             )
                     })
                 {
+                    self.phase = AskPhase::InvalidAnswer;
                     return Err(AskError::InvalidAnswer);
                 }
                 AskPhase::Answered(answer)

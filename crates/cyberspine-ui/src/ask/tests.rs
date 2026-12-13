@@ -196,7 +196,8 @@ fn matching_error_replies_map_to_fixed_labels() {
 
 #[test]
 fn display_refuses_directional_controls_and_overlong_answers() {
-    let mut state = submitting();
+    // A refused matching reply is terminal: one reply per request, so the
+    // model must leave Submitting instead of waiting for a second reply.
     for text in [
         "",
         " \u{2003} ",
@@ -205,23 +206,32 @@ fn display_refuses_directional_controls_and_overlong_answers() {
         "fake\u{200f}answer",
         "fake\u{001b}answer",
         "fake\u{0085}answer",
-        "fake\nanswer",
-        "fake\tanswer",
+        "fake\ranswer",
     ] {
+        let mut state = submitting();
         assert_eq!(
             state.receive_reply(7, answer(text), 101),
             Err(AskError::InvalidAnswer)
         );
-        assert_eq!(state, submitting());
+        assert_eq!(state.phase(), &AskPhase::InvalidAnswer);
+        assert_eq!(state.phase().label(), "The answer could not be displayed");
     }
     let limit = "é".repeat(4096);
+    let mut state = submitting();
     assert_eq!(
         state.receive_reply(7, answer(format!("{limit}a")), 101),
         Err(AskError::InvalidAnswer)
     );
-    assert_eq!(state, submitting());
+    assert_eq!(state.phase(), &AskPhase::InvalidAnswer);
+    let mut state = submitting();
     state.receive_reply(7, answer(limit.clone()), 101).unwrap();
     assert!(matches!(state.phase(), AskPhase::Answered(answer) if answer.text == limit));
+    // Ordinary multiline/tab formatting is displayable, matching the app layer.
+    let mut state = submitting();
+    state
+        .receive_reply(7, answer("line one\n\tline two"), 101)
+        .unwrap();
+    assert!(matches!(state.phase(), AskPhase::Answered(_)));
 }
 
 #[test]
