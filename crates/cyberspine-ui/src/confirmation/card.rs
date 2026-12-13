@@ -1,4 +1,7 @@
-//! Read-only projection of an open-workspace confirmation.
+//! Read-only confirmation cards, including cards from the coarse review feed.
+#[path = "card/feed.rs"]
+pub mod feed;
+
 use super::ActionKind;
 use super::review::{ReviewState, ReviewView};
 use cyberspine_core::review::Outcome;
@@ -19,6 +22,7 @@ pub enum CardInput<'review, 'name> {
 pub enum CardStatus {
     NoPending,
     Unavailable,
+    Stale,
     Pending,
     Dismissed,
     Expired,
@@ -30,6 +34,7 @@ impl CardStatus {
         match self {
             Self::NoPending => "No pending reviews",
             Self::Unavailable => "Pending reviews unavailable",
+            Self::Stale => "Pending review feed is stale",
             Self::Pending => "Awaiting review",
             Self::Dismissed => "Review dismissed",
             Self::Expired => "Review expired",
@@ -41,6 +46,7 @@ impl CardStatus {
         match self {
             Self::NoPending => "暂无待确认动作",
             Self::Unavailable => "待确认动作状态不可用",
+            Self::Stale => "待确认动作列表已过期",
             Self::Pending => "等待确认",
             Self::Dismissed => "已忽略",
             Self::Expired => "确认已过期",
