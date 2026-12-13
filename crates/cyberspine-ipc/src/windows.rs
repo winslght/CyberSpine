@@ -151,12 +151,27 @@ impl Listener for PipeListener {
     }
 
     fn accept(&self) -> io::Result<(Role, Connection)> {
+        self.accept_with_priority(Role::Ui)
+    }
+
+    fn accept_for_serve(&self) -> io::Result<(Role, Connection)> {
+        self.accept_with_priority(Role::Mcp)
+    }
+}
+
+impl PipeListener {
+    fn accept_with_priority(&self, preferred: Role) -> io::Result<(Role, Connection)> {
         let endpoints = self
             .endpoints
             .lock()
             .map_err(|_| io::Error::other("IPC listener unavailable"))?;
+        let [ui, mcp] = &*endpoints;
+        let endpoints = match preferred {
+            Role::Ui => [ui, mcp],
+            Role::Mcp => [mcp, ui],
+        };
         loop {
-            for (role, file) in endpoints.iter() {
+            for (role, file) in endpoints {
                 // Only the listener can issue a new reference. A live exchange
                 // owns the instance until Drop has disconnected it.
                 if Arc::strong_count(file) != 1 {
