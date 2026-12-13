@@ -1,5 +1,6 @@
 use cyberspine_cognition::wake_gate::{
-    Activity, CoarseContext, CoarseDecision, Connectivity, Power, SessionLock, WakeReason,
+    Activity, CoalescedCount, CoarseContext, CoarseDecision, Connectivity, Power, SessionLock,
+    WakeExplanation, WakeReason,
 };
 use cyberspine_cognition::*;
 use cyberspine_core::{Availability, ContextSnapshot, Fact, Hypothesis, PrivacyLevel};
@@ -272,6 +273,104 @@ fn escalation_with_unknown_session_reports_the_missing_observation() {
         explanation.unwrap().reason(),
         WakeReason::SessionLockUnknown
     );
+}
+
+#[test]
+fn coarse_idle_buckets_gate_top_brain_calls() {
+    let current = snapshot("high");
+    let unlocked = CoarseContext {
+        session_lock: SessionLock::Unlocked,
+        connectivity: Connectivity::Online,
+        power: Power::Ac,
+        ..CoarseContext::default()
+    };
+    for (bucket, urgent, locked, expected_code) in [
+        ("active", false, false, None),
+        ("1-5m", false, false, None),
+        ("5-30m", false, false, None),
+        ("30m+", false, false, Some("long_idle_suppressed")),
+        ("30m+", true, false, None),
+        ("unknown", false, false, None),
+        ("30m+", false, true, Some("locked_suppressed")),
+        ("30m+", true, true, Some("locked_suppressed")),
+        ("unknown", false, true, Some("locked_suppressed")),
+    ] {
+        let (mut state, mut mind, mut brain) = setup();
+        let context = CoarseContext {
+            activity: Activity::from_idle_bucket(bucket),
+            ..unlocked
+        };
+        let context = if locked {
+            CoarseContext {
+                session_lock: SessionLock::Locked,
+                ..context
+            }
+        } else {
+            context
+        };
+        let (step, explanation) = state
+            .step_with_context(0, &current, &mut mind, &mut brain, context, urgent)
+            .unwrap();
+        assert_eq!(
+            explanation.map(|value| value.reason().code()),
+            expected_code,
+            "{bucket}, urgent={urgent}, locked={locked}"
+        );
+        if let Some(code) = expected_code {
+            assert_eq!(step.outcome, Outcome::Suppressed);
+            assert_eq!(brain.calls, 0);
+            assert_eq!(
+                explanation,
+                Some(WakeExplanation::from_code(code, CoalescedCount::None))
+            );
+        } else {
+            assert!(matches!(step.outcome, Outcome::Escalated(_)));
+            assert_eq!(brain.calls, 1);
+        }
+    }
+}
+
+#[test]
+fn unknown_idle_preserves_fallback_decisions_with_a_payload_free_reason() {
+    let activity = Activity::from_idle_bucket("unknown");
+    assert_eq!(activity, Activity::IdleBucketUnknown);
+    assert_eq!(Activity::from_idle_bucket("unrecognized"), activity);
+    let context = CoarseContext {
+        activity,
+        session_lock: SessionLock::Unlocked,
+        power: Power::Battery,
+        ..CoarseContext::default()
+    };
+    let offline = CoarseContext {
+        connectivity: Connectivity::Offline,
+        ..context
+    };
+    assert_eq!(
+        context.decide_escalation(false, 99),
+        (CoarseDecision::Suppress, WakeReason::IdleBucketUnknown)
+    );
+    assert_eq!(
+        offline.decide_escalation(true, 1_000),
+        (CoarseDecision::Defer, WakeReason::IdleBucketUnknown)
+    );
+    assert_eq!(
+        context.decide_escalation(false, 100).0,
+        CoarseDecision::AllowEscalation
+    );
+
+    let (mut state, mut mind, mut brain) = setup();
+    state
+        .step_with_context(0, &snapshot("high"), &mut mind, &mut brain, context, false)
+        .unwrap();
+    let (step, explanation) = state
+        .step_with_context(1, &snapshot("low"), &mut mind, &mut brain, context, false)
+        .unwrap();
+    assert_eq!(step.outcome, Outcome::Suppressed);
+    assert_eq!(brain.calls, 1);
+    let reason = explanation.unwrap();
+    assert_eq!(reason.reason().code(), "idle_bucket_unknown");
+    assert_eq!(reason.coalesced_count(), CoalescedCount::None);
+    assert!(reason.line().starts_with("[idle_bucket_unknown] "));
 }
 
 #[test]

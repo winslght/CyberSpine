@@ -16,6 +16,7 @@ pub enum WakeReason {
     LockedSuppressed,
     SessionLockUnknown,
     LongIdleSuppressed,
+    IdleBucketUnknown,
     BatteryThreshold,
     CoarseContextClear,
     Unknown,
@@ -45,6 +46,7 @@ impl WakeReason {
             LockedSuppressed,
             SessionLockUnknown,
             LongIdleSuppressed,
+            IdleBucketUnknown,
             BatteryThreshold,
             CoarseContextClear,
         ]
@@ -104,6 +106,10 @@ impl WakeReason {
                 "long_idle_suppressed",
                 "Suppressed a non-urgent escalation after prolonged idle",
             ),
+            IdleBucketUnknown => (
+                "idle_bucket_unknown",
+                "Existing checks withheld escalation with the idle bucket unknown",
+            ),
             BatteryThreshold => (
                 "battery_threshold",
                 "Suppressed escalation below the battery confidence threshold",
@@ -134,7 +140,7 @@ pub struct WakeExplanation {
 }
 
 impl WakeExplanation {
-    pub(super) fn new(reason: WakeReason, coalesced: u16) -> Self {
+    pub(crate) fn new(reason: WakeReason, coalesced: u16) -> Self {
         let coalesced = match coalesced {
             0 => CoalescedCount::None,
             1 => CoalescedCount::One,
@@ -175,6 +181,7 @@ impl WakeExplanation {
                 | WakeReason::LockedSuppressed
                 | WakeReason::SessionLockUnknown
                 | WakeReason::LongIdleSuppressed
+                | WakeReason::IdleBucketUnknown
                 | WakeReason::BatteryThreshold
         ) {
             return format!("[{code}] {description}.");
