@@ -97,10 +97,26 @@ impl Code {
     }
 }
 
+/// Closed, payload-free outcomes for the limb stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimbOutcome {
+    Completed,
+    Failed,
+    Unknown,
+    NotRun,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageState {
     Unknown,
-    Observed { bucket: MinuteBucket, code: Code },
+    Observed {
+        bucket: MinuteBucket,
+        code: Code,
+    },
+    LimbOutcome {
+        bucket: MinuteBucket,
+        outcome: LimbOutcome,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,16 +128,26 @@ pub enum Completeness {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpisodeRow {
     stages: [StageState; Stage::ALL.len()],
+    limb_outcome: Option<(MinuteBucket, LimbOutcome)>,
 }
 
 impl EpisodeRow {
     pub fn stage(&self, stage: Stage) -> StageState {
+        if stage == Stage::Executed
+            && let Some((bucket, outcome)) = self.limb_outcome
+        {
+            return StageState::LimbOutcome { bucket, outcome };
+        }
         self.stages[stage as usize]
     }
 
-    /// Complete means that every stage has an observation.
+    /// Complete means every stage has evidence, including a known limb outcome.
     pub fn completeness(&self) -> Completeness {
-        if self.stages.contains(&StageState::Unknown) {
+        if matches!(self.limb_outcome, None | Some((_, LimbOutcome::Unknown)))
+            || Stage::ALL
+                .into_iter()
+                .any(|stage| self.stage(stage) == StageState::Unknown)
+        {
             Completeness::Incomplete
         } else {
             Completeness::Complete
@@ -138,6 +164,9 @@ impl fmt::Display for EpisodeRow {
                 StageState::Unknown => f.write_str("Unknown")?,
                 StageState::Observed { bucket, code } => {
                     write!(f, "{code:?}@{}m", bucket.unix_minute())?;
+                }
+                StageState::LimbOutcome { bucket, outcome } => {
+                    write!(f, "{outcome:?}@{}m", bucket.unix_minute())?;
                 }
             }
         }
@@ -171,6 +200,7 @@ impl EpisodeJournal {
             id,
             EpisodeRow {
                 stages: [StageState::Unknown; Stage::ALL.len()],
+                limb_outcome: None,
             },
         ));
         Ok(id)
@@ -184,11 +214,10 @@ impl EpisodeJournal {
         bucket: MinuteBucket,
         code: Code,
     ) -> Result<(), WriteError> {
-        let (_, row) = self
-            .episodes
-            .iter_mut()
-            .find(|(candidate, _)| *candidate == id)
-            .ok_or(WriteError::UnknownEpisode)?;
+        let row = self.row_mut(id)?;
+        if code == Code::Executed && matches!(row.limb_outcome, Some((_, LimbOutcome::NotRun))) {
+            return Err(WriteError::ConflictingObservation);
+        }
         let slot = &mut row.stages[code.stage() as usize];
         let observed = StageState::Observed { bucket, code };
         if *slot != StageState::Unknown && *slot != observed {
@@ -198,9 +227,39 @@ impl EpisodeJournal {
         Ok(())
     }
 
+    /// Records the closed outcome from a validated limb receipt or an explicit
+    /// caller decision that the limb was skipped. The caller binds the evidence
+    /// to this episode and supplies its observation minute.
+    /// Repeating an identical bucket and outcome is idempotent.
+    pub fn record_limb_receipt(
+        &mut self,
+        id: EpisodeId,
+        bucket: MinuteBucket,
+        outcome: LimbOutcome,
+    ) -> Result<(), WriteError> {
+        let row = self.row_mut(id)?;
+        let receipt = (bucket, outcome);
+        if row.limb_outcome.is_some_and(|existing| existing != receipt)
+            || (outcome == LimbOutcome::NotRun
+                && row.stages[Stage::Executed as usize] != StageState::Unknown)
+        {
+            return Err(WriteError::ConflictingObservation);
+        }
+        row.limb_outcome = Some(receipt);
+        Ok(())
+    }
+
     /// Returns one row per retained episode in episode creation order.
     pub fn rows(&self) -> impl DoubleEndedIterator<Item = &EpisodeRow> + ExactSizeIterator {
         self.episodes.iter().map(|(_, row)| row)
+    }
+
+    fn row_mut(&mut self, id: EpisodeId) -> Result<&mut EpisodeRow, WriteError> {
+        self.episodes
+            .iter_mut()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, row)| row)
+            .ok_or(WriteError::UnknownEpisode)
     }
 }
 
@@ -249,11 +308,135 @@ mod tests {
 
         journal.record(id, bucket, Code::Sensed).unwrap();
         let row = journal.rows().next().unwrap();
-        assert_eq!(row.completeness(), Completeness::Complete);
+        assert_eq!(row.completeness(), Completeness::Incomplete);
         for (stage, code) in Stage::ALL.into_iter().zip(codes) {
             assert_eq!(row.stage(stage), StageState::Observed { bucket, code });
         }
+
+        journal
+            .record_limb_receipt(id, bucket, LimbOutcome::Completed)
+            .unwrap();
+        let row = journal.rows().next().unwrap();
+        assert_eq!(row.completeness(), Completeness::Complete);
+        assert!(
+            row.to_string()
+                .ends_with(" | executed=Completed@1m | result=Succeeded@1m")
+        );
         assert_eq!(bucket.unix_minute(), 1);
+    }
+
+    #[test]
+    fn a_receipt_projects_only_its_outcome_and_leaves_other_stages_unknown() {
+        for (outcome, label) in [
+            (LimbOutcome::Completed, "Completed"),
+            (LimbOutcome::Failed, "Failed"),
+            (LimbOutcome::Unknown, "Unknown"),
+            (LimbOutcome::NotRun, "NotRun"),
+        ] {
+            let mut journal = EpisodeJournal::default();
+            let id = journal.start().unwrap();
+            let bucket = MinuteBucket::from_unix_ms(119_999);
+            journal.record_limb_receipt(id, bucket, outcome).unwrap();
+            let row = journal.rows().next().unwrap();
+            assert_eq!(row.completeness(), Completeness::Incomplete);
+            assert_eq!(
+                row.stage(Stage::Executed),
+                StageState::LimbOutcome { bucket, outcome }
+            );
+            assert!(
+                row.to_string()
+                    .ends_with(&format!(" | executed={label}@1m | result=Unknown"))
+            );
+            for stage in Stage::ALL
+                .into_iter()
+                .filter(|stage| *stage != Stage::Executed)
+            {
+                assert_eq!(row.stage(stage), StageState::Unknown);
+            }
+        }
+    }
+
+    #[test]
+    fn completeness_distinguishes_known_dispositions_from_an_unknown_receipt() {
+        for (outcome, completeness) in [
+            (LimbOutcome::Failed, Completeness::Complete),
+            (LimbOutcome::Unknown, Completeness::Incomplete),
+            (LimbOutcome::NotRun, Completeness::Complete),
+        ] {
+            let mut journal = EpisodeJournal::default();
+            let id = journal.start().unwrap();
+            let bucket = MinuteBucket::from_unix_ms(0);
+            for code in [
+                Code::Sensed,
+                Code::WakeEscalate,
+                Code::BriefSent,
+                Code::PlanReceived,
+                Code::ActionProposed,
+                Code::Rejected,
+                Code::Stopped,
+            ] {
+                journal.record(id, bucket, code).unwrap();
+            }
+            journal.record_limb_receipt(id, bucket, outcome).unwrap();
+            assert_eq!(journal.rows().next().unwrap().completeness(), completeness);
+        }
+    }
+
+    #[test]
+    fn receipts_reject_conflicts_and_foreign_handles() {
+        let mut journal = EpisodeJournal::default();
+        let id = journal.start().unwrap();
+        let foreign_id = EpisodeJournal::default().start().unwrap();
+        let bucket = MinuteBucket::from_unix_ms(60_000);
+        journal
+            .record_limb_receipt(id, bucket, LimbOutcome::Failed)
+            .unwrap();
+        journal
+            .record_limb_receipt(id, MinuteBucket::from_unix_ms(119_999), LimbOutcome::Failed)
+            .unwrap();
+        assert_eq!(
+            journal.record_limb_receipt(id, bucket, LimbOutcome::Completed),
+            Err(WriteError::ConflictingObservation)
+        );
+        assert_eq!(
+            journal.record_limb_receipt(
+                id,
+                MinuteBucket::from_unix_ms(120_000),
+                LimbOutcome::Failed
+            ),
+            Err(WriteError::ConflictingObservation)
+        );
+        assert_eq!(
+            journal.record_limb_receipt(foreign_id, bucket, LimbOutcome::Completed),
+            Err(WriteError::UnknownEpisode)
+        );
+        assert_eq!(
+            journal.rows().next().unwrap().stage(Stage::Executed),
+            StageState::LimbOutcome {
+                bucket,
+                outcome: LimbOutcome::Failed
+            }
+        );
+    }
+
+    #[test]
+    fn execution_and_not_run_conflict_in_either_order() {
+        let mut journal = EpisodeJournal::default();
+        let executed = journal.start().unwrap();
+        let skipped = journal.start().unwrap();
+        let bucket = MinuteBucket::from_unix_ms(0);
+        journal.record(executed, bucket, Code::Executed).unwrap();
+        journal
+            .record_limb_receipt(skipped, bucket, LimbOutcome::NotRun)
+            .unwrap();
+        assert_eq!(
+            journal.record_limb_receipt(executed, bucket, LimbOutcome::NotRun),
+            Err(WriteError::ConflictingObservation)
+        );
+        assert_eq!(
+            journal.record(skipped, bucket, Code::Executed),
+            Err(WriteError::ConflictingObservation)
+        );
     }
 
     #[test]
@@ -299,6 +482,10 @@ mod tests {
         let newest = journal.start().unwrap();
         assert_eq!(
             journal.record(oldest, bucket, Code::Stopped),
+            Err(WriteError::UnknownEpisode)
+        );
+        assert_eq!(
+            journal.record_limb_receipt(oldest, bucket, LimbOutcome::Completed),
             Err(WriteError::UnknownEpisode)
         );
         journal.record(newest, bucket, Code::WakeQuiet).unwrap();

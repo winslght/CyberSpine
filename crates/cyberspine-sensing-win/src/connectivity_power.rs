@@ -1,3 +1,4 @@
+use crate::{WifiConnectivity, poll_wifi_connectivity};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,9 +53,14 @@ pub fn poll_connectivity_power() -> ConnectivityPowerSnapshot {
     }
 }
 
-/// Poll WiFi alone. Currently returns unknown because WLAN bindings are not enabled.
+/// Poll Wi-Fi alone in the existing boolean form. Call only after caller opt-in.
+/// Use [`poll_wifi_connectivity`] to preserve the reason for an unknown reading.
 pub fn poll_wifi_connected() -> Option<bool> {
-    None
+    match poll_wifi_connectivity() {
+        WifiConnectivity::Connected => Some(true),
+        WifiConnectivity::NotConnected => Some(false),
+        WifiConnectivity::Unknown(_) => None,
+    }
 }
 
 /// Poll power alone. The Win32 call is unverified on a native Windows device.
@@ -143,7 +149,7 @@ mod tests {
     #[test]
     fn debug_and_json_contain_only_coarse_facts() {
         let snapshot = ConnectivityPowerSnapshot {
-            wifi_connected: poll_wifi_connected(),
+            wifi_connected: None,
             power: coarse_power(status(0, 0, 57)),
         };
         assert_eq!(
@@ -178,10 +184,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires a native Windows device and manual comparison with its power source"]
+    #[ignore = "requires a native Windows device and manual comparison with Wi-Fi and power state"]
     fn windows_connectivity_power_probe() {
-        let snapshot = poll_connectivity_power();
-        assert_eq!(snapshot.wifi_connected, None);
-        println!("{}", snapshot.to_json());
+        println!("Wi-Fi = {:?}", poll_wifi_connectivity());
+        println!("Power = {:?}", poll_power());
     }
 }

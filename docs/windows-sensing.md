@@ -70,6 +70,33 @@ names may themselves be identifying, so core excludes them from context.
   return unavailable with an empty object. Missing input never implies zero,
   unlocked, or user inactivity.
 
+## On-demand Wi-Fi snapshot
+
+Call `poll_wifi_connectivity() -> WifiConnectivity` after the caller grants
+Wi-Fi permission. One enabled interface in the connected state yields
+`Connected`. A successful empty list or a list of explicitly disconnected
+interfaces yields `NotConnected`. Any other state without a connected
+interface yields `Unknown(IndeterminateState)`. A failure to open the WLAN
+client or obtain the interface list yields `Unknown(ApiFailure)`. Non-Windows builds return
+`Unknown(Unsupported)`. The existing `poll_wifi_connected()` maps these
+outcomes to `Some(true)`, `Some(false)`, and `None` respectively.
+
+The poll enables `Win32_NetworkManagement_WiFi` on the existing `windows-sys`
+dependency. It opens a client handle, reads only `isState` from
+[WlanEnumInterfaces](https://learn.microsoft.com/windows/win32/api/wlanapi/nf-wlanapi-wlanenuminterfaces),
+frees the interface list, and closes the handle. Interface identifiers and
+descriptions are ignored. The poll performs no scans or connection-attribute
+queries and reads no SSID, BSSID, IP, MAC, signal strength, profile names, or
+network payload. The snapshot covers Wi-Fi association only. Ethernet, VPN,
+and Internet reachability are outside its scope.
+
+Windows compilation, linkage, and runtime for the Wi-Fi poll are unverified.
+On a Windows test device, run
+`cargo test -p cyberspine-sensing-win windows_connectivity_power_probe -- --ignored --nocapture`
+with consent. Compare the result while connected, manually disconnected, and
+with the adapter disabled or WLAN service unavailable. Include a check with
+Windows location consent off and record only the coarse outcome.
+
 ## Evidence and next real-PC run
 
 Linux x86_64, rustc 1.100.1 (20ddd0171 2026-11-25). Only
