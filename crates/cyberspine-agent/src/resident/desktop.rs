@@ -36,6 +36,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_MS: i64 = 5_000;
 const RETENTION_INTERVAL_MS: i64 = 60_000;
 const ESCALATION_CAPACITY: usize = 16;
+const DEFAULT_FOCUS_DAY_OFFSET_MINUTES: i16 = 480; // Beijing (UTC+08:00).
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopStatus {
@@ -319,7 +320,9 @@ impl<A: AuditSink> ResidentController<A> {
         };
         host.desktop = Some(Desktop {
             long_idle,
-            perception: Perception::default(),
+            perception: Perception::with_focus_day_boundary_offset(
+                DEFAULT_FOCUS_DAY_OFFSET_MINUTES,
+            ),
             adapter: DesktopAdapter::new(source, POLL_INTERVAL.as_millis() as i64, 30, 120)
                 .map_err(|_| Error::Unavailable)?,
             last_poll: None,
@@ -375,7 +378,7 @@ impl<A: AuditSink> ResidentController<A> {
         }
     }
 
-    /// Coarse lower bounds for the trusted local host's current day. Coverage
+    /// Coarse lower bounds for the current Beijing calendar day (UTC+08:00). Coverage
     /// starts at the first known sample and ends at a break or stale poll.
     /// Reading adds no credit, and days with no known samples return NoData.
     pub fn daily_focus(&self, clock: Clock) -> DailyFocusSummary {
@@ -984,16 +987,16 @@ mod tests {
     }
 
     #[test]
-    fn daily_focus_rolls_over_at_the_callers_local_midnight() {
+    fn daily_focus_rolls_over_at_beijing_midnight_with_a_utc_clock() {
         let at = |ms| Clock {
             unix_ms: 57_600_000 + ms,
-            offset_minutes_east: 480,
+            offset_minutes_east: 0,
         };
         let mut host = ResidentController::start_with_desktop(
             at(-2_000),
             vec![],
             Samples {
-                idle: [0, 0, 0].into(),
+                idle: [0; 4].into(),
                 ..Samples::default()
             },
             IDLE_ONLY,
@@ -1003,15 +1006,13 @@ mod tests {
             host.poll_with_session(at(ms - 2_000), ms, Session::Unlocked)
                 .unwrap();
         }
-        assert_eq!(
-            host.daily_focus(at(-1_000)),
-            DailyFocusSummary::Summarized {
-                total_focus: Some(DurationBucket::UnderMinute),
-                longest_stretch: Some(DurationBucket::UnderMinute),
-                interruptions: InterruptionBucket::None,
-                has_unknown_gaps: false,
-            }
-        );
+        let credited = DailyFocusSummary::Summarized {
+            total_focus: Some(DurationBucket::UnderMinute),
+            longest_stretch: Some(DurationBucket::UnderMinute),
+            interruptions: InterruptionBucket::None,
+            has_unknown_gaps: false,
+        };
+        assert_eq!(host.daily_focus(at(-1_000)), credited);
         assert_eq!(host.daily_focus(at(0)), DailyFocusSummary::NoData);
         host.poll_with_session(at(0), 2_000, Session::Unlocked)
             .unwrap();
@@ -1024,6 +1025,9 @@ mod tests {
                 has_unknown_gaps: false,
             }
         );
+        host.poll_with_session(at(1_000), 3_000, Session::Unlocked)
+            .unwrap();
+        assert_eq!(host.daily_focus(at(1_000)), credited);
     }
 
     #[test]

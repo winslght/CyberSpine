@@ -31,6 +31,13 @@ pub(super) struct Perception {
 }
 
 impl Perception {
+    pub(super) fn with_focus_day_boundary_offset(offset_minutes_east: i16) -> Self {
+        Self {
+            focus: DailyFocus::with_day_boundary_offset(offset_minutes_east),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn daily_focus(&self, clock: Clock) -> DailyFocusSummary {
         self.focus.summary(clock)
     }

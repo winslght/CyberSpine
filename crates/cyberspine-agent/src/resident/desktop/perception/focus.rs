@@ -7,14 +7,9 @@ use cyberspine_sensing::activity::{
 const MINUTE_MS: u64 = 60_000;
 const SESSION_BREAK_MS: u64 = 5 * MINUTE_MS;
 
-fn local_day(clock: Clock) -> Option<i64> {
-    clock.valid_offset().then(|| {
-        (clock.unix_ms.div_euclid(60_000) + i64::from(clock.offset_minutes_east)).div_euclid(1440)
-    })
-}
-
 #[derive(Default)]
 pub(super) struct DailyFocus {
+    day_boundary_offset_minutes: i16,
     day: Option<i64>,
     observed: bool,
     previous: Option<(i64, i64, ActivityState)>,
@@ -27,8 +22,23 @@ pub(super) struct DailyFocus {
 }
 
 impl DailyFocus {
+    pub(super) fn with_day_boundary_offset(offset_minutes_east: i16) -> Self {
+        Self {
+            day_boundary_offset_minutes: offset_minutes_east,
+            ..Self::default()
+        }
+    }
+
+    fn local_day(&self, clock: Clock) -> Option<i64> {
+        // Keep invalid clock samples unavailable. The configured offset selects the day.
+        clock.valid_offset().then(|| {
+            (clock.unix_ms.div_euclid(60_000) + i64::from(self.day_boundary_offset_minutes))
+                .div_euclid(1440)
+        })
+    }
+
     pub(super) fn observe(&mut self, clock: Clock, tick: i64, state: ActivityState) {
-        let day = local_day(clock);
+        let day = self.local_day(clock);
         if day.is_none() {
             self.interrupt();
             return;
@@ -36,7 +46,7 @@ impl DailyFocus {
         if self.day != day {
             *self = Self {
                 day,
-                ..Self::default()
+                ..Self::with_day_boundary_offset(self.day_boundary_offset_minutes)
             };
         }
         if state == ActivityState::Unknown {
@@ -64,7 +74,7 @@ impl DailyFocus {
     }
 
     pub(super) fn summary(&self, clock: Clock) -> DailyFocusSummary {
-        if !self.observed || self.day != local_day(clock) {
+        if !self.observed || self.day != self.local_day(clock) {
             return DailyFocusSummary::NoData;
         }
         DailyFocusSummary::Summarized {
@@ -121,5 +131,23 @@ fn duration_bucket(duration_ms: u64) -> Option<DurationBucket> {
         MINUTE_MS..SESSION_BREAK_MS => Some(DurationBucket::OneToFiveMinutes),
         SESSION_BREAK_MS..THIRTY_MINUTES_MS => Some(DurationBucket::FiveToThirtyMinutes),
         _ => Some(DurationBucket::ThirtyMinutesOrMore),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_day_boundary_offset_uses_the_previous_calendar_day() {
+        let focus = DailyFocus::with_day_boundary_offset(-330);
+        let at = |unix_ms| Clock {
+            unix_ms,
+            offset_minutes_east: 0,
+        };
+        let midnight = 330 * 60_000;
+        assert_eq!(focus.local_day(at(midnight - 1)), Some(-1));
+        assert_eq!(focus.local_day(at(midnight)), Some(0));
+        assert_eq!(focus.local_day(at(midnight - 86_400_000)), Some(-1));
     }
 }
