@@ -141,6 +141,7 @@ impl Server {
             ui_token: Some(ui_token),
             timeout: FRAME_TIMEOUT,
             ask: None,
+            seen_asks: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -156,6 +157,7 @@ impl Server {
             ui_token: None,
             timeout: FRAME_TIMEOUT,
             ask: None,
+            seen_asks: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 }

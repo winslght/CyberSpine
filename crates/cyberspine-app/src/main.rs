@@ -194,6 +194,7 @@ fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
             query: "how is the synthetic power level".into(),
             include_context: true,
             deadline_ms: 5_000,
+            request_id: 1,
         },
     );
     let verified = host

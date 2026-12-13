@@ -25,7 +25,8 @@ pub mod windows;
 const VERSION: u8 = 1;
 // Bounded pre-auth frame: an Ask query may be 1024 bytes, plus JSON and
 // token overhead. The query itself is re-capped in `authorize`.
-const MAX_REQUEST: usize = 4096;
+const MAX_REQUEST: usize = 2048;
+const MAX_SEEN_ASK_IDS: usize = 1024;
 pub const MAX_ASK_QUERY_BYTES: usize = 1024;
 pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
@@ -46,6 +47,23 @@ struct Request {
     include_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deadline_ms: Option<u64>,
+    // Replay guard for Ask: required, nonzero, single-use per server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("version", &self.version)
+            .field("token", &"<redacted>")
+            .field("method", &self.method)
+            .field("query", &self.query.as_ref().map(|_| "<redacted>"))
+            .field("include_context", &self.include_context)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("request_id", &self.request_id)
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,14 +94,26 @@ enum View {
 /// single-flight, provider deadline and audit; IPC owns transport auth,
 /// size/deadline caps and payload-free transport audit only. The query
 /// is never written to any audit row by this crate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AskRequest {
     pub query: String,
     pub include_context: bool,
     pub deadline_ms: u64,
+    pub request_id: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for AskRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AskRequest")
+            .field("query", &"<redacted>")
+            .field("include_context", &self.include_context)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum AskReply {
     Answered {
         text: String,
@@ -94,6 +124,27 @@ pub enum AskReply {
     Busy,
     Unavailable,
     TimedOut,
+}
+
+impl std::fmt::Debug for AskReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answered {
+                context_used,
+                fields_dropped,
+                ..
+            } => f
+                .debug_struct("Answered")
+                .field("text", &"<redacted>")
+                .field("context_used", context_used)
+                .field("fields_dropped", fields_dropped)
+                .finish(),
+            Self::Denied => f.write_str("Denied"),
+            Self::Busy => f.write_str("Busy"),
+            Self::Unavailable => f.write_str("Unavailable"),
+            Self::TimedOut => f.write_str("TimedOut"),
+        }
+    }
 }
 
 pub trait AskHandler: Send + Sync {
@@ -213,6 +264,7 @@ pub struct ReadServer<L> {
     timeout: Duration,
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
+    seen_asks: Mutex<std::collections::VecDeque<u64>>,
 }
 
 enum Method {
@@ -258,8 +310,10 @@ impl<L: Listener> ReadServer<L> {
         if !peer.admits(role, verified) || request.version != VERSION {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let plain =
-            request.query.is_none() && !request.include_context && request.deadline_ms.is_none();
+        let plain = request.query.is_none()
+            && !request.include_context
+            && request.deadline_ms.is_none()
+            && request.request_id.is_none();
         match (role, request.method.as_str()) {
             (Role::Mcp, "context_snapshot") if plain => Ok(Method::Snapshot),
             (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
@@ -269,15 +323,38 @@ impl<L: Listener> ReadServer<L> {
                 if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
+                // Honest contract: out-of-range deadlines are refused,
+                // never silently clamped to a different budget.
                 let deadline_ms = match request.deadline_ms {
                     None => DEFAULT_ASK_DEADLINE_MS,
-                    Some(0) => return Err(io::ErrorKind::InvalidData.into()),
-                    Some(ms) => ms.min(MAX_ASK_DEADLINE_MS),
+                    Some(ms) if (1..=MAX_ASK_DEADLINE_MS).contains(&ms) => ms,
+                    Some(_) => return Err(io::ErrorKind::InvalidData.into()),
                 };
+                let request_id = match request.request_id {
+                    Some(id) if id != 0 => id,
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                };
+                // Replay guard: an identical captured frame re-sent on a
+                // new connection must not re-execute against fresh
+                // context. Bounded FIFO; eviction only after 1024 asks.
+                {
+                    let mut seen = self
+                        .seen_asks
+                        .lock()
+                        .map_err(|_| io::Error::other("Ask replay guard unavailable"))?;
+                    if seen.contains(&request_id) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    seen.push_back(request_id);
+                    while seen.len() > MAX_SEEN_ASK_IDS {
+                        seen.pop_front();
+                    }
+                }
                 Ok(Method::Ask(AskRequest {
                     query,
                     include_context: request.include_context,
                     deadline_ms,
+                    request_id,
                 }))
             }
             _ => Err(io::ErrorKind::InvalidData.into()),
@@ -396,6 +473,24 @@ pub struct ReadClient<C> {
     token: Token,
 }
 
+fn next_request_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // SplitMix64 finalizer; ids need uniqueness, not secrecy.
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)).max(1)
+}
+
 impl<C: Connector> ReadClient<C> {
     pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -414,7 +509,12 @@ impl<C: Connector> ReadClient<C> {
         if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
             return None;
         }
-        let deadline_ms = (deadline.as_millis() as u64).clamp(1, MAX_ASK_DEADLINE_MS);
+        if deadline < Duration::from_millis(1)
+            || deadline > Duration::from_millis(MAX_ASK_DEADLINE_MS)
+        {
+            return None;
+        }
+        let deadline_ms = deadline.as_millis() as u64;
         let req = Request {
             version: VERSION,
             token: self.token,
@@ -422,6 +522,7 @@ impl<C: Connector> ReadClient<C> {
             query: Some(query.into()),
             include_context,
             deadline_ms: Some(deadline_ms),
+            request_id: Some(next_request_id()),
         };
         let timeout = Duration::from_millis(deadline_ms) + Duration::from_secs(5);
         match self.request_with(req, timeout)? {
@@ -450,6 +551,7 @@ impl<C: Connector> ReadClient<C> {
             query: None,
             include_context: false,
             deadline_ms: None,
+            request_id: None,
         };
         self.request_with(req, self.timeout)
     }

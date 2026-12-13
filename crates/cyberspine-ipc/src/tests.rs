@@ -71,6 +71,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
                 query: None,
                 include_context: false,
                 deadline_ms: None,
+                request_id: None,
             },
             MAX_REQUEST,
         )
@@ -135,6 +136,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         timeout: Duration::from_millis(6),
         audit: Mutex::new(Store::open(&path).unwrap()),
         ask: None,
+        seen_asks: Mutex::new(std::collections::VecDeque::new()),
     };
     let serve = || {
         server
@@ -258,50 +260,95 @@ fn ask_is_ui_only_capped_and_panic_safe() {
     let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
     let clock = Rc::new(Cell::new(Instant::now()));
     let mut peers = VecDeque::new();
-    let mut connect = |role, token, method: &str, query: Option<String>, deadline_ms| {
-        let output = Rc::new(RefCell::new(Vec::new()));
-        let mut input = Vec::new();
-        write_frame(
-            &mut input,
-            &Request {
-                version: VERSION,
-                token,
-                method: method.into(),
-                query,
-                include_context: false,
-                deadline_ms,
-            },
-            MAX_REQUEST,
-        )
-        .unwrap();
-        peers.push_back((
-            role,
-            Peer {
-                identity: Cell::new(PeerIdentity {
-                    boundary: admission::Boundary::UnixSocket,
-                    ..PeerIdentity::default()
-                }),
-                input: io::Cursor::new(input),
-                output: output.clone(),
-                clock: clock.clone(),
-                tick: Duration::ZERO,
-                budgets: Rc::default(),
-            },
-        ));
-        output
-    };
-    // Valid Ui ask with an over-large deadline: clamped, not refused.
+    let mut connect =
+        |role, token, method: &str, query: Option<String>, deadline_ms, request_id| {
+            let output = Rc::new(RefCell::new(Vec::new()));
+            let mut input = Vec::new();
+            write_frame(
+                &mut input,
+                &Request {
+                    version: VERSION,
+                    token,
+                    method: method.into(),
+                    query,
+                    include_context: false,
+                    deadline_ms,
+                    request_id,
+                },
+                MAX_REQUEST,
+            )
+            .unwrap();
+            peers.push_back((
+                role,
+                Peer {
+                    identity: Cell::new(PeerIdentity {
+                        boundary: admission::Boundary::UnixSocket,
+                        ..PeerIdentity::default()
+                    }),
+                    input: io::Cursor::new(input),
+                    output: output.clone(),
+                    clock: clock.clone(),
+                    tick: Duration::ZERO,
+                    budgets: Rc::default(),
+                },
+            ));
+            output
+        };
+    // Valid Ui ask at the deadline cap; include_context omitted on the
+    // wire (false is skip-serialized) must reach the handler as false.
     let ok = connect(
         Role::Ui,
         [2; 32],
         "ask",
         Some("how is power".into()),
-        Some(999_999),
+        Some(MAX_ASK_DEADLINE_MS),
+        Some(41),
+    );
+    // Over-large deadline is refused, never silently clamped.
+    let over = connect(
+        Role::Ui,
+        [2; 32],
+        "ask",
+        Some("how is power".into()),
+        Some(MAX_ASK_DEADLINE_MS + 1),
+        Some(42),
+    );
+    // Replay of the identical request_id must not re-execute.
+    let replay = connect(
+        Role::Ui,
+        [2; 32],
+        "ask",
+        Some("how is power".into()),
+        Some(MAX_ASK_DEADLINE_MS),
+        Some(41),
+    );
+    // Missing request_id is refused.
+    let noid = connect(
+        Role::Ui,
+        [2; 32],
+        "ask",
+        Some("how is power".into()),
+        None,
+        None,
     );
     // Mcp token can never ask, even with a well-formed query.
-    let mcp_ask = connect(Role::Mcp, [1; 32], "ask", Some("how is power".into()), None);
+    let mcp_ask = connect(
+        Role::Mcp,
+        [1; 32],
+        "ask",
+        Some("how is power".into()),
+        None,
+        Some(43),
+    );
     // Oversized query is refused at transport, handler never sees it.
-    let big = connect(Role::Ui, [2; 32], "ask", Some("x".repeat(1025)), None);
+    let big = connect(
+        Role::Ui,
+        [2; 32],
+        "ask",
+        Some("x".repeat(1025)),
+        None,
+        Some(44),
+    );
     // Ask params smuggled onto a plain method are refused.
     let smuggled = connect(
         Role::Ui,
@@ -309,6 +356,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         "probe",
         Some("how is power".into()),
         None,
+        Some(45),
     );
     // Zero deadline is invalid, not clamped to something surprising.
     let zero = connect(
@@ -317,6 +365,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         "ask",
         Some("how is power".into()),
         Some(0),
+        Some(46),
     );
     let calls = Arc::new(Mutex::new(Vec::new()));
     let handler = Arc::new(Recording {
@@ -330,25 +379,30 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         timeout: Duration::from_secs(3),
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: Some(handler.clone() as Arc<dyn AskHandler>),
+        seen_asks: Mutex::new(std::collections::VecDeque::new()),
     };
-    for _ in 0..5 {
+    for _ in 0..8 {
         server
             .serve_one_with_clock(&agent.provider(), || clock.get())
             .unwrap();
     }
     let view: serde_json::Value = serde_json::from_slice(&ok.borrow()[4..]).unwrap();
     assert_eq!(view["result"]["ask_answered"]["text"], "ok");
-    for peer in [mcp_ask, big, smuggled, zero] {
+    for peer in [over, replay, noid, mcp_ask, big, smuggled, zero] {
         assert!(peer.borrow().is_empty());
     }
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].deadline_ms, MAX_ASK_DEADLINE_MS);
+    assert!(!calls[0].include_context);
+    assert_eq!(calls[0].request_id, 41);
+    // Debug output must never carry the query.
+    assert!(!format!("{:?}", calls[0]).contains("how is power"));
     drop(calls);
     // One transport audit row per connection; record() only ever writes
     // peer identity facts, never the query.
     assert_eq!(
         server.audit.lock().unwrap().verify_audit_chain().unwrap(),
-        5
+        8
     );
 }
