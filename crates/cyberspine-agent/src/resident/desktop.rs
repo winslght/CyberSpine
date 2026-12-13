@@ -2,7 +2,9 @@
 use super::{
     AuditSink, Clock, Error, Fact, ResidentController, SensorDescriptor, Session, SourceId, State,
 };
-use cyberspine_cognition::wake_gate::{DesktopSignals, WakeDecision, WakeGate, WakeRequest};
+use cyberspine_cognition::wake_gate::{
+    CoalescedCount, DesktopSignals, WakeDecision, WakeExplanation, WakeGate, WakeRequest,
+};
 use cyberspine_core::PrivacyLevel;
 use cyberspine_sensing::desktop::DesktopAdapter;
 use cyberspine_sensing::desktop::{FOREGROUND_APP, FOREGROUND_SOURCE, IDLE_SOURCE, IDLE_STATE};
@@ -17,9 +19,12 @@ const LIVE_MS: i64 = 5_000;
 const RETENTION_INTERVAL_MS: i64 = 60_000;
 const ESCALATION_CAPACITY: usize = 16;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopStatus {
     pub wake_decision: Option<WakeReason>,
+    /// The last gate decision, or the fixed fallback before the first decision.
+    /// Read its stable code with `reason().code()` and display text with `line()`.
+    pub wake_explanation: WakeExplanation,
     pub pending_escalations: usize,
     /// The most recently issued sequence, including after a drain or clear.
     pub last_escalation_sequence: Option<u64>,
@@ -29,6 +34,24 @@ pub struct DesktopStatus {
     pub cleared_escalations: u64,
     /// Lifetime count of oldest intents evicted when the outbox was full.
     pub dropped_escalations: u64,
+}
+
+impl Default for DesktopStatus {
+    fn default() -> Self {
+        Self {
+            wake_decision: None,
+            wake_explanation: fallback_wake_explanation(),
+            pending_escalations: 0,
+            last_escalation_sequence: None,
+            suppressed_escalation_polls: 0,
+            cleared_escalations: 0,
+            dropped_escalations: 0,
+        }
+    }
+}
+
+fn fallback_wake_explanation() -> WakeExplanation {
+    WakeExplanation::from_code("unknown", CoalescedCount::None)
 }
 
 /// An in-memory wake signal for a trusted resident consumer.
@@ -132,6 +155,7 @@ pub(super) struct Desktop {
     wake_gate: WakeGate,
     idle_sample: Option<Fact>,
     wake_decision: Option<WakeReason>,
+    wake_explanation: WakeExplanation,
     outbox: EscalationOutbox,
 }
 
@@ -156,10 +180,10 @@ impl Desktop {
         let signals =
             DesktopSignals::from_facts(clock.unix_ms, self.idle_sample.as_ref(), foreground);
         // This poll supplies observations. It has no scheduled or urgent request.
-        let reason = match self
-            .wake_gate
-            .step(monotonic_ms, signals, WakeRequest::None)
-        {
+        let (decision, explanation) =
+            self.wake_gate
+                .step_explained(monotonic_ms, signals, WakeRequest::None);
+        let reason = match decision {
             WakeDecision::Legacy => WakeReason::IdleUnknown,
             WakeDecision::Quiet => WakeReason::NoWake,
             WakeDecision::Suppressed => WakeReason::Suppressed,
@@ -167,6 +191,7 @@ impl Desktop {
             WakeDecision::Reevaluate { .. } => WakeReason::Coalesced,
         };
         self.wake_decision = Some(reason);
+        self.wake_explanation = explanation;
         self.outbox.observe(reason);
     }
 }
@@ -225,6 +250,7 @@ impl<A: AuditSink> ResidentController<A> {
             wake_gate: WakeGate::default(),
             idle_sample: None,
             wake_decision: None,
+            wake_explanation: fallback_wake_explanation(),
             outbox: EscalationOutbox::default(),
         });
         if consent.foreground || consent.idle {
@@ -262,6 +288,7 @@ impl<A: AuditSink> ResidentController<A> {
         };
         DesktopStatus {
             wake_decision,
+            wake_explanation: desktop.wake_explanation,
             pending_escalations: desktop.outbox.pending.len(),
             last_escalation_sequence: desktop.outbox.last_sequence,
             suppressed_escalation_polls: desktop.outbox.suppressed,
@@ -488,6 +515,10 @@ mod tests {
             },
         )
         .unwrap();
+        let initial = host.desktop_status().wake_explanation;
+        assert_eq!(initial.reason().code(), "unknown");
+        assert_eq!(initial.line(), "Wake decision reason unavailable.");
+
         for (tick, count, reason) in [
             (0, 1, NoWake),
             (1, 2, Suppressed),
@@ -518,8 +549,15 @@ mod tests {
             );
             let wake = status.wake_decision.unwrap();
             assert!(!format!("{status:?} {} ({})", wake.decision(), wake.code()).contains(CANARY));
+            if tick == 6 {
+                assert_eq!(
+                    status.wake_explanation.line(),
+                    "Woke to review deferred requests while the desktop was active (1 deferred request)."
+                );
+            }
         }
 
+        let last_explanation = host.desktop_status().wake_explanation;
         for (tick, session, reason) in [
             (10, Session::Locked, SessionLocked),
             (11, Session::Locked, SessionLocked),
@@ -529,6 +567,7 @@ mod tests {
             assert_eq!(host.poll_with_session(at(ms), ms, session).unwrap(), 0);
             let status = host.desktop_status();
             assert_eq!(status.wake_decision, Some(reason));
+            assert_eq!(status.wake_explanation, last_explanation);
             assert_eq!(status.pending_escalations, 0);
             assert_eq!(status.cleared_escalations, 2);
             assert_eq!(status.last_escalation_sequence, Some(2));
@@ -550,7 +589,7 @@ mod tests {
 
         const CANARY: &str = "Private-Canary.exe";
         let source = Samples {
-            apps: [CANARY, "B.exe", "B.exe", "C.exe", "C.exe"].into(),
+            apps: ["A.exe", CANARY, CANARY, "C.exe", "C.exe"].into(),
             idle: [0; 5].into(),
         };
         let mut host = ResidentController::start_with_desktop(
@@ -578,7 +617,16 @@ mod tests {
             assert_eq!(status.pending_escalations, pending);
             assert_eq!(status.last_escalation_sequence, sequence);
             assert_eq!(status.suppressed_escalation_polls, suppressed);
+            let explanation = status.wake_explanation;
+            let line = explanation.line();
+            let expected = if reason == NoWake {
+                ("no_wake_requested", "Stayed quiet because no wake was due.")
+            } else {
+                ("foreground_changed", "Woke after a foreground change.")
+            };
+            assert_eq!((explanation.reason().code(), line.as_str()), expected);
             assert!(!format!("{status:?}").contains(CANARY));
+            assert!(!line.contains(CANARY));
             if pending == 1 {
                 assert_eq!(host.desktop_status(), status);
                 let drained = host.drain_escalation_intents();
