@@ -272,6 +272,27 @@ pub enum EpisodeSummaries {
     Lines(Vec<String>),
 }
 
+/// Upper bound for each daily counter. This value means "99 or more".
+pub const DAILY_EPISODE_COUNT_CAP: u8 = 99;
+
+/// Counts of explicitly recorded stages in the retained journal.
+/// The episode codes carry no evidence of draft creation or dismissal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DailyEpisodeCounts {
+    pub sensed: u8,
+    pub quiet: u8,
+    /// Escalation decisions recorded at the wake stage.
+    pub escalated: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DailyEpisodeSummary {
+    /// No retained evidence falls within the supplied day.
+    NoData,
+    /// The day has evidence, which may all belong to stages outside the counters.
+    Observed(DailyEpisodeCounts),
+}
+
 #[derive(Default)]
 pub struct EpisodeJournal {
     episodes: VecDeque<(EpisodeId, EpisodeRow)>,
@@ -360,6 +381,48 @@ impl EpisodeJournal {
         }
     }
 
+    /// Summarizes evidence from up to [`MAX_EPISODES`] retained episodes in
+    /// `[day_start, next_day_start)`. The caller supplies both boundaries as Unix minute
+    /// buckets. Each observation belongs to its own day, including across an
+    /// episode that spans the boundary. Equal or reversed bounds give `NoData`.
+    /// Deferred wake decisions do not increment either wake counter.
+    pub fn daily_summary(
+        &self,
+        day_start: MinuteBucket,
+        next_day_start: MinuteBucket,
+    ) -> DailyEpisodeSummary {
+        let day = day_start.unix_minute()..next_day_start.unix_minute();
+        let mut counts: Option<DailyEpisodeCounts> = None;
+        for row in self.rows() {
+            if row
+                .limb_outcome
+                .is_some_and(|(bucket, _)| day.contains(&bucket.unix_minute()))
+            {
+                counts.get_or_insert_default();
+            }
+
+            // The execution observation can predate the receipt shown by `stage()`.
+            for &state in &row.stages {
+                let StageState::Observed { bucket, code } = state else {
+                    continue;
+                };
+                if !day.contains(&bucket.unix_minute()) {
+                    continue;
+                }
+
+                let counts = counts.get_or_insert_default();
+                let counter = match code {
+                    Code::Sensed => &mut counts.sensed,
+                    Code::WakeQuiet => &mut counts.quiet,
+                    Code::WakeEscalate => &mut counts.escalated,
+                    _ => continue,
+                };
+                *counter = counter.saturating_add(1).min(DAILY_EPISODE_COUNT_CAP);
+            }
+        }
+        counts.map_or(DailyEpisodeSummary::NoData, DailyEpisodeSummary::Observed)
+    }
+
     fn row_mut(&mut self, id: EpisodeId) -> Result<&mut EpisodeRow, WriteError> {
         self.episodes
             .iter_mut()
@@ -368,6 +431,9 @@ impl EpisodeJournal {
             .ok_or(WriteError::UnknownEpisode)
     }
 }
+
+#[cfg(test)]
+mod daily_tests;
 
 #[cfg(test)]
 mod tests {
