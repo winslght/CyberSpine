@@ -1,8 +1,10 @@
-use cyberspine_journal::episode::{Code, EpisodeJournal, MinuteBucket, WriteError};
-use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
-use cyberspine_sensing_win::{
-    BatteryLevelBucket, ConnectivityPowerSnapshot, PowerSource, poll_power, poll_wifi_connected,
+use cyberspine_cognition::wake_gate::{
+    CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
 };
+use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
+use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
+use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
+use cyberspine_sensing_win::{PowerSource, WifiConnectivity, poll_power, poll_wifi_connectivity};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,60 +46,69 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn report(permissions: &SensorPermissionRegistry, bucket: MinuteBucket) -> Result<(), WriteError> {
-    // Check each cell before polling. The combined poll would also touch denied cells.
-    let wifi_allowed = permissions.is_enabled(WIFI);
-    let power_allowed = permissions.is_enabled(POWER);
-    let snapshot = ConnectivityPowerSnapshot {
-        wifi_connected: wifi_allowed.then(poll_wifi_connected).flatten(),
-        power: power_allowed
-            .then(poll_power)
-            .unwrap_or(PowerSource::Unknown),
+    let wifi = gated_wifi(permissions, poll_wifi_connectivity);
+    let power = permissions.is_enabled(POWER).then(poll_power);
+    // Connectivity is scoped to the local Wi-Fi link for this probe.
+    let (wifi_label, connectivity) = match wifi {
+        Some(WifiConnectivity::Connected) => ("Connected".into(), Connectivity::Online),
+        Some(WifiConnectivity::NotConnected) => ("NotConnected".into(), Connectivity::Offline),
+        Some(WifiConnectivity::Unknown(reason)) => (
+            format!("Unknown({})", reason.as_str()),
+            Connectivity::Unknown,
+        ),
+        None => ("Unavailable(denied)".into(), Connectivity::Unknown),
     };
-    let wifi_observed = snapshot.wifi_connected.is_some();
-    let power_observed = snapshot.power != PowerSource::Unknown;
-    let (code, decision) = decide(snapshot.power);
+    let (power_label, coarse_power) = match power {
+        Some(PowerSource::Ac) => ("Ac", Power::Ac),
+        Some(PowerSource::Battery { .. }) => ("Battery", Power::Battery),
+        Some(PowerSource::Unknown) => ("Unknown", Power::Unknown),
+        None => ("Unavailable(denied)", Power::Unknown),
+    };
+    let context = CoarseContext {
+        connectivity,
+        power: coarse_power,
+        ..CoarseContext::default()
+    };
+    // This probe has no candidate confidence or trusted urgency signal.
+    let (decision, reason) = context.decide_escalation(false, 0);
+    let (label, code, wake) = match decision {
+        CoarseDecision::AllowEscalation => {
+            ("allow-escalation", Code::WakeEscalate, Decision::Escalate)
+        }
+        CoarseDecision::Suppress => ("suppress", Code::WakeQuiet, Decision::Quiet),
+        CoarseDecision::Defer => ("defer", Code::WakeDeferred, Decision::Quiet),
+    };
+    let audit_reason = match reason {
+        WakeReason::BatteryThreshold => AuditReason::BelowWakeThreshold,
+        _ => AuditReason::Unknown,
+    };
+    let audit = WakeAudit::from_decision(Some(wake), audit_reason, WakeModelState::RulesOnly);
 
     let mut journal = EpisodeJournal::default();
     let id = journal.start()?;
-    if wifi_observed || power_observed {
+    if connectivity != Connectivity::Unknown || coarse_power != Power::Unknown {
         journal.record(id, bucket, Code::Sensed)?;
     }
     journal.record(id, bucket, code)?;
+    journal.record_limb_receipt(id, bucket, LimbOutcome::NotRun)?;
 
-    let observation = |observed| if observed { "observed" } else { "unknown" };
-    println!(
-        "sensing: wifi={} power={}",
-        observation(wifi_observed),
-        observation(power_observed)
-    );
-    println!("permission: wifi {}", permission_status(permissions, WIFI));
-    println!(
-        "permission: power {}",
-        permission_status(permissions, POWER)
-    );
-    println!("decision: {decision} (rules-only)");
     for row in journal.rows() {
-        println!("journal: in-memory | {row}");
+        // The journal has no top-brain absence code. Label that gap in the episode report.
+        println!(
+            "wifi={wifi_label} power={power_label} decision={label} coarse-reason={} \
+             wake-audit=present [{audit}] top-brain:not-connected limb:not-wired \
+             journal=in-memory [{row}]",
+            reason.code()
+        );
     }
-    println!("next: top-brain: not-connected");
     Ok(())
 }
 
-fn permission_status(permissions: &SensorPermissionRegistry, sensor: &str) -> &'static str {
-    match permissions.active_opt_in(sensor) {
-        Ok(Some(_)) => "allowed (this run)",
-        Ok(None) => "denied/off",
-        Err(_) => "denied/off (unregistered)",
-    }
-}
-
-fn decide(power: PowerSource) -> (Code, &'static str) {
-    match power {
-        PowerSource::Battery {
-            level_bucket: Some(BatteryLevelBucket::Low),
-        } => (Code::WakeEscalate, "escalate"),
-        _ => (Code::WakeQuiet, "quiet"),
-    }
+fn gated_wifi(
+    permissions: &SensorPermissionRegistry,
+    poll: impl FnOnce() -> WifiConnectivity,
+) -> Option<WifiConnectivity> {
+    permissions.is_enabled(WIFI).then(poll)
 }
 
 #[cfg(test)]
@@ -105,20 +116,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_observed_low_battery_maps_to_escalation() {
-        for power in [PowerSource::Unknown, PowerSource::Ac] {
-            assert_eq!(decide(power), (Code::WakeQuiet, "quiet"));
-        }
-        for (level_bucket, expected) in [
-            (None, (Code::WakeQuiet, "quiet")),
-            (Some(BatteryLevelBucket::Medium), (Code::WakeQuiet, "quiet")),
-            (Some(BatteryLevelBucket::High), (Code::WakeQuiet, "quiet")),
-            (
-                Some(BatteryLevelBucket::Low),
-                (Code::WakeEscalate, "escalate"),
-            ),
-        ] {
-            assert_eq!(decide(PowerSource::Battery { level_bucket }), expected);
-        }
+    fn power_opt_in_does_not_poll_denied_wifi() {
+        let mut permissions = SensorPermissionRegistry::default();
+        permissions.enable(SensorOptIn::record_explicit(POWER, 0).unwrap());
+        assert_eq!(
+            gated_wifi(&permissions, || panic!("denied sensor was polled")),
+            None
+        );
     }
 }

@@ -24,3 +24,19 @@ block polling and deny snapshot reads, including reads of cached facts.
 All facts are synthetic. The ledger disappears on exit. This in-process
 check does not exercise MCP transport, a real client, Windows sensing,
 or a Windows resident runtime.
+
+## Single-shot coarse escalation check
+
+`cyberspine --loop-once [--sense-power]` checks the in-memory sensor
+permissions before reading either cell. The current registry has no Wi-Fi
+declaration, so the command reports `wifi=Unavailable(denied)`. A permitted
+poll on Linux would return `Unknown(unsupported)`. When a reading is known,
+the coarse connectivity input represents Wi-Fi association only. Ethernet
+and internet reachability are outside this probe's scope.
+
+The check uses unknown activity, no trusted urgency and a zero confidence
+input because the probe has no candidate. `allow-escalation` means the coarse
+gate passed. The one-line summary includes the rules-only wake audit and an
+in-memory episode. It reports `top-brain:not-connected` and records the skipped
+limb as `NotRun`. The command exits after one pass without a resident, network
+request or model invocation. Native Windows runtime validation is pending.
