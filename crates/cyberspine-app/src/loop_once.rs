@@ -1,3 +1,4 @@
+use crate::coarse_sensing::{CoarseSignals, POWER, PowerState, WIFI};
 use cyberspine_cognition::wake_gate::residue::{
     CoarseReadings, IdlePeriod, TimedReading, WakeRule,
 };
@@ -11,10 +12,7 @@ use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as A
 use cyberspine_policy::sensor_permissions::{
     IDLE_SENSOR_ID, SensorOptIn, SensorPermissionRegistry,
 };
-use cyberspine_sensing_win::{
-    IdleBucket, PowerSource, WifiConnectivity, WifiUnknownReason, poll_idle, poll_power,
-    poll_wifi_connectivity,
-};
+use cyberspine_sensing_win::{IdleBucket, WifiConnectivity, WifiUnknownReason, poll_idle};
 use cyberspine_topbrain::{
     Adapter, Advice, Api, BriefPlan, Cancellation, Clock, EnvHttp, Error, EscalationBrief,
     GatedProvider, Judgment, ProviderId, TimeoutMs,
@@ -22,8 +20,6 @@ use cyberspine_topbrain::{
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const WIFI: &str = "win.wifi";
-const POWER: &str = "win.power";
 const TOP_BRAIN_TIMEOUT_MS: u32 = 10_000;
 // This probe has no candidate confidence or trusted urgency signal.
 const URGENT: bool = false;
@@ -97,8 +93,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         unix_ms: now_ms,
         started: Instant::now(),
     };
-    let wifi = gated_wifi(&permissions, poll_wifi_connectivity);
-    let power = permissions.is_enabled(POWER).then(poll_power);
+    let CoarseSignals { wifi, power } = CoarseSignals::poll(&permissions);
     let idle = gated_idle(sense_idle, &permissions, poll_idle);
     match report(
         wifi,
@@ -159,7 +154,7 @@ fn with_disclosure_gate<T>(
 
 fn report(
     wifi: Option<WifiConnectivity>,
-    power: Option<PowerSource>,
+    power: Option<PowerState>,
     idle: IdleStatus,
     clock: LoopClock,
     consult: impl FnOnce(&EscalationBrief) -> Result<BriefPlan, Error>,
@@ -178,9 +173,9 @@ fn report(
         None => ("unavailable(denied)", Connectivity::Unknown),
     };
     let (power_label, coarse_power) = match power {
-        Some(PowerSource::Ac) => ("Ac", Power::Ac),
-        Some(PowerSource::Battery { .. }) => ("Battery", Power::Battery),
-        Some(PowerSource::Unknown) => ("Unknown", Power::Unknown),
+        Some(PowerState::Ac) => ("Ac", Power::Ac),
+        Some(PowerState::Battery) => ("Battery", Power::Battery),
+        Some(PowerState::Unknown) => ("Unknown", Power::Unknown),
         None => ("Unavailable(denied)", Power::Unknown),
     };
     let (idle_label, activity) = match idle {
@@ -242,7 +237,7 @@ fn report(
     let availability = if observed {
         Availability::Observed
     } else if matches!(wifi, Some(WifiConnectivity::Unknown(reason)) if reason != WifiUnknownReason::Unsupported)
-        || (cfg!(windows) && matches!(power, Some(PowerSource::Unknown)))
+        || (cfg!(windows) && matches!(power, Some(PowerState::Unknown)))
     {
         Availability::TemporarilyUnavailable
     } else {
@@ -319,13 +314,6 @@ fn pass_reading<T>(value: T, now_ms: TimestampMs) -> TimedReading<T> {
     }
 }
 
-fn gated_wifi(
-    permissions: &SensorPermissionRegistry,
-    poll: impl FnOnce() -> WifiConnectivity,
-) -> Option<WifiConnectivity> {
-    permissions.is_enabled(WIFI).then(poll)
-}
-
 fn gated_idle(
     requested: bool,
     permissions: &SensorPermissionRegistry,
@@ -394,7 +382,7 @@ mod tests {
         let mut lines = Vec::new();
         let status = report(
             Some(WifiConnectivity::Connected),
-            Some(PowerSource::Ac),
+            Some(PowerState::Ac),
             IdleStatus::Off,
             clock,
             |brief| {
@@ -460,11 +448,7 @@ mod tests {
     #[test]
     fn quiet_and_deferred_never_consult_the_endpoint() {
         for (wifi, power, decision) in [
-            (
-                None,
-                Some(PowerSource::Battery { level_bucket: None }),
-                "suppress",
-            ),
+            (None, Some(PowerState::Battery), "suppress"),
             (Some(WifiConnectivity::NotConnected), None, "defer"),
         ] {
             let mut lines = Vec::new();
@@ -520,16 +504,6 @@ mod tests {
         assert!(requests.is_empty());
         assert!(lines[0].contains("journal=in-memory"));
         assert_eq!(lines[2], "top-brain:failed reason=DisclosureBlocked");
-    }
-
-    #[test]
-    fn power_opt_in_does_not_poll_denied_wifi() {
-        let mut permissions = SensorPermissionRegistry::default();
-        permissions.enable(SensorOptIn::record_explicit(POWER, 0).unwrap());
-        assert_eq!(
-            gated_wifi(&permissions, || panic!("denied sensor was polled")),
-            None
-        );
     }
 
     #[test]

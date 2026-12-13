@@ -1,3 +1,4 @@
+use crate::coarse_sensing::{CoarseSignals, POWER, TransitionDetector, WIFI, permission_status};
 use crate::mcp_stdio::{clock, session};
 use cyberspine_agent::{
     Error, ResidentController,
@@ -8,8 +9,9 @@ use cyberspine_agent::{
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_ipc::{ConsoleShutdown, ReadServer, StoppableListener};
+use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     sync::{
         Arc, Mutex,
@@ -23,10 +25,12 @@ use std::{
 const USAGE: &str =
     "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--workspace LABEL ABS_DIR]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]";
 
 struct Options {
     selected: PollSelection,
+    sense_wifi: bool,
+    sense_power: bool,
     endpoint: String,
     approvals: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
@@ -40,47 +44,45 @@ impl Options {
         let endpoint_flag = "--ipc-user-sid";
 
         let mut endpoint = None;
-        let mut approvals = None;
-        let mut workspaces = Vec::new();
-        #[allow(unused_mut)]
-        let mut selected = PollSelection::default();
+        let mut options = Self {
+            selected: PollSelection::default(),
+            sense_wifi: false,
+            sense_power: false,
+            endpoint: String::new(),
+            approvals: None,
+            workspaces: Vec::new(),
+        };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 flag if flag == endpoint_flag && endpoint.is_none() => {
                     endpoint = Some(args.next()?.clone());
                 }
-                "--approvals" if approvals.is_none() => {
-                    approvals = Some(PathBuf::from(args.next()?));
+                "--approvals" if options.approvals.is_none() => {
+                    options.approvals = Some(PathBuf::from(args.next()?));
                 }
-                "--workspace" => workspaces.push(WorkspaceRegistration {
+                "--workspace" => options.workspaces.push(WorkspaceRegistration {
                     display_name: args.next()?.clone(),
                     path: PathBuf::from(args.next()?),
                 }),
                 #[cfg(windows)]
-                "--sense-foreground" => selected.foreground = true,
+                "--sense-foreground" => options.selected.foreground = true,
                 #[cfg(windows)]
-                "--sense-idle" => selected.idle = true,
+                "--sense-idle" => options.selected.idle = true,
+                #[cfg(windows)]
+                "--sense-wifi" if !options.sense_wifi => options.sense_wifi = true,
+                #[cfg(windows)]
+                "--sense-power" if !options.sense_power => options.sense_power = true,
                 _ => return None,
             }
         }
-        Some(Self {
-            selected,
-            endpoint: endpoint?,
-            approvals,
-            workspaces,
-        })
+        options.endpoint = endpoint?;
+        Some(options)
     }
 }
 
 pub fn serve(args: &[String]) -> ExitCode {
-    let Some(Options {
-        selected,
-        endpoint,
-        approvals,
-        workspaces,
-    }) = Options::parse(args)
-    else {
+    let Some(options) = Options::parse(args) else {
         eprintln!("{USAGE}");
         #[cfg(windows)]
         eprintln!(
@@ -92,7 +94,7 @@ pub fn serve(args: &[String]) -> ExitCode {
         eprintln!("Cannot install desktop resident shutdown handler");
         return ExitCode::FAILURE;
     };
-    let server = match bind(&endpoint) {
+    let server = match bind(&options.endpoint) {
         Ok(server) => server,
         Err(message) => {
             eprintln!("{message}");
@@ -101,13 +103,7 @@ pub fn serve(args: &[String]) -> ExitCode {
     };
     #[cfg(windows)]
     let (server, _published_ui_token) = server;
-    match run(
-        server,
-        &shutdown,
-        selected,
-        approvals.as_deref(),
-        &workspaces,
-    ) {
+    match run(server, &shutdown, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("Desktop resident stopped after a local error");
@@ -189,24 +185,35 @@ impl Drop for StopListener<'_> {
     }
 }
 
-fn run<L>(
-    server: ReadServer<L>,
-    shutdown: &ConsoleShutdown,
-    selected: PollSelection,
-    approvals: Option<&Path>,
-    workspaces: &[WorkspaceRegistration],
-) -> Result<(), Error>
+fn run<L>(server: ReadServer<L>, shutdown: &ConsoleShutdown, options: Options) -> Result<(), Error>
 where
     L: StoppableListener + Sync,
     L::Stream: Send,
 {
-    let host = Arc::new(Mutex::new(start_host(
-        clock().ok_or(Error::Unavailable)?,
+    let initial_clock = clock().ok_or(Error::Unavailable)?;
+    let Options {
         selected,
-    )?));
+        sense_wifi,
+        sense_power,
+        approvals,
+        workspaces,
+        ..
+    } = options;
+    let mut permissions = SensorPermissionRegistry::default();
+    for (requested, id) in [(sense_wifi, WIFI), (sense_power, POWER)] {
+        if requested {
+            permissions.enable(
+                SensorOptIn::record_explicit(id, initial_clock.unix_ms)
+                    .map_err(|_| Error::Unavailable)?,
+            );
+        }
+    }
+    let mut detector = TransitionDetector::default();
+    let host = Arc::new(Mutex::new(start_host(initial_clock, selected)?));
+    let approvals = approvals.as_deref();
     let mut reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
-        .and_then(|path| WorkspaceReviews::open(path, workspaces).ok());
+        .and_then(|path| WorkspaceReviews::open(path, &workspaces).ok());
     let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, || {
         Some((clock()?, session()))
@@ -222,12 +229,21 @@ where
         let poll_result: Result<(), Error> = {
             let _stop = StopListener(&stop_listener);
             println!(
-                "Desktop resident running. Foreground enabled: {}. Idle enabled: {}.",
-                selected.foreground, selected.idle
+                "Desktop resident running. Foreground enabled: {}. Idle enabled: {}. {}",
+                selected.foreground,
+                selected.idle,
+                permission_status(&permissions)
             );
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
                     poll(&host, start, selected, reviews.as_mut())?;
+                    let signals = CoarseSignals::poll(&permissions);
+                    signals.emit_transitions(
+                        &mut detector,
+                        start.elapsed().as_millis() as i64,
+                        clock().ok_or(Error::Unavailable)?.unix_ms,
+                        |line| println!("{line}"),
+                    );
                     thread::sleep(POLL_INTERVAL);
                 }
                 Ok(())
