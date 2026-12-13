@@ -1,6 +1,7 @@
 //! Deterministic resident policy. The host supplies time and performs all I/O.
 #![forbid(unsafe_code)]
 
+pub mod daily_activity;
 pub mod governor;
 mod restart;
 pub use restart::{LifecycleSnapshot, RestartPolicy};
