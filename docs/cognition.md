@@ -46,6 +46,50 @@ providers outside the resident.
    refusal and leaves retry state alone. Oversized provider replies must be
    reported as invalid output. Loop validation failures include size limits.
 
+## Desktop wake gate
+
+`wake_gate::decide` is a pure scheduling transition. `WakeGate::step` holds
+the returned state for one resident session. Callers supply monotonic
+milliseconds to the decision and Unix milliseconds to the fact projection.
+
+| Desktop signal | Wake behavior |
+| --- | --- |
+| Away | Suppress non-urgent requests and increment one saturating pending count. |
+| Idle | Permit at most one non-urgent evaluation per 60 seconds while idle. Suppressed requests contribute to the same count. An idle tick without a request does not wake. |
+| Active | A foreground change permits one re-evaluation. Returning to active releases any pending count as one re-evaluation. Ordinary requests otherwise follow the existing loop. |
+| Unknown or absent idle | Follow the existing loop immediately. Clear the pending count and restart bucket tracking on the next known reading. |
+| Urgent request | Follow the existing loop in any bucket. Urgency comes from the caller's existing trusted policy. |
+
+The first known bucket takes effect immediately. A different bucket must
+remain current for five seconds across evaluations before it replaces the
+stable bucket. Returning to the stable bucket cancels the transition.
+Foreground changes received with an observed active bucket during a quiet
+transition can contribute to the pending count. The count saturates at
+65,535. A permitted idle evaluation or an active release drains it once.
+The gate holds only bucket labels, timing and a count.
+
+### Resident integration
+
+At the resident's cognition scheduling boundary, project desktop facts with
+`DesktopSignals::from_facts` before constructing model input. Feed the
+authorized current idle fact on each scheduling observation and feed each
+new foreground emission once. Task067 emits transitions, so a poll with no
+idle event carries forward the current reading while collection is valid.
+Pass `None` on disable or a collection gap and reset the gate on session
+change. Unavailable, future-dated, expired or unrecognized idle readings
+produce unknown. The projection reads the bucket only from observed
+Internal idle facts. Foreground detection uses kind, availability and time
+metadata. Keep the Sensitive foreground fact out of the context snapshot.
+
+Use `Legacy` to follow ordinary scheduling, and `Reevaluate` to request one
+ordinary evaluation with a fresh gated snapshot. `Quiet` and `Suppressed`
+skip the candidate wake. A re-evaluation remains subject to evidence
+validation, episode suppression, cooldown, provider backoff and resident
+authorization. The pending count carries no question or evidence to replay.
+The existing `CognitionLoop::step` receives a provider-admitted snapshot
+and has no input for the foreground metadata or trusted urgency. This
+increment exposes the scheduling seam for resident integration.
+
 ## Historical evidence
 
 Fact validity limits admission and disclosure, including each retry. A plan
