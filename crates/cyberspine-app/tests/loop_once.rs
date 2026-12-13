@@ -1,11 +1,18 @@
+use cyberspine_topbrain::{API_KEY_ENV, BASE_URL_ENV, MODEL_ENV};
 use std::process::Command;
+
+fn child() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
+    command.arg("--loop-once");
+    for name in [BASE_URL_ENV, MODEL_ENV, API_KEY_ENV] {
+        command.env_remove(name);
+    }
+    command
+}
 
 #[test]
 fn defaults_report_denied_and_one_incomplete_episode() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
-        .arg("--loop-once")
-        .output()
-        .unwrap();
+    let output = child().output().unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -25,13 +32,28 @@ fn defaults_report_denied_and_one_incomplete_episode() {
     assert!(stdout.ends_with(" | result=Unknown]\ndecision=allow-escalation stage=local-gate\n"));
 }
 
+#[test]
+fn invalid_endpoint_configuration_fails_closed_with_a_journal_episode() {
+    const CANARY: &str = "synthetic-config-canary";
+    let output = child()
+        .env(BASE_URL_ENV, "invalid")
+        .env(MODEL_ENV, "fixture-model")
+        .env(API_KEY_ENV, CANARY)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("journal=in-memory"));
+    assert!(stdout.ends_with("top-brain:failed reason=InvalidConfiguration\n"));
+    assert!(!stdout.contains("stage=top-brain"));
+    assert!(!stdout.contains(CANARY));
+}
+
 #[cfg(not(windows))]
 #[test]
 fn opting_in_to_power_still_reports_unknown_on_unsupported_platforms() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
-        .args(["--loop-once", "--sense-power"])
-        .output()
-        .unwrap();
+    let output = child().arg("--sense-power").output().unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -55,11 +77,7 @@ fn wifi_opt_in_respects_registry_and_is_independent_of_power() {
         (&["--sense-wifi", "--sense-power"][..], "Unknown"),
         (&["--sense-power", "--sense-wifi"][..], "Unknown"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
-            .arg("--loop-once")
-            .args(flags)
-            .output()
-            .unwrap();
+        let output = child().args(flags).output().unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         let stdout = String::from_utf8(output.stdout).unwrap();

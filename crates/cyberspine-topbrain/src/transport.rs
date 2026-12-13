@@ -399,30 +399,57 @@ impl<C: Clock> GatedProvider<'_, EnvHttp, C> {
     /// The audit hook receives one outcome after validation of the reply.
     pub fn plan_brief(&mut self, brief: &EscalationBrief) -> Result<BriefPlan, Error> {
         let at = self.provider.clock.now_ms();
-        let result = self.plan_brief_with(
+        self.plan_validated_brief(
             brief,
             at,
             |adapter| adapter.transport.model(),
-            |transport, dispatch, _| {
+            |transport, dispatch| {
                 dispatch_once(&mut Some(dispatch), &mut endpoint::BriefSink(transport))
             },
-        );
+        )
+    }
+}
+
+impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
+    /// Use an injected trusted sink for one reviewed brief and validate the reply.
+    pub fn plan_brief_via_transport(
+        &mut self,
+        brief: &EscalationBrief,
+    ) -> Result<BriefPlan, Error> {
+        let at = self.provider.clock.now_ms();
+        self.plan_validated_brief(
+            brief,
+            at,
+            |adapter| &adapter.model,
+            |transport, dispatch| dispatch_once(&mut Some(dispatch), transport),
+        )
+    }
+}
+
+impl<T, C: Clock> GatedProvider<'_, T, C> {
+    fn plan_validated_brief(
+        &mut self,
+        brief: &EscalationBrief,
+        at: TimestampMs,
+        model: impl FnOnce(&Adapter<T, C>) -> &str,
+        send: impl FnOnce(&mut T, ApprovedDispatch<'_>) -> Result<Vec<u8>, Error>,
+    ) -> Result<BriefPlan, Error> {
+        let result = self.plan_brief_with(brief, at, model, |transport, dispatch, _| {
+            send(transport, dispatch)
+        });
         (self.audit)(match &result {
             Ok(_) => DispatchAudit::ResponseReceived(at),
             Err(kind) => DispatchAudit::BriefFailed { at, kind: *kind },
         });
         result
     }
-}
-
-impl<T, C: Clock> GatedProvider<'_, T, C> {
     fn plan_brief_with(
         &mut self,
         brief: &EscalationBrief,
         at: TimestampMs,
         model: impl FnOnce(&Adapter<T, C>) -> &str,
         send: impl FnOnce(
-            &T,
+            &mut T,
             ApprovedDispatch<'_>,
             &mut dyn FnMut(DispatchAudit),
         ) -> Result<Vec<u8>, Error>,
@@ -442,12 +469,12 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         at: TimestampMs,
         model: impl FnOnce(&Adapter<T, C>) -> &str,
         send: impl FnOnce(
-            &T,
+            &mut T,
             ApprovedDispatch<'_>,
             &mut dyn FnMut(DispatchAudit),
         ) -> Result<Vec<u8>, Error>,
     ) -> Result<BriefPlan, Error> {
-        let a = &*self.provider;
+        let a = &mut *self.provider;
         if a.api != Api::ChatCompletions {
             return Err(Error::InvalidInput);
         }
@@ -482,7 +509,7 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
             scope: &scope,
             created_ms: at,
         };
-        let result = send(&a.transport, dispatch, self.audit);
+        let result = send(&mut a.transport, dispatch, self.audit);
         check()?;
         let plan = wire::parse_brief(&result?, expiry)?;
         check()?;
