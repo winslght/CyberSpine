@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cyberspine-actions = { path = "../cyberspine-actions" }
 cyberspine-agent = { path = "../cyberspine-agent" }
 cyberspine-cognition = { path = "../cyberspine-cognition" }
 cyberspine-ipc = { path = "../cyberspine-ipc" }
@@ -30,6 +31,5 @@ path = "src/main.rs"
 cyberspine-ipc = { path = "../cyberspine-ipc", features = ["test-support"] }
 cyberspine-store = { path = "../cyberspine-store" }
 rusqlite.workspace = true
-cyberspine-actions = { path = "../cyberspine-actions" }
 cyberspine-executor = { path = "../cyberspine-executor" }
 cyberspine-ui = { path = "../cyberspine-ui" }

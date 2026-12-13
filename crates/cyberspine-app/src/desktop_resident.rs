@@ -8,7 +8,7 @@ use cyberspine_agent::{
 };
 use cyberspine_ipc::{ConsoleShutdown, ReadServer, StoppableListener};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc, Mutex,
@@ -17,6 +17,9 @@ use std::{
     thread,
     time::Instant,
 };
+
+mod workspace_review;
+use workspace_review::WorkspaceReviews;
 
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB]";
@@ -89,8 +92,7 @@ pub fn serve(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let approvals = approvals.and_then(|path| PendingReviews::open(&path).ok());
-    match run(server, &shutdown, selected, approvals) {
+    match run(server, &shutdown, selected, approvals.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("Desktop resident stopped after a local error");
@@ -156,7 +158,7 @@ fn run<L>(
     server: ReadServer<L>,
     shutdown: &ConsoleShutdown,
     selected: PollSelection,
-    approvals: Option<PendingReviews>,
+    approvals: Option<&Path>,
 ) -> Result<(), Error>
 where
     L: StoppableListener + Sync,
@@ -166,6 +168,10 @@ where
         clock().ok_or(Error::Unavailable)?,
         selected,
     )?));
+    let mut reviews = approvals
+        .filter(|_| selected.foreground && selected.idle)
+        .and_then(|path| WorkspaceReviews::open(path).ok());
+    let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, || {
         Some((clock()?, session()))
     })?;
@@ -185,7 +191,7 @@ where
             );
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
-                    poll(&host, start, selected)?;
+                    poll(&host, start, selected, reviews.as_mut())?;
                     thread::sleep(POLL_INTERVAL);
                 }
                 Ok(())
@@ -202,7 +208,12 @@ where
         .map_err(|_| Error::Unavailable)
 }
 
-fn poll(host: &Mutex<Host>, start: Instant, selected: PollSelection) -> Result<(), Error> {
+fn poll(
+    host: &Mutex<Host>,
+    start: Instant,
+    selected: PollSelection,
+    reviews: Option<&mut WorkspaceReviews>,
+) -> Result<(), Error> {
     let mut host = host.lock().map_err(|_| Error::Unavailable)?;
     let session = if selected.foreground || selected.idle {
         session()
@@ -210,10 +221,12 @@ fn poll(host: &Mutex<Host>, start: Instant, selected: PollSelection) -> Result<(
         Session::Unknown
     };
     let previous = host.desktop_status().wake_decision;
-    let admitted = host.poll_with_session(
+    let admitted = poll_at(
+        &mut host,
         clock().ok_or(Error::Unavailable)?,
         start.elapsed().as_millis() as i64,
         session,
+        reviews,
     )?;
     let wake = host.desktop_status().wake_decision;
     drop(host);
@@ -226,4 +239,19 @@ fn poll(host: &Mutex<Host>, start: Instant, selected: PollSelection) -> Result<(
         println!("Desktop wake {} ({})", wake.decision(), wake.code());
     }
     Ok(())
+}
+
+fn poll_at(
+    host: &mut Host,
+    clock: Clock,
+    monotonic_ms: i64,
+    session: Session,
+    reviews: Option<&mut WorkspaceReviews>,
+) -> Result<usize, Error> {
+    let admitted = host.poll_with_session(clock, monotonic_ms, session)?;
+    if let Some(reviews) = reviews {
+        let edge = host.take_active_foreground_review(session)?;
+        reviews.observe(clock.unix_ms, edge)?;
+    }
+    Ok(admitted)
 }
