@@ -12,3 +12,6 @@ cyberspine-core = { path = "../cyberspine-core" }
 cyberspine-policy = { path = "../cyberspine-policy" }
 serde_json.workspace = true
 cyberspine-store = { path = "../cyberspine-store" }
+
+[dev-dependencies]
+cyberspine-journal = { path = "../cyberspine-journal" }

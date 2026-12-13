@@ -83,6 +83,7 @@ name = "cyberspine-actions"
 version = "0.1.0"
 dependencies = [
  "cyberspine-core",
+ "cyberspine-journal",
  "cyberspine-policy",
  "cyberspine-store",
  "serde_json",
