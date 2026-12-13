@@ -348,7 +348,7 @@ impl<A: AuditSink> ResidentController<A> {
         monotonic_ms: i64,
         session: Session,
     ) -> Result<usize, Error> {
-        self.poll_with_coarse_signals(clock, monotonic_ms, session, Default::default())
+        self.poll_with_optional_coarse_signals(clock, monotonic_ms, session, None)
     }
 
     /// Drive the resident poll with this tick's already-collected connectivity
@@ -360,6 +360,16 @@ impl<A: AuditSink> ResidentController<A> {
         monotonic_ms: i64,
         session: Session,
         signals: desktop::SituationSignals,
+    ) -> Result<usize, Error> {
+        self.poll_with_optional_coarse_signals(clock, monotonic_ms, session, Some(signals))
+    }
+
+    fn poll_with_optional_coarse_signals(
+        &mut self,
+        clock: Clock,
+        monotonic_ms: i64,
+        session: Session,
+        signals: Option<desktop::SituationSignals>,
     ) -> Result<usize, Error> {
         self.apply(clock, Command::Tick);
         let mut inserted = self.poll_desktop(clock, monotonic_ms, session, signals)?;

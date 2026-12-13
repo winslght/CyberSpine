@@ -4,7 +4,7 @@ mod focus;
 use self::focus::DailyFocus;
 use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, Connectivity, Power, SessionLock,
-    situation::{SituationAssessment, SituationJudge},
+    situation::{SituationAssessment, SituationJudge, SituationTelemetry},
 };
 use cyberspine_core::TimestampMs;
 use cyberspine_sensing::activity::{
@@ -25,6 +25,8 @@ pub(super) struct Perception {
     pub(super) situation: Option<SituationAssessment>,
     work: WorkSessionTracker,
     previous: Option<(TimestampMs, TimestampMs)>,
+    last_sample: Option<SituationTelemetry>,
+    received_coarse_signals: bool,
     focus: DailyFocus,
 }
 
@@ -42,10 +44,18 @@ impl Perception {
     }
 
     pub(super) fn interrupt(&mut self) -> Option<WorkSessionEvent> {
-        self.focus.interrupt();
         self.situation = None;
+        self.last_sample = None;
+        if let Some((tick, _)) = self.previous {
+            self.judge
+                .step_with_telemetry(tick, SituationTelemetry::Unavailable, false);
+        }
+        self.interrupt_activity()
+    }
+
+    fn interrupt_activity(&mut self) -> Option<WorkSessionEvent> {
+        self.focus.interrupt();
         let (tick, _) = self.previous.take()?;
-        self.judge.step(tick, CoarseContext::default(), false);
         self.work.observe(ActivityTransition {
             at_ms: tick,
             covered_until_ms: tick,
@@ -58,6 +68,7 @@ impl Perception {
         tick: TimestampMs,
         clock: Clock,
         context: CoarseContext,
+        coarse_supplied: bool,
         cooldown: bool,
     ) -> Option<WorkSessionEvent> {
         let wall = clock.unix_ms;
@@ -65,9 +76,54 @@ impl Perception {
             !(0..LIVE_MS).contains(&tick.saturating_sub(previous_tick))
                 || !(0..LIVE_MS).contains(&wall.saturating_sub(previous_wall))
         });
-        let incomplete = if gap { self.interrupt() } else { None };
+        self.received_coarse_signals |= coarse_supplied;
+        let sample = SituationTelemetry::Sample {
+            context,
+            valid_until_ms: tick.saturating_add(LIVE_MS),
+        };
+        let expired = self.last_sample.take_if(|previous| {
+            matches!(previous, SituationTelemetry::Sample { valid_until_ms, .. } if tick >= *valid_until_ms)
+        });
+        let incomplete = if gap && expired.is_some() {
+            self.interrupt_activity()
+        } else if gap {
+            self.interrupt()
+        } else {
+            None
+        };
         self.previous = Some((tick, wall));
-        self.situation = Some(self.judge.step(tick, context, cooldown));
+        let telemetry = match (context.session_lock, context.activity) {
+            (SessionLock::Locked, _) => {
+                self.last_sample = None;
+                sample
+            }
+            (SessionLock::Unknown, _) | (_, Activity::Unknown | Activity::IdleBucketUnknown) => {
+                self.last_sample = None;
+                SituationTelemetry::Unavailable
+            }
+            _ if !coarse_supplied => expired.unwrap_or(if self.received_coarse_signals {
+                SituationTelemetry::Unavailable
+            } else {
+                SituationTelemetry::Empty
+            }),
+            _ if context.connectivity == Connectivity::Unknown
+                || context.power == Power::Unknown =>
+            {
+                self.last_sample = None;
+                SituationTelemetry::Unavailable
+            }
+            _ => {
+                self.last_sample = Some(sample);
+                // Report the expired interval on the poll that detects it. The
+                // new reading starts the next interval without bridging the gap.
+                if gap {
+                    expired.unwrap_or(sample)
+                } else {
+                    sample
+                }
+            }
+        };
+        self.situation = Some(self.judge.step_with_telemetry(tick, telemetry, cooldown));
 
         let state = match (context.session_lock, context.activity) {
             (SessionLock::Locked, _) => ActivityState::Locked,
