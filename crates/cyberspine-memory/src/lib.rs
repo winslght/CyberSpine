@@ -7,7 +7,10 @@
 //! Consequently every summary has exactly the maximum label of its inputs.
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub const MAX_SCAN: usize = 128;
 pub const MAX_FOLD: usize = 32;
@@ -307,11 +310,18 @@ impl Ledger {
         self.partitions.get(&id.label)?.retired.get(&id).copied()
     }
 
-    /// Newest first, ties by descending label then append order. Merge only
-    /// permitted streams, consuming up to MAX_SCAN entries plus one lookahead
-    /// per stream. Expired backlogs can shorten the prefix until maintenance.
+    /// Rank by recency with a 24-hour half-life, then by descending stable ID.
+    /// Compare the exact log-score numerator `-age_ms` for a score of
+    /// `2^(-age_ms / 86_400_000)`. Future timestamps have age zero.
+    ///
+    /// Merge at most four permitted live streams in O(n) time for at most
+    /// MAX_SCAN consumed entries, with O(limit) output and one lookahead per
+    /// stream. Expired backlogs can shorten the prefix until maintenance.
     pub fn recall(&self, now_ms: u64, clearance: Label, limit: usize) -> Vec<&Record> {
         let limit = limit.min(MAX_RECALL);
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut records = Vec::with_capacity(limit);
         let mut streams: Vec<_> = self
             .partitions
@@ -325,12 +335,18 @@ impl Ledger {
             let newest = streams
                 .iter_mut()
                 .enumerate()
-                .filter_map(|(i, (_, stream))| stream.peek().map(|r| (r.at_ms, r.id, i)))
+                // Within a label, descending IDs already order records by
+                // age, even when several timestamps clamp to the same age.
+                .filter_map(|(i, (_, stream))| {
+                    stream
+                        .peek()
+                        .map(|r| (Reverse(now_ms.saturating_sub(r.at_ms)), r.id, i))
+                })
                 .max();
             let Some((_, _, i)) = newest else { break };
             let (clock, stream) = &mut streams[i];
             let record = stream.next().expect("peeked record");
-            if record.at_ms <= now_ms && record.expires_ms > now_ms.max(*clock) {
+            if record.expires_ms > now_ms.max(*clock) {
                 records.push(record);
             }
         }
