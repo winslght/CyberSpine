@@ -1,8 +1,8 @@
-use super::EnvHttp;
 use crate::{Cancellation, Scheme, TransportError, wire::MAX_RESPONSE_BYTES};
 use serde::Deserialize;
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
+    ops::RangeInclusive,
     process::{Command, ExitStatus, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -12,33 +12,44 @@ use std::{
 const MAX_CURL_OUTPUT: usize = MAX_RESPONSE_BYTES + 8192;
 const POLL: Duration = Duration::from_millis(10);
 
-pub(super) fn post(
-    config: &EnvHttp,
-    body: &[u8],
+pub(crate) struct Post<'a> {
+    pub url: &'a str,
+    pub scheme: Scheme,
+    pub authorization: &'a str,
+    pub body: &'a [u8],
+    pub success: RangeInclusive<u16>,
+}
+
+pub(crate) fn post(
+    request: Post<'_>,
     timeout: Duration,
     cancel: &Cancellation,
-) -> Result<Vec<u8>, TransportError> {
-    let end = Instant::now() + timeout;
+    command: impl FnOnce() -> Result<Command, TransportError>,
+) -> Result<(u16, Vec<u8>), TransportError> {
+    let start = Instant::now();
     let remaining = || {
         if cancel.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
-        end.checked_duration_since(Instant::now())
+        timeout
+            .checked_sub(start.elapsed())
             .filter(|time| !time.is_zero())
             .ok_or(TransportError::Timeout)
     };
-    let payload = std::str::from_utf8(body)
+    remaining()?;
+    let payload = std::str::from_utf8(request.body)
         .ok()
         .filter(|body| body.starts_with('{'))
         .ok_or(TransportError::InvalidEnvelope)?;
     let payload = serde_json::to_string(payload).map_err(|_| TransportError::InvalidEnvelope)?;
-    let protocol = if config.origin.scheme == Scheme::Https {
+    let protocol = if request.scheme == Scheme::Https {
         "=https"
     } else {
         "=http"
     };
+    let mut command = command()?;
     let milliseconds = remaining()?.as_millis().max(1);
-    let mut child = system_curl()?
+    let mut child = command
         .args([
             "--disable",
             "--silent",
@@ -64,7 +75,10 @@ pub(super) fn post(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| TransportError::Offline)?;
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => TransportError::Unavailable,
+            _ => TransportError::Offline,
+        })?;
 
     let mut input = child.stdin.take().expect("piped stdin");
     let output = child.stdout.take().expect("piped stdout");
@@ -75,10 +89,10 @@ pub(super) fn post(
             // serde_json quotes the serialized JSON for curl's config parser.
             let written = write!(
                 input,
-                "url = \"{}\"\nheader = \"Authorization: Bearer {}\"\n\
+                "url = \"{}\"\nheader = \"Authorization: {}\"\n\
                  header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\n\
                  data-binary = {payload}\n",
-                config.endpoint, config.key.0,
+                request.url, request.authorization,
             );
             drop(input);
             let mut bytes = Vec::new();
@@ -108,9 +122,9 @@ pub(super) fn post(
             };
             check_exit(status)?;
             written.and(read).map_err(|_| TransportError::Transient)?;
-            let body = response_body(bytes)?;
+            let response = response_body(bytes, request.success)?;
             remaining()?;
-            Ok(body)
+            Ok(response)
         })();
         if result.is_err() {
             let _ = child.kill();
@@ -120,7 +134,7 @@ pub(super) fn post(
     })
 }
 
-fn system_curl() -> Result<Command, TransportError> {
+pub(crate) fn system_curl() -> Result<Command, TransportError> {
     #[cfg(windows)]
     {
         use std::{
@@ -138,10 +152,10 @@ fn system_curl() -> Result<Command, TransportError> {
         // The API writes at most the supplied number of UTF-16 code units.
         let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
         if length == 0 || length as usize >= buffer.len() {
-            return Err(TransportError::Offline);
+            return Err(TransportError::Unavailable);
         }
         let directory = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
-        let root = directory.parent().ok_or(TransportError::Offline)?;
+        let root = directory.parent().ok_or(TransportError::Unavailable)?;
         let mut command = Command::new(directory.join("curl.exe"));
         command
             .env_clear()
@@ -175,7 +189,10 @@ struct ReplyMeta {
     content_type: Option<String>,
 }
 
-fn response_body(mut bytes: Vec<u8>) -> Result<Vec<u8>, TransportError> {
+fn response_body(
+    mut bytes: Vec<u8>,
+    success: RangeInclusive<u16>,
+) -> Result<(u16, Vec<u8>), TransportError> {
     const INVALID: TransportError = TransportError::InvalidEnvelope;
     let output = bytes.strip_suffix(b"\n").ok_or(INVALID)?;
     let separator = output
@@ -183,7 +200,7 @@ fn response_body(mut bytes: Vec<u8>) -> Result<Vec<u8>, TransportError> {
         .rposition(|&byte| byte == b'\n')
         .ok_or(INVALID)?;
     let meta: ReplyMeta = serde_json::from_slice(&output[separator + 1..]).map_err(|_| INVALID)?;
-    if meta.http_code != 200 {
+    if !success.contains(&meta.http_code) {
         return Err(TransportError::HttpStatus);
     }
     let mime = meta
@@ -197,5 +214,5 @@ fn response_body(mut bytes: Vec<u8>) -> Result<Vec<u8>, TransportError> {
         return Err(TransportError::TooLarge);
     }
     bytes.truncate(separator);
-    Ok(bytes)
+    Ok((meta.http_code, bytes))
 }

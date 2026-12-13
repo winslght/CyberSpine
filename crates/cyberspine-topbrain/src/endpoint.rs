@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{env, ffi::OsString, fmt, net::Ipv4Addr, time::Duration};
 
-mod curl;
+pub(crate) mod curl;
 
 pub const BASE_URL_ENV: &str = "CYBERSPINE_TOPBRAIN_BASE_URL";
 pub const MODEL_ENV: &str = "CYBERSPINE_TOPBRAIN_MODEL";
@@ -176,7 +176,23 @@ impl Transport for BriefSink<'_> {
             if body.len() > MAX_BRIEF_REQUEST_BYTES {
                 return Err(TransportError::TooLarge);
             }
-            curl::post(self.0, body, Duration::from_millis(remaining_ms), cancel)
+            curl::post(
+                curl::Post {
+                    url: &self.0.endpoint,
+                    scheme: self.0.origin.scheme,
+                    authorization: &format!("Bearer {}", self.0.key.0),
+                    body,
+                    success: 200..=200,
+                },
+                Duration::from_millis(remaining_ms),
+                cancel,
+                curl::system_curl,
+            )
+            .map(|(_, body)| body)
+            .map_err(|error| match error {
+                TransportError::Unavailable => TransportError::Offline,
+                error => error,
+            })
         })
     }
 }

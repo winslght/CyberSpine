@@ -1,11 +1,11 @@
 //! The DeepSeek profile and HTTPS boundary for coarse escalation briefs.
 
 use crate::{
-    BriefPlan, Cancellation, Clock, Error, EscalationBrief, GatedProvider, Origin, Route, Scheme,
-    TransportError, http::valid_bearer, wire,
+    Adapter, Api, BriefPlan, Cancellation, Clock, Error, EscalationBrief, GatedProvider, Origin,
+    ProviderId, Route, Scheme, TimeoutMs, TransportError, endpoint::curl, http::valid_bearer, wire,
 };
 use cyberspine_core::TimestampMs;
-use std::{env, ffi::OsString, fmt};
+use std::{env, ffi::OsString, fmt, process::Command, time::Duration};
 
 pub const BASE_URL: &str = "https://api.deepseek.com";
 pub const PATH: &str = "/chat/completions";
@@ -87,18 +87,69 @@ pub trait Transport {
     ) -> Result<Response, TransportError>;
 }
 
-/// Built-in send state until a workspace TLS client is available.
-pub struct UnavailableTransport;
+/// The built-in DeepSeek sink uses the same system curl as the generic endpoint.
+#[derive(Debug, Default)]
+pub struct CurlTransport;
 
-impl Transport for UnavailableTransport {
+/// Build the fixed DeepSeek adapter for `GatedProvider::plan_deepseek_brief`.
+pub fn adapter<C: Clock>(
+    recipient: ProviderId,
+    clock: C,
+    cancel: Cancellation,
+    timeout: TimeoutMs,
+) -> Adapter<CurlTransport, C> {
+    Adapter {
+        recipient,
+        origin: origin(),
+        api: Api::ChatCompletions,
+        model: MODEL.into(),
+        transport: CurlTransport,
+        clock,
+        cancel,
+        timeout,
+    }
+}
+
+impl Transport for CurlTransport {
     fn send(
         &mut self,
-        _: &Request<'_>,
-        _: u64,
-        _: &Cancellation,
+        request: &Request<'_>,
+        remaining_ms: u64,
+        cancel: &Cancellation,
     ) -> Result<Response, TransportError> {
-        Err(TransportError::Unavailable)
+        send_with(request, remaining_ms, cancel, curl::system_curl)
     }
+}
+
+fn send_with(
+    request: &Request<'_>,
+    remaining_ms: u64,
+    cancel: &Cancellation,
+    command: impl FnOnce() -> Result<Command, TransportError>,
+) -> Result<Response, TransportError> {
+    if request.url.strip_prefix(BASE_URL) != Some(PATH)
+        || request.method != "POST"
+        || request.content_type != "application/json"
+        || request.accept != "application/json"
+    {
+        return Err(TransportError::Refused);
+    }
+    if request.body.len() > wire::MAX_BRIEF_REQUEST_BYTES {
+        return Err(TransportError::TooLarge);
+    }
+    let (status, body) = curl::post(
+        curl::Post {
+            url: &request.url,
+            scheme: Scheme::Https,
+            authorization: request.authorization(),
+            body: request.body,
+            success: 200..=299,
+        },
+        Duration::from_millis(remaining_ms),
+        cancel,
+        command,
+    )?;
+    Ok(Response { status, body })
 }
 
 #[derive(Debug, PartialEq, Eq)]
