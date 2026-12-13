@@ -1,4 +1,5 @@
 use super::*;
+use crate::provisioning::UI_TOKEN_FILE;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     os::fd::AsRawFd,
@@ -14,7 +15,6 @@ pub type Client = ReadClient<SocketPath>;
 
 const SOCKET: &str = "agent.sock";
 const MCP: &str = "mcp.token";
-const UI: &str = "ui.token";
 const LEGACY: &str = "agent.token";
 const UI_SOCKET: &str = "ui.sock";
 
@@ -54,13 +54,11 @@ fn open_token(dir: &Path, name: &str, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_token(mut file: &File) -> io::Result<Token> {
-    let mut bytes = [0; 32];
-    if file.metadata()?.len() != bytes.len() as u64 {
+fn read_token(file: &File) -> io::Result<Token> {
+    if file.metadata()?.len() != size_of::<Token>() as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
+    provisioning::read_token(file)
 }
 
 fn busy() -> io::Error {
@@ -128,7 +126,7 @@ impl Server {
     pub fn bind(dir: &Path) -> io::Result<Self> {
         check_dir(dir)?;
         let (lock, token) = acquire(dir, MCP)?;
-        let (ui_lock, ui_token) = acquire(dir, UI)?;
+        let (ui_lock, ui_token) = acquire(dir, UI_TOKEN_FILE)?;
         if authenticated(&token, &ui_token) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -431,7 +429,7 @@ impl Client {
     }
 
     pub fn open_ui(dir: &Path) -> io::Result<Self> {
-        Self::open_endpoint(dir, UI, UI_SOCKET)
+        Self::open_endpoint(dir, UI_TOKEN_FILE, UI_SOCKET)
     }
 
     pub fn open_legacy(dir: &Path) -> io::Result<Self> {
@@ -442,7 +440,11 @@ impl Client {
         check_dir(dir)?;
         let token = read_token(&open_token(dir, name, false)?)?;
         Ok(Self {
-            role: if name == UI { Role::Ui } else { Role::Mcp },
+            role: if name == UI_TOKEN_FILE {
+                Role::Ui
+            } else {
+                Role::Mcp
+            },
             endpoint: SocketPath(dir.to_owned(), socket),
             token,
             timeout: FRAME_TIMEOUT,

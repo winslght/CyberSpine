@@ -35,6 +35,8 @@ pub use unix::test_support;
 pub use unix::{Client, Server};
 #[cfg(any(windows, test))]
 mod pipe;
+#[cfg(any(unix, windows, test))]
+mod provisioning;
 #[cfg(windows)]
 pub mod windows;
 
