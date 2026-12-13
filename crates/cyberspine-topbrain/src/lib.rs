@@ -1,9 +1,11 @@
-//! Advisory planning and a bounded, loopback-only Chat Completions transport.
+//! Advisory planning and disclosure-gated Chat Completions transports.
 mod brief;
+mod endpoint;
 mod http;
 mod transport;
 mod wire;
 pub use brief::*;
+pub use endpoint::{API_KEY_ENV, BASE_URL_ENV, EnvHttp, MODEL_ENV};
 pub use http::{LoopbackHttp, SecretProvider};
 pub use transport::*;
 pub use wire::{Api, BriefPlan, parse_response, shape_request};
@@ -15,8 +17,10 @@ use cyberspine_disclosure::{PlanScope, TaintSet, Verdict};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    NotConfigured,
+    InvalidConfiguration,
     Privacy,
     DisclosureBlocked,
     InvalidInput,

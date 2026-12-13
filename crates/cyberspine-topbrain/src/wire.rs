@@ -58,17 +58,20 @@ Return exactly one JSON object with "authority":"no_execution_authority" and a
 "recommendations" array containing zero to two distinct strings, in priority
 order, chosen from "review_evidence" and "ask_user". No other fields or tools."#;
 
+pub(crate) fn valid_brief_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b))
+}
+
 pub(crate) fn shape_brief(
     model: &str,
     brief: &EscalationBrief,
     now: TimestampMs,
 ) -> Result<Value, Error> {
-    if model.is_empty()
-        || model.len() > 128
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b))
-    {
+    if !valid_brief_model(model) {
         return Err(Error::InvalidInput);
     }
     if !TaintSet::allows_plan(|gate| gate.check_text(model) == Verdict::Allow) {
