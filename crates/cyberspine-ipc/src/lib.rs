@@ -27,6 +27,7 @@ const VERSION: u8 = 1;
 // token overhead. The query itself is re-capped in `authorize`.
 const MAX_REQUEST: usize = 2048;
 const MAX_SEEN_ASK_IDS: usize = 1024;
+const MAX_CONCURRENT: usize = 4;
 pub const MAX_ASK_QUERY_BYTES: usize = 1024;
 pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
@@ -247,6 +248,42 @@ impl Role {
     }
 }
 
+struct Permits {
+    state: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+struct Permit(Arc<Permits>);
+
+impl Permits {
+    fn new(n: usize) -> Self {
+        Self {
+            state: Mutex::new(n),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Permit {
+        let mut available = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *available == 0 {
+            available = self
+                .freed
+                .wait(available)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *available -= 1;
+        Permit(Arc::clone(self))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut available = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        *available += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 /// A stream is disposed after one exchange, including on framing errors.
 pub trait Listener {
     type Stream: FrameStream;
@@ -281,9 +318,8 @@ impl<L: Listener> ReadServer<L> {
     }
 
     /// Attach the Ui Ask handler. Without one, Ui `ask` is Unavailable.
-    /// Serving stays sequential: an Ask blocks later connections for up
-    /// to its deadline (capped at MAX_ASK_DEADLINE_MS); concurrent
-    /// serving is a separate increment, not implied here.
+    /// `serve` handles connections concurrently (bounded), so a slow
+    /// Ask cannot starve MCP reads; `serve_one` stays sequential.
     pub fn with_ask_handler(mut self, handler: Arc<dyn AskHandler>) -> Self {
         self.ask = Some(handler);
         self
@@ -395,8 +431,19 @@ impl<L: Listener> ReadServer<L> {
         agent: &AgentProvider,
         now: impl Fn() -> Instant,
     ) -> io::Result<()> {
-        let (role, mut stream) = self.listener.accept()?;
+        let (role, stream) = self.listener.accept()?;
         let peer = self.listener.identity(&stream);
+        self.handle(role, stream, peer, agent, now)
+    }
+
+    fn handle(
+        &self,
+        role: Role,
+        mut stream: L::Stream,
+        peer: PeerIdentity,
+        agent: &AgentProvider,
+        now: impl Fn() -> Instant,
+    ) -> io::Result<()> {
         let method = match self.authorize(&mut stream, role, &peer, now) {
             Ok(method) => method,
             Err(err) => {
@@ -453,10 +500,61 @@ impl<L: Listener> ReadServer<L> {
         Ok(())
     }
 
-    pub fn serve(&self, agent: &AgentProvider) -> io::Result<()> {
-        loop {
-            self.serve_one(agent)?;
-        }
+    /// Bounded concurrent serving: at most MAX_CONCURRENT connections
+    /// are handled at once, so one slow Ask (up to its 30s deadline)
+    /// cannot head-of-line block MCP reads. Excess connections wait in
+    /// the listen backlog unread (no pre-auth buffering) until a slot
+    /// frees. Accept stays single-threaded; only handling is parallel.
+    pub fn serve(&self, agent: &AgentProvider) -> io::Result<()>
+    where
+        L: Sync,
+        L::Stream: Send,
+    {
+        self.serve_inner(agent, None)
+    }
+
+    /// Like `serve`, but returns after handling `count` connections.
+    pub fn serve_n(&self, agent: &AgentProvider, count: usize) -> io::Result<()>
+    where
+        L: Sync,
+        L::Stream: Send,
+    {
+        self.serve_inner(agent, Some(count))
+    }
+
+    fn serve_inner(&self, agent: &AgentProvider, count: Option<usize>) -> io::Result<()>
+    where
+        L: Sync,
+        L::Stream: Send,
+    {
+        let permits = Arc::new(Permits::new(MAX_CONCURRENT));
+        std::thread::scope(|scope| {
+            let mut handled = 0usize;
+            loop {
+                if count.is_some_and(|c| handled >= c) {
+                    break;
+                }
+                // Acquire before accept: when saturated, new peers stay
+                // in the backlog instead of being read pre-auth.
+                let permit = permits.acquire();
+                let (role, stream) = match self.listener.accept() {
+                    Ok(pair) => pair,
+                    Err(err) => return Err(err),
+                };
+                let peer = self.listener.identity(&stream);
+                handled += 1;
+                scope.spawn(move || {
+                    let _permit = permit;
+                    if self
+                        .handle(role, stream, peer, agent, Instant::now)
+                        .is_err()
+                    {
+                        eprintln!("actor=ipc action=ipc_serve_failed subject=connection");
+                    }
+                });
+            }
+            Ok(())
+        })
     }
 }
 

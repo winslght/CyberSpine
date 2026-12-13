@@ -353,3 +353,47 @@ fn ui_ask_round_trips_over_socket_and_mcp_cannot_ask() {
     assert_eq!(mcp.ask("how is power", false, Duration::from_secs(2)), None);
     serving.join().unwrap();
 }
+
+#[test]
+fn slow_ask_does_not_starve_mcp_reads() {
+    use cyberspine_ipc::{AskHandler, AskReply, AskRequest};
+    use std::sync::Arc;
+    struct Slow;
+    impl AskHandler for Slow {
+        fn ask(&self, _request: AskRequest) -> AskReply {
+            std::thread::sleep(Duration::from_millis(600));
+            AskReply::Answered {
+                text: "ok".into(),
+                context_used: false,
+                fields_dropped: 0,
+            }
+        }
+    }
+    let dir = Dir::new();
+    let server = Server::bind(&dir.0)
+        .unwrap()
+        .with_ask_handler(Arc::new(Slow));
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let serving = std::thread::spawn(move || server.serve_n(&provider, 2).unwrap());
+    let ui = Client::open_ui(&dir.0).unwrap();
+    let asking = std::thread::spawn(move || ui.ask("how is power", false, Duration::from_secs(5)));
+    // Let the Ask reach the handler, then an MCP read must complete
+    // well before the 600ms Ask finishes.
+    std::thread::sleep(Duration::from_millis(100));
+    let mcp = Client::open(&dir.0)
+        .unwrap()
+        .with_frame_timeout(Duration::from_secs(2));
+    let started = std::time::Instant::now();
+    assert!(mcp.sensors().is_some());
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "mcp read starved behind ask: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        asking.join().unwrap(),
+        Some(AskReply::Answered { .. })
+    ));
+    serving.join().unwrap();
+}
