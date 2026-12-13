@@ -76,7 +76,7 @@ impl Default for DesktopStatus {
 }
 
 impl DesktopStatus {
-    /// Read the advisory draft while its original live window still holds.
+    /// Read the retained advisory draft with its age at the time of the read.
     /// Pass the current clock even when no new desktop poll has run.
     pub fn latest_escalation_draft(&self, clock: Clock) -> Option<ResidentEscalationDraft> {
         self.latest_draft?.current(clock)
@@ -89,6 +89,16 @@ pub struct ResidentEscalationDraft {
     pub advice: EscalationDraft,
     /// The emission tick in whole monotonic seconds.
     pub tick_seconds: i64,
+    /// Age calculated when the resident status is read.
+    pub age: EscalationDraftAge,
+}
+
+/// Elapsed time since the draft was generated, independent of the episode duration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EscalationDraftAge {
+    UnderOneMinute,
+    OneToUnderTenMinutes,
+    TenMinutesOrMore,
 }
 
 fn fallback_wake_explanation() -> WakeExplanation {
@@ -644,7 +654,10 @@ impl<A: AuditSink> ResidentController<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        perception::{DRAFT_MAX_AGE_MS, DRAFT_RECOVERY_GRACE_MS},
+        *,
+    };
     use crate::{
         memory::Evidence,
         resident::{Pause, synthetic::CLOCK},
@@ -815,7 +828,7 @@ mod tests {
                 host.desktop_status()
                     .latest_escalation_draft(noon(ms))
                     .is_some(),
-                decision == Escalate
+                ms >= 2_000
             );
         }
     }
@@ -870,13 +883,14 @@ mod tests {
                 Some(SituationAssessment { decision, reason }),
                 "tick {tick}"
             );
-            let expected = (8..=10).contains(&tick).then_some(ResidentEscalationDraft {
+            let expected = (tick >= 8).then_some(ResidentEscalationDraft {
                 advice: EscalationDraft {
                     situation: Escalate,
                     reason: OfflineSustained,
                     duration: UnderOneMinute,
                 },
                 tick_seconds: 8,
+                age: EscalationDraftAge::UnderOneMinute,
             });
             assert_eq!(
                 host.desktop_status().latest_escalation_draft(noon(ms)),
@@ -887,52 +901,178 @@ mod tests {
     }
 
     #[test]
-    fn escalation_draft_expires_without_a_poll_and_a_later_episode_gets_a_new_draft() {
+    fn escalation_draft_survives_the_telemetry_window_and_reports_its_age() {
         let mut host = ResidentController::start_with_desktop(
             noon(0),
             vec![],
             Samples {
-                idle: [0; 12].into(),
+                idle: [0; 8].into(),
                 ..Samples::default()
             },
             IDLE_ONLY,
         )
         .unwrap();
-        for ms in [0, 1_000, 2_000, 3_000, 6_000] {
+        for ms in [0, 1_000, 2_000, 3_000, 6_000, 8_000] {
             host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
                 .unwrap();
         }
-
-        let deadline = 2_000 + LIVE_MS;
-        let status = host.desktop_status();
-        let first = status.latest_escalation_draft(noon(deadline - 1)).unwrap();
+        let before_gap = host.desktop_status();
+        let first = before_gap.latest_escalation_draft(noon(8_000)).unwrap();
         assert_eq!(first.tick_seconds, 2);
-        assert_eq!(status.latest_escalation_draft(noon(deadline)), None);
 
-        // A current offline poll cannot renew the original edge.
-        host.poll_with_coarse_signals(noon(deadline), deadline, Session::Unlocked, OFFLINE)
+        // Exercise the no-poll read and a later poll reporting stale telemetry.
+        assert_eq!(
+            before_gap.latest_escalation_draft(noon(61_999)),
+            Some(first)
+        );
+        host.poll_with_coarse_signals(noon(62_000), 62_000, Session::Unlocked, OFFLINE)
             .unwrap();
-        assert_eq!(host.desktop_status().latest_draft, None);
+        let after_gap = host.desktop_status();
+        assert_eq!(after_gap.situation.unwrap().reason, StaleTelemetry);
+        for (ms, age) in [
+            (62_000, EscalationDraftAge::OneToUnderTenMinutes),
+            (601_999, EscalationDraftAge::OneToUnderTenMinutes),
+            (602_000, EscalationDraftAge::TenMinutesOrMore),
+        ] {
+            assert_eq!(
+                after_gap.latest_escalation_draft(noon(ms)),
+                Some(ResidentEscalationDraft { age, ..first })
+            );
+        }
 
-        // Wait out the cognition draft cooldown and recover before the next edge.
+        // A gap after the session was locked has no last sample to expire.
+        host.poll_with_coarse_signals(noon(63_000), 63_000, Session::Locked, OFFLINE)
+            .unwrap();
+        host.poll_with_coarse_signals(noon(69_000), 69_000, Session::Unlocked, OFFLINE)
+            .unwrap();
+        assert_eq!(
+            host.desktop_status().latest_escalation_draft(noon(69_000)),
+            Some(ResidentEscalationDraft {
+                age: EscalationDraftAge::OneToUnderTenMinutes,
+                ..first
+            })
+        );
+    }
+
+    #[test]
+    fn escalation_draft_expires_ten_minutes_after_confirmed_recovery() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 8].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
         for (ms, signals) in [
-            (60_000, ONLINE),
-            (61_000, ONLINE),
-            (62_000, ONLINE),
-            (63_000, OFFLINE),
-            (64_000, OFFLINE),
-            (65_000, OFFLINE),
+            (0, OFFLINE),
+            (1_000, OFFLINE),
+            (2_000, OFFLINE),
+            (3_000, ONLINE),
+            (4_000, OFFLINE),
+            (5_000, ONLINE),
+            (6_000, ONLINE),
+            (7_000, ONLINE),
         ] {
             host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
                 .unwrap();
         }
+        let status = host.desktop_status();
+        assert_eq!(status.situation.unwrap().reason, ContextClear);
+        let deadline = 6_000 + DRAFT_RECOVERY_GRACE_MS;
+        let retained = status.latest_escalation_draft(noon(deadline - 1)).unwrap();
+        assert_eq!(retained.tick_seconds, 2);
+        assert_eq!(retained.age, EscalationDraftAge::TenMinutesOrMore);
+        assert_eq!(status.latest_escalation_draft(noon(deadline)), None);
+    }
+
+    #[test]
+    fn new_escalation_draft_supersedes_the_previous_episodes_draft() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 10].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for (ms, signals) in [
+            (0, OFFLINE),
+            (1_000, OFFLINE),
+            (2_000, OFFLINE),
+            (3_000, ONLINE),
+            (4_000, ONLINE),
+            (60_000, ONLINE),
+            (61_000, ONLINE),
+            (62_000, OFFLINE),
+            (63_000, OFFLINE),
+        ] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
+                .unwrap();
+        }
+        let first = host
+            .desktop_status()
+            .latest_escalation_draft(noon(63_000))
+            .unwrap();
+        assert_eq!(first.tick_seconds, 2);
+        assert_eq!(first.age, EscalationDraftAge::OneToUnderTenMinutes);
+
+        host.poll_with_coarse_signals(noon(64_000), 64_000, Session::Unlocked, OFFLINE)
+            .unwrap();
+        let status = host.desktop_status();
         assert_eq!(
-            host.desktop_status().latest_escalation_draft(noon(65_000)),
+            status.latest_escalation_draft(noon(64_000)),
             Some(ResidentEscalationDraft {
-                tick_seconds: 65,
+                tick_seconds: 64,
+                age: EscalationDraftAge::UnderOneMinute,
                 ..first
             })
         );
+        let previous_deadline = 4_000 + DRAFT_RECOVERY_GRACE_MS;
+        assert_eq!(
+            status
+                .latest_escalation_draft(noon(previous_deadline))
+                .unwrap()
+                .tick_seconds,
+            64
+        );
+    }
+
+    #[test]
+    fn escalation_draft_hits_the_hard_cap_during_an_unrecovered_episode() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 7].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        let deadline = 2_000 + DRAFT_MAX_AGE_MS;
+        for ms in [0, 1_000, 2_000, deadline - 2_000, deadline - 1_000] {
+            host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
+                .unwrap();
+        }
+        let status = host.desktop_status();
+        assert_eq!(status.situation.unwrap().reason, AlreadyEscalated);
+        let retained = status.latest_escalation_draft(noon(deadline - 1)).unwrap();
+        assert_eq!(retained.tick_seconds, 2);
+        assert_eq!(retained.age, EscalationDraftAge::TenMinutesOrMore);
+        assert_eq!(status.latest_escalation_draft(noon(deadline)), None);
+
+        host.poll_with_coarse_signals(noon(deadline), deadline, Session::Unlocked, OFFLINE)
+            .unwrap();
+        assert_eq!(
+            host.desktop_status().situation.unwrap().reason,
+            AlreadyEscalated
+        );
+        assert_eq!(host.desktop_status().latest_draft, None);
     }
 
     #[test]
@@ -968,6 +1108,7 @@ mod tests {
                     duration: OneMinuteOrMore,
                 },
                 tick_seconds: 60,
+                age: EscalationDraftAge::UnderOneMinute,
             });
             assert_eq!(
                 host.desktop_status().latest_escalation_draft(noon(ms)),

@@ -1,16 +1,23 @@
-use super::{Clock, LIVE_MS, ResidentEscalationDraft};
+use super::{Clock, EscalationDraftAge, LIVE_MS, ResidentEscalationDraft};
 mod focus;
 
 use self::focus::DailyFocus;
 use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, Connectivity, Power, SessionLock,
-    situation::{SituationAssessment, SituationJudge, SituationReason, SituationTelemetry},
+    situation::{
+        EscalationDraft, SituationAssessment, SituationJudge, SituationReason, SituationTelemetry,
+    },
 };
 use cyberspine_core::TimestampMs;
 use cyberspine_sensing::activity::{
     ActivityState, ActivityTransition, DailyFocusSummary, WorkSessionEvent, WorkSessionTracker,
 };
 use std::fmt;
+
+const MINUTE_MS: TimestampMs = 60_000;
+pub(super) const DRAFT_RECOVERY_GRACE_MS: TimestampMs = 10 * MINUTE_MS;
+// Allow time for handoff during an outage while bounding retention if recovery is never observed.
+pub(super) const DRAFT_MAX_AGE_MS: TimestampMs = 30 * MINUTE_MS;
 
 /// Readings from the trusted host's existing permission-gated collectors, sampled
 /// for this poll. Leave a reading unknown when permission or a current value is absent.
@@ -22,22 +29,60 @@ pub struct SituationSignals {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct LiveDraft {
-    draft: ResidentEscalationDraft,
+    advice: EscalationDraft,
     tick_ms: TimestampMs,
     wall_ms: TimestampMs,
+    recovered_at: Option<(TimestampMs, TimestampMs)>,
 }
 
 impl fmt::Debug for LiveDraft {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.draft.fmt(formatter)
+        formatter
+            .debug_struct("LiveDraft")
+            .field("advice", &self.advice)
+            .field("tick_seconds", &self.tick_ms.div_euclid(1_000))
+            .finish()
     }
 }
 
 impl LiveDraft {
     pub(super) fn current(self, clock: Clock) -> Option<ResidentEscalationDraft> {
-        (0..LIVE_MS)
-            .contains(&clock.unix_ms.saturating_sub(self.wall_ms))
-            .then_some(self.draft)
+        let age_ms = Self::retained_age_ms(
+            clock.unix_ms,
+            self.wall_ms,
+            self.recovered_at.map(|(_, wall)| wall),
+        )?;
+        let age = match age_ms {
+            age if age < MINUTE_MS => EscalationDraftAge::UnderOneMinute,
+            age if age < 10 * MINUTE_MS => EscalationDraftAge::OneToUnderTenMinutes,
+            _ => EscalationDraftAge::TenMinutesOrMore,
+        };
+        Some(ResidentEscalationDraft {
+            advice: self.advice,
+            tick_seconds: self.tick_ms.div_euclid(1_000),
+            age,
+        })
+    }
+
+    fn retained_age_ms(
+        now: TimestampMs,
+        generated: TimestampMs,
+        recovered: Option<TimestampMs>,
+    ) -> Option<TimestampMs> {
+        let age = now.saturating_sub(generated);
+        ((0..DRAFT_MAX_AGE_MS).contains(&age)
+            && recovered.is_none_or(|at| now.saturating_sub(at) < DRAFT_RECOVERY_GRACE_MS))
+        .then_some(age)
+    }
+
+    fn observe(&mut self, tick: TimestampMs, clock: Clock, reason: SituationReason) -> bool {
+        // ContextClear is the judge's confirmed recovery. Recovering and
+        // skipped assessments leave the episode open. Record recovery once.
+        if reason == SituationReason::ContextClear {
+            self.recovered_at.get_or_insert((tick, clock.unix_ms));
+        }
+        Self::retained_age_ms(tick, self.tick_ms, self.recovered_at.map(|(tick, _)| tick)).is_some()
+            && self.current(clock).is_some()
     }
 }
 
@@ -74,8 +119,12 @@ impl Perception {
     }
 
     pub(super) fn interrupt(&mut self) -> Option<WorkSessionEvent> {
-        self.situation = None;
         self.latest_draft = None;
+        self.interrupt_observations()
+    }
+
+    fn interrupt_observations(&mut self) -> Option<WorkSessionEvent> {
+        self.situation = None;
         self.last_sample = None;
         if let Some((tick, _)) = self.previous {
             self.judge
@@ -118,7 +167,7 @@ impl Perception {
         let incomplete = if gap && expired.is_some() {
             self.interrupt_activity()
         } else if gap {
-            self.interrupt()
+            self.interrupt_observations()
         } else {
             None
         };
@@ -160,21 +209,14 @@ impl Perception {
         self.situation = Some(assessment);
         if let Some(advice) = draft {
             self.latest_draft = Some(LiveDraft {
-                draft: ResidentEscalationDraft {
-                    advice,
-                    tick_seconds: tick.div_euclid(1_000),
-                },
+                advice,
                 tick_ms: tick,
                 wall_ms: wall,
+                recovered_at: None,
             });
         } else {
-            // A later offline poll can confirm the episode without extending
-            // the original draft's life. Recovery or invalid telemetry clears it.
-            self.latest_draft = self.latest_draft.filter(|draft| {
-                assessment.reason == SituationReason::AlreadyEscalated
-                    && (0..LIVE_MS).contains(&tick.saturating_sub(draft.tick_ms))
-                    && draft.current(clock).is_some()
-            });
+            self.latest_draft
+                .take_if(|draft| !draft.observe(tick, clock, assessment.reason));
         }
 
         let state = match (context.session_lock, context.activity) {
