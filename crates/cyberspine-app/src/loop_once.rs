@@ -5,8 +5,8 @@ use cyberspine_cognition::wake_gate::residue::{
 use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
 };
-use cyberspine_core::{Availability, TimestampMs};
-use cyberspine_disclosure::{TaintSet, Verdict};
+use cyberspine_core::TimestampMs;
+use cyberspine_disclosure::TaintSet;
 use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
 use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
 use cyberspine_policy::sensor_permissions::{
@@ -15,7 +15,7 @@ use cyberspine_policy::sensor_permissions::{
 use cyberspine_sensing_win::{IdleBucket, WifiConnectivity, WifiUnknownReason, poll_idle};
 use cyberspine_topbrain::{
     Adapter, Advice, Api, BriefPlan, Cancellation, Clock, EnvHttp, Error, EscalationBrief,
-    GatedProvider, Judgment, ProviderId, TimeoutMs,
+    GatedProvider, Judgment, ProviderId, Review, TimeoutMs,
 };
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -126,30 +126,34 @@ fn with_disclosure_gate<T>(
     plan(&mut GatedProvider {
         provider: adapter,
         sensitive: &TaintSet::default(),
-        approve: &mut |review| {
-            review.api == Api::ChatCompletions
-                && serde_json::from_slice::<serde_json::Value>(review.payload).is_ok_and(|body| {
-                    let fields = [
-                        &body["model"],
-                        &body["messages"][0]["content"],
-                        &body["messages"][1]["content"],
-                    ];
-                    TaintSet::allows_plan(|gate| {
-                        fields.iter().all(|field| {
-                            field.as_str().is_some_and(|text| {
-                                !text.is_empty()
-                                    && text
-                                        .lines()
-                                        .all(|line| gate.check_text(line) == Verdict::Allow)
-                            })
-                        })
-                    })
-                })
-        },
+        approve: &mut approve_brief_disclosure,
         // The validated result below drives the episode and payload-free report.
         audit: &mut |_| {},
         on_block: &mut |_| {},
     })
+}
+
+pub(super) fn approve_brief_disclosure(review: &Review<'_>) -> bool {
+    use cyberspine_disclosure::Verdict;
+
+    review.api == Api::ChatCompletions
+        && serde_json::from_slice::<serde_json::Value>(review.payload).is_ok_and(|body| {
+            let fields = [
+                &body["model"],
+                &body["messages"][0]["content"],
+                &body["messages"][1]["content"],
+            ];
+            TaintSet::allows_plan(|gate| {
+                fields.iter().all(|field| {
+                    field.as_str().is_some_and(|text| {
+                        !text.is_empty()
+                            && text
+                                .lines()
+                                .all(|line| gate.check_text(line) == Verdict::Allow)
+                    })
+                })
+            })
+        })
 }
 
 fn report(
@@ -234,15 +238,7 @@ fn report(
 
     // The idle observation is local to this pass. The brief keeps its existing inputs.
     let observed = connectivity != Connectivity::Unknown || coarse_power != Power::Unknown;
-    let availability = if observed {
-        Availability::Observed
-    } else if matches!(wifi, Some(WifiConnectivity::Unknown(reason)) if reason != WifiUnknownReason::Unsupported)
-        || (cfg!(windows) && matches!(power, Some(PowerState::Unknown)))
-    {
-        Availability::TemporarilyUnavailable
-    } else {
-        Availability::Unavailable
-    };
+    let availability = CoarseSignals { wifi, power }.availability();
     let mut journal = EpisodeJournal::default();
     let id = journal.start()?;
     if observed || activity != Activity::Unknown {
