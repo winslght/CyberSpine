@@ -3,7 +3,7 @@ use std::time::Duration;
 
 const LONG_IDLE: Duration = Duration::from_secs(30 * 60);
 // The regular loop has no minimum confidence. One notch is 100 thousandths.
-const BATTERY_MIN_CONFIDENCE_MILLI: u16 = 100;
+pub(super) const BATTERY_MIN_CONFIDENCE_MILLI: u16 = 100;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Activity {
@@ -91,7 +91,29 @@ impl CoarseContext {
         urgent: bool,
         confidence_milli: u16,
     ) -> (CoarseDecision, WakeReason) {
-        use CoarseDecision::{AllowEscalation, Defer, Suppress};
+        if let Some((decision, reason)) = self.blocking_rule(urgent, confidence_milli) {
+            let reason = match reason {
+                WakeReason::OfflineDeferred | WakeReason::BatteryThreshold => {
+                    self.idle_fallback_reason().unwrap_or(reason)
+                }
+                _ => reason,
+            };
+            return (decision, reason);
+        }
+        let reason = if self.session_lock == SessionLock::Unknown {
+            WakeReason::SessionLockUnknown
+        } else {
+            WakeReason::CoarseContextClear
+        };
+        (CoarseDecision::AllowEscalation, reason)
+    }
+
+    pub(super) fn blocking_rule(
+        self,
+        urgent: bool,
+        confidence_milli: u16,
+    ) -> Option<(CoarseDecision, WakeReason)> {
+        use CoarseDecision::{Defer, Suppress};
 
         match self {
             Self {
@@ -101,32 +123,22 @@ impl CoarseContext {
             | Self {
                 activity: Activity::Locked,
                 ..
-            } => (Suppress, WakeReason::LockedSuppressed),
+            } => Some((Suppress, WakeReason::LockedSuppressed)),
             Self {
                 activity: Activity::Idle { long: true },
                 ..
-            } if !urgent => (Suppress, WakeReason::LongIdleSuppressed),
+            } if !urgent => Some((Suppress, WakeReason::LongIdleSuppressed)),
             Self {
                 connectivity: Connectivity::Offline,
                 ..
-            } => (
-                Defer,
-                self.idle_fallback_reason()
-                    .unwrap_or(WakeReason::OfflineDeferred),
-            ),
+            } => Some((Defer, WakeReason::OfflineDeferred)),
             Self {
                 power: Power::Battery,
                 ..
-            } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => (
-                Suppress,
-                self.idle_fallback_reason()
-                    .unwrap_or(WakeReason::BatteryThreshold),
-            ),
-            Self {
-                session_lock: SessionLock::Unknown,
-                ..
-            } => (AllowEscalation, WakeReason::SessionLockUnknown),
-            _ => (AllowEscalation, WakeReason::CoarseContextClear),
+            } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => {
+                Some((Suppress, WakeReason::BatteryThreshold))
+            }
+            _ => None,
         }
     }
 
