@@ -119,6 +119,35 @@ fn setup() -> (CognitionLoop, Mind, Brain) {
 }
 
 #[test]
+fn dismissal_suppresses_only_the_same_proposal_kind_until_expiry() {
+    let mut state = CognitionLoop::new(Limits::default(), Duration::from_millis(10));
+    let dismissed_at = 100;
+    let expires_at = dismissed_at + 60_000;
+    assert!(state.allows_proposal("open_workspace", dismissed_at));
+
+    state.record_dismissal("open_workspace", dismissed_at);
+    assert!(!state.allows_proposal("open_workspace", dismissed_at));
+    assert!(state.allows_proposal("other_kind", dismissed_at));
+    assert!(!state.allows_proposal("open_workspace", expires_at - 1));
+
+    assert!(state.allows_proposal("open_workspace", expires_at));
+    assert!(state.allows_proposal("open_workspace", expires_at + 1));
+
+    state.record_dismissal("open_workspace", expires_at + 2);
+    assert!(!state.allows_proposal("open_workspace", expires_at + 2));
+}
+
+#[test]
+fn clock_rollback_clears_the_dismissal_without_reactivating_it_later() {
+    let mut state = CognitionLoop::new(Limits::default(), Duration::from_millis(10));
+    state.record_dismissal("open_workspace", 100);
+    assert!(!state.allows_proposal("open_workspace", 120));
+
+    assert!(state.allows_proposal("open_workspace", 110));
+    assert!(state.allows_proposal("open_workspace", 120));
+}
+
+#[test]
 fn public_coarse_decision_resolves_competing_constraints() {
     let unknown = CoarseContext::default();
     let locked_on_battery = CoarseContext {
