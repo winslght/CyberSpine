@@ -867,7 +867,7 @@ mod workspace_review_tests {
             (
                 1_000,
                 None,
-                SituationDecision::Quiet,
+                SituationDecision::Unjudged,
                 SituationReason::UnknownContext,
             ),
         ] {
