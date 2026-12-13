@@ -13,4 +13,8 @@ cyberspine-ui = { path = ".." }
 
 [target.'cfg(windows)'.dependencies]
 gpui-kit = "=0.13.0"
-windows = { version = "=0.62.2", features = ["UI_ViewManagement"] }
+windows = { version = "=0.62.2", features = [
+    "UI_ViewManagement",
+    "Wdk_System_SystemServices",
+    "Win32_System_SystemInformation",
+] }

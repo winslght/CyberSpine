@@ -1,135 +1,118 @@
-use cyberspine_ui::preview::Preview as Model;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
+use cyberspine_ui::resident_status::ResidentStatusCard;
 use gpui_kit::*;
-use std::time::{Duration, Instant};
-use windows::UI::ViewManagement::{UIColorType, UISettings};
+use windows::UI::ViewManagement::UISettings;
+use windows::Wdk::System::SystemServices::RtlGetVersion;
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 
-fn accent_rgb() -> u32 {
-    UISettings::new()
-        .and_then(|settings| settings.GetColorValue(UIColorType::Accent))
-        .map(|color| u32::from_be_bytes([0, color.R, color.G, color.B]))
-        .unwrap_or(0x0078d4)
+fn mica_supported() -> bool {
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The initialized struct is writable and carries the required size.
+    let status = unsafe { RtlGetVersion(&mut version) };
+    // GPUI's DWM system backdrop requires Windows 11 build 22621 or newer.
+    status.is_ok()
+        && version.dwBuildNumber >= 22_621
+        && UISettings::new()
+            .and_then(|settings| settings.AdvancedEffectsEnabled())
+            .unwrap_or(false)
 }
 
-struct Preview {
-    model: Model,
-    focus: FocusHandle,
-    accent: u32,
+fn color(token: Rgba) -> gpui_kit::Rgba {
+    rgba(u32::from_be_bytes([
+        token.red,
+        token.green,
+        token.blue,
+        token.alpha,
+    ]))
+}
+
+fn text(style: TypeStyle, value: &'static str) -> Div {
+    div()
+        .text_size(px(f32::from(style.size_px)))
+        .line_height(px(f32::from(style.line_height_px)))
+        .font_weight(FontWeight(f32::from(style.weight)))
+        .child(value)
+}
+
+struct StatusWindow {
     opaque: bool,
-    refresh_pending: bool,
 }
 
-impl Preview {
-    fn reset_focus(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.blur(Instant::now());
-        cx.notify();
-    }
+impl Render for StatusWindow {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = match window.appearance() {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => FluentTheme::Light,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => FluentTheme::Dark,
+        };
+        let tokens = FluentTokens::for_theme(theme);
+        let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
+        let typography = tokens.typography;
 
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let stroke = &event.keystroke;
-        let mods = &stroke.modifiers;
-        if event.is_held
-            || event.prefer_character_input
-            || mods.alt
-            || mods.platform
-            || mods.function
-            || !window.is_window_active()
-            || !self.focus.is_focused(window)
-        {
-            return;
-        }
-        if self
-            .model
-            .key(&stroke.key, mods.control, mods.shift, Instant::now())
-        {
-            cx.stop_propagation();
-            window.prevent_default();
-            cx.notify();
-        }
-    }
-}
-
-impl Render for Preview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame = self.model.frame(Instant::now());
-        if frame.ticking && !self.refresh_pending {
-            self.refresh_pending = true;
-            let timer = cx.background_executor().timer(Duration::from_secs(1));
-            cx.spawn(async move |this, cx| {
-                timer.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.refresh_pending = false;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        let content = v_flex()
-            .id("preview-status")
+        // The host has no resident connection yet.
+        let card = ResidentStatusCard::project(None, theme);
+        let [status, pending, latest] = card.lines;
+        let rows = div()
+            .flex()
+            .flex_col()
+            .id("resident-status")
             .role(Role::Status)
-            .aria_label("CyberSpine preview status")
-            .bg(cx.theme().background)
-            .border_l_4()
-            .border_color(rgb(self.accent))
-            .p_4()
-            .gap_3()
-            .children(frame.rows.into_iter().map(|line| div().child(line)));
+            .aria_label(card.title)
+            .bg(color(card.colors.surface))
+            .border_1()
+            .border_color(color(tokens.colors.stroke))
+            .rounded(px(f32::from(tokens.corners.overlay_px)))
+            .p(spacing[4])
+            .gap(spacing[2])
+            .child(text(typography.body_strong, status))
+            .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
+            .child(text(typography.caption, latest).text_color(color(card.colors.muted)));
 
-        let mut root = v_flex()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key_down))
+        let mut root = div()
+            .flex()
+            .flex_col()
             .size_full()
-            .text_color(cx.theme().foreground)
-            .text_sm()
-            .p_4()
-            .gap_3()
-            .child(div().text_lg().child("CyberSpine"))
-            .child(content)
-            .child("Tab / Shift+Tab  Navigate");
+            .p(spacing[6])
+            .gap(spacing[4])
+            .font_family(typography.font_family)
+            .text_color(color(card.colors.text))
+            .child(text(typography.title, card.title))
+            .child(rows);
         if self.opaque {
-            root = root.bg(cx.theme().background);
+            root = root.bg(color(tokens.mica_solid_fallback()));
         }
         root
     }
 }
 
 pub fn run() {
-    let opaque = std::env::args_os().any(|arg| arg == "--opaque");
-    gpui_kit::application()
-        .with_assets(assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(760.), px(540.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(660.), px(500.))),
-                window_background: if opaque {
-                    WindowBackgroundAppearance::Opaque
-                } else {
-                    WindowBackgroundAppearance::MicaBackdrop
-                },
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("CyberSpine · Disconnected preview");
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    focus.focus(window, cx);
-                    cx.on_blur(&focus, window, Preview::reset_focus).detach();
-                    cx.observe_window_activation(window, Preview::reset_focus)
-                        .detach();
-                    Preview {
-                        model: Model::new(Instant::now()),
-                        opaque,
-                        refresh_pending: false,
-                        focus,
-                        accent: accent_rgb(),
-                    }
-                })
+    let force_opaque = std::env::args_os().any(|arg| arg == "--opaque");
+    gpui_kit::application().run(move |cx| {
+        let opaque = force_opaque || !mica_supported();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(520.), px(320.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(360.), px(260.))),
+            window_background: if opaque {
+                WindowBackgroundAppearance::Opaque
+            } else {
+                WindowBackgroundAppearance::MicaBackdrop
+            },
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            window.set_window_title("CyberSpine");
+            cx.new(|cx| {
+                cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                    .detach();
+                StatusWindow { opaque }
             })
-            .detach_and_log_err(cx);
-        });
+        })
+        .detach_and_log_err(cx);
+    });
 }
