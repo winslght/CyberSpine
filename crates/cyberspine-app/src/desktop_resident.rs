@@ -3,14 +3,21 @@ use crate::mcp_stdio::{clock, session};
 use cyberspine_agent::{
     Error, ResidentController,
     resident::{
-        Clock, DropAudit, PendingReviews, Session,
+        Clock, DropAudit, PendingReviews, Session, SourceId,
         desktop::{POLL_INTERVAL, PollSelection},
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
-use cyberspine_ipc::{ConsoleShutdown, ReadServer, StoppableListener};
-use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
+use cyberspine_ipc::{
+    ConsoleShutdown, DismissalHandler, DismissalRejectReason, DismissalRequest, ReadServer,
+    StoppableListener,
+};
+use cyberspine_policy::{
+    ACTION_OPEN_WORKSPACE,
+    sensor_permissions::{SensorOptIn, SensorPermissionRegistry},
+};
 use std::{
+    io::{Write, stderr},
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -162,6 +169,58 @@ fn bind(
 
 type Host = ResidentController<Vec<DropAudit>>;
 
+struct DesktopDismissals<F> {
+    host: Arc<Mutex<Host>>,
+    reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
+    observe: F,
+}
+
+impl<F> DismissalHandler for DesktopDismissals<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason> {
+        use DismissalRejectReason::{Denied, Unavailable};
+
+        if request.action_kind.as_str() != ACTION_OPEN_WORKSPACE {
+            return Err(Denied);
+        }
+        let reviews = self.reviews.as_ref().ok_or(Unavailable)?;
+        // Polling takes the same locks in this order.
+        let mut host = self.host.lock().map_err(|_| Unavailable)?;
+        let mut reviews = reviews.lock().map_err(|_| Unavailable)?;
+        let (now, session) = (self.observe)().ok_or(Unavailable)?;
+        if session == Session::Unknown {
+            return Err(Unavailable);
+        }
+        if session == Session::Locked
+            || host.policy().recovery().is_some()
+            || !host.policy().may_collect(SourceId::ForegroundApp)
+        {
+            return Err(Denied);
+        }
+        if host
+            .policy()
+            .high_water_ms()
+            .is_some_and(|ms| now.unix_ms < ms)
+        {
+            return Err(Unavailable);
+        }
+        // Use the resident clock for expiry and cooldown, including on retries.
+        reviews
+            .dismiss(request.proposal_id, now.unix_ms)
+            .map_err(|error| match error {
+                Error::Rejected => Denied,
+                _ => Unavailable,
+            })?;
+        host.record_dismissal(ACTION_OPEN_WORKSPACE, now.unix_ms);
+        drop(reviews);
+        drop(host);
+        let _ = writeln!(stderr().lock(), "Desktop review dismissal recorded");
+        Ok(())
+    }
+}
+
 fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
     #[cfg(windows)]
     {
@@ -211,13 +270,18 @@ where
     let mut detector = TransitionDetector::default();
     let host = Arc::new(Mutex::new(start_host(initial_clock, selected)?));
     let approvals = approvals.as_deref();
-    let mut reviews = approvals
+    let reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
-        .and_then(|path| WorkspaceReviews::open(path, &workspaces).ok());
+        .and_then(|path| WorkspaceReviews::open(path, &workspaces).ok())
+        .map(|reviews| Arc::new(Mutex::new(reviews)));
     let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
-    let provider = ResidentController::read_provider_with_approvals(&host, approvals, || {
-        Some((clock()?, session()))
-    })?;
+    let observe = || Some((clock()?, session()));
+    let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
+    let server = server.with_dismissal_handler(Arc::new(DesktopDismissals {
+        host: Arc::clone(&host),
+        reviews: reviews.clone(),
+        observe,
+    }));
     let stop_listener = AtomicBool::new(false);
     let start = Instant::now();
     let (poll_result, listener_result) = thread::scope(|scope| {
@@ -236,7 +300,7 @@ where
             );
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
-                    poll(&host, start, selected, reviews.as_mut())?;
+                    poll(&host, start, selected, reviews.as_deref())?;
                     let signals = CoarseSignals::poll(&permissions);
                     signals.emit_transitions(
                         &mut detector,
@@ -264,7 +328,7 @@ fn poll(
     host: &Mutex<Host>,
     start: Instant,
     selected: PollSelection,
-    reviews: Option<&mut WorkspaceReviews>,
+    reviews: Option<&Mutex<WorkspaceReviews>>,
 ) -> Result<(), Error> {
     let mut host = host.lock().map_err(|_| Error::Unavailable)?;
     let session = if selected.foreground || selected.idle {
@@ -273,14 +337,18 @@ fn poll(
         Session::Unknown
     };
     let previous = host.desktop_status().wake_decision;
+    let mut reviews = reviews
+        .map(|reviews| reviews.lock().map_err(|_| Error::Unavailable))
+        .transpose()?;
     let admitted = poll_at(
         &mut host,
         clock().ok_or(Error::Unavailable)?,
         start.elapsed().as_millis() as i64,
         session,
-        reviews,
+        reviews.as_deref_mut(),
     )?;
     let wake = host.desktop_status().wake_decision;
+    drop(reviews);
     drop(host);
     if admitted != 0 {
         println!("Desktop facts admitted: {admitted}");
@@ -333,6 +401,246 @@ mod workspace_review_tests {
     };
 
     const REVIEW_MS: i64 = 60_000;
+
+    #[cfg(unix)]
+    mod dismissals {
+        use super::*;
+        use crate::desktop_resident::DesktopDismissals;
+        use cyberspine_agent::{Agent, resident::Pause};
+        use cyberspine_ipc::{
+            Client, DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest,
+            Server,
+        };
+        use cyberspine_store::Store;
+        use std::{
+            io::{Read, Write},
+            os::unix::{fs::PermissionsExt, net::UnixStream},
+            path::Path,
+            time::Duration,
+        };
+
+        fn at(ms: i64) -> Clock {
+            Clock {
+                unix_ms: 43_200_000 + ms,
+                offset_minutes_east: 0,
+            }
+        }
+
+        struct Desktop {
+            host: Arc<Mutex<Host>>,
+            reviews: Arc<Mutex<WorkspaceReviews>>,
+            request: DismissalRequest,
+        }
+
+        impl Desktop {
+            fn new(path: &Path) -> Self {
+                let mut host = Host::start_with_desktop(
+                    at(0),
+                    vec![],
+                    Samples(["A.exe", "B.exe", "B.exe", "B.exe", "C.exe", "D.exe"].into()),
+                    PollSelection {
+                        foreground: true,
+                        idle: true,
+                    },
+                )
+                .unwrap();
+                let mut reviews = WorkspaceReviews::open(&path.join("approvals.db"), &[]).unwrap();
+                for ms in [0, 1_000] {
+                    poll_at(&mut host, at(ms), ms, Session::Unlocked, Some(&mut reviews)).unwrap();
+                }
+                let card = reviews.confirmation(at(1_000).unix_ms).unwrap().unwrap();
+                Self {
+                    request: DismissalRequest {
+                        proposal_id: card.confirmation.review.identity.proposal_id,
+                        action_kind: DismissalActionKind::OpenWorkspace,
+                        timestamp_ms: at(2_000).unix_ms,
+                    },
+                    host: Arc::new(Mutex::new(host)),
+                    reviews: Arc::new(Mutex::new(reviews)),
+                }
+            }
+
+            fn attach(
+                &self,
+                server: Server,
+                observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
+            ) -> Server {
+                server.with_dismissal_handler(Arc::new(DesktopDismissals {
+                    host: self.host.clone(),
+                    reviews: Some(self.reviews.clone()),
+                    observe,
+                }))
+            }
+
+            fn poll(&self, ms: i64) {
+                poll_at(
+                    &mut self.host.lock().unwrap(),
+                    at(ms),
+                    ms,
+                    Session::Unlocked,
+                    Some(&mut self.reviews.lock().unwrap()),
+                )
+                .unwrap();
+            }
+        }
+
+        fn exchange<T>(server: &Server, request: impl FnOnce() -> T) -> T {
+            let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+            let provider = agent.provider();
+            std::thread::scope(|scope| {
+                scope.spawn(|| server.serve_one(&provider).unwrap());
+                request()
+            })
+        }
+
+        fn endpoint(scratch: &Scratch) -> Server {
+            std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Server::bind(&scratch.0).unwrap()
+        }
+
+        #[test]
+        fn ui_dismissal_acks_and_suppresses_the_next_review_without_replay_extension() {
+            let scratch = Scratch::new();
+            let desktop = Desktop::new(&scratch.0);
+            let elapsed = Arc::new(AtomicI64::new(3_000));
+            let server = desktop.attach(endpoint(&scratch), {
+                let elapsed = elapsed.clone();
+                move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
+            });
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let dismiss = || exchange(&server, || ui.dismiss(desktop.request));
+            assert_eq!(dismiss(), Some(DismissalReply::Ack));
+            elapsed.store(10_000, Ordering::Relaxed);
+            assert_eq!(
+                dismiss(),
+                Some(DismissalReply::Rejected(DismissalRejectReason::Denied))
+            );
+
+            // At 61s the original card and ledger backoff have expired. The
+            // next wake edge is suppressed, and another passes at the deadline.
+            for ms in [60_000, 61_000, 62_000] {
+                desktop.poll(ms);
+            }
+            assert_eq!(
+                desktop
+                    .host
+                    .lock()
+                    .unwrap()
+                    .desktop_status()
+                    .last_escalation_sequence,
+                Some(2)
+            );
+            assert!(
+                desktop
+                    .reviews
+                    .lock()
+                    .unwrap()
+                    .confirmation(at(62_000).unix_ms)
+                    .unwrap()
+                    .is_none()
+            );
+            desktop.poll(63_000);
+            let ledger = Ledger::open(scratch.0.join("approvals.db")).unwrap();
+            let records = ledger.records().unwrap();
+            let dismissals: Vec<_> = records
+                .iter()
+                .filter(|record| matches!(record.metadata.transition, Transition::Dismissed { .. }))
+                .collect();
+            assert_eq!(dismissals.len(), 1);
+            assert_eq!(dismissals[0].at_ms, at(3_000).unix_ms);
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.at_ms == at(63_000).unix_ms
+                        && matches!(record.metadata.transition, Transition::Proposed { .. }))
+            );
+        }
+
+        #[test]
+        fn rejected_dismissals_leave_the_review_and_cooldown_unchanged() {
+            use DismissalRejectReason::{Denied, Unavailable};
+
+            let scratch = Scratch::new();
+            let desktop = Desktop::new(&scratch.0);
+            let server = endpoint(&scratch);
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let empty = exchange(&server, || ui.dismiss(desktop.request));
+            assert_eq!(empty, Some(DismissalReply::Rejected(Unavailable)));
+
+            let session = Arc::new(Mutex::new(Session::Unlocked));
+            let server = desktop.attach(server, {
+                let session = session.clone();
+                move || Some((at(2_000), *session.lock().ok()?))
+            });
+            let unknown = DismissalRequest {
+                proposal_id: 0,
+                ..desktop.request
+            };
+            assert_eq!(
+                exchange(&server, || ui.dismiss(unknown)),
+                Some(DismissalReply::Rejected(Denied))
+            );
+            for (socket, token, kind) in [
+                ("agent.sock", "mcp.token", "open_workspace"),
+                ("ui.sock", "ui.token", "unknown_kind"),
+            ] {
+                exchange(&server, || {
+                    let mut stream = UnixStream::connect(scratch.0.join(socket)).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let body = serde_json::json!({
+                        "version": 1,
+                        "token": std::fs::read(scratch.0.join(token)).unwrap(),
+                        "method": "dismiss",
+                        "proposal_id": desktop.request.proposal_id.to_string(),
+                        "action_kind": kind,
+                        "timestamp_ms": desktop.request.timestamp_ms,
+                    })
+                    .to_string();
+                    stream
+                        .write_all(&(body.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(body.as_bytes()).unwrap();
+                    let mut reply = Vec::new();
+                    stream.read_to_end(&mut reply).unwrap();
+                    assert!(reply.is_empty());
+                });
+            }
+
+            let dismiss = || exchange(&server, || ui.dismiss(desktop.request));
+            *session.lock().unwrap() = Session::Locked;
+            assert_eq!(dismiss(), Some(DismissalReply::Rejected(Denied)));
+            *session.lock().unwrap() = Session::Unknown;
+            assert_eq!(dismiss(), Some(DismissalReply::Rejected(Unavailable)));
+            *session.lock().unwrap() = Session::Unlocked;
+            let mut host = desktop.host.lock().unwrap();
+            host.pause(at(2_000), Pause::Full);
+            drop(host);
+            assert_eq!(dismiss(), Some(DismissalReply::Rejected(Denied)));
+
+            let review = desktop
+                .reviews
+                .lock()
+                .unwrap()
+                .confirmation(at(2_000).unix_ms)
+                .unwrap()
+                .unwrap()
+                .confirmation
+                .review;
+            assert!(matches!(review.status, Status::Pending { .. }));
+            let mut host = desktop.host.lock().unwrap();
+            host.resume(at(2_000));
+            for ms in [3_000, 4_000] {
+                host.poll_with_session(at(ms), ms, Session::Unlocked)
+                    .unwrap();
+            }
+            assert!(
+                host.take_active_foreground_review(Session::Unlocked)
+                    .unwrap()
+            );
+        }
+    }
 
     struct Samples(VecDeque<&'static str>);
 

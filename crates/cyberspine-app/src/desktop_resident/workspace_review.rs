@@ -186,6 +186,32 @@ impl WorkspaceReviews {
         self.book.drain_events();
         Ok(())
     }
+
+    /// Close the exact live review held by the desktop resident.
+    pub fn dismiss(&mut self, proposal_id: u128, now: i64) -> Result<(), Error> {
+        let pending = self.pending.as_ref().ok_or(Error::Rejected)?;
+        let review = self
+            .book
+            .workspace_review(&pending.challenge, now)
+            .map_err(dismissal_error)?;
+        if review.identity.proposal_id != proposal_id
+            || !matches!(review.status, Status::Pending { .. })
+        {
+            return Err(Error::Rejected);
+        }
+        self.book
+            .dismiss(&pending.challenge, now)
+            .map_err(dismissal_error)?;
+        self.book.drain_events();
+        Ok(())
+    }
+}
+
+fn dismissal_error(error: ActionError) -> Error {
+    match error {
+        ActionError::InvalidTransition | ActionError::BindingMismatch => Error::Rejected,
+        _ => Error::Unavailable,
+    }
 }
 
 fn check_workspace(
