@@ -23,6 +23,7 @@ fn stateless_stdio() {
 struct Fixture {
     dir: PathBuf,
     expect_unavailable: bool,
+    attach_approvals: bool,
 }
 
 impl Drop for Fixture {
@@ -80,12 +81,31 @@ impl Fixture {
         Self {
             dir,
             expect_unavailable: false,
+            attach_approvals: false,
         }
     }
 
     fn connection(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.dir.join("state.db")).unwrap()
     }
+}
+
+#[test]
+fn missing_approval_ledger_is_unavailable_and_audited_over_stdio() {
+    let mut fixture = Fixture::seeded();
+    fixture.attach_approvals = true;
+    exchange(false, Some(&fixture));
+    assert!(!fixture.dir.join("approvals.db").exists());
+    let reads: i64 = fixture
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM audit WHERE actor='mcp' AND action='context_read'
+             AND subject='coarse_resident_status' AND detail_json='null'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reads, 1);
 }
 
 #[test]
@@ -177,6 +197,11 @@ fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
             .arg(fixture.dir.join("state.db"))
             .arg("--sensors")
             .arg(fixture.dir.join("sensors.json"));
+        if fixture.attach_approvals {
+            command
+                .arg("--approvals")
+                .arg(fixture.dir.join("approvals.db"));
+        }
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -303,6 +328,22 @@ fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
         (7, json!({"name":"context_history","arguments":{}})),
     ] {
         assert!(request(id, "tools/call", params)["error"].is_object());
+    }
+    if fixture.is_some_and(|fixture| fixture.attach_approvals) {
+        let reply = request(
+            8,
+            "tools/call",
+            json!({"name":"coarse_resident_status","arguments":{}}),
+        );
+        let unavailable = json!({"availability":"unavailable"});
+        assert_eq!(
+            reply["result"],
+            json!({
+                "isError": true,
+                "structuredContent": unavailable,
+                "content": [{"type":"text","text":unavailable.to_string()}],
+            })
+        );
     }
     drop(input);
     assert!(rx.recv_timeout(Duration::from_secs(10)) == Err(mpsc::RecvTimeoutError::Disconnected));

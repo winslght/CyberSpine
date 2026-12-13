@@ -1,5 +1,6 @@
 //! Synchronous host. No collector or provider can run between commands.
 mod coarse_status;
+pub use coarse_status::PendingReviews;
 pub mod desktop;
 mod generation;
 pub use generation::SourceCallback;
@@ -187,18 +188,23 @@ impl<A: AuditSink> ResidentController<A> {
 
     fn build(
         clock: Clock,
-        mut policy: Resident,
+        policy: Resident,
         cooldown: Duration,
         audit: A,
         store: Store,
     ) -> Result<Self, Error> {
+        let agent = Agent::new_at(store, cooldown, clock.unix_ms)?;
+        Ok(Self::with_agent(clock, policy, audit, agent))
+    }
+
+    fn with_agent(clock: Clock, mut policy: Resident, audit: A, agent: Agent) -> Self {
         let settings = Settings::default();
         settings::configure(&mut policy, &settings, clock);
         let mut host = Self {
             settings,
             generations: generation::Generations::new(),
             pending: Default::default(),
-            agent: Agent::new_at(store, cooldown, clock.unix_ms)?,
+            agent,
             policy,
             // Handlers run serially. Admit the whole batch without dropping
             // simultaneous one-shots due to the scheduler's batch limit.
@@ -216,7 +222,7 @@ impl<A: AuditSink> ResidentController<A> {
         // A stalled audit must leave emergency stop and narrowing available.
         // Every widening retries the drain under the same state lock.
         let _ = host.flush_revocations();
-        Ok(host)
+        host
     }
 
     pub fn set_sensitive(&mut self, values: Vec<String>) -> Result<(), Error> {
