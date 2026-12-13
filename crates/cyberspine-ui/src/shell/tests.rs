@@ -235,15 +235,77 @@ fn shortcut_intents_follow_the_focused_card_without_transferring_focus_age() {
     shell.focus(Some(a.identity), start);
     let now = start + MIN_FOCUSED_AGE;
     shell.focus(Some(b.identity), now);
-    let shortcut = |key| SHORTCUTS.iter().find(|(k, _)| *k == key).unwrap().1;
-    let approve = shortcut(Shortcut::CtrlEnter);
-    assert_eq!(approve, Decision::Approve);
-    assert_eq!(shortcut(Shortcut::ActivateFocusedDeny), Decision::Deny);
-    assert_eq!(shortcut(Shortcut::Escape), Decision::Dismiss);
-    assert_eq!(shell.decide(a.identity, approve, now), None);
-    assert_eq!(shell.decide(b.identity, approve, now), None);
-    shell.focus(None, now);
-    assert_eq!(shell.decide(b.identity, Decision::Deny, now), None);
+    assert_eq!(shell.shortcut(Shortcut::CtrlEnter, now), None);
+    assert_eq!(
+        shell.shortcut(Shortcut::CtrlEnter, now + MIN_FOCUSED_AGE),
+        Some(DecisionIntent {
+            identity: b.identity,
+            decision: Decision::Approve,
+        })
+    );
+    let later = now + MIN_FOCUSED_AGE;
+    shell.focus(Some(a.identity), later);
+    shell.focus(None, later);
+    assert_eq!(shell.shortcut(Shortcut::Enter, later), None);
+}
+
+#[test]
+fn plain_activation_requires_a_focused_safe_control() {
+    let now = Instant::now();
+    let review = pending(1);
+    for key in [Shortcut::Enter, Shortcut::Space] {
+        for decision in [Decision::Dismiss, Decision::Deny] {
+            let mut shell = Shell::default();
+            shell.apply(snapshot(1, &[review]), now);
+            assert_eq!(shell.view(now).unwrap().focused, Focus::Status);
+            assert_eq!(shell.shortcut(key, now), None);
+            shell.set_focus(Focus::Control(review.identity, decision), now);
+            assert_eq!(
+                shell.shortcut(key, now),
+                Some(DecisionIntent {
+                    identity: review.identity,
+                    decision,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn escape_and_window_close_dismiss_only_the_target_review() {
+    let now = Instant::now();
+    let ready = now + MIN_FOCUSED_AGE;
+    let [a, b] = [pending(1), pending(2)];
+    let mut shell = Shell::default();
+    shell.apply(snapshot(1, &[a, b]), now);
+    shell.focus(Some(a.identity), now);
+    shell.set_focus(Focus::Control(a.identity, Decision::Approve), ready);
+    assert_eq!(
+        shell.view(ready).unwrap().focused,
+        Focus::Control(a.identity, Decision::Approve)
+    );
+    let mut stale = b.identity;
+    stale.proposal_hash[0] ^= 1;
+    assert_eq!(shell.close_review(stale, ready), None);
+    assert_eq!(
+        shell.close_review(b.identity, ready),
+        Some(DecisionIntent {
+            identity: b.identity,
+            decision: Decision::Dismiss,
+        })
+    );
+    assert_eq!(shell.close_review(b.identity, ready), None);
+    assert_eq!(
+        shell.shortcut(Shortcut::Escape, ready),
+        Some(DecisionIntent {
+            identity: a.identity,
+            decision: Decision::Dismiss,
+        })
+    );
+    let view = shell.view(ready).unwrap();
+    assert_eq!(view.resident, Resident::Running);
+    assert_eq!(view.focused, Focus::Status);
+    assert!(view.cards.is_empty());
 }
 
 mod settings {

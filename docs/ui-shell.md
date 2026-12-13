@@ -30,15 +30,16 @@ The last row for a duplicate ID wins. A new snapshot replaces the timeline.
 
 Start focus on status. Follow `focus_order` for Tab and reverse it for
 Shift+Tab. Cards sort by proposal ID and offer dismiss, deny and then
-approve once enabled. Report the full identity to `focus` while inside
-a card and `None` when leaving it or losing window focus. Reconcile focus
-by identity after updates. Return to status if the focused card disappears.
+approve once enabled. Report exact control focus with `set_focus` and
+report Status on window focus loss. Unavailable controls fall back to Status.
 
-Map `SHORTCUTS` only inside the focused card. Ctrl+Enter requests approval,
-Escape dismisses and activating the focused deny control requests denial.
-Ignore repeats and IME composition. Never bind plain Enter to approval.
-Buttons and shortcuts both call `decide` with a fresh time. A returned
-intent retires the local card. Only the resident agent can authorize, apply
+Route Enter and Space through `shortcut`. They activate only a focused
+Dismiss or Deny control. Ctrl+Enter requests approval after one second of
+continuous focus on the same card. Escape dismisses the focused review.
+Route a review window close through `close_review` using the window's
+review identity, including after focus loss. Ignore repeats and IME
+composition. Explicit button actions call `decide` with a fresh time.
+A returned intent retires the local card. Only the resident agent can authorize, apply
 cooldown, execute or write audit history. No live decision path is wired.
 
 When `reduced_motion` is true, skip transitions and animation. Preserve focus,
