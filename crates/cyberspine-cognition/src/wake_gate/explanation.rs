@@ -16,6 +16,7 @@ pub enum WakeReason {
     LockedSuppressed,
     LongIdleSuppressed,
     BatteryThreshold,
+    CoarseContextClear,
     Unknown,
 }
 
@@ -43,6 +44,7 @@ impl WakeReason {
             LockedSuppressed,
             LongIdleSuppressed,
             BatteryThreshold,
+            CoarseContextClear,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -99,6 +101,10 @@ impl WakeReason {
             BatteryThreshold => (
                 "battery_threshold",
                 "Suppressed escalation below the battery confidence threshold",
+            ),
+            CoarseContextClear => (
+                "coarse_context_clear",
+                "Coarse context permits escalation to proceed",
             ),
             Unknown => ("unknown", "Wake decision reason unavailable"),
         }

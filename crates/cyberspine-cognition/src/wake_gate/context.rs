@@ -49,33 +49,63 @@ pub struct CoarseContext {
     pub power: Power,
 }
 
+/// The coarse-context check for an otherwise eligible escalation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoarseDecision {
+    /// Coarse context allows the escalation to proceed to the caller's next check.
+    AllowEscalation,
+    Suppress,
+    Defer,
+}
+
 impl CoarseContext {
-    /// Check an otherwise eligible escalation. Urgency comes from trusted caller policy.
+    /// Decide from current coarse observations and the candidate's confidence (0–1,000).
+    /// Urgency comes from trusted caller policy. Offline takes precedence over
+    /// activity and power. Urgency bypasses activity suppression only.
+    /// The reason is a fixed label and carries no observation values.
+    #[must_use]
+    pub fn decide_escalation(
+        self,
+        urgent: bool,
+        confidence_milli: u16,
+    ) -> (CoarseDecision, WakeReason) {
+        use CoarseDecision::{AllowEscalation, Defer, Suppress};
+
+        match self {
+            Self {
+                connectivity: Connectivity::Offline,
+                ..
+            } => (Defer, WakeReason::OfflineDeferred),
+            Self {
+                activity: Activity::Locked,
+                ..
+            } if !urgent => (Suppress, WakeReason::LockedSuppressed),
+            Self {
+                activity: Activity::Idle { long: true },
+                ..
+            } if !urgent => (Suppress, WakeReason::LongIdleSuppressed),
+            Self {
+                power: Power::Battery,
+                ..
+            } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => {
+                (Suppress, WakeReason::BatteryThreshold)
+            }
+            _ => (AllowEscalation, WakeReason::CoarseContextClear),
+        }
+    }
+
     pub(crate) fn escalation_hold(
         self,
         urgent: bool,
         confidence_milli: u16,
     ) -> Option<WakeExplanation> {
-        let reason = match self {
-            Self {
-                connectivity: Connectivity::Offline,
-                ..
-            } => WakeReason::OfflineDeferred,
-            Self {
-                activity: Activity::Locked,
-                ..
-            } if !urgent => WakeReason::LockedSuppressed,
-            Self {
-                activity: Activity::Idle { long: true },
-                ..
-            } if !urgent => WakeReason::LongIdleSuppressed,
-            Self {
-                power: Power::Battery,
-                ..
-            } if confidence_milli < BATTERY_MIN_CONFIDENCE_MILLI => WakeReason::BatteryThreshold,
-            _ => return None,
-        };
-        Some(WakeExplanation::new(reason, 0))
+        let (decision, reason) = self.decide_escalation(urgent, confidence_milli);
+        match decision {
+            CoarseDecision::AllowEscalation => None,
+            CoarseDecision::Suppress | CoarseDecision::Defer => {
+                Some(WakeExplanation::new(reason, 0))
+            }
+        }
     }
 }
 

@@ -92,9 +92,12 @@ increment exposes the scheduling seam for resident integration.
 
 ### Coarse context at escalation
 
-For a cloud top brain, `CognitionLoop::step_with_context` accepts current
-`CoarseContext` and caller-authorized urgency. Validated local questions that pass the usual
-episode, retry and cooldown checks are evaluated in this order:
+`wake_gate::CoarseContext::decide_escalation(urgent, confidence_milli)` is a
+pure check for an otherwise eligible escalation. It returns a
+`(CoarseDecision, WakeReason)` with a fixed label available from
+`WakeReason::code()`. Supply current coarse observations, caller-authorized
+urgency and confidence in thousandths. The check runs without either
+provider and applies the following rules in order.
 
 1. Offline defers cloud escalation, including urgent questions (`offline_deferred`).
 2. Locked or idle for at least five minutes suppresses a non-urgent question
@@ -103,8 +106,14 @@ episode, retry and cooldown checks are evaluated in this order:
    (`battery_threshold` below the new minimum).
 
 Use `Activity::idle_for` to bucket a known idle duration. Each `Unknown`
-adds no constraint. The default context is all unknown. A hold returns
-`Outcome::Suppressed` with a fixed explanation line containing its reason code.
+adds no constraint. The default context is all unknown. Offline returns
+`Defer`. Activity and battery holds return `Suppress`. A clear check returns
+`AllowEscalation` with `coarse_context_clear`, and the caller still owns the
+remaining eligibility and authorization checks.
+
+`CognitionLoop::step_with_context` applies the same decision to validated
+local questions after the episode, retry and cooldown checks. Both hold
+decisions yield `Outcome::Suppressed` with the existing reason line.
 The loop updates the validated local summary. Each later attempt requires a
 fresh question and evidence. The top-brain request carries no coarse context.
 Resident adoption and sourcing these observations are outside this increment.
