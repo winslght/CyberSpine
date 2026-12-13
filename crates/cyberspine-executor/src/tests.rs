@@ -1,5 +1,5 @@
 use super::*;
-use cyberspine_actions::{IdentityDigests, ProposalId, Registry, Source};
+use cyberspine_actions::{Challenge, IdentityDigests, ProposalId, Registry, Source};
 use cyberspine_journal::episode::{Stage, StageState};
 use std::num::NonZeroU128;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,6 +96,12 @@ fn confirmed_windows_open_workspace_opens_explorer() {
 }
 
 fn setup(target: &str) -> (Case, Approval) {
+    let (mut case, challenge) = setup_pending(target);
+    let approval = case.book.approve(&challenge, 3).unwrap();
+    (case, approval)
+}
+
+fn setup_pending(target: &str) -> (Case, Challenge) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let base = std::env::temp_dir().join(format!(
         "private-path-{}-{}",
@@ -133,7 +139,6 @@ fn setup(target: &str) -> (Case, Approval) {
         .unwrap();
     let challenge = book.request_confirmation(id, NONCE, 2).unwrap();
     let snapshot = book.pending(&challenge).unwrap().clone();
-    let approval = book.approve(&challenge, 3).unwrap();
     (
         Case {
             base,
@@ -142,7 +147,7 @@ fn setup(target: &str) -> (Case, Approval) {
             policy,
             executor,
         },
-        approval,
+        challenge,
     )
 }
 
@@ -269,6 +274,18 @@ fn candidate_must_match_token_even_when_registration_matches_candidate() {
     let (mut case, approval) = setup("root");
     case.snapshot.expires_at_ms += 1;
     case.assert_episode_refusal(approval, 4);
+}
+
+#[test]
+fn pending_and_dismissed_proposals_refuse_a_matching_approval_from_another_book() {
+    let (mut approved, approval) = setup("root");
+    let (mut case, challenge) = setup_pending("root");
+    assert_eq!(case.snapshot, approved.snapshot);
+
+    case.assert_episode_refusal(approval, 4);
+
+    case.book.dismiss(&challenge, 5).unwrap();
+    case.assert_episode_refusal(approved.second_handle(), 6);
 }
 
 #[test]

@@ -6,12 +6,14 @@ pub mod executor;
 pub use confirmation as ui;
 
 use cyberspine_actions::{
-    ApprovalBook, Error, IdentityDigests, OpenWorkspace, ProposalId, Registry, Source, State,
+    ActionProposal, ApprovalBook, Error, IdentityDigests, OpenWorkspace, ProposalId, Registry,
+    Source, State,
 };
 use cyberspine_core::RiskLevel;
+use cyberspine_journal::episode::{EpisodeJournal, LimbOutcome, MinuteBucket, Stage, StageState};
 use cyberspine_policy::{Policy, hex_digest};
 use cyberspine_store::approvals::{Ledger, Transition};
-use executor::{AuditRecord, Executor, OpenError, Opener, Refusal};
+use executor::{AuditRecord, EpisodeAttempt, Executor, OpenError, Opener, Refusal};
 use std::cell::Cell;
 use std::num::NonZeroU128;
 use std::path::{Path, PathBuf};
@@ -154,19 +156,41 @@ fn run(case: Scenario) {
             } else {
                 now + 1
             };
-            let result = executor.execute(&mut book, grant, &candidate, &policy, dispatch);
+            let mut journal = EpisodeJournal::default();
+            let mut attempt =
+                |book: &mut ApprovalBook, approval, candidate: &ActionProposal, now_ms| {
+                    let id = journal.start().unwrap();
+                    let result = executor
+                        .execute_for_episode(
+                            book,
+                            approval,
+                            candidate,
+                            &policy,
+                            EpisodeAttempt {
+                                journal: &mut journal,
+                                id,
+                                now_ms,
+                            },
+                        )
+                        .unwrap();
+                    let stage = journal.rows().next_back().unwrap().stage(Stage::Executed);
+                    (result, stage)
+                };
+            let receipt = |outcome| StageState::LimbOutcome {
+                bucket: MinuteBucket::from_unix_ms(0),
+                outcome,
+            };
+            let result = attempt(&mut book, grant, &candidate, dispatch);
+            let refused = (Err(Refusal::Authorization), receipt(LimbOutcome::NotRun));
             if let Some(stale) = replay {
-                assert_eq!(result, Ok(()));
+                assert_eq!(result, (Ok(()), receipt(LimbOutcome::Completed)));
                 assert_eq!(calls.get(), 1);
                 events.extend(book.drain_events());
                 drop(book);
                 book = open_book();
-                assert_eq!(
-                    executor.execute(&mut book, stale, &snapshot, &policy, dispatch + 1),
-                    Err(Refusal::Authorization)
-                );
+                assert_eq!(attempt(&mut book, stale, &snapshot, dispatch + 1), refused);
             } else {
-                assert_eq!(result, Err(Refusal::Authorization));
+                assert_eq!(result, refused);
             }
         }
     }
