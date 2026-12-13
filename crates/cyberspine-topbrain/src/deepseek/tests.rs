@@ -1,6 +1,7 @@
 use super::*;
-use crate::{Advice, Judgment};
+use crate::{Adapter, Advice, Api, DispatchAudit, Judgment, ProviderId, TimeoutMs};
 use cyberspine_core::Availability;
+use cyberspine_disclosure::TaintSet;
 use serde_json::{Value, json};
 
 fn brief() -> EscalationBrief {
@@ -65,4 +66,141 @@ fn deepseek_metadata_does_not_bypass_tool_or_malformed_reply_checks() {
         parse_brief(&body[..body.len() - 1], &brief),
         Err(Error::InvalidEnvelope)
     );
+}
+
+struct FixedClock(TimestampMs);
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> TimestampMs {
+        self.0
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        0
+    }
+}
+
+struct FakeTransport<F>(F);
+
+impl<F: FnMut(&Request<'_>) -> Response> Transport for FakeTransport<F> {
+    fn send(
+        &mut self,
+        request: &Request<'_>,
+        _: u64,
+        _: &Cancellation,
+    ) -> Result<Response, TransportError> {
+        Ok((self.0)(request))
+    }
+}
+
+fn call(
+    brief: &EscalationBrief,
+    now: TimestampMs,
+    key: Option<&str>,
+    transport: impl Transport,
+) -> (Result<Outcome, Error>, Vec<Vec<u8>>, Vec<DispatchAudit>) {
+    let mut adapter = Adapter {
+        recipient: ProviderId(1),
+        origin: origin(),
+        api: Api::ChatCompletions,
+        model: MODEL.into(),
+        transport,
+        clock: FixedClock(now),
+        cancel: Cancellation::default(),
+        timeout: TimeoutMs(1_000),
+    };
+    let mut reviewed = Vec::new();
+    let mut audits = Vec::new();
+    let result = GatedProvider {
+        provider: &mut adapter,
+        sensitive: &TaintSet::default(),
+        approve: &mut |review| {
+            reviewed.push(review.payload.to_vec());
+            true
+        },
+        audit: &mut |event| audits.push(event),
+        on_block: &mut |_| panic!("unexpected disclosure refusal"),
+    }
+    .plan_deepseek_brief_with_env(brief, |name| {
+        assert_eq!(name, "DEEPSEEK_API_KEY");
+        key.map(OsString::from)
+    });
+    (result, reviewed, audits)
+}
+
+#[test]
+fn absent_or_empty_environment_key_skips_request_construction() {
+    let brief = brief();
+    for key in [None, Some("")] {
+        let (result, reviewed, audits) = call(
+            &brief,
+            brief.expires_at_ms(),
+            key,
+            FakeTransport(|_: &Request<'_>| panic!("transport called without a key")),
+        );
+        assert_eq!(result, Ok(Outcome::NotConfigured));
+        assert!(reviewed.is_empty());
+        assert!(audits.is_empty());
+    }
+}
+
+#[test]
+fn approved_request_carries_bearer_and_keeps_it_out_of_diagnostics() {
+    let key = format!("test-only-{}", std::process::id());
+    let brief = brief();
+    let body = shape_brief(&brief, 0).unwrap();
+    let response = serde_json::to_vec(&completion()).unwrap();
+    let (result, reviewed, audits) = call(
+        &brief,
+        0,
+        Some(&key),
+        FakeTransport(|request: &Request<'_>| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.url, "https://api.deepseek.com/chat/completions");
+            assert_eq!(request.content_type, "application/json");
+            assert_eq!(request.accept, "application/json");
+            assert!(request.authorization() == format!("Bearer {key}"));
+            assert!(!format!("{request:?} {request:#?}").contains(&key));
+            assert_eq!(request.body, body);
+            Response {
+                status: 200,
+                body: response.clone(),
+            }
+        }),
+    );
+    assert_eq!(result, parse_brief(&response, &brief).map(Outcome::Plan));
+    assert_eq!(reviewed, [body]);
+    assert_eq!(audits, [DispatchAudit::ResponseReceived(0)]);
+    assert!(!format!("{result:?} {audits:?}").contains(&key));
+}
+
+#[test]
+fn non_success_status_and_malformed_json_fail_without_a_plan() {
+    let key = format!("test-only-{}", std::process::id());
+    let brief = brief();
+    let valid = serde_json::to_vec(&completion()).unwrap();
+    let malformed = &valid[..valid.len() - 1];
+    for (status, body, expected) in [
+        (302, valid.as_slice(), Error::HttpStatus),
+        (500, valid.as_slice(), Error::HttpStatus),
+        (200, malformed, Error::InvalidEnvelope),
+    ] {
+        let (result, _, audits) = call(
+            &brief,
+            0,
+            Some(&key),
+            FakeTransport(|_: &Request<'_>| Response {
+                status,
+                body: body.to_vec(),
+            }),
+        );
+        assert_eq!(result, Err(expected));
+        assert_eq!(
+            audits,
+            [DispatchAudit::BriefFailed {
+                at: 0,
+                kind: expected
+            }]
+        );
+    }
 }
