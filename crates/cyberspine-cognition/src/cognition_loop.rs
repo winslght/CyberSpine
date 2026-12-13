@@ -33,11 +33,15 @@ impl Backoff {
     }
 }
 
+const DISMISSAL_COOLDOWN: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CognitionLoop {
     limits: Limits,
     cooldown: Duration,
     summary: Option<String>,
+    dismissed_at_by_kind: BTreeMap<String, TimestampMs>,
+    last_dismissal_clock_ms: Option<TimestampMs>,
     last_escalation_ms: Option<TimestampMs>,
     active_evidence: BTreeSet<Fingerprint>,
     recovering: BTreeMap<u64, TimestampMs>,
@@ -51,6 +55,8 @@ impl CognitionLoop {
             limits,
             cooldown,
             summary: None,
+            dismissed_at_by_kind: BTreeMap::new(),
+            last_dismissal_clock_ms: None,
             last_escalation_ms: None,
             active_evidence: BTreeSet::new(),
             recovering: BTreeMap::new(),
@@ -61,6 +67,30 @@ impl CognitionLoop {
 
     pub fn summary(&self) -> Option<&str> {
         self.summary.as_deref()
+    }
+
+    /// Record a confirmed dismissal using the proposal's `action_kind` and caller time.
+    pub fn record_dismissal(&mut self, action_kind: &str, now: TimestampMs) {
+        self.expire_dismissals(now);
+        self.dismissed_at_by_kind
+            .insert(action_kind.to_owned(), now);
+    }
+
+    /// Check before proposing an action kind, using the same clock as dismissal.
+    /// A dismissal suppresses that kind for 60 seconds. Clock rollback clears cooldowns.
+    pub fn allows_proposal(&mut self, action_kind: &str, now: TimestampMs) -> bool {
+        self.expire_dismissals(now);
+        !self.dismissed_at_by_kind.contains_key(action_kind)
+    }
+
+    fn expire_dismissals(&mut self, now: TimestampMs) {
+        if self.last_dismissal_clock_ms.is_some_and(|last| now < last) {
+            self.dismissed_at_by_kind.clear();
+        }
+        self.last_dismissal_clock_ms = Some(now);
+        self.dismissed_at_by_kind.retain(|_, dismissed_at| {
+            Duration::from_millis(now.abs_diff(*dismissed_at)) < DISMISSAL_COOLDOWN
+        });
     }
 
     fn observe_quiet(&mut self, snapshot: &ContextSnapshot) {
