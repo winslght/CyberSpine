@@ -27,7 +27,7 @@ fn current_facts_after_a_position_keep_history_and_allow_same_tick_samples() {
     assert!(store.append_fact(&new).unwrap());
     assert_eq!(
         store.current_facts_after(100, position).unwrap(),
-        [new.clone()]
+        std::slice::from_ref(&new)
     );
     assert_eq!(store.recent_facts(2).unwrap(), [new, old]);
 }

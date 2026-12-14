@@ -204,7 +204,8 @@ fn both_pauses_block_poll_push_and_providers_until_resume() {
     );
     host.resume(at(3));
     assert!(host.tick(at(3), &mut mind, &mut brain).unwrap().is_some());
-    assert_eq!((mind.0, brain.0), (1, vec![3]));
+    // Pause rebases the live position: pre-pause facts are not replayed.
+    assert_eq!((mind.0, brain.0), (1, Vec::<i64>::new()));
 }
 
 #[test]
