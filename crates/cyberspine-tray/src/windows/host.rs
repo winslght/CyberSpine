@@ -201,8 +201,24 @@ pub(super) fn run(tray_image: &Path, duplicate: &OwnedHandle) -> Result<()> {
         }
     })?;
 
-    // Ignore pointer events without letting tray-icon's default queue accumulate them.
-    TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
+    // Log clicks (never coordinates) so a menu that fails to appear can be
+    // told apart from a click that never reached the tray window. Hover
+    // events are dropped instead of accumulating in tray-icon's queue.
+    let click_log = log.try_clone()?;
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
+        TrayIconEvent::Click {
+            button,
+            button_state,
+            ..
+        } => diagnostics::record(
+            &click_log,
+            format_args!("Tray click: {button:?} {button_state:?}"),
+        ),
+        TrayIconEvent::DoubleClick { button, .. } => {
+            diagnostics::record(&click_log, format_args!("Tray double click: {button:?}"))
+        }
+        _ => {}
+    }));
     let quit_id = quit_item.id().clone();
     let open_id = open_item.id().clone();
     let control_id = control_item.id().clone();
@@ -215,7 +231,24 @@ pub(super) fn run(tray_image: &Path, duplicate: &OwnedHandle) -> Result<()> {
         let update_autostart = Arc::clone(&update_autostart);
         let displayed_autostart_click = Arc::clone(&displayed_autostart_click);
         let displayed_request = displayed_request.clone();
+        let menu_log = log.try_clone().ok();
         move |event| {
+            let selected = if event.id == quit_id {
+                "quit"
+            } else if event.id == open_id {
+                "open-window"
+            } else if event.id == launch_id {
+                "launch-resident"
+            } else if event.id == autostart_id {
+                "autostart"
+            } else if event.id == control_id {
+                "pause-resume"
+            } else {
+                "unknown"
+            };
+            if let Some(menu_log) = &menu_log {
+                diagnostics::record(menu_log, format_args!("Tray menu selected: {selected}"));
+            }
             if event.id == quit_id {
                 signal(&quit);
             } else if event.id == open_id {
@@ -434,9 +467,15 @@ pub(super) fn run(tray_image: &Path, duplicate: &OwnedHandle) -> Result<()> {
                 }
             }
             if wake == WAIT_OBJECT_0 + handle_count {
-                let mut message = MSG::default();
-                // SAFETY: MSG is writable. PeekMessage initializes it for dispatch.
-                if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                // Drain the whole queue: one message per wake can leave a
+                // tray click queued behind hover/timer traffic while the
+                // wait goes back to sleep on the event handles.
+                loop {
+                    let mut message = MSG::default();
+                    // SAFETY: MSG is writable. PeekMessage initializes it for dispatch.
+                    if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                        break;
+                    }
                     if message.message == WM_QUIT {
                         return Ok(());
                     }
