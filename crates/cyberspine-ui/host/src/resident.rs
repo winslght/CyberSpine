@@ -97,7 +97,10 @@ pub(crate) fn read_status() -> StatusWindowInput {
             .collect()
     });
     let daily_focus = client.daily_focus().map(daily_focus_input);
+    let probe_confirmed =
+        status.is_none() && reviews.is_none() && daily_focus.is_none() && client.probe();
     StatusWindowInput {
+        probe_confirmed,
         status,
         situation,
         escalation_draft,

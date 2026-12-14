@@ -23,6 +23,7 @@ pub enum SituationView {
     Current(SituationStatus),
     Unavailable,
     Stale,
+    StalePerception,
 }
 
 impl SituationView {
@@ -31,6 +32,7 @@ impl SituationView {
         match self {
             Self::Unavailable => "暂时无法读取情况判断。",
             Self::Stale => "上次的情况判断已过期。",
+            Self::StalePerception => "感知心跳已过期，情况判断尚未更新。",
             Self::Current(status) => match status {
                 QuietContextClear => "情况平稳，暂时无需提醒。",
                 QuietLocked => "暂不提醒，电脑已锁定。",

@@ -8,8 +8,8 @@ use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
 use cyberspine_ui::resident_status::ResidentStatusCard;
 use cyberspine_ui::shell::DismissalStatus;
 use cyberspine_ui::status_poller::StatusPoller;
-use cyberspine_ui::status_window::StatusWindowSource;
-use gpui_kit::component::button::Button;
+use cyberspine_ui::status_window::{ReviewInteraction, StatusWindowSource};
+use gpui_kit::component::{Disableable, button::Button};
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -60,7 +60,12 @@ fn card_surface(tokens: FluentTokens) -> Div {
         .gap(spacing[2])
 }
 
-fn render_resident(card: ResidentStatusCard, situation: &'static str, tokens: FluentTokens) -> Div {
+fn render_resident(
+    card: ResidentStatusCard,
+    situation: &'static str,
+    draft_summary: Option<&'static str>,
+    tokens: FluentTokens,
+) -> Div {
     let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
     let typography = tokens.typography;
     let [status, pending, latest, perception, draft] = card.lines;
@@ -78,14 +83,29 @@ fn render_resident(card: ResidentStatusCard, situation: &'static str, tokens: Fl
                 .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
                 .child(text(typography.caption, latest).text_color(color(card.colors.muted)))
                 .child(text(typography.body, perception))
-                .child(text(typography.body, situation))
+                .child(text(typography.body, format!("情况判断 · {situation}")))
                 .child(text(typography.body, draft))
+                .children(draft_summary.map(|line| text(typography.caption, line)))
                 .child(text(typography.body, card.daily_counts_line.text))
                 .child(text(typography.body, card.weekly_counts_line.text)),
         )
 }
 
-fn render_review(card: &ReviewFeedCard, tokens: FluentTokens, dismiss: Option<Button>) -> Div {
+fn review_buttons(dismiss: Button, deny_id: impl Into<ElementId>, tokens: FluentTokens) -> Div {
+    div()
+        .flex()
+        .gap(px(f32::from(tokens.spacing_px[2])))
+        .child(dismiss)
+        .child(Button::new(deny_id).label("拒绝").disabled(true))
+}
+
+fn render_review(
+    card: &ReviewFeedCard,
+    tokens: FluentTokens,
+    dismiss: Button,
+    disabled_reason: Option<&'static str>,
+) -> Div {
+    let deny_id = SharedString::from(format!("deny-review-{}", card.id().0));
     card_surface(tokens)
         .child(text(
             tokens.typography.body_strong,
@@ -95,7 +115,9 @@ fn render_review(card: &ReviewFeedCard, tokens: FluentTokens, dismiss: Option<Bu
             text(tokens.typography.caption, card.remaining().label_zh_cn())
                 .text_color(color(tokens.colors.text_secondary)),
         )
-        .children(dismiss)
+        .child(review_buttons(dismiss, deny_id, tokens))
+        .children(disabled_reason.map(|reason| text(tokens.typography.caption, reason)))
+        .child(text(tokens.typography.caption, "此处无法提交拒绝。"))
 }
 
 // Keep the newest snapshot and carry a dismissal result through any coalesced poll.
@@ -146,10 +168,7 @@ impl StatusPolling {
                 .await;
                 let updated = view.update(cx, |view, cx| {
                     view.source = source;
-                    if let Some(dismissal) = dismissal {
-                        view.dismissal_in_flight = false;
-                        view.dismissal_status = Some(dismissal);
-                    }
+                    view.review_interaction.refreshed(dismissal);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -167,26 +186,24 @@ impl StatusPolling {
 struct StatusWindow {
     opaque: bool,
     source: StatusWindowSource,
-    dismissal_in_flight: bool,
-    dismissal_status: Option<DismissalStatus>,
+    review_interaction: ReviewInteraction,
     expiry: Option<(Instant, Task<()>)>,
     polling: Option<StatusPolling>,
 }
 
 impl StatusWindow {
     fn dismiss(&mut self, item: ReviewDismissal, cx: &mut Context<Self>) {
-        if self.dismissal_in_flight || !self.source.can_dismiss(item, Instant::now()) {
+        if !self
+            .review_interaction
+            .can_submit(item, &self.source, Instant::now())
+        {
             return;
         }
-        self.dismissal_in_flight = self
+        let queued = self
             .polling
             .as_ref()
             .is_some_and(|polling| polling.poller.dismiss(item));
-        self.dismissal_status = if self.dismissal_in_flight {
-            None
-        } else {
-            Some(DismissalStatus::NotDelivered)
-        };
+        self.review_interaction.submitted(item, queued);
         cx.notify();
     }
 }
@@ -215,36 +232,48 @@ impl Render for StatusWindow {
         let tokens = FluentTokens::for_theme(theme);
         let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
         let resident = self.source.resident(now, theme);
-        let reviews = self.source.reviews(now);
+        let reviews = self.review_interaction.feed(&self.source, now);
         let cards = reviews.cards().iter().map(|card| {
-            let dismiss = card
-                .dismissal()
-                .filter(|_| !self.dismissal_in_flight)
-                .map(|item| {
-                    Button::new(SharedString::from(format!("dismiss-review-{}", item.id.0)))
-                        .label("忽略")
-                        .on_click(cx.listener(move |view, _, _, cx| view.dismiss(item, cx)))
-                });
-            render_review(card, tokens, dismiss)
+            let disabled_reason =
+                self.review_interaction
+                    .card_disabled_reason(card, &self.source, now);
+            let button_id = SharedString::from(format!("dismiss-review-{}", card.id().0));
+            let button = Button::new(button_id).label("忽略");
+            let dismiss = match (disabled_reason, card.dismissal()) {
+                (None, Some(item)) => {
+                    button.on_click(cx.listener(move |view, _, _, cx| view.dismiss(item, cx)))
+                }
+                _ => button.disabled(true),
+            };
+            render_review(card, tokens, dismiss, disabled_reason)
         });
         let confirmation = div()
             .flex()
             .flex_col()
             .gap(spacing[2])
             .child(text(tokens.typography.subtitle, "待确认动作"))
+            .children(self.review_interaction.feedback().map(|line| {
+                text(tokens.typography.body, line)
+                    .id("dismissal-status")
+                    .role(Role::Status)
+            }))
             .children(reviews.cards().is_empty().then(|| {
+                let reason =
+                    self.review_interaction
+                        .empty_feed_reason(reviews.status(), &self.source, now);
                 card_surface(tokens)
                     .id("pending-confirmation")
                     .role(Role::Status)
-                    .child(text(tokens.typography.body, reviews.status().label_zh_cn()))
+                    .child(text(tokens.typography.body, reason))
+                    .child(review_buttons(
+                        Button::new("dismiss-review-disabled")
+                            .label("忽略")
+                            .disabled(true),
+                        "deny-review-disabled",
+                        tokens,
+                    ))
             }))
             .children(cards);
-        let dismissal_line = if self.dismissal_in_flight {
-            Some("正在提交忽略请求")
-        } else {
-            self.dismissal_status.map(DismissalStatus::label_zh_cn)
-        };
-
         let mut root = div()
             .id("status-window")
             .flex()
@@ -258,6 +287,7 @@ impl Render for StatusWindow {
             .child(render_resident(
                 resident,
                 self.source.situation(now).sentence(),
+                self.source.escalation_draft_line(now),
                 tokens,
             ))
             .child(
@@ -269,12 +299,7 @@ impl Render for StatusWindow {
                         self.source.daily_focus(now).sentence(),
                     )),
             )
-            .child(confirmation)
-            .children(dismissal_line.map(|line| {
-                text(tokens.typography.body, line)
-                    .id("dismissal-status")
-                    .role(Role::Status)
-            }));
+            .child(confirmation);
         if self.opaque {
             root = root.bg(color(tokens.mica_solid_fallback()));
         }
@@ -316,8 +341,7 @@ pub fn run() {
                 StatusWindow {
                     opaque,
                     source: StatusWindowSource::default(),
-                    dismissal_in_flight: false,
-                    dismissal_status: None,
+                    review_interaction: ReviewInteraction::default(),
                     expiry: None,
                     polling,
                 }

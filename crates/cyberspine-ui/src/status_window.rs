@@ -1,5 +1,9 @@
 //! Resident status, situation, draft, daily focus and review feed displayed by the GPUI host.
 
+mod review;
+
+pub use review::ReviewInteraction;
+
 use std::time::{Duration, Instant};
 
 use crate::confirmation::card::feed::{
@@ -8,7 +12,10 @@ use crate::confirmation::card::feed::{
 use crate::daily_focus::{DailyFocusInput, DailyFocusView};
 use crate::escalation_draft::EscalationDraftSummary;
 use crate::fluent_tokens::FluentTheme;
-use crate::resident_status::{ResidentStatusCard, ResidentStatusInput};
+use crate::resident_status::{
+    ConnectionStatus, DraftAbsenceReason, PerceptionFreshness, ResidentState, ResidentStatusCard,
+    ResidentStatusEvidence, ResidentStatusInput,
+};
 use crate::situation::{SituationStatus, SituationView};
 
 /// Allow brief gaps between updates while bounding how long a snapshot is current.
@@ -16,6 +23,8 @@ pub(crate) const STATUS_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StatusWindowInput {
+    /// A successful probe when the data reads did not establish a connection.
+    pub probe_confirmed: bool,
     pub status: Option<ResidentStatusInput>,
     /// A successful read can still lack a resident situation assessment.
     pub situation: Option<SituationStatus>,
@@ -26,35 +35,67 @@ pub struct StatusWindowInput {
     pub daily_focus: Option<DailyFocusInput>,
 }
 
+impl StatusWindowInput {
+    fn has_reply(&self) -> bool {
+        self.probe_confirmed
+            || self.status.is_some()
+            || self.situation.is_some()
+            || self.escalation_draft.is_some()
+            || self.reviews.is_some()
+            || self.daily_focus.is_some()
+    }
+}
+
+/// Keep just enough history to distinguish expiration from an initial missing read.
+/// Past review items and draft details cannot be acted on and need no copy here.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StatusHistory {
+    connected: bool,
+    resident: ResidentStatusEvidence,
+    situation: bool,
+    reviews: bool,
+    daily_focus: Option<DailyFocusInput>,
+}
+
 #[derive(Debug, Default)]
 pub struct StatusWindowSource {
     input: StatusWindowInput,
     received_at: Option<Instant>,
-    previous_focus: Option<DailyFocusInput>,
+    history: StatusHistory,
 }
 
 impl StatusWindowSource {
     pub fn received(input: StatusWindowInput, received_at: Instant) -> Self {
-        Self {
+        let mut source = Self {
             input,
             received_at: Some(received_at),
-            previous_focus: None,
-        }
+            history: StatusHistory::default(),
+        };
+        source.record_evidence();
+        source
     }
 
-    pub(crate) fn with_previous_focus(mut self, previous_focus: Option<DailyFocusInput>) -> Self {
-        self.previous_focus = previous_focus;
+    pub(crate) fn with_history(mut self, history: &mut StatusHistory) -> Self {
+        self.history = *history;
+        self.record_evidence();
+        *history = self.history;
         self
+    }
+
+    fn record_evidence(&mut self) {
+        let has_draft_summary = self.draft_summary().is_some();
+        self.history.connected |= self.input.has_reply();
+        self.history
+            .resident
+            .record(self.input.status, has_draft_summary);
+        self.history.situation |= self.input.situation.is_some();
+        self.history.reviews |= self.input.reviews.is_some();
+        self.history.daily_focus = self.input.daily_focus.or(self.history.daily_focus);
     }
 
     /// When a currently displayed snapshot will expire, for scheduling a redraw.
     pub fn fresh_until(&self, now: Instant) -> Option<Instant> {
-        if self.input.status.is_none()
-            && self.input.situation.is_none()
-            && self.input.escalation_draft.is_none()
-            && self.input.reviews.is_none()
-            && self.input.daily_focus.is_none()
-        {
+        if !self.input.has_reply() {
             return None;
         }
         let received_at = self.received_at?;
@@ -62,58 +103,98 @@ impl StatusWindowSource {
         (received_at <= now && now < expires_at).then_some(expires_at)
     }
 
+    pub fn connection(&self, now: Instant) -> ConnectionStatus {
+        if self.fresh_until(now).is_some() {
+            ConnectionStatus::Connected
+        } else if self.history.connected {
+            ConnectionStatus::Stale
+        } else {
+            ConnectionStatus::Unavailable
+        }
+    }
+
     pub fn daily_focus(&self, now: Instant) -> DailyFocusView {
         match self.input.daily_focus {
             Some(input) if self.fresh_until(now).is_some() => DailyFocusView::Current(input),
             Some(input) => DailyFocusView::Stale(input),
             None => self
-                .previous_focus
+                .history
+                .daily_focus
                 .map_or(DailyFocusView::Unavailable, DailyFocusView::Stale),
         }
     }
 
     pub fn situation(&self, now: Instant) -> SituationView {
-        match self.input.situation {
-            None => SituationView::Unavailable,
-            Some(status) if self.fresh_until(now).is_some() => SituationView::Current(status),
-            Some(_) => SituationView::Stale,
+        match (self.connection(now), self.input.situation) {
+            (ConnectionStatus::Connected, Some(_))
+                if self.input.status.is_some_and(|status| {
+                    status.perception_freshness == PerceptionFreshness::Stale
+                }) =>
+            {
+                SituationView::StalePerception
+            }
+            (ConnectionStatus::Connected, Some(status)) => SituationView::Current(status),
+            (ConnectionStatus::Stale, _) if self.history.situation => SituationView::Stale,
+            _ => SituationView::Unavailable,
         }
+    }
+
+    fn draft_summary(&self) -> Option<EscalationDraftSummary> {
+        if self.input.status.is_some_and(|status| {
+            matches!(
+                status.draft_absence_reason,
+                DraftAbsenceReason::NoDraft | DraftAbsenceReason::Expired
+            )
+        }) {
+            return None;
+        }
+        self.input.escalation_draft
     }
 
     pub fn escalation_draft_line(&self, now: Instant) -> Option<&'static str> {
         self.fresh_until(now)?;
-        self.input
-            .escalation_draft
-            .map(EscalationDraftSummary::sentence)
+        self.draft_summary().map(EscalationDraftSummary::sentence)
     }
 
     pub fn resident(&self, now: Instant, theme: FluentTheme) -> ResidentStatusCard {
-        let fresh_until = self.fresh_until(now);
-        let status = fresh_until.and(self.input.status);
-        // The focus summary and review feed use the same authenticated Ui endpoint.
-        let connected = fresh_until.is_some()
-            && (status.is_some()
-                || self.input.reviews.is_some()
-                || self.input.daily_focus.is_some());
-        ResidentStatusCard::project_with_connection(status, connected, theme)
+        let connection = self.connection(now);
+        let current = connection == ConnectionStatus::Connected;
+        ResidentStatusCard::project_with_connection(
+            current.then_some(self.input.status).flatten(),
+            connection,
+            current && self.draft_summary().is_some(),
+            self.history.resident,
+            theme,
+        )
     }
 
     pub fn reviews(&self, now: Instant) -> ReviewFeedView {
-        ReviewFeedView::project(match self.input.reviews.as_deref() {
-            None => ReviewFeed::Unavailable,
-            Some(items) if self.fresh_until(now).is_some() => ReviewFeed::Current(items),
-            Some(_) => ReviewFeed::Stale,
-        })
+        ReviewFeedView::project(
+            match (self.connection(now), self.input.reviews.as_deref()) {
+                (ConnectionStatus::Connected, Some(items)) => ReviewFeed::Current(items),
+                (ConnectionStatus::Stale, _) if self.history.reviews => ReviewFeed::Stale,
+                _ => ReviewFeed::Unavailable,
+            },
+        )
     }
 
     /// Recheck the card shown by the click handler against the latest fresh feed.
     pub fn can_dismiss(&self, dismissal: ReviewDismissal, now: Instant) -> bool {
         self.fresh_until(now).is_some()
+            && !self.is_paused(now)
             && self.input.reviews.as_deref().is_some_and(|items| {
                 items
                     .iter()
                     .any(|item| item.id == dismissal.id && item.kind == Some(dismissal.kind))
             })
+    }
+
+    fn is_paused(&self, now: Instant) -> bool {
+        self.fresh_until(now).is_some()
+            && self
+                .input
+                .status
+                .is_some_and(|status| status.state == ResidentState::Paused)
     }
 }
 
@@ -124,10 +205,7 @@ mod tests {
     use crate::confirmation::card::CardStatus;
     use crate::confirmation::card::feed::{ReviewItemId, ReviewRemainingBucket};
     use crate::daily_focus::{DailyFocusCountBucket, DailyFocusCountsInput};
-    use crate::resident_status::{
-        DraftAbsenceReason, LastEpisodeKind, PendingProposalBucket, PerceptionFreshness,
-        ResidentState,
-    };
+    use crate::resident_status::{LastEpisodeKind, PendingProposalBucket};
     use crate::weekly_focus::{
         FocusCountBucket, FocusCountsKind, RecordedDays, WeeklyFocusCountsInput,
     };
@@ -202,13 +280,18 @@ mod tests {
             let expired = source
                 .resident(now + STATUS_FRESHNESS_WINDOW, FluentTheme::Light)
                 .weekly_counts_line;
-            assert_eq!(expired.kind, FocusCountsKind::Unknown);
-            assert_eq!(expired.text, unknown_text);
+            if kind == FocusCountsKind::Unknown {
+                assert_eq!(expired.kind, FocusCountsKind::Unknown);
+                assert_eq!(expired.text, unknown_text);
+            } else {
+                assert_eq!(expired.kind, FocusCountsKind::Stale);
+                assert_eq!(expired.text, "近七日计数已过期，未收到新回复。");
+            }
         }
     }
 
     #[test]
-    fn expired_resident_snapshot_displays_disconnected_over_reported_status() {
+    fn expired_resident_snapshot_does_not_present_old_values_as_current() {
         let now = Instant::now();
         let input = ResidentStatusInput {
             perception_freshness: PerceptionFreshness::Stale,
@@ -230,19 +313,19 @@ mod tests {
         let deadline = now + STATUS_FRESHNESS_WINDOW;
         assert_eq!(
             source.resident(now, FluentTheme::Light).lines[3],
-            "感知 · 已有一段时间未更新"
+            "感知 · 心跳已过期，已有一段时间未更新"
         );
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[3],
-            "感知 · 未连接"
+            "感知 · 上次心跳状态已过期"
         );
         assert_eq!(
             source.resident(now, FluentTheme::Light).lines[4],
-            "草案 · 已过期"
+            "草案 · 常驻服务报告草案已过期"
         );
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[4],
-            "草案 · 未连接"
+            "草案 · 上次状态已过期"
         );
         assert_eq!(
             source
@@ -251,13 +334,11 @@ mod tests {
                 .text,
             "今天记录到感知99+轮、安静98次、升级0次。"
         );
-        assert_eq!(
-            source
-                .resident(deadline, FluentTheme::Light)
-                .daily_counts_line
-                .text,
-            "暂时无法读取今天的计数。"
-        );
+        let old_counts = source
+            .resident(deadline, FluentTheme::Light)
+            .daily_counts_line;
+        assert_eq!(old_counts.kind, FocusCountsKind::Stale);
+        assert_eq!(old_counts.text, "今天计数已过期，未收到新回复。");
     }
 
     #[test]
@@ -283,7 +364,7 @@ mod tests {
         assert_eq!(empty.fresh_until(deadline), None);
         assert_eq!(
             empty.resident(received_at, FluentTheme::Light).lines[0],
-            "连接状态 · 已连接（常驻状态暂不可用）"
+            "连接状态 · 已连接（运行状态暂不可用）"
         );
         assert_eq!(
             empty
@@ -294,11 +375,11 @@ mod tests {
         );
         assert_eq!(
             unavailable.resident(received_at, FluentTheme::Light).lines[0],
-            "运行状态 · 运行中"
+            "连接状态 · 已连接（运行中）"
         );
         assert_eq!(
             unavailable.resident(deadline, FluentTheme::Light).lines[0],
-            "连接状态 · 未连接"
+            "连接状态 · 未收到新回复，上次连接状态已过期"
         );
         for (source, now, status) in [
             (&empty, received_at, CardStatus::NoPending),
@@ -335,18 +416,18 @@ mod tests {
         assert_eq!(
             source.resident(now, FluentTheme::Light).lines,
             [
-                "连接状态 · 已连接（常驻状态暂不可用）",
+                "连接状态 · 已连接（运行状态暂不可用）",
                 "待审核请求 · 暂不可用",
                 "最近活动 · 暂不可用",
-                "感知 · 暂不可用",
-                "草案 · 暂不可用",
+                "感知 · 心跳状态暂不可用",
+                "草案 · 状态暂不可用",
             ]
         );
         let expired = now + STATUS_FRESHNESS_WINDOW;
         assert_eq!(source.daily_focus(expired), DailyFocusView::Stale(focus));
         assert_eq!(
             source.resident(expired, FluentTheme::Light).lines[0],
-            "连接状态 · 未连接"
+            "连接状态 · 未收到新回复，上次连接状态已过期"
         );
     }
 
@@ -468,7 +549,31 @@ mod tests {
             );
             assert_eq!(source.fresh_until(now), Some(deadline));
             assert_eq!(source.escalation_draft_line(now), Some(expected));
+            assert_eq!(
+                source.resident(now, FluentTheme::Light).lines[4],
+                "草案 · 有草案"
+            );
             assert_eq!(source.escalation_draft_line(deadline), None);
+            assert_eq!(
+                source.resident(deadline, FluentTheme::Light).lines[4],
+                "草案 · 上次状态已过期"
+            );
+
+            let expired = StatusWindowSource::received(
+                StatusWindowInput {
+                    status: Some(ResidentStatusInput {
+                        draft_absence_reason: DraftAbsenceReason::Expired,
+                        ..STATUS
+                    }),
+                    ..source.input
+                },
+                now,
+            );
+            assert_eq!(expired.escalation_draft_line(now), None);
+            assert_eq!(
+                expired.resident(now, FluentTheme::Light).lines[4],
+                "草案 · 常驻服务报告草案已过期"
+            );
         }
 
         let judged = StatusWindowSource::received(
@@ -483,6 +588,275 @@ mod tests {
             StatusWindowSource::default().escalation_draft_line(now),
             None
         );
+    }
+
+    #[test]
+    fn successful_probe_keeps_missing_providers_distinct_from_missing_connection() {
+        let now = Instant::now();
+        let source = StatusWindowSource::received(
+            StatusWindowInput {
+                probe_confirmed: true,
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(
+            StatusWindowSource::default().connection(now),
+            ConnectionStatus::Unavailable
+        );
+        assert_eq!(source.connection(now), ConnectionStatus::Connected);
+        let card = source.resident(now, FluentTheme::Light);
+        assert_eq!(card.lines[0], "连接状态 · 已连接（运行状态暂不可用）");
+        assert_eq!(card.daily_counts_line.kind, FocusCountsKind::Unknown);
+        assert_eq!(source.daily_focus(now), DailyFocusView::Unavailable);
+        assert_eq!(source.reviews(now).status(), CardStatus::Unavailable);
+        assert_eq!(
+            source.connection(now + STATUS_FRESHNESS_WINDOW),
+            ConnectionStatus::Stale
+        );
+    }
+
+    #[test]
+    fn live_transport_does_not_refresh_a_situation_when_the_perception_heartbeat_is_stale() {
+        let now = Instant::now();
+        let source = StatusWindowSource::received(
+            StatusWindowInput {
+                status: Some(ResidentStatusInput {
+                    perception_freshness: PerceptionFreshness::Stale,
+                    ..STATUS
+                }),
+                situation: Some(SituationStatus::WatchDismissalCooldown),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(source.connection(now), ConnectionStatus::Connected);
+        assert_eq!(source.situation(now), SituationView::StalePerception);
+    }
+
+    #[test]
+    fn a_partial_poll_preserves_connection_and_a_total_loss_expires_previous_sections() {
+        let now = Instant::now();
+        let mut history = StatusHistory::default();
+        let live = StatusWindowSource::received(
+            StatusWindowInput {
+                status: Some(ResidentStatusInput {
+                    perception_freshness: PerceptionFreshness::Recent,
+                    draft_absence_reason: DraftAbsenceReason::NoDraft,
+                    daily_counts: DailyFocusCountsInput::NoData,
+                    weekly_counts: WeeklyFocusCountsInput::NoData,
+                    ..STATUS
+                }),
+                situation: Some(SituationStatus::QuietContextClear),
+                reviews: Some(Vec::new()),
+                ..Default::default()
+            },
+            now,
+        )
+        .with_history(&mut history);
+        let card = live.resident(now, FluentTheme::Light);
+        assert_eq!(card.lines[3], "感知 · 最近有更新");
+        assert_eq!(card.lines[4], "草案 · 暂无草案");
+        assert_eq!(card.daily_counts_line.kind, FocusCountsKind::NoData);
+
+        let partial = StatusWindowSource::received(
+            StatusWindowInput {
+                status: Some(STATUS),
+                daily_focus: Some(DailyFocusInput::NoData),
+                ..Default::default()
+            },
+            now,
+        )
+        .with_history(&mut history);
+        assert_eq!(partial.connection(now), ConnectionStatus::Connected);
+        assert_eq!(partial.reviews(now).status(), CardStatus::Unavailable);
+        assert_eq!(
+            partial
+                .resident(now, FluentTheme::Light)
+                .daily_counts_line
+                .kind,
+            FocusCountsKind::Unknown
+        );
+        let expired = partial.resident(now + STATUS_FRESHNESS_WINDOW, FluentTheme::Light);
+        assert_eq!(expired.lines[3], "感知 · 上次心跳状态已过期");
+        assert_eq!(expired.lines[4], "草案 · 上次状态已过期");
+
+        let lost = StatusWindowSource::received(StatusWindowInput::default(), now)
+            .with_history(&mut history);
+        assert_eq!(lost.fresh_until(now), None);
+        assert_eq!(lost.connection(now), ConnectionStatus::Stale);
+        assert_eq!(
+            lost.resident(now, FluentTheme::Light)
+                .daily_counts_line
+                .kind,
+            FocusCountsKind::Stale
+        );
+        assert_eq!(
+            lost.resident(now, FluentTheme::Light)
+                .weekly_counts_line
+                .kind,
+            FocusCountsKind::Stale
+        );
+        assert_eq!(lost.reviews(now).status(), CardStatus::Stale);
+        assert_eq!(lost.situation(now), SituationView::Stale);
+        assert_eq!(
+            lost.daily_focus(now),
+            DailyFocusView::Stale(DailyFocusInput::NoData)
+        );
+
+        let recovered = StatusWindowSource::received(
+            StatusWindowInput {
+                reviews: Some(Vec::new()),
+                ..Default::default()
+            },
+            now,
+        )
+        .with_history(&mut history);
+        assert_eq!(recovered.connection(now), ConnectionStatus::Connected);
+        assert_eq!(recovered.reviews(now).status(), CardStatus::NoPending);
+        assert_eq!(
+            recovered
+                .resident(now, FluentTheme::Light)
+                .daily_counts_line
+                .kind,
+            FocusCountsKind::Unknown
+        );
+    }
+
+    #[test]
+    fn review_buttons_follow_the_current_feed_and_reported_cooldown() {
+        let now = Instant::now();
+        let interaction = ReviewInteraction::default();
+        let source = StatusWindowSource::received(
+            StatusWindowInput {
+                reviews: Some(Vec::new()),
+                situation: Some(SituationStatus::WatchDismissalCooldown),
+                ..Default::default()
+            },
+            now,
+        );
+        let unavailable = StatusWindowSource::default();
+        let live_without_feed = StatusWindowSource::received(
+            StatusWindowInput {
+                probe_confirmed: true,
+                ..Default::default()
+            },
+            now,
+        );
+        for (source, observed_at, reason) in [
+            (&source, now, "暂无待确认动作。常驻服务报告提醒仍在冷却中。"),
+            (
+                &source,
+                now + STATUS_FRESHNESS_WINDOW,
+                "待确认列表已过期，请等待常驻服务更新。",
+            ),
+            (
+                &unavailable,
+                now,
+                "未收到常驻服务回复，无法读取待确认列表。",
+            ),
+            (&live_without_feed, now, "已连接，暂时无法读取待确认列表。"),
+        ] {
+            let feed = interaction.feed(source, observed_at);
+            assert!(feed.cards().is_empty());
+            assert_eq!(
+                interaction.empty_feed_reason(feed.status(), source, observed_at),
+                reason
+            );
+        }
+
+        let paused = StatusWindowSource::received(
+            StatusWindowInput {
+                status: Some(ResidentStatusInput {
+                    state: ResidentState::Paused,
+                    ..STATUS
+                }),
+                reviews: Some(vec![ReviewFeedItem {
+                    id: ReviewItemId(12),
+                    kind: Some(ActionKind::OpenWorkspace),
+                    remaining: ReviewRemainingBucket::OneMinuteOrLess,
+                }]),
+                ..Default::default()
+            },
+            now,
+        );
+        let feed = interaction.feed(&paused, now);
+        let card = &feed.cards()[0];
+        assert_eq!(
+            interaction.card_disabled_reason(card, &paused, now),
+            Some("常驻服务已暂停，暂时无法忽略。")
+        );
+        assert!(!interaction.can_submit(card.dismissal().unwrap(), &paused, now));
+    }
+
+    #[test]
+    fn only_an_acknowledgment_retires_the_exact_review_even_if_the_feed_still_lists_it() {
+        use crate::shell::DismissalStatus;
+
+        let now = Instant::now();
+        let item = ReviewFeedItem {
+            id: ReviewItemId(12),
+            kind: Some(ActionKind::OpenWorkspace),
+            remaining: ReviewRemainingBucket::OneMinuteOrLess,
+        };
+        let next = ReviewFeedItem {
+            id: ReviewItemId(13),
+            ..item
+        };
+        let source = StatusWindowSource::received(
+            StatusWindowInput {
+                reviews: Some(vec![item, next]),
+                ..Default::default()
+            },
+            now,
+        );
+        let mut interaction = ReviewInteraction::default();
+        let feed = interaction.feed(&source, now);
+        let first = &feed.cards()[0];
+        let dismissal = first.dismissal().unwrap();
+        let other = feed.cards()[1].dismissal().unwrap();
+        assert_eq!(interaction.card_disabled_reason(first, &source, now), None);
+
+        for result in [
+            DismissalStatus::NotDelivered,
+            DismissalStatus::Denied,
+            DismissalStatus::Unavailable,
+            DismissalStatus::Acknowledged,
+        ] {
+            interaction.submitted(dismissal, true);
+            assert!(!interaction.can_submit(dismissal, &source, now));
+            assert!(!interaction.can_submit(other, &source, now));
+            interaction.refreshed(Some(result));
+            assert!(interaction.can_submit(other, &source, now));
+            if result == DismissalStatus::Unavailable {
+                assert!(!interaction.can_submit(dismissal, &source, now));
+                assert_eq!(
+                    interaction.card_disabled_reason(first, &source, now),
+                    Some("常驻服务暂无法处理忽略，请等待刷新。")
+                );
+                interaction.refreshed(None);
+            }
+            let current = interaction.feed(&source, now);
+            if result == DismissalStatus::Acknowledged {
+                assert_eq!(current.cards().len(), 1);
+                assert_eq!(current.cards()[0].dismissal(), Some(other));
+                assert!(!interaction.can_submit(dismissal, &source, now));
+                assert_eq!(
+                    interaction.feedback(),
+                    Some("上次忽略已确认，常驻服务已记录冷却。")
+                );
+            } else {
+                assert_eq!(current.cards().len(), 2);
+                assert!(interaction.can_submit(dismissal, &source, now));
+            }
+        }
+        interaction.submitted(other, true);
+        interaction.refreshed(Some(DismissalStatus::Acknowledged));
+        let dismissed = interaction.feed(&source, now);
+        assert_eq!(dismissed.status(), CardStatus::Dismissed);
+        assert!(dismissed.cards().is_empty());
+        assert!(!interaction.can_submit(dismissal, &source, now));
+        assert!(!interaction.can_submit(other, &source, now));
     }
 
     #[test]

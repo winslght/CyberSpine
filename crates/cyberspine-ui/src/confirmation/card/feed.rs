@@ -58,6 +58,17 @@ impl ReviewFeedView {
         }
     }
 
+    pub(crate) fn remove_acknowledged(&mut self, acknowledged: &[ReviewDismissal]) {
+        self.cards.retain(|card| {
+            !card
+                .dismissal()
+                .is_some_and(|item| acknowledged.contains(&item))
+        });
+        if self.status == CardStatus::Pending && self.cards.is_empty() {
+            self.status = CardStatus::Dismissed;
+        }
+    }
+
     pub fn status(&self) -> CardStatus {
         self.status
     }
@@ -70,6 +81,10 @@ impl ReviewFeedView {
 pub struct ReviewFeedCard(ReviewFeedItem);
 
 impl ReviewFeedCard {
+    pub fn id(&self) -> ReviewItemId {
+        self.0.id
+    }
+
     pub fn description_zh_cn(&self) -> &'static str {
         self.0
             .kind

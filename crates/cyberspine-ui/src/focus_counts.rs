@@ -35,10 +35,20 @@ pub enum FocusCountsKind {
     NoData,
     Unknown,
     Recorded,
+    Stale,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusCountsLine {
     pub kind: FocusCountsKind,
     pub text: String,
+}
+
+impl FocusCountsLine {
+    pub(crate) fn stale(text: &'static str) -> Self {
+        Self {
+            kind: FocusCountsKind::Stale,
+            text: text.into(),
+        }
+    }
 }

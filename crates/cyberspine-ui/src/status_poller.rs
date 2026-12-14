@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::confirmation::card::feed::ReviewDismissal;
 use crate::shell::DismissalStatus;
-use crate::status_window::{StatusWindowInput, StatusWindowSource};
+use crate::status_window::{StatusHistory, StatusWindowInput, StatusWindowSource};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -50,7 +50,7 @@ impl StatusPoller {
             .name("resident-status".into())
             .spawn(move || {
                 let mut wait = Duration::ZERO;
-                let mut last_focus = None;
+                let mut history = StatusHistory::default();
                 loop {
                     let dismissal = match requests.recv_timeout(wait) {
                         Ok(Command::Dismiss(item)) => Some(dismiss(item)),
@@ -61,10 +61,8 @@ impl StatusPoller {
                     // arrive after the post-dismissal feed.
                     let input = read();
                     let received_at = Instant::now();
-                    let daily_focus = input.daily_focus;
-                    let source = StatusWindowSource::received(input, received_at)
-                        .with_previous_focus(last_focus);
-                    last_focus = daily_focus.or(last_focus);
+                    let source =
+                        StatusWindowSource::received(input, received_at).with_history(&mut history);
                     publish(StatusUpdate { source, dismissal });
                     wait = interval.saturating_sub(received_at.elapsed());
                 }
@@ -106,6 +104,7 @@ mod tests {
     use crate::weekly_focus::WeeklyFocusCountsInput;
 
     const RUNNING: StatusWindowInput = StatusWindowInput {
+        probe_confirmed: false,
         status: Some(ResidentStatusInput {
             state: ResidentState::Running,
             pending_proposals: PendingProposalBucket::One,
