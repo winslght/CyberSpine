@@ -5,6 +5,9 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::{TrayAdapter, TrayIntent, TrayMenu};
 
+mod host;
+pub use host::run as run_host;
+
 pub struct WindowsTray {
     icon: TrayIcon,
     intents: Vec<(MenuId, TrayIntent)>,
@@ -15,12 +18,7 @@ impl WindowsTray {
     pub fn new(icon: Icon, menu: TrayMenu) -> Result<Self, Box<dyn std::error::Error>> {
         let tooltip = menu.tooltip_text();
         let (menu, intents) = build_menu(menu)?;
-        let icon = TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_tooltip(tooltip)
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()?;
+        let icon = create_icon(icon, tooltip, menu)?;
         Ok(Self { icon, intents })
     }
 
@@ -44,6 +42,15 @@ impl TrayAdapter for WindowsTray {
         self.intents = intents;
         Ok(())
     }
+}
+
+fn create_icon(icon: Icon, tooltip: &str, menu: Menu) -> tray_icon::Result<TrayIcon> {
+    TrayIconBuilder::new()
+        .with_icon(icon)
+        .with_tooltip(tooltip)
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .build()
 }
 
 fn build_menu(model: TrayMenu) -> menu::Result<(Menu, Vec<(MenuId, TrayIntent)>)> {
