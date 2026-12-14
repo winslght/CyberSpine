@@ -18,6 +18,11 @@ pub fn run_host() -> Result<(), Box<dyn std::error::Error>> {
 pub fn run_with_args(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
     use crate::resident_launch;
 
+    let startup = resident_launch::StartupArgs::parse(args)?;
+    let tray = std::env::current_exe()?;
+    startup.validate_launcher(&resident_launch::sibling_launcher(&tray), |path| {
+        path.canonicalize()
+    })?;
     let trigger = host::duplicate_event().map_err(|error| {
         std::io::Error::new(
             error.kind(),
@@ -34,12 +39,7 @@ pub fn run_with_args(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::err
         host::signal(&trigger);
         return Ok(());
     };
-    let tray = std::env::current_exe()?;
-    resident_launch::validate_requested(args, &resident_launch::sibling_launcher(&tray), |path| {
-        path.canonicalize()
-    })
-    .map_err(|error| format!("Cannot validate tray startup arguments ({})", error.kind()))?;
-    host::run(&tray, &trigger)
+    host::run(&tray, &trigger, &startup.resident)
 }
 
 pub fn report_failure(error: &dyn std::error::Error) {

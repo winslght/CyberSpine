@@ -37,7 +37,7 @@ fn main() -> ExitCode {
         Some("--autostart") => autostart::run(&args[1..]),
         Some("--launch") => launcher::run(&args[1..]),
         #[cfg(windows)]
-        Some("--tray-resident") if args.len() == 1 => launcher::run_managed(),
+        Some("--tray-resident") => launcher::run_managed(&args[1..]),
         Some("--loop-once") => loop_once::run(&args[1..]),
         Some("--diagnose") => {
             println!(

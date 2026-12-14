@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
@@ -50,7 +51,11 @@ const STARTUP_WAIT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Runs the standalone host on its Windows message-loop thread until the tray quits.
-pub(super) fn run(tray_image: &Path, duplicate: &OwnedHandle) -> Result<()> {
+pub(super) fn run(
+    tray_image: &Path,
+    duplicate: &OwnedHandle,
+    resident_args: &[&OsStr],
+) -> Result<()> {
     let log = diagnostics::open("tray.log")
         .map_err(|error| format!("Cannot open tray.log ({})", error.kind()))?;
     let job = ProcessJob::new()
@@ -80,17 +85,18 @@ pub(super) fn run(tray_image: &Path, duplicate: &OwnedHandle) -> Result<()> {
             );
             "重试启动常驻（无法打开 resident.log）"
         })?;
-        job.resident(&image, &resident_log).map_err(|error| {
-            diagnostics::record(
-                &log,
-                format_args!("Cannot start sibling cyberspine.exe ({})", error.kind()),
-            );
-            match error.kind() {
-                io::ErrorKind::NotFound => "重试启动常驻（缺少同目录 cyberspine.exe）",
-                io::ErrorKind::PermissionDenied => "重试启动常驻（启动或进程管理被拒绝）",
-                _ => "重试启动常驻（无法启动程序，请查看日志）",
-            }
-        })
+        job.resident(&image, &resident_log, resident_args)
+            .map_err(|error| {
+                diagnostics::record(
+                    &log,
+                    format_args!("Cannot start sibling cyberspine.exe ({})", error.kind()),
+                );
+                match error.kind() {
+                    io::ErrorKind::NotFound => "重试启动常驻（缺少同目录 cyberspine.exe）",
+                    io::ErrorKind::PermissionDenied => "重试启动常驻（启动或进程管理被拒绝）",
+                    _ => "重试启动常驻（无法启动程序，请查看日志）",
+                }
+            })
     };
     let latest = Arc::new(Mutex::new((
         StatusRead {

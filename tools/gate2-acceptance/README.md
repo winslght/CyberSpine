@@ -2,10 +2,18 @@
 
 使用已包含任务 238 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装、已登记的测试工作区和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
 
-托盘托管启动会写默认日志，但没有工作区启动参数。如果需要手动登记工作区，先正常退出托盘托管的常驻。在安装目录的命令提示符中，用同一构建的控制台版 `cyberspine.exe` 启动常驻，将它的标准错误追加到已有日志目录。按之前的验收配置保留其他启动参数，重启时复用同一条命令。
+先正常退出已有托盘及常驻。在安装目录的命令提示符中运行下列命令，将示例目录换成已存在的绝对目录。批准轮次要求在启动后 5 分钟内切换前台应用。
 
 ```bat
-cyberspine.exe --launch --workspace "登记名" "已登记绝对目录" 2>>"%LOCALAPPDATA%\CyberSpine\logs\resident.log"
+cyberspine-tray.exe --approve-deepseek-judgement unavailable --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace"
+```
+
+这条托盘命令用于验证参数转发。托盘托管常驻默认关闭 Wi-Fi 和电源感知，因此申报 `unavailable`。现有判断门槛要求 Wi-Fi 和电源状态均已知，托盘命令无法完成下列判断和执行验收。
+
+如果验收配置已获准启用这两项感知，可用同一构建的控制台版 `cyberspine.exe` 验收常驻流程。保持 Wi-Fi 已连接，使用相同的启动命令重启，并在每次启动后的 5 分钟内切换前台应用。
+
+```bat
+cyberspine.exe --launch --sense-wifi --sense-power --approve-deepseek-judgement observed --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace" 2>>"%LOCALAPPDATA%\CyberSpine\logs\resident.log"
 ```
 
 等手动启动的常驻连通后，再运行同目录的 `cyberspine-tray.exe`。可通过托盘打开状态窗口，也可直接运行同目录的 `cyberspine-ui-preview.exe`。合成点击托盘无效。请真人操作托盘，批准须由真人在状态窗口内点击，或在窗口内用键盘激活「批准」。
