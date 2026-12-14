@@ -20,9 +20,9 @@ pub struct StatusWindowInput {
     /// A successful read can still lack a resident situation assessment.
     pub situation: Option<SituationStatus>,
     pub escalation_draft: Option<EscalationDraftSummary>,
-    /// `None` includes transport and authentication failures. An empty list is a successful read.
+    /// `None` means the feed is unavailable or the read failed. An empty list is a successful read.
     pub reviews: Option<Vec<ReviewFeedItem>>,
-    /// `None` is a failed read. An available resident can explicitly send `NoData`.
+    /// `None` means the summary is unavailable or the read failed. `NoData` is a successful read.
     pub daily_focus: Option<DailyFocusInput>,
 }
 
@@ -88,8 +88,14 @@ impl StatusWindowSource {
     }
 
     pub fn resident(&self, now: Instant, theme: FluentTheme) -> ResidentStatusCard {
-        let status = self.fresh_until(now).and(self.input.status);
-        ResidentStatusCard::project(status, theme)
+        let fresh_until = self.fresh_until(now);
+        let status = fresh_until.and(self.input.status);
+        // The focus summary and review feed use the same authenticated Ui endpoint.
+        let connected = fresh_until.is_some()
+            && (status.is_some()
+                || self.input.reviews.is_some()
+                || self.input.daily_focus.is_some());
+        ResidentStatusCard::project_with_connection(status, connected, theme)
     }
 
     pub fn reviews(&self, now: Instant) -> ReviewFeedView {
@@ -277,7 +283,7 @@ mod tests {
         assert_eq!(empty.fresh_until(deadline), None);
         assert_eq!(
             empty.resident(received_at, FluentTheme::Light).lines[0],
-            "连接状态 · 未连接"
+            "连接状态 · 已连接（常驻状态暂不可用）"
         );
         assert_eq!(
             empty
@@ -304,6 +310,44 @@ mod tests {
             assert_eq!(reviews.status(), status);
             assert!(reviews.cards().is_empty());
         }
+    }
+
+    #[test]
+    fn live_focus_confirms_connection_with_status_and_reviews_unavailable() {
+        use crate::daily_focus::{FocusDurationBucket, FocusInterruptionBucket};
+
+        let now = Instant::now();
+        let focus = DailyFocusInput::Summarized {
+            total_focus: Some(FocusDurationBucket::OneToFiveMinutes),
+            longest_stretch: Some(FocusDurationBucket::UnderMinute),
+            interruptions: FocusInterruptionBucket::Few,
+            has_unknown_gaps: false,
+        };
+        let source = StatusWindowSource::received(
+            StatusWindowInput {
+                daily_focus: Some(focus),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(source.daily_focus(now), DailyFocusView::Current(focus));
+        assert_eq!(source.reviews(now).status(), CardStatus::Unavailable);
+        assert_eq!(
+            source.resident(now, FluentTheme::Light).lines,
+            [
+                "连接状态 · 已连接（常驻状态暂不可用）",
+                "待审核请求 · 暂不可用",
+                "最近活动 · 暂不可用",
+                "感知 · 暂不可用",
+                "草案 · 暂不可用",
+            ]
+        );
+        let expired = now + STATUS_FRESHNESS_WINDOW;
+        assert_eq!(source.daily_focus(expired), DailyFocusView::Stale(focus));
+        assert_eq!(
+            source.resident(expired, FluentTheme::Light).lines[0],
+            "连接状态 · 未连接"
+        );
     }
 
     #[test]
