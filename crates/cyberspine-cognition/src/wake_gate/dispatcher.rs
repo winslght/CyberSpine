@@ -94,6 +94,13 @@ pub struct DispatcherSeat {
 }
 
 impl DispatcherSeat {
+    /// Break observation continuity while preserving transport limits and backoff.
+    pub fn interrupt(&mut self, now: TimestampMs) {
+        self.judge
+            .step_with_telemetry(now, SituationTelemetry::Unavailable, false);
+        self.pending = None;
+    }
+
     /// Advance on every new coarse sample. Consume the assessment and draft
     /// immediately. A change in eligibility, context, or assessment supersedes
     /// outstanding advice.

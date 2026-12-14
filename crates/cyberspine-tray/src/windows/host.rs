@@ -9,7 +9,8 @@ use std::{
 };
 
 use cyberspine_ipc::{
-    DraftAbsenceReason, PendingProposalCountBucket, PerceptionFreshness, ResidentState, Role,
+    ControlRejectReason, ControlReply, ControlRequest, ControlState, ControlStatus,
+    DraftAbsenceReason, PendingProposalCountBucket, ResidentState, Role,
     windows::{Client, read_ui_token, resident_image_verifier},
 };
 use tray_icon::{
@@ -27,12 +28,13 @@ use windows_sys::Win32::{
 
 use crate::{
     PendingConfirmations, ResidentStatusSnapshot,
-    host::{HostIcon, HostView, StatusEvidence, StatusRead},
-    status::{DraftBucket, HeartbeatBucket, ResidentBucket},
+    host::{HostIcon, HostView, StatusEvidence, StatusRead, heartbeat},
+    status::{DraftBucket, ResidentBucket},
 };
 
 use super::{create_icon, status_window};
 
+const PAUSING_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -42,35 +44,69 @@ pub fn run() -> Result<()> {
     let tray_image = std::env::current_exe()?;
     let image = tray_image.with_file_name("cyberspine.exe");
     let window_image = crate::status_window::sibling_of(&tray_image);
-    let latest = Arc::new(Mutex::new(StatusRead {
-        evidence: StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown),
-        started_at: Instant::now(),
-    }));
-    let initial = latest.lock().unwrap().view_at(Instant::now());
+    let latest = Arc::new(Mutex::new((
+        StatusRead {
+            evidence: StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown),
+            started_at: Instant::now(),
+            control: None,
+        },
+        None,
+    )));
+    let now = Instant::now();
+    let initial_read = latest.lock().unwrap().0;
+    let initial = initial_read.view_at(now);
+    let (control_label, request) = initial_read.control_entry(now);
+    let displayed_request = Arc::new(Mutex::new(request));
     let [status, open, quit] = initial.entries(window_image.is_file());
     let status_item = MenuItem::new(status.label, status.enabled(), None);
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
-    let menu = Menu::with_items(&[&status_item, &open_item, &quit_item])?;
+    let control_item = MenuItem::new(control_label, false, None);
+    let menu = Menu::with_items(&[&status_item, &control_item, &open_item, &quit_item])?;
     let tray = create_icon(status_icon(initial.icon)?, &tooltip(initial), menu)?;
 
     let refreshed = Arc::new(event()?);
     let quit = Arc::new(event()?);
     let open_window = Arc::new(event()?);
-    let (stop, stopped) = mpsc::channel::<()>();
+    let (commands, requests) = mpsc::sync_channel::<ControlRequest>(1);
     let _worker = thread::Builder::new().name("tray-status".into()).spawn({
         let latest = Arc::clone(&latest);
         let refreshed = Arc::clone(&refreshed);
-        move || loop {
-            let started_at = Instant::now();
-            let evidence = read_status(&image);
-            *latest.lock().unwrap() = StatusRead {
-                started_at,
-                evidence,
-            };
-            signal(&refreshed);
-            if stopped.recv_timeout(REFRESH_INTERVAL) != Err(mpsc::RecvTimeoutError::Timeout) {
-                break;
+        move || {
+            let mut request = None;
+            let mut notice = None;
+            loop {
+                if let Some(request) = request.take() {
+                    let reply = connect(&image)
+                        .ok()
+                        .and_then(|client| client.set_control_target(request));
+                    notice = command_notice(request, reply);
+                }
+                let started_at = Instant::now();
+                let (evidence, control) = read_status(&image);
+                if control.is_some() && notice == Some(WAITING) {
+                    notice = None;
+                }
+                *latest.lock().unwrap() = (
+                    StatusRead {
+                        started_at,
+                        evidence,
+                        control,
+                    },
+                    notice,
+                );
+                signal(&refreshed);
+                let interval =
+                    if control.is_some_and(|status| status.state == ControlState::Pausing) {
+                        PAUSING_REFRESH_INTERVAL
+                    } else {
+                        REFRESH_INTERVAL
+                    };
+                match requests.recv_timeout(interval) {
+                    Ok(command) => request = Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
     })?;
@@ -79,14 +115,20 @@ pub fn run() -> Result<()> {
     TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
     let quit_id = quit_item.id().clone();
     let open_id = open_item.id().clone();
+    let control_id = control_item.id().clone();
     let previous = MenuEvent::set_event_handler(Some(Arc::new({
         let quit = Arc::clone(&quit);
         let open_window = Arc::clone(&open_window);
+        let displayed_request = displayed_request.clone();
         move |event| {
             if event.id == quit_id {
                 signal(&quit);
             } else if event.id == open_id {
                 signal(&open_window);
+            } else if event.id == control_id
+                && let Some(request) = *displayed_request.lock().unwrap()
+            {
+                let _ = commands.try_send(request);
             }
         }
     })));
@@ -102,13 +144,29 @@ pub fn run() -> Result<()> {
         let mut refreshed = false;
         let mut open_failed = false;
         let mut shown_open = open;
+        let mut shown_control = (control_label, request);
+        let mut shown_label = String::from(initial.label);
         loop {
-            let read = *latest.lock().unwrap();
+            let (read, notice) = *latest.lock().unwrap();
             let now = Instant::now();
             let desired = read.view_at(now);
+            let entry = read.control_entry(now);
+            if shown_control != entry {
+                control_item.set_text(entry.0);
+                control_item.set_enabled(entry.1.is_some());
+                *displayed_request.lock().unwrap() = entry.1;
+                shown_control = entry;
+            }
+            let label = notice.map_or_else(
+                || desired.label.to_owned(),
+                |notice| format!("{} · {notice}", desired.label),
+            );
+            if shown_label != label {
+                status_item.set_text(&label);
+                shown_label = label;
+            }
             if Some(desired) != shown && (refreshed || desired != attempted) {
                 attempted = desired;
-                status_item.set_text(desired.label);
                 // Explorer can briefly remove the shell icon. Retry on the next
                 // read, while tray-icon handles re-registration on TaskbarCreated.
                 shown = (tray.set_icon(Some(status_icon(desired.icon)?)).is_ok()
@@ -176,62 +234,87 @@ pub fn run() -> Result<()> {
     let result = run_loop();
     // Cancel the interval wait. A read already underway is read-only and
     // cannot delay dropping the tray or exiting the standalone process.
-    drop(stop);
     drop(MenuEvent::set_event_handler(previous));
     result
 }
 
-fn read_status(image: &Path) -> StatusEvidence {
+const WAITING: &str = "正在等待暂停完成";
+
+fn command_notice(request: ControlRequest, reply: Option<ControlReply>) -> Option<&'static str> {
+    use cyberspine_ipc::ControlTarget;
+    match reply {
+        Some(ControlReply::Completed) => None,
+        Some(ControlReply::Waiting) if request.target == ControlTarget::PauseFull => Some(WAITING),
+        Some(ControlReply::Waiting) => Some("恢复需等待暂停完成，请稍后重试"),
+        Some(ControlReply::Rejected(ControlRejectReason::Stale)) => Some("常驻状态已变化，请重试"),
+        Some(ControlReply::Rejected(ControlRejectReason::Policy)) => Some("常驻策略拒绝请求"),
+        Some(ControlReply::Rejected(ControlRejectReason::Unavailable)) => Some("常驻控制不可用"),
+        None => Some("未收到控制结果"),
+    }
+}
+
+fn connect(image: &Path) -> io::Result<Client> {
+    // Resolve the protected discovery file on every exchange, including after a restart.
+    let token = read_ui_token()?;
+    let verify = resident_image_verifier(image.to_owned())?;
+    Ok(Client::open_pipe(Role::Ui, token, verify).with_frame_timeout(Duration::from_secs(1)))
+}
+
+fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>) {
     use ResidentStatusSnapshot as Snapshot;
     use StatusEvidence as Evidence;
-    // Resolve the owner's protected discovery file each time so token rotation
-    // across restarts never leaves the tray pinned to an obsolete endpoint.
-    let token = match read_ui_token() {
-        Ok(token) => token,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Evidence::Snapshot(Snapshot::Disconnected);
-        }
-        Err(_) => return Evidence::Snapshot(Snapshot::Unknown),
-    };
-    let Ok(verify) = resident_image_verifier(image.to_owned()) else {
-        return Evidence::Snapshot(Snapshot::Unknown);
-    };
-    let client =
-        Client::open_pipe(Role::Ui, token, verify).with_frame_timeout(Duration::from_secs(1));
-    let Some(status) = client.ui_resident_status() else {
-        // The resident can withhold status, for example without an
-        // approvals ledger. The existing authenticated probe establishes
-        // only that the endpoint is responding.
-        return if client.probe() {
-            Evidence::Ready
-        } else {
-            Evidence::Snapshot(Snapshot::Unknown)
-        };
-    };
 
-    Evidence::Snapshot(Snapshot::Current {
-        resident: match status.state {
-            ResidentState::Running => ResidentBucket::Running,
-            ResidentState::Paused => ResidentBucket::Paused,
-        },
-        heartbeat: match status.perception_freshness {
-            PerceptionFreshness::Recent => HeartbeatBucket::Fresh,
-            PerceptionFreshness::Stale => HeartbeatBucket::Stale,
-            PerceptionFreshness::Unknown => HeartbeatBucket::Unknown,
-        },
-        draft: match status.draft_absence_reason {
-            DraftAbsenceReason::Present => DraftBucket::Present,
-            DraftAbsenceReason::NoDraft => DraftBucket::None,
-            DraftAbsenceReason::Expired => DraftBucket::Expired,
-            DraftAbsenceReason::Unreadable => DraftBucket::Unreadable,
-            DraftAbsenceReason::Unknown => DraftBucket::Unknown,
-        },
-        pending_reviews: Some(match status.pending_proposal_count_bucket {
-            PendingProposalCountBucket::Zero => PendingConfirmations::None,
-            PendingProposalCountBucket::One => PendingConfirmations::One,
-            PendingProposalCountBucket::TwoOrMore => PendingConfirmations::TwoOrMore,
+    let client = match connect(image) {
+        Ok(client) => client,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (Evidence::Snapshot(Snapshot::Disconnected), None);
+        }
+        Err(_) => return (Evidence::Snapshot(Snapshot::Unknown), None),
+    };
+    if let Some(status) = client.ui_resident_status_with_control() {
+        return status_evidence(status);
+    }
+    if let Some(control) = client.control_status() {
+        return (Evidence::Ready, Some(control));
+    }
+    if let Some(status) = client.ui_resident_status() {
+        return status_evidence(status);
+    }
+    let evidence = if client.probe() {
+        Evidence::Ready
+    } else {
+        Evidence::Snapshot(Snapshot::Unknown)
+    };
+    (evidence, None)
+}
+
+fn status_evidence(
+    status: cyberspine_ipc::UiResidentStatus,
+) -> (StatusEvidence, Option<ControlStatus>) {
+    use ResidentStatusSnapshot as Snapshot;
+    use StatusEvidence as Evidence;
+    (
+        Evidence::Snapshot(Snapshot::Current {
+            resident: match status.state {
+                ResidentState::Running => ResidentBucket::Running,
+                ResidentState::Paused => ResidentBucket::Paused,
+            },
+            heartbeat: heartbeat(status.perception_freshness),
+            draft: match status.draft_absence_reason {
+                DraftAbsenceReason::Present => DraftBucket::Present,
+                DraftAbsenceReason::NoDraft => DraftBucket::None,
+                DraftAbsenceReason::Expired => DraftBucket::Expired,
+                DraftAbsenceReason::Unreadable => DraftBucket::Unreadable,
+                DraftAbsenceReason::Unknown => DraftBucket::Unknown,
+            },
+            pending_reviews: Some(match status.pending_proposal_count_bucket {
+                PendingProposalCountBucket::Zero => PendingConfirmations::None,
+                PendingProposalCountBucket::One => PendingConfirmations::One,
+                PendingProposalCountBucket::TwoOrMore => PendingConfirmations::TwoOrMore,
+            }),
         }),
-    })
+        status.control,
+    )
 }
 
 fn event() -> io::Result<OwnedHandle> {

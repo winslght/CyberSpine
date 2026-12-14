@@ -229,18 +229,37 @@ impl Store {
             "SELECT fact_id, source, kind, observed_at_ms, valid_until_ms,
                     privacy, availability, dedupe_key, payload_json
              FROM admitted_events ORDER BY observed_at_ms DESC, id DESC LIMIT ?1",
-            limit as i64,
+            [limit as i64],
         )
     }
 
     /// Read live heads only. Never fall back to an older event after expiry.
     pub fn current_facts(&self, now: TimestampMs) -> Result<Vec<Fact>, StoreError> {
+        self.current_facts_after(now, 0)
+    }
+
+    /// Capture the latest event position without changing retained history.
+    pub fn live_position(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .connection
+            .query_row("SELECT coalesce(max(id), 0) FROM events", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// Read only heads admitted after a captured position, even within the same wall millisecond.
+    pub fn current_facts_after(
+        &self,
+        now: TimestampMs,
+        position: i64,
+    ) -> Result<Vec<Fact>, StoreError> {
         self.read_facts(
             "SELECT e.fact_id, e.source, e.kind, e.observed_at_ms, e.valid_until_ms,
                     e.privacy, e.availability, e.dedupe_key, e.payload_json
              FROM current_state s JOIN admitted_events e ON e.id = s.event_id
-             WHERE e.observed_at_ms <= ?1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms > ?1)",
-            now,
+             WHERE e.observed_at_ms <= ?1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms > ?1)
+             AND e.id > ?2",
+            params![now, position],
         )
     }
 
@@ -271,9 +290,13 @@ impl Store {
         Ok(())
     }
 
-    fn read_facts(&self, sql: &str, parameter: i64) -> Result<Vec<Fact>, StoreError> {
+    fn read_facts(
+        &self,
+        sql: &str,
+        parameters: impl rusqlite::Params,
+    ) -> Result<Vec<Fact>, StoreError> {
         let mut statement = self.connection.prepare(sql)?;
-        let rows = statement.query_map([parameter], |row| {
+        let rows = statement.query_map(parameters, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

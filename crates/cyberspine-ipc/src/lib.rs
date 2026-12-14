@@ -26,6 +26,12 @@ pub use coarse_status::{
     PerceptionHeartbeatProvider, RecordedWeek, ResidentState, SituationProvider, SituationStatus,
     UiResidentStatus, WeeklyCountsBucket, WeeklyCountsProvider, WeeklyDayCounts,
 };
+mod control;
+use control::ControlFrame;
+pub use control::{
+    ControlHandler, ControlRejectReason, ControlReply, ControlRequest, ControlRevision,
+    ControlState, ControlStatus, ControlTarget,
+};
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
 pub use daily_focus::{
@@ -113,6 +119,7 @@ impl std::fmt::Debug for Request {
 #[serde(untagged)]
 enum IncomingRequest {
     Dismissal(DismissalFrame),
+    Control(ControlFrame),
     Existing(Request),
 }
 
@@ -129,6 +136,8 @@ enum View {
     ContextSnapshot(ContextSnapshot),
     SensorStatus(Vec<SensorStatus>),
     CoarseResidentStatus(UiResidentStatus),
+    ControlStatus(ControlStatus),
+    ControlReply(ControlReply),
     PendingReviews(Vec<PendingReviewItem>),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
@@ -383,6 +392,7 @@ pub struct ReadServer<L> {
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
     dismissal: Option<Arc<dyn DismissalHandler>>,
+    control: Option<Arc<dyn ControlHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
     situation: Option<Arc<dyn SituationProvider>>,
@@ -399,7 +409,9 @@ enum Method {
     Snapshot,
     Sensors,
     Probe,
-    CoarseResidentStatus,
+    CoarseResidentStatus { with_control: bool },
+    ControlStatus,
+    SetControl(ControlRequest),
     PendingReviews,
     DailyFocus,
     Ask(AskRequest),
@@ -434,6 +446,11 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's handler for authenticated UI dismissals.
     pub fn with_dismissal_handler(mut self, handler: Arc<dyn DismissalHandler>) -> Self {
         self.dismissal = Some(handler);
+        self
+    }
+
+    pub fn with_control_handler(mut self, handler: Arc<dyn ControlHandler>) -> Self {
+        self.control = Some(handler);
         self
     }
 
@@ -507,6 +524,7 @@ impl<L: Listener> ReadServer<L> {
             serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
         let (version, token) = match &incoming {
             IncomingRequest::Dismissal(frame) => (frame.version, &frame.token),
+            IncomingRequest::Control(frame) => (frame.version, &frame.token),
             IncomingRequest::Existing(request) => (request.version, &request.token),
         };
         let expected = match role {
@@ -528,6 +546,10 @@ impl<L: Listener> ReadServer<L> {
                     .ok_or_else(|| io::ErrorKind::InvalidData.into());
             }
             IncomingRequest::Dismissal(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            IncomingRequest::Control(frame) if role == Role::Ui => {
+                return Ok(Method::SetControl(frame.into_request()));
+            }
+            IncomingRequest::Control(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             IncomingRequest::Existing(request) => request,
         };
         let plain = request.query.is_none()
@@ -538,7 +560,13 @@ impl<L: Listener> ReadServer<L> {
             (Role::Mcp, "context_snapshot") if plain => Ok(Method::Snapshot),
             (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
             (Role::Ui, "probe") if plain => Ok(Method::Probe),
-            (Role::Ui, coarse_status::METHOD) if plain => Ok(Method::CoarseResidentStatus),
+            (Role::Ui, control::STATUS_METHOD) if plain => Ok(Method::ControlStatus),
+            (Role::Ui, coarse_status::METHOD) if plain => Ok(Method::CoarseResidentStatus {
+                with_control: false,
+            }),
+            (Role::Ui, control::UI_STATUS_METHOD) if plain => {
+                Ok(Method::CoarseResidentStatus { with_control: true })
+            }
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, "ask") => {
@@ -646,7 +674,11 @@ impl<L: Listener> ReadServer<L> {
         };
         self.record(role, &peer, "ipc_accepted", "request")?;
         let response_limit = match method {
-            Method::CoarseResidentStatus => coarse_status::MAX_RESPONSE,
+            Method::CoarseResidentStatus { with_control: true } => control::MAX_UI_STATUS_REPLY,
+            Method::CoarseResidentStatus {
+                with_control: false,
+            } => coarse_status::MAX_RESPONSE,
+            Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
             Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             _ => MAX_RESPONSE,
@@ -657,9 +689,19 @@ impl<L: Listener> ReadServer<L> {
                 .filter(safe_view)
                 .map(View::ContextSnapshot),
             (Method::Sensors, Reads::Agent(agent)) => agent.sensors().map(View::SensorStatus),
-            (Method::CoarseResidentStatus, Reads::CoarseStatus(provider)) => {
-                provider.coarse_resident_status().map(|status| {
-                    View::CoarseResidentStatus(UiResidentStatus {
+            (Method::CoarseResidentStatus { with_control }, Reads::CoarseStatus(provider)) => {
+                (|| {
+                    let control = self.control.as_deref();
+                    let before = match control {
+                        Some(handler) => {
+                            let status = handler.status()?;
+                            (status.state == ControlState::Running).then_some(Some(status))?
+                        }
+                        None => None,
+                    };
+                    let status = provider.coarse_resident_status()?;
+                    let mut view = UiResidentStatus {
+                        control: None,
                         state: status.state,
                         pending_proposal_count_bucket: status.pending_proposal_count_bucket,
                         last_episode_kind: status.last_episode_kind,
@@ -699,8 +741,36 @@ impl<L: Listener> ReadServer<L> {
                                 coarse_status::read_weekly_counts(provider, timeout, &now)
                             })
                             .unwrap_or_default(),
-                    })
-                })
+                    };
+                    if let (Some(before), Some(handler)) = (before, control) {
+                        let after = handler.status()?;
+                        if before.revision != after.revision || after.state != ControlState::Running
+                        {
+                            return None;
+                        }
+                        view.perception_freshness = after.heartbeat;
+                        view.control = with_control.then_some(after);
+                    }
+                    Some(View::CoarseResidentStatus(view))
+                })()
+            }
+            (Method::ControlStatus, _) => self
+                .control
+                .as_ref()
+                .and_then(|handler| handler.status())
+                .map(View::ControlStatus),
+            (Method::SetControl(request), _) => {
+                let reply = self.control.as_ref().map_or(
+                    ControlReply::Rejected(ControlRejectReason::Unavailable),
+                    |handler| handler.set_target(request),
+                );
+                let outcome = match reply {
+                    ControlReply::Completed => "ipc_control_completed",
+                    ControlReply::Waiting => "ipc_control_waiting",
+                    ControlReply::Rejected(_) => "ipc_control_rejected",
+                };
+                self.record(role, &peer, outcome, request.target.method())?;
+                Some(View::ControlReply(reply))
             }
             (Method::PendingReviews, _) => self
                 .review_feed
@@ -922,10 +992,19 @@ impl<C: Connector> ReadClient<C> {
 
     /// Ui-role read of the resident's status, including today's activity counts.
     pub fn ui_resident_status(&self) -> Option<UiResidentStatus> {
+        self.read_ui_resident_status(coarse_status::METHOD, coarse_status::MAX_RESPONSE)
+    }
+
+    /// Request the control revision and heartbeat alongside the coarse UI projection.
+    pub fn ui_resident_status_with_control(&self) -> Option<UiResidentStatus> {
+        self.read_ui_resident_status(control::UI_STATUS_METHOD, control::MAX_UI_STATUS_REPLY)
+    }
+
+    fn read_ui_resident_status(&self, method: &str, limit: usize) -> Option<UiResidentStatus> {
         if self.role != Role::Ui {
             return None;
         }
-        match self.request_bounded(coarse_status::METHOD, coarse_status::MAX_RESPONSE)? {
+        match self.request_bounded(method, limit)? {
             View::CoarseResidentStatus(status) => Some(status),
             _ => None,
         }

@@ -2,7 +2,7 @@ use super::*;
 use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, Connectivity, Power, SessionLock, situation::SituationDecision,
 };
-use cyberspine_topbrain::{Origin, TransportError};
+use cyberspine_topbrain::{Cancellation, Origin, TransportError};
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -213,14 +213,14 @@ fn deepseek_resident_falsifiers() {
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("BriefTextDisclosure"),
+            Some("BriefTextDisclosure field=CoarseBrief rule=Sensitive"),
         ),
         (
             "request-text",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("BriefTextDisclosure"),
+            Some("BriefTextDisclosure field=SystemInstructions rule=Sensitive"),
         ),
         (
             "mismatch",
@@ -429,6 +429,7 @@ fn deepseek_case() {
                     brief,
                     approved,
                     Availability::Observed,
+                    |name| std::env::var_os(name),
                     || match case.as_str() {
                         "locked" => Err(BlockReason::SessionLocked),
                         "session-unknown" => Err(BlockReason::SessionUnknown),
@@ -465,4 +466,96 @@ fn deepseek_case() {
         ),
         Audit::rules("no_approval"),
     );
+}
+
+#[test]
+fn pause_cancels_in_flight_dispatch_and_waits_until_transport_returns() {
+    use cyberspine_ipc::{
+        ControlHandler, ControlRejectReason, ControlReply, ControlRequest, ControlState,
+        ControlTarget,
+    };
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    let mut host = Host::new(NOW, None, Duration::ZERO, vec![]).unwrap();
+    host.start(NOW);
+    let start = Instant::now();
+    let control = Control::new(Arc::new(Mutex::new(host)), start).unwrap();
+    let mut dispatcher = Dispatcher::new(Some(Availability::Observed));
+    let work = dispatcher
+        .prepare(online(), Availability::Observed, || true)
+        .unwrap();
+    let flight = control.lock().unwrap().1.begin();
+    let current = control.status().unwrap();
+    let pause = ControlRequest {
+        target: ControlTarget::PauseFull,
+        revision: current.revision,
+    };
+    let (entered, in_provider) = mpsc::channel();
+    let (release, on_release) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let control_ref = &control;
+        let dispatcher_ref = &mut dispatcher;
+        let worker = scope.spawn(move || {
+            work.run_with(
+                control_ref,
+                start,
+                flight,
+                dispatcher_ref,
+                |_, control, flight, _| {
+                    assert!(control.lock().unwrap().1.admits(flight));
+                    entered.send(flight.clone()).unwrap();
+                    on_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(flight.cancel.is_cancelled());
+                    // A fake transport returns stale work regardless of cancellation.
+                    Ok(Some(BriefPlan {
+                        recommendations: Vec::new(),
+                        expires_at_ms: NOW.unix_ms + 1_000,
+                    }))
+                },
+            )
+            .unwrap();
+        });
+        let stale_flight = in_provider.recv_timeout(Duration::from_secs(5)).unwrap();
+        let set = |request| control.set_with_clock(request, || Some(NOW)).unwrap();
+        assert_eq!(set(pause), ControlReply::Waiting);
+        assert!(stale_flight.cancel.is_cancelled());
+        let pausing = control.status().unwrap();
+        assert_eq!(pausing.state, ControlState::Pausing);
+        let repeat_pause = ControlRequest {
+            revision: pausing.revision,
+            ..pause
+        };
+        assert_eq!(set(repeat_pause), ControlReply::Waiting);
+        let early_resume = ControlRequest {
+            target: ControlTarget::Resume,
+            revision: pausing.revision,
+        };
+        assert_eq!(set(early_resume), ControlReply::Waiting);
+        assert!(!control.lock().unwrap().1.admits(&stale_flight));
+
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(set(pause), ControlReply::Completed);
+        assert_eq!(set(repeat_pause), ControlReply::Completed);
+        let paused = control.status().unwrap();
+        assert_eq!(paused.state, ControlState::Paused);
+        assert_eq!(
+            set(early_resume),
+            ControlReply::Rejected(ControlRejectReason::Stale)
+        );
+        assert_eq!(
+            set(ControlRequest {
+                revision: paused.revision,
+                ..early_resume
+            }),
+            ControlReply::Completed
+        );
+        assert!(!control.lock().unwrap().1.admits(&stale_flight));
+    });
+    assert_eq!(dispatcher.last_audit, None);
 }

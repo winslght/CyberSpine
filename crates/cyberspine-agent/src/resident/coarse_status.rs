@@ -142,6 +142,32 @@ impl<A: AuditSink> ResidentController<A> {
         A: Send + 'static,
         F: Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
     {
+        Self::read_approval_status(owner, approvals, observe, false)
+    }
+
+    /// The desktop read surface stops observing the OS during a full interruption.
+    pub fn read_running_provider_with_approvals<F>(
+        owner: &Arc<Mutex<Self>>,
+        approvals: Option<PendingReviews>,
+        observe: F,
+    ) -> Result<impl Provider + use<A, F>, Error>
+    where
+        A: Send + 'static,
+        F: Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
+    {
+        Self::read_approval_status(owner, approvals, observe, true)
+    }
+
+    fn read_approval_status<F>(
+        owner: &Arc<Mutex<Self>>,
+        approvals: Option<PendingReviews>,
+        observe: F,
+        running_only: bool,
+    ) -> Result<impl Provider + use<A, F>, Error>
+    where
+        A: Send + 'static,
+        F: Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
+    {
         let reads = owner
             .lock()
             .map_err(|_| Error::Unavailable)?
@@ -152,6 +178,9 @@ impl<A: AuditSink> ResidentController<A> {
             owner: Arc::downgrade(owner),
             reads: Some(reads),
             read: move |resident: &mut Self| {
+                if running_only && resident.policy.state() != State::Running {
+                    return None;
+                }
                 let (clock, session) = observe()?;
                 resident.project_coarse_status(clock, session, || {
                     approvals

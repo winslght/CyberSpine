@@ -1,7 +1,11 @@
+use cyberspine_ipc::{
+    ControlRequest, ControlState, ControlStatus, ControlTarget, PerceptionFreshness,
+};
 use std::time::{Duration, Instant};
 
 use crate::{
     MenuEntry, ResidentStatusSnapshot, TrayIntent, TrayMenu, TrayStatus, open_status_window_entry,
+    status::{DraftBucket, HeartbeatBucket, ResidentBucket},
 };
 
 const MAX_AGE: Duration = Duration::from_secs(10);
@@ -10,6 +14,7 @@ const MAX_AGE: Duration = Duration::from_secs(10);
 pub(super) struct StatusRead {
     pub(super) started_at: Instant,
     pub(super) evidence: StatusEvidence,
+    pub(super) control: Option<ControlStatus>,
 }
 
 #[derive(Clone, Copy)]
@@ -20,17 +25,50 @@ pub(super) enum StatusEvidence {
 
 impl StatusRead {
     pub(super) fn expires_at(self) -> Option<Instant> {
-        matches!(
-            self.evidence,
-            StatusEvidence::Ready
-                | StatusEvidence::Snapshot(ResidentStatusSnapshot::Current { .. })
-        )
+        (self.control.is_some()
+            || matches!(
+                self.evidence,
+                StatusEvidence::Ready
+                    | StatusEvidence::Snapshot(ResidentStatusSnapshot::Current { .. })
+            ))
         .then(|| self.started_at + MAX_AGE)
     }
 
     pub(super) fn view_at(self, now: Instant) -> HostView {
         if self.expires_at().is_some_and(|expires| now >= expires) {
             return HostView::from_snapshot(ResidentStatusSnapshot::Stale);
+        }
+        if let Some(control) = self.control {
+            let resident = match control.state {
+                ControlState::Running => ResidentBucket::Running,
+                ControlState::Paused => ResidentBucket::Paused,
+                ControlState::Pausing => {
+                    return HostView {
+                        icon: HostIcon::Connected,
+                        label: "正在暂停 · 等待在途请求退出",
+                    };
+                }
+                ControlState::Unavailable => {
+                    return HostView {
+                        icon: HostIcon::Connected,
+                        label: "常驻已连接 · 暂停控制不可用",
+                    };
+                }
+            };
+            let (draft, pending_reviews) = match self.evidence {
+                StatusEvidence::Snapshot(ResidentStatusSnapshot::Current {
+                    draft,
+                    pending_reviews,
+                    ..
+                }) => (draft, pending_reviews),
+                _ => (DraftBucket::Unknown, None),
+            };
+            return HostView::from_snapshot(ResidentStatusSnapshot::Current {
+                resident,
+                heartbeat: heartbeat(control.heartbeat),
+                draft,
+                pending_reviews,
+            });
         }
         match self.evidence {
             StatusEvidence::Snapshot(snapshot) => HostView::from_snapshot(snapshot),
@@ -39,6 +77,29 @@ impl StatusRead {
                 label: "常驻已连接 · 状态不可用",
             },
         }
+    }
+
+    pub(super) fn control_entry(self, now: Instant) -> (&'static str, Option<ControlRequest>) {
+        let unavailable = ("暂停/恢复感知（控制不可用）", None);
+        let Some(control) = self
+            .control
+            .filter(|_| self.expires_at().is_some_and(|expires| now < expires))
+        else {
+            return unavailable;
+        };
+        let (label, target) = match control.state {
+            ControlState::Running => ("暂停感知", ControlTarget::PauseFull),
+            ControlState::Paused => ("恢复感知", ControlTarget::Resume),
+            ControlState::Pausing => return ("暂停处理中", None),
+            ControlState::Unavailable => return unavailable,
+        };
+        (
+            label,
+            Some(ControlRequest {
+                target,
+                revision: control.revision,
+            }),
+        )
     }
 }
 
@@ -63,9 +124,7 @@ impl HostView {
         let current = matches!(snapshot, ResidentStatusSnapshot::Current { .. });
         let (icon, label) = match menu.status {
             TrayStatus::Running => (HostIcon::Running, menu.tooltip_text()),
-            // The status reply reports the resident lifecycle only. It has no
-            // acknowledgement that every sampler or provider has quiesced.
-            TrayStatus::Paused => (HostIcon::Paused, "常驻报告暂停"),
+            TrayStatus::Paused => (HostIcon::Paused, "已暂停感知"),
             TrayStatus::Stale if current => (HostIcon::Stale, "常驻已连接 · 感知过期"),
             TrayStatus::Stale => (HostIcon::Stale, menu.tooltip_text()),
             TrayStatus::Unknown if current => (HostIcon::Connected, "常驻已连接 · 感知未知"),
@@ -85,13 +144,19 @@ impl HostView {
     }
 }
 
+pub(super) fn heartbeat(freshness: PerceptionFreshness) -> HeartbeatBucket {
+    match freshness {
+        PerceptionFreshness::Recent => HeartbeatBucket::Fresh,
+        PerceptionFreshness::Stale => HeartbeatBucket::Stale,
+        PerceptionFreshness::Unknown => HeartbeatBucket::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        PendingConfirmations,
-        status::{DraftBucket, HeartbeatBucket, ResidentBucket},
-    };
+    use crate::PendingConfirmations;
+    use cyberspine_ipc::ControlRevision;
 
     fn current(resident: ResidentBucket, heartbeat: HeartbeatBucket) -> ResidentStatusSnapshot {
         ResidentStatusSnapshot::Current {
@@ -140,8 +205,6 @@ mod tests {
         ] {
             let view = HostView::from_snapshot(snapshot);
             assert_eq!(view, HostView { icon, label });
-            // The exact list omits pause/resume as there is no authenticated
-            // sensing control method in IPC Server::authorize for Role::Ui.
             for (available, open_label, open_intent) in [
                 (true, "打开状态窗口", TrayIntent::OpenWindow),
                 (
@@ -167,6 +230,7 @@ mod tests {
         let started_at = Instant::now();
         let live = StatusRead {
             started_at,
+            control: None,
             evidence: StatusEvidence::Snapshot(current(
                 ResidentBucket::Running,
                 HeartbeatBucket::Fresh,
@@ -181,6 +245,7 @@ mod tests {
 
         let failed = StatusRead {
             started_at: expires,
+            control: None,
             evidence: StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown),
         };
         assert_eq!(failed.expires_at(), None);
@@ -246,6 +311,7 @@ mod tests {
         let started_at = Instant::now();
         let read = StatusRead {
             started_at,
+            control: None,
             evidence: StatusEvidence::Ready,
         };
         assert_eq!(
@@ -259,5 +325,62 @@ mod tests {
             read.view_at(read.expires_at().unwrap()).icon,
             HostIcon::Stale
         );
+    }
+    #[test]
+    fn control_menu_and_icon_follow_the_current_heartbeat() {
+        let now = Instant::now();
+        let mut revision = ControlRevision::new_instance().unwrap();
+        for (state, heartbeat, icon, target) in [
+            (
+                ControlState::Running,
+                PerceptionFreshness::Recent,
+                HostIcon::Running,
+                Some(ControlTarget::PauseFull),
+            ),
+            (
+                ControlState::Pausing,
+                PerceptionFreshness::Unknown,
+                HostIcon::Connected,
+                None,
+            ),
+            (
+                ControlState::Paused,
+                PerceptionFreshness::Unknown,
+                HostIcon::Paused,
+                Some(ControlTarget::Resume),
+            ),
+            (
+                ControlState::Running,
+                PerceptionFreshness::Unknown,
+                HostIcon::Connected,
+                Some(ControlTarget::PauseFull),
+            ),
+            (
+                ControlState::Running,
+                PerceptionFreshness::Recent,
+                HostIcon::Running,
+                Some(ControlTarget::PauseFull),
+            ),
+        ] {
+            let read = StatusRead {
+                started_at: now,
+                evidence: StatusEvidence::Snapshot(current(
+                    ResidentBucket::Running,
+                    HeartbeatBucket::Fresh,
+                )),
+                control: Some(ControlStatus {
+                    revision,
+                    state,
+                    heartbeat,
+                }),
+            };
+            assert_eq!(read.view_at(now).icon, icon);
+            assert_eq!(
+                read.control_entry(now).1,
+                target.map(|target| ControlRequest { revision, target })
+            );
+            assert_eq!(read.control_entry(read.expires_at().unwrap()).1, None);
+            revision = revision.next();
+        }
     }
 }

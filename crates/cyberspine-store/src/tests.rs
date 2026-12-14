@@ -17,6 +17,22 @@ fn fact(id: &str, observed_at_ms: i64) -> Fact {
 }
 
 #[test]
+fn current_facts_after_a_position_keep_history_and_allow_same_tick_samples() {
+    let mut store = Store::open_in_memory().unwrap();
+    let old = fact("before-pause", 100);
+    let new = fact("after-resume", 100);
+    assert!(store.append_fact(&old).unwrap());
+    let position = store.live_position().unwrap();
+    assert!(store.current_facts_after(100, position).unwrap().is_empty());
+    assert!(store.append_fact(&new).unwrap());
+    assert_eq!(
+        store.current_facts_after(100, position).unwrap(),
+        [new.clone()]
+    );
+    assert_eq!(store.recent_facts(2).unwrap(), [new, old]);
+}
+
+#[test]
 fn append_fact_is_idempotent_and_recent_first() {
     let mut store = Store::open_in_memory().unwrap();
     assert!(store.append_fact(&fact("fact-1", 100)).unwrap());

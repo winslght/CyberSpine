@@ -17,3 +17,6 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+cyberspine-ipc = { path = "../cyberspine-ipc" }

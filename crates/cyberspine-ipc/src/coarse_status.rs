@@ -164,6 +164,8 @@ impl TryFrom<DailyCountWire> for DailyCount {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiResidentStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<super::ControlStatus>,
     #[serde(with = "State")]
     pub state: ResidentState,
     #[serde(with = "Bucket")]
@@ -206,7 +208,7 @@ fn perception_is_unknown(value: &PerceptionFreshness) -> bool {
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "PerceptionFreshness", rename_all = "snake_case")]
-enum Freshness {
+pub(super) enum Freshness {
     Unknown,
     Recent,
     Stale,

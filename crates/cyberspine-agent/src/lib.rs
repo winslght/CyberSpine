@@ -72,6 +72,7 @@ struct State {
     sensitive: TaintSet,
     store: Store,
     registrations: BTreeMap<String, Registration>,
+    live_after: i64,
 }
 
 impl State {
@@ -93,7 +94,7 @@ impl State {
     }
 
     fn live(&self, now: TimestampMs, ceiling: PrivacyLevel) -> Result<Vec<Fact>, Error> {
-        let mut facts = self.store.current_facts(now)?;
+        let mut facts = self.store.current_facts_after(now, self.live_after)?;
         facts.retain(|fact| self.accepts(fact) && fact.privacy.may_enter_context(ceiling));
         Ok(facts)
     }
@@ -173,6 +174,7 @@ impl Agent {
                 store,
                 sensitive: TaintSet::default(),
                 registrations: BTreeMap::new(),
+                live_after: 0,
             })),
             cognition: CognitionLoop::new(Limits::default(), cooldown),
             cooldown,

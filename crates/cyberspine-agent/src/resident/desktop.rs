@@ -277,6 +277,7 @@ pub(super) struct Desktop {
     long_idle: Arc<AtomicBool>,
     perception: Perception,
     last_poll: Option<(i64, i64)>,
+    rebase_foreground: bool,
     last_retention_ms: i64,
     wake_gate: WakeGate,
     idle_sample: Option<Fact>,
@@ -296,6 +297,14 @@ impl Desktop {
     pub(super) fn fail_quiet(&mut self) {
         self.clear_observations();
         self.outbox.fail_quiet();
+    }
+
+    pub(super) fn interrupt_run(&mut self) -> Option<WorkSessionEvent> {
+        self.fail_quiet();
+        self.last_poll = None;
+        self.rebase_foreground = true;
+        self.wake_explanation = fallback_wake_explanation();
+        self.interrupt_perception()
     }
 
     pub(super) fn interrupt_perception(&mut self) -> Option<WorkSessionEvent> {
@@ -399,6 +408,7 @@ impl<A: AuditSink> ResidentController<A> {
             adapter: DesktopAdapter::new(source, POLL_INTERVAL.as_millis() as i64, 30, 120)
                 .map_err(|_| Error::Unavailable)?,
             last_poll: None,
+            rebase_foreground: false,
             last_retention_ms: clock.unix_ms,
             wake_gate: WakeGate::default(),
             idle_sample: None,
@@ -667,6 +677,15 @@ impl<A: AuditSink> ResidentController<A> {
         if let Some(desktop) = &mut self.desktop {
             if idle.is_some() {
                 desktop.idle_sample = idle;
+            }
+            // The first observed app after a break anchors comparisons.
+            if desktop.rebase_foreground
+                && foreground
+                    .as_ref()
+                    .is_some_and(|fact| fact.availability == Availability::Observed)
+            {
+                desktop.rebase_foreground = false;
+                foreground = None;
             }
             // Empty polls advance dwell without replaying a foreground change.
             desktop.decide_wake(clock, monotonic_ms, foreground.as_ref());
@@ -2069,8 +2088,8 @@ mod tests {
     fn pause_and_unknown_session_clear_pending_intents() {
         for pause in [Some(Pause::Sensing), Some(Pause::Full), None] {
             let source = Samples {
-                apps: ["A.exe"; 4].into(),
-                idle: [0; 4].into(),
+                apps: ["A.exe", "A.exe", "A.exe", "A.exe", "B.exe", "B.exe"].into(),
+                idle: [0; 6].into(),
             };
             let mut host = ResidentController::start_with_desktop(
                 CLOCK,
@@ -2109,12 +2128,21 @@ mod tests {
                 host.poll_with_session(at(ms), ms, Session::Unlocked)
                     .unwrap();
             }
+            if pause.is_some() {
+                let rebased = host.desktop_status();
+                assert_eq!(rebased.pending_escalations, 0);
+                assert_eq!(rebased.last_escalation_sequence, Some(1));
+                for ms in [4_000, 5_000] {
+                    host.poll_with_session(at(ms), ms, Session::Unlocked)
+                        .unwrap();
+                }
+            }
             let status = host.desktop_status();
             assert_eq!(status.pending_escalations, 1);
             assert_eq!(status.last_escalation_sequence, Some(2));
 
             // Emergency revocation sees the clock rollback before shutdown.
-            host.stop(at(2_900));
+            host.stop(at(if pause.is_some() { 4_900 } else { 2_900 }));
             assert_eq!(host.policy().state(), State::Stopped);
             let status = host.desktop_status();
             assert_eq!(status.pending_escalations, 0);

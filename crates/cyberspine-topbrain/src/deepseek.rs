@@ -262,7 +262,8 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
         self.plan_deepseek_brief_with_env(brief, |name| env::var_os(name))
     }
 
-    fn plan_deepseek_brief_with_env(
+    /// Dispatch with a caller-gated credential lookup for the current request.
+    pub fn plan_deepseek_brief_with_env(
         &mut self,
         brief: &EscalationBrief,
         lookup: impl FnOnce(&str) -> Option<OsString>,

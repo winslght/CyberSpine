@@ -23,7 +23,7 @@ use cyberspine_mcp::ResidentStatus;
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::daily_activity::DailyActivitySnapshot;
 use cyberspine_resident::daily_activity::PollOutcome;
-pub use cyberspine_resident::{Clock, Pause, SourceId};
+pub use cyberspine_resident::{Clock, Pause, SourceId, State as LifecycleState};
 use cyberspine_resident::{
     Command, LifecycleSnapshot, QuietHours, Resident, RestartPolicy, Startup, State,
 };
@@ -272,11 +272,13 @@ impl<A: AuditSink> ResidentController<A> {
         let _ = self.policy.apply(clock, command);
         // Pause/resume invalidates outstanding reads even at the same settings revision.
         if was_running && self.policy.state() != State::Running {
-            if let Some(desktop) = &mut self.desktop {
-                desktop.fail_quiet();
-                if let Some(event) = desktop.interrupt_perception()
-                    && let Ok(mut state) = self.agent.state()
-                {
+            let event = self
+                .desktop
+                .as_mut()
+                .and_then(|desktop| desktop.interrupt_run());
+            if let Ok(mut state) = self.agent.state() {
+                state.live_after = state.store.live_position().unwrap_or(i64::MAX);
+                if let Some(event) = event {
                     let at = self.policy.high_water_ms().unwrap_or(clock.unix_ms);
                     state.memory.record_work_session(at, event);
                 }
@@ -288,6 +290,11 @@ impl<A: AuditSink> ResidentController<A> {
             // when no source epochs exist to rotate.
             self.ask_epoch = Arc::new(());
         }
+    }
+
+    /// Evaluate clock recovery before entering a platform collector.
+    pub fn refresh_policy(&mut self, clock: Clock) {
+        self.apply(clock, Command::Tick);
     }
 
     pub fn start(&mut self, clock: Clock) {
@@ -395,10 +402,10 @@ impl<A: AuditSink> ResidentController<A> {
         signals: Option<desktop::SituationSignals>,
     ) -> Result<usize, Error> {
         self.apply(clock, Command::Tick);
-        let (mut inserted, decision) = self.poll_desktop(clock, monotonic_ms, session, signals)?;
         if self.policy.state() != State::Running {
-            return Ok(inserted);
+            return Ok(0);
         }
+        let (mut inserted, decision) = self.poll_desktop(clock, monotonic_ms, session, signals)?;
         let stamp = self.generations.capture();
         for (name, facts) in self.agent.registry.collect_batches(clock.unix_ms) {
             self.generations.check(&stamp)?;

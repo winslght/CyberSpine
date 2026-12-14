@@ -156,6 +156,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: None,
         dismissal: None,
+        control: None,
         review_feed: None,
         daily_focus: None,
         situation: None,
@@ -449,6 +450,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         audit: Mutex::new(Store::open(&path).unwrap()),
         ask: None,
         dismissal: None,
+        control: None,
         review_feed: None,
         daily_focus: None,
         situation: None,
@@ -702,6 +704,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: Some(handler.clone() as Arc<dyn AskHandler>),
         dismissal: None,
+        control: None,
         review_feed: None,
         daily_focus: None,
         situation: None,
@@ -736,5 +739,81 @@ fn ask_is_ui_only_capped_and_panic_safe() {
     assert_eq!(
         server.audit.lock().unwrap().verify_audit_chain().unwrap(),
         8
+    );
+}
+
+#[test]
+fn control_frames_require_the_authenticated_ui_role_and_bounded_schema() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Handler(AtomicUsize);
+
+    impl ControlHandler for Handler {
+        fn status(&self) -> Option<ControlStatus> {
+            None
+        }
+
+        fn set_target(&self, _: ControlRequest) -> ControlReply {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            ControlReply::Completed
+        }
+    }
+
+    let (server, _) = concurrent_server();
+    let handler = Arc::new(Handler::default());
+    let server = server.with_control_handler(handler.clone());
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let revision = ControlRevision::new_instance().unwrap();
+    let (events, replies) = mpsc::channel();
+    for (role, token, session, extra, allowed) in [
+        (Role::Mcp, [1u8; 32], 7, false, false),
+        (Role::Ui, [1; 32], 7, false, false),
+        (Role::Ui, [2; 32], 9, false, false),
+        (Role::Ui, [2; 32], 7, true, false),
+        (Role::Ui, [2; 32], 7, false, true),
+    ] {
+        let mut body = serde_json::json!({
+            "version": VERSION, "token": token, "method": "pause_full", "revision": revision
+        });
+        if extra {
+            body["payload"] = serde_json::json!("synthetic canary");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &body, MAX_REQUEST).unwrap();
+        let peer = PeerIdentity {
+            boundary: admission::Boundary::NamedPipe { server_session: 7 },
+            facts: admission::Facts {
+                pid: Some(42),
+                session_id: Some(session),
+                pipe_session_id: Some(7),
+                ..Default::default()
+            },
+        };
+        server
+            .handle(
+                role,
+                Connection::with_input(Some(frame), &events),
+                peer,
+                Reads::Agent(&provider),
+                FRAME_TIMEOUT,
+                Instant::now,
+            )
+            .unwrap();
+        let reply = replies.recv().unwrap();
+        if allowed {
+            assert!(matches!(
+                connection_reply(reply),
+                View::ControlReply(ControlReply::Completed)
+            ));
+        } else {
+            assert!(matches!(reply, ConnectionEvent::Closed(bytes) if bytes.is_empty()));
+        }
+    }
+    assert_eq!(handler.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        server.audit.lock().unwrap().verify_audit_chain().unwrap(),
+        6
     );
 }

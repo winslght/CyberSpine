@@ -27,7 +27,7 @@ impl CoarseSignals {
         Self::read(permissions, poll_wifi_connectivity, poll_power)
     }
 
-    fn read(
+    pub(super) fn read(
         permissions: &SensorPermissionRegistry,
         wifi: impl FnOnce() -> WifiConnectivity,
         power: impl FnOnce() -> PowerSource,

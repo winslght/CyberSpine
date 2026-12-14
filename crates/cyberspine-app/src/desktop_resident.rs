@@ -1,12 +1,14 @@
+mod control;
 mod top_brain;
 mod weekly_counts;
 
 use crate::coarse_sensing::{CoarseSignals, POWER, TransitionDetector, WIFI, permission_status};
 use crate::mcp_stdio::{clock, session};
+use control::{Control, Flight};
 use cyberspine_agent::{
     Error, ResidentController,
     resident::{
-        Clock, DailyActivitySnapshot, DropAudit, PendingReviews, Session, SourceId,
+        Clock, DailyActivitySnapshot, DropAudit, LifecycleState, PendingReviews, Session, SourceId,
         desktop::{
             EscalationDraftAvailability, POLL_INTERVAL, PerceptionTickAge, PollSelection,
             SituationSignals, WakeReason,
@@ -21,13 +23,13 @@ use cyberspine_cognition::wake_gate::{Activity, CoarseContext, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
-    ConsoleShutdown, DailyCount, DailyCountsBucket, DailyCountsProvider, DailyFocusProvider,
-    DailyFocusSummary, DismissalActionKind, DismissalHandler, DismissalRejectReason,
-    DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider, EscalationDraftCategory,
-    EscalationDraftProvider, EscalationDraftReason, EscalationDraftSummary,
-    EscalationDurationBucket, Listener, PendingReviewItem, PerceptionFreshness,
-    PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket, ReviewFeedProvider,
-    SituationProvider, SituationStatus, StoppableListener,
+    ConsoleShutdown, ControlRevision, DailyCount, DailyCountsBucket, DailyCountsProvider,
+    DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
+    DismissalRejectReason, DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider,
+    EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
+    EscalationDraftSummary, EscalationDurationBucket, Listener, PendingReviewItem,
+    PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket,
+    ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -274,6 +276,9 @@ where
         // Polling takes the same locks in this order.
         let mut host = self.host.lock().map_err(|_| Unavailable)?;
         let mut reviews = reviews.lock().map_err(|_| Unavailable)?;
+        if host.policy().state() != LifecycleState::Running {
+            return Err(Denied);
+        }
         let (now, session) = (self.observe)().ok_or(Unavailable)?;
         if session == Session::Unknown {
             return Err(Unavailable);
@@ -296,8 +301,15 @@ where
 
     fn live_idle_host(&self) -> Option<(MutexGuard<'_, Host>, Clock)> {
         let host = self.host.lock().ok()?;
-        let now = Self::live_idle_clock(&host, (self.observe)()?)?;
+        let now = self.observe_live_idle(&host)?;
         Some((host, now))
+    }
+
+    fn observe_live_idle(&self, host: &Host) -> Option<Clock> {
+        if !host.policy().may_collect(SourceId::IdleTime) {
+            return None;
+        }
+        Self::live_idle_clock(host, (self.observe)()?)
     }
 
     fn live_idle_clock(host: &Host, (now, session): (Clock, Session)) -> Option<Clock> {
@@ -452,20 +464,23 @@ where
 {
     fn perception_freshness(&self) -> Option<PerceptionFreshness> {
         let host = self.desktop.host.try_lock().ok()?;
-        let policy = host.policy();
-        if policy.recovery().is_some()
-            || !(policy.may_collect(SourceId::ForegroundApp)
-                || policy.may_collect(SourceId::IdleTime))
-        {
-            return None;
-        }
-        Some(match host.perception_tick_age((self.monotonic_ms)())? {
-            PerceptionTickAge::UnderOneSecond | PerceptionTickAge::OneToUnderFiveSeconds => {
-                PerceptionFreshness::Recent
-            }
-            PerceptionTickAge::FiveSecondsOrMore => PerceptionFreshness::Stale,
-        })
+        perception_freshness(&host, (self.monotonic_ms)())
     }
+}
+
+fn perception_freshness(host: &Host, tick: i64) -> Option<PerceptionFreshness> {
+    let policy = host.policy();
+    if policy.recovery().is_some()
+        || !(policy.may_collect(SourceId::ForegroundApp) || policy.may_collect(SourceId::IdleTime))
+    {
+        return None;
+    }
+    Some(match host.perception_tick_age(tick)? {
+        PerceptionTickAge::UnderOneSecond | PerceptionTickAge::OneToUnderFiveSeconds => {
+            PerceptionFreshness::Recent
+        }
+        PerceptionTickAge::FiveSecondsOrMore => PerceptionFreshness::Stale,
+    })
 }
 
 impl<F, M> DraftAbsenceReasonProvider for DesktopStatusProviders<F, M>
@@ -476,11 +491,10 @@ where
     fn draft_absence_reason(&self) -> Option<DraftAbsenceReason> {
         use EscalationDraftAvailability as Availability;
 
-        let observation = (self.desktop.observe)()?;
         let monotonic_ms = (self.monotonic_ms)();
         let availability = match self.desktop.host.try_lock() {
             Ok(host) => {
-                let now = DesktopProviders::<F>::live_idle_clock(&host, observation)?;
+                let now = self.desktop.observe_live_idle(&host)?;
                 let age = host.perception_tick_age(monotonic_ms)?;
                 match host.desktop_status().escalation_draft_availability(now) {
                     // A retained draft has its own deadline. Only a recent poll
@@ -508,7 +522,7 @@ where
 {
     fn daily_counts(&self) -> Option<DailyCountsBucket> {
         let mut host = self.desktop.host.try_lock().ok()?;
-        let now = DesktopProviders::<F>::live_idle_clock(&host, (self.desktop.observe)()?)?;
+        let now = self.desktop.observe_live_idle(&host)?;
         Some(match host.daily_activity_snapshot(now) {
             DailyActivitySnapshot::NoData => DailyCountsBucket::NoData {},
             DailyActivitySnapshot::Observed(counts) => DailyCountsBucket::Counts {
@@ -651,8 +665,6 @@ where
             );
         }
     }
-    let mut detector = TransitionDetector::default();
-    let mut dispatcher = top_brain::Dispatcher::new(deepseek_approval);
     let activity = Arc::new(Mutex::new(Activity::Unknown));
     let host = Arc::new(Mutex::new(
         start_host(initial_clock, selected, activity.clone())?.with_daily_activity_sink(
@@ -675,9 +687,17 @@ where
             .inspect_err(|_| eprintln!("Cannot open pending review ledger"))
             .ok()
     });
-    let observe = || Some((clock()?, session()));
-    let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
     let start = Instant::now();
+    let control = Arc::new(Control::new(host.clone(), start)?);
+    let observe = || Some((clock()?, session()));
+    let provider =
+        ResidentController::read_running_provider_with_approvals(&host, approvals, observe)?;
+    let mut runtime = DesktopLoop {
+        detector: TransitionDetector::default(),
+        dispatcher: top_brain::Dispatcher::new(deepseek_approval),
+        activity,
+        revision: control.lock()?.1.revision,
+    };
     let weekly_counts = Arc::new(WeeklyCountsCache::default());
     let server = attach_desktop_providers(
         server,
@@ -686,7 +706,8 @@ where
         observe,
         move || elapsed_ms(start),
         weekly_counts.clone(),
-    );
+    )
+    .with_control_handler(control.clone());
     let stop_listener = AtomicBool::new(false);
     let (poll_result, listener_result) = thread::scope(|scope| {
         let listener = scope.spawn(|| {
@@ -704,26 +725,43 @@ where
             );
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
-                    let signals = CoarseSignals::poll(&permissions);
-                    let dispatch_poll = poll(
-                        &host,
-                        start,
-                        selected,
-                        signals.situation_signals(),
-                        reviews.as_deref(),
-                        &activity,
+                    let tick = runtime.prepare_tick(
+                        &control,
+                        || elapsed_ms(start),
+                        clock,
+                        |host, detector, activity, now, tick| {
+                            let session = if selected.foreground || selected.idle {
+                                session()
+                            } else {
+                                Session::Unknown
+                            };
+                            let signals = CoarseSignals::poll(&permissions);
+                            let poll = poll(
+                                host,
+                                now,
+                                tick,
+                                session,
+                                signals.situation_signals(),
+                                reviews.as_deref(),
+                                activity,
+                            )?;
+                            if let Some(root) = &daily_counts_dir {
+                                weekly_counts.refresh(root, now);
+                            }
+                            let availability = signals.availability();
+                            signals.emit_transitions(detector, tick, now.unix_ms, |line| {
+                                println!("{line}")
+                            });
+                            Ok((poll, availability))
+                        },
+                        || {
+                            std::env::var_os(cyberspine_topbrain::deepseek::API_KEY_ENV)
+                                .is_some_and(|key| !key.is_empty())
+                        },
                     )?;
-                    dispatcher.observe(&host, start, dispatch_poll, signals.availability());
-                    let now = clock().ok_or(Error::Unavailable)?;
-                    if let Some(root) = &daily_counts_dir {
-                        weekly_counts.refresh(root, now);
+                    if let Some((work, flight)) = tick {
+                        work.run(&control, start, flight, &mut runtime.dispatcher)?;
                     }
-                    signals.emit_transitions(
-                        &mut detector,
-                        elapsed_ms(start),
-                        now.unix_ms,
-                        |line| println!("{line}"),
-                    );
                     thread::sleep(POLL_INTERVAL);
                 }
                 Ok(())
@@ -740,38 +778,70 @@ where
         .map_err(|_| Error::Unavailable)
 }
 
+struct DesktopLoop {
+    detector: TransitionDetector,
+    dispatcher: top_brain::Dispatcher,
+    activity: Arc<Mutex<Activity>>,
+    revision: ControlRevision,
+}
+
+impl DesktopLoop {
+    fn prepare_tick(
+        &mut self,
+        control: &Control,
+        monotonic_ms: impl FnOnce() -> i64,
+        clock: impl FnOnce() -> Option<Clock>,
+        collect: impl FnOnce(
+            &mut Host,
+            &mut TransitionDetector,
+            &Mutex<Activity>,
+            Clock,
+            i64,
+        ) -> Result<(top_brain::Poll, Availability), Error>,
+        configured: impl FnOnce() -> bool,
+    ) -> Result<Option<(top_brain::Dispatch, Flight)>, Error> {
+        let (mut host, mut gate) = control.lock()?;
+        let now = clock().ok_or(Error::Unavailable)?;
+        host.refresh_policy(now);
+        gate.sync(&host);
+        let tick = monotonic_ms();
+        if self.revision != gate.revision {
+            self.revision = gate.revision;
+            self.detector = TransitionDetector::default();
+            *self.activity.lock().map_err(|_| Error::Unavailable)? = Activity::Unknown;
+            self.dispatcher.interrupt(tick.saturating_sub(1));
+        }
+        if !gate.running() {
+            return Ok(None);
+        }
+        let (poll, observed) = collect(&mut host, &mut self.detector, &self.activity, now, tick)?;
+        match self.dispatcher.prepare(poll, observed, configured) {
+            Ok(work) => Ok(Some((work, gate.begin()))),
+            Err(audit) => {
+                self.dispatcher.log(audit);
+                Ok(None)
+            }
+        }
+    }
+}
+
 fn poll(
-    host: &Mutex<Host>,
-    start: Instant,
-    selected: PollSelection,
+    host: &mut Host,
+    now: Clock,
+    tick: i64,
+    session: Session,
     signals: SituationSignals,
     reviews: Option<&Mutex<WorkspaceReviews>>,
     activity: &Mutex<Activity>,
 ) -> Result<top_brain::Poll, Error> {
-    let mut host = host.lock().map_err(|_| Error::Unavailable)?;
-    let session = if selected.foreground || selected.idle {
-        session()
-    } else {
-        Session::Unknown
-    };
     let previous = host.desktop_status().wake_decision;
     let mut reviews = reviews
         .map(|reviews| reviews.lock().map_err(|_| Error::Unavailable))
         .transpose()?;
-    let now = clock().ok_or(Error::Unavailable)?;
-    let tick = elapsed_ms(start);
-    let admitted = poll_at(
-        &mut host,
-        now,
-        tick,
-        session,
-        signals,
-        reviews.as_deref_mut(),
-    )?;
-    let dispatch_poll = dispatch_poll(&host, now, tick, session, signals, activity);
+    let admitted = poll_at(host, now, tick, session, signals, reviews.as_deref_mut())?;
+    let dispatch_poll = dispatch_poll(host, now, tick, session, signals, activity);
     let wake = host.desktop_status().wake_decision;
     drop(reviews);
-    drop(host);
     if admitted != 0 {
         println!("Desktop facts admitted: {admitted}");
     }
@@ -850,7 +920,9 @@ fn poll_at(
     reviews: Option<&mut WorkspaceReviews>,
 ) -> Result<usize, Error> {
     let admitted = host.poll_with_coarse_signals(clock, monotonic_ms, session, signals)?;
-    if let Some(reviews) = reviews {
+    if host.policy().state() == LifecycleState::Running
+        && let Some(reviews) = reviews
+    {
         let edge = host.take_active_foreground_review(session)?;
         reviews.observe(clock.unix_ms, edge)?;
     }
@@ -1045,6 +1117,68 @@ mod tests {
             );
             let ui = Client::open_ui(&scratch.0).unwrap();
             exchange(&server, || ui.daily_focus())
+        }
+
+        #[test]
+        fn ui_control_reads_a_new_heartbeat_after_resume_without_an_approval_ledger() {
+            use crate::desktop_resident::{Control, clock, elapsed_ms};
+            use cyberspine_ipc::{ControlReply, ControlRequest, ControlState, ControlTarget};
+            use std::time::Instant;
+
+            let start = Instant::now();
+            let host = Arc::new(Mutex::new(focus_host()));
+            let sample = || {
+                host.lock()
+                    .unwrap()
+                    .poll_with_session(clock().unwrap(), elapsed_ms(start), Session::Unlocked)
+                    .unwrap();
+            };
+            sample();
+            let control = Arc::new(Control::new(host.clone(), start).unwrap());
+            let provider = Host::read_running_provider_with_approvals(&host, None, || {
+                Some((clock()?, Session::Unlocked))
+            })
+            .unwrap();
+            let scratch = Scratch::new();
+            let server = endpoint(&scratch).with_control_handler(control);
+            let ui = Client::open_ui(&scratch.0).unwrap();
+
+            exchange_status(&server, &provider, || {
+                assert!(ui.ui_resident_status_with_control().is_none());
+                let running = ui.control_status().unwrap();
+                assert_eq!(
+                    (running.state, running.heartbeat),
+                    (ControlState::Running, PerceptionFreshness::Recent)
+                );
+                assert_eq!(
+                    ui.set_control_target(ControlRequest {
+                        target: ControlTarget::PauseFull,
+                        revision: running.revision,
+                    }),
+                    Some(ControlReply::Completed)
+                );
+                let paused = ui.control_status().unwrap();
+                assert_eq!(
+                    (paused.state, paused.heartbeat),
+                    (ControlState::Paused, PerceptionFreshness::Unknown)
+                );
+                assert_eq!(
+                    ui.set_control_target(ControlRequest {
+                        target: ControlTarget::Resume,
+                        revision: paused.revision,
+                    }),
+                    Some(ControlReply::Completed)
+                );
+                let resumed = ui.control_status().unwrap();
+                assert_eq!(
+                    (resumed.state, resumed.heartbeat),
+                    (ControlState::Running, PerceptionFreshness::Unknown)
+                );
+                sample();
+                let fresh = ui.control_status().unwrap();
+                assert_eq!(fresh.revision, resumed.revision);
+                assert_eq!(fresh.heartbeat, PerceptionFreshness::Recent);
+            });
         }
 
         #[test]
@@ -1273,6 +1407,8 @@ mod tests {
                 host.lock().unwrap().pause(at(1), mode);
                 assert_eq!(heartbeat.perception_freshness(), None);
                 host.lock().unwrap().resume(at(1));
+                elapsed.store(1, Ordering::Relaxed);
+                assert_eq!(heartbeat.perception_freshness(), None);
             }
             let _busy = host.lock().unwrap();
             assert_eq!(heartbeat.perception_freshness(), None);
@@ -1756,6 +1892,15 @@ mod tests {
                     .unwrap();
             }
             assert!(
+                !host
+                    .take_active_foreground_review(Session::Unlocked)
+                    .unwrap()
+            );
+            for ms in [5_000, 6_000] {
+                host.poll_with_session(at(ms), ms, Session::Unlocked)
+                    .unwrap();
+            }
+            assert!(
                 host.take_active_foreground_review(Session::Unlocked)
                     .unwrap()
             );
@@ -1801,6 +1946,214 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn pause_skips_the_full_tick_and_resume_uses_fresh_baselines() {
+        use super::{
+            Activity, Control, DesktopLoop, DispatchPollSource, POWER, WIFI, poll, top_brain,
+        };
+        use cyberspine_agent::resident::DailyActivitySnapshot;
+        use cyberspine_core::Availability;
+        use cyberspine_ipc::{ControlHandler, ControlReply, ControlRequest, ControlTarget};
+        use cyberspine_policy::sensor_permissions::{SensorOptIn, SensorPermissionRegistry};
+        use cyberspine_sensing_win::PowerSource;
+        use std::{cell::Cell, sync::atomic::AtomicUsize, time::Instant};
+
+        struct Counted([Arc<AtomicUsize>; 2]);
+
+        impl PollSource for Counted {
+            fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+                self.0[0].fetch_add(1, Ordering::Relaxed);
+                Ok("A.exe".into())
+            }
+
+            fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+                self.0[1].fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            }
+        }
+
+        let at = |ms| Clock {
+            unix_ms: 43_200_000 + ms,
+            offset_minutes_east: 0,
+        };
+        let activity = Arc::new(Mutex::new(Activity::Unknown));
+        let calls = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let selected = PollSelection {
+            foreground: true,
+            idle: true,
+        };
+        let host = Arc::new(Mutex::new(
+            Host::start_with_desktop(
+                at(0),
+                vec![],
+                DispatchPollSource {
+                    source: Counted(calls.clone()),
+                    activity: activity.clone(),
+                },
+                selected,
+            )
+            .unwrap(),
+        ));
+        let control = Control::new(host.clone(), Instant::now()).unwrap();
+        let mut runtime = DesktopLoop {
+            detector: Default::default(),
+            dispatcher: top_brain::Dispatcher::new(Some(Availability::Observed)),
+            activity,
+            revision: control.status().unwrap().revision,
+        };
+        let mut permissions = SensorPermissionRegistry::default();
+        for id in [WIFI, POWER] {
+            permissions.enable(SensorOptIn::record_explicit(id, at(0).unix_ms).unwrap());
+        }
+        let session_calls = Cell::new(0);
+        let wifi_calls = Cell::new(0);
+        let power_calls = Cell::new(0);
+        let config_calls = Cell::new(0);
+        let sent = Cell::new(0);
+        let mut transitions = Vec::new();
+        let mut tick = |runtime: &mut DesktopLoop, ms, online| {
+            let work = runtime
+                .prepare_tick(
+                    &control,
+                    || ms,
+                    || Some(at(ms)),
+                    |host, detector, activity, now, ms| {
+                        session_calls.set(session_calls.get() + 1);
+                        let coarse = CoarseSignals::read(
+                            &permissions,
+                            || {
+                                wifi_calls.set(wifi_calls.get() + 1);
+                                if online {
+                                    WifiConnectivity::Connected
+                                } else {
+                                    WifiConnectivity::NotConnected
+                                }
+                            },
+                            || {
+                                power_calls.set(power_calls.get() + 1);
+                                if online {
+                                    PowerSource::Ac
+                                } else {
+                                    PowerSource::Battery { level_bucket: None }
+                                }
+                            },
+                        );
+                        let mut sampled = poll(
+                            host,
+                            now,
+                            ms,
+                            Session::Unlocked,
+                            coarse.situation_signals(),
+                            None,
+                            activity,
+                        )?;
+                        // Ensure the dispatcher would probe its configuration on this fixture.
+                        sampled.wake_allowed = ms >= 2_000;
+                        let observed = coarse.availability();
+                        coarse.emit_transitions(detector, ms, now.unix_ms, |line| {
+                            transitions.push(line)
+                        });
+                        Ok((sampled, observed))
+                    },
+                    || {
+                        config_calls.set(config_calls.get() + 1);
+                        true
+                    },
+                )
+                .unwrap();
+            if let Some((_, flight)) = work {
+                sent.set(sent.get() + 1);
+                assert!(control.lock().unwrap().1.finish(&flight));
+            }
+        };
+        let set = |target, ms| {
+            control
+                .set_with_clock(
+                    ControlRequest {
+                        target,
+                        revision: control.status().unwrap().revision,
+                    },
+                    || Some(at(ms)),
+                )
+                .unwrap()
+        };
+
+        // Revoke a launch approval that has never reached the provider. Both
+        // channels have an unconfirmed transition at the time of the pause.
+        tick(&mut runtime, 0, false);
+        tick(&mut runtime, 1_000, true);
+        assert_eq!(config_calls.get(), 0);
+        let status_before = host.lock().unwrap().desktop_status();
+        let counts_before = host.lock().unwrap().daily_activity_snapshot(at(1_000));
+        assert_eq!(
+            set(ControlTarget::PauseFull, 1_001),
+            ControlReply::Completed
+        );
+        for ms in [2_000, 5_000, 15_000] {
+            tick(&mut runtime, ms, true);
+        }
+
+        assert_eq!(
+            calls.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [2, 2]
+        );
+        assert_eq!(
+            [session_calls.get(), wifi_calls.get(), power_calls.get()],
+            [2; 3]
+        );
+        assert_eq!((config_calls.get(), sent.get()), (0, 0));
+        let paused = host.lock().unwrap().desktop_status();
+        assert_eq!(paused.pending_escalations, 0);
+        assert_eq!(
+            paused.last_escalation_sequence,
+            status_before.last_escalation_sequence
+        );
+        assert_eq!(
+            host.lock().unwrap().daily_activity_snapshot(at(15_000)),
+            counts_before
+        );
+        assert_eq!(set(ControlTarget::Resume, 15_000), ControlReply::Completed);
+        assert!(
+            host.lock()
+                .unwrap()
+                .audited_snapshot(at(15_000))
+                .unwrap()
+                .facts
+                .is_empty()
+        );
+        assert_eq!(host.lock().unwrap().perception_tick_age(15_000), None);
+
+        tick(&mut runtime, 15_001, true);
+        tick(&mut runtime, 16_001, true);
+        assert_eq!(
+            calls.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [4, 4]
+        );
+        assert_eq!(
+            [session_calls.get(), wifi_calls.get(), power_calls.get()],
+            [4; 3]
+        );
+        assert_eq!((config_calls.get(), sent.get()), (0, 0));
+        assert!(transitions.is_empty());
+        let DailyActivitySnapshot::Observed(before) = counts_before else {
+            panic!("expected baseline rounds")
+        };
+        let DailyActivitySnapshot::Observed(after) =
+            host.lock().unwrap().daily_activity_snapshot(at(16_001))
+        else {
+            panic!("expected resumed rounds");
+        };
+        assert_eq!(after.rounds, before.rounds + 2);
+        assert_eq!(after.escalated, before.escalated);
+        assert_eq!(
+            host.lock()
+                .unwrap()
+                .desktop_status()
+                .last_escalation_sequence,
+            status_before.last_escalation_sequence
+        );
     }
 
     #[test]

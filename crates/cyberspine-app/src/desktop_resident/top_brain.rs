@@ -1,18 +1,24 @@
-use super::Host;
+use super::{
+    Host,
+    control::{Control, Flight},
+};
 use crate::{loop_once::approve_brief_disclosure, mcp_stdio};
 use cyberspine_agent::resident::{Clock as ResidentClock, Session, SourceId};
 use cyberspine_cognition::wake_gate::{
-    dispatcher::{DispatcherDisposition, DispatcherFailure, DispatcherFallback, DispatcherSeat},
+    dispatcher::{
+        DispatcherDisposition, DispatcherFailure, DispatcherFallback, DispatcherRequest,
+        DispatcherSeat,
+    },
     situation::{SituationAssessment, SituationReason, SituationTelemetry},
 };
 use cyberspine_core::Availability;
 use cyberspine_disclosure::TaintSet;
 use cyberspine_topbrain::{
-    Adapter, Advice, Api, BriefPlan, Cancellation, Clock, Error, EscalationBrief, GatedProvider,
-    Judgment, ProviderId, TimeoutMs,
+    Adapter, Advice, Api, BriefDisclosureBlock, BriefPlan, Clock, Error, EscalationBrief,
+    GatedProvider, Judgment, ProviderId, TimeoutMs,
     deepseek::{self, Transport},
 };
-use std::{sync::Mutex, time::Instant};
+use std::{ffi::OsString, time::Instant};
 
 const PROVIDER: ProviderId = ProviderId(1);
 
@@ -45,6 +51,7 @@ pub(super) enum BlockReason {
     AvailabilityMismatch,
     RouteMismatch,
     BriefTextDisclosure,
+    BriefField(BriefDisclosureBlock),
     RequestTextDisclosure,
     SessionLocked,
     SessionUnknown,
@@ -61,7 +68,7 @@ enum Source {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Audit {
+pub(super) struct Audit {
     source: Source,
     reason: &'static str,
     block: Option<BlockReason>,
@@ -97,8 +104,16 @@ impl std::fmt::Display for Audit {
             "Desktop dispatcher source={source} reason={}",
             self.reason
         )?;
-        if let Some(block) = self.block {
-            write!(f, " block={block:?}")?;
+        match self.block {
+            Some(BlockReason::BriefField(block)) => {
+                write!(
+                    f,
+                    " block=BriefTextDisclosure field={:?} rule={:?}",
+                    block.field, block.rule
+                )?;
+            }
+            Some(block) => write!(f, " block={block:?}")?,
+            None => {}
         }
         Ok(())
     }
@@ -128,54 +143,19 @@ impl Dispatcher {
         }
     }
 
-    pub(super) fn observe(
-        &mut self,
-        host: &Mutex<Host>,
-        start: Instant,
-        poll: Poll,
-        observed: Availability,
-    ) {
-        let clock = BriefClock {
-            wall_at_poll: poll.now.unix_ms,
-            tick_at_poll: poll.tick,
-            start,
-        };
-        let audit = self.decide(
-            poll,
-            observed,
-            || std::env::var_os(deepseek::API_KEY_ENV).is_some_and(|key| !key.is_empty()),
-            || clock.tick(),
-            |brief, deadline, approved| {
-                let remaining = deadline.saturating_sub(clock.tick());
-                if remaining <= 0 {
-                    return Err(ConsultError::Provider(Error::Timeout));
-                }
-                let mut adapter = deepseek::adapter(
-                    PROVIDER,
-                    clock,
-                    Cancellation::default(),
-                    TimeoutMs(remaining as u32),
-                );
-                let admit_now = || {
-                    admit(
-                        host,
-                        mcp_stdio::clock().ok_or(BlockReason::ResidentStatusUnreadable)?,
-                        mcp_stdio::session(),
-                    )
-                };
-                let reply = consult(&mut adapter, brief, approved, observed, admit_now)?;
-                if reply.is_some() {
-                    admit_now().map_err(ConsultError::Blocked)?;
-                }
-                Ok(reply)
-            },
-        );
+    pub(super) fn interrupt(&mut self, tick: i64) {
+        self.approval = None;
+        self.seat.interrupt(tick);
+    }
+
+    pub(super) fn log(&mut self, audit: Audit) {
         if self.last_audit != Some(audit) {
             eprintln!("{audit}");
             self.last_audit = Some(audit);
         }
     }
 
+    #[cfg(test)]
     fn decide(
         &mut self,
         poll: Poll,
@@ -188,6 +168,24 @@ impl Dispatcher {
             Availability,
         ) -> Result<Option<BriefPlan>, ConsultError>,
     ) -> Audit {
+        let work = match self.prepare(poll, observed, configured) {
+            Ok(work) => work,
+            Err(audit) => return audit,
+        };
+        let reply = consult(
+            &work.brief,
+            work.request.budget().deadline_ms,
+            work.approved,
+        );
+        self.finish(now_tick(), work, reply)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        poll: Poll,
+        observed: Availability,
+        configured: impl FnOnce() -> bool,
+    ) -> Result<Dispatch, Audit> {
         let eligibility = self
             .eligibility(&poll, observed, configured)
             .and_then(|approved| {
@@ -212,46 +210,53 @@ impl Dispatcher {
         let step = self
             .seat
             .step(poll.tick, poll.telemetry, cooldown, eligibility.is_ok());
-        let approved = match eligibility {
-            Ok(approved) => approved,
-            Err(audit) => return audit,
-        };
-        let request = match step.request {
-            Ok(request) => request,
-            Err(reason) => return Audit::rules(reason.code()),
-        };
-        // The resident is authoritative. A gap or a different episode history
-        // at this seat cannot replace the resident's decision or draft.
+        let approved = eligibility?;
+        let request = step.request.map_err(|reason| Audit::rules(reason.code()))?;
+        // The resident is authoritative across gaps and different episode histories.
         if Some(step.assessment) != poll.assessment {
-            return Audit::rules("assessment_mismatch");
+            return Err(Audit::rules("assessment_mismatch"));
         }
         let deadline = request.budget().deadline_ms;
         let expires = poll
             .now
             .unix_ms
             .saturating_add(deadline.saturating_sub(poll.tick));
-        let Ok(brief) = brief(observed, poll.now.unix_ms, expires) else {
-            return Audit::rules("budget_exhausted");
-        };
+        let brief = brief(observed, poll.now.unix_ms, expires)
+            .map_err(|_| Audit::rules("budget_exhausted"))?;
         self.approval = None;
-        let reply = consult(&brief, deadline, approved);
+        Ok(Dispatch {
+            brief,
+            request,
+            assessment: step.assessment,
+            approved,
+            observed,
+            poll,
+        })
+    }
+
+    fn finish(
+        &mut self,
+        tick: i64,
+        work: Dispatch,
+        reply: Result<Option<BriefPlan>, ConsultError>,
+    ) -> Audit {
         let value = match &reply {
             Ok(Some(plan)) => Ok(advice_code(plan)),
             Ok(None) => Err(DispatcherFailure::Unavailable),
             Err(error) => Err(error.failure()),
         };
-        let disposition = self.seat.finish(now_tick(), request, value);
+        let disposition = self.seat.finish(tick, work.request, value);
         match reply {
             Err(ConsultError::Blocked(block)) => Audit::blocked(block),
             Ok(None) => Audit::rules("not_configured"),
             _ => match disposition {
                 DispatcherDisposition::Agreed => Audit {
                     source: Source::CloudAccepted,
-                    ..Audit::rules(step.assessment.reason.code())
+                    ..Audit::rules(work.assessment.reason.code())
                 },
                 DispatcherDisposition::Vetoed => Audit {
                     source: Source::CloudVetoed,
-                    ..Audit::rules(step.assessment.reason.code())
+                    ..Audit::rules(work.assessment.reason.code())
                 },
                 DispatcherDisposition::RulesOnly(reason @ DispatcherFallback::Failed(_)) => Audit {
                     source: Source::CloudUnavailable,
@@ -302,6 +307,114 @@ impl Dispatcher {
     }
 }
 
+pub(super) struct Dispatch {
+    brief: EscalationBrief,
+    request: DispatcherRequest,
+    assessment: SituationAssessment,
+    approved: Availability,
+    observed: Availability,
+    poll: Poll,
+}
+
+impl Dispatch {
+    pub(super) fn run(
+        self,
+        control: &Control,
+        start: Instant,
+        flight: Flight,
+        dispatcher: &mut Dispatcher,
+    ) -> Result<(), cyberspine_agent::Error> {
+        self.run_with(control, start, flight, dispatcher, Dispatch::consult)
+    }
+
+    fn run_with(
+        self,
+        control: &Control,
+        start: Instant,
+        flight: Flight,
+        dispatcher: &mut Dispatcher,
+        consult: impl FnOnce(
+            &Dispatch,
+            &Control,
+            &Flight,
+            BriefClock,
+        ) -> Result<Option<BriefPlan>, ConsultError>,
+    ) -> Result<(), cyberspine_agent::Error> {
+        let clock = BriefClock {
+            wall_at_poll: self.poll.now.unix_ms,
+            tick_at_poll: self.poll.tick,
+            start,
+        };
+        let reply = consult(&self, control, &flight, clock);
+        let (mut host, mut gate) = control.lock()?;
+        let reply = if gate.admits(&flight) && matches!(reply, Ok(Some(_))) {
+            let admitted = mcp_stdio::clock()
+                .ok_or(BlockReason::ResidentStatusUnreadable)
+                .and_then(|now| admit(&mut host, now, mcp_stdio::session()));
+            gate.sync(&host);
+            admitted.map_err(ConsultError::Blocked).and(reply)
+        } else {
+            reply
+        };
+        if gate.finish(&flight) {
+            let audit = dispatcher.finish(clock.tick(), self, reply);
+            dispatcher.log(audit);
+        }
+        Ok(())
+    }
+
+    fn consult(
+        &self,
+        control: &Control,
+        flight: &Flight,
+        clock: BriefClock,
+    ) -> Result<Option<BriefPlan>, ConsultError> {
+        let remaining = self
+            .request
+            .budget()
+            .deadline_ms
+            .saturating_sub(clock.tick());
+        if remaining <= 0 {
+            return Err(ConsultError::Provider(Error::Timeout));
+        }
+        let mut adapter = deepseek::adapter(
+            PROVIDER,
+            clock,
+            flight.cancel.clone(),
+            TimeoutMs(remaining as u32),
+        );
+        consult(
+            &mut adapter,
+            &self.brief,
+            self.approved,
+            self.observed,
+            |name| {
+                let (_host, gate) = control.lock().ok()?;
+                if gate.admits(flight) {
+                    std::env::var_os(name)
+                } else {
+                    None
+                }
+            },
+            || {
+                let (mut host, mut gate) = control
+                    .lock()
+                    .map_err(|_| BlockReason::ResidentStatusUnreadable)?;
+                if !gate.admits(flight) {
+                    return Err(BlockReason::ResidentStatusUnreadable);
+                }
+                let result = admit(
+                    &mut host,
+                    mcp_stdio::clock().ok_or(BlockReason::ResidentStatusUnreadable)?,
+                    mcp_stdio::session(),
+                );
+                gate.sync(&host);
+                result
+            },
+        )
+    }
+}
+
 fn brief(
     observed: Availability,
     at: i64,
@@ -317,7 +430,10 @@ fn review_projection(
     at: i64,
     expiry: i64,
 ) -> Result<(), BlockReason> {
-    let payload = deepseek::shape_brief(brief, at).map_err(|_| BlockReason::BriefTextDisclosure)?;
+    let payload = deepseek::shape_brief(brief, at).map_err(|error| match error {
+        Error::BriefDisclosureBlocked(block) => BlockReason::BriefField(block),
+        _ => BlockReason::BriefTextDisclosure,
+    })?;
     review(
         &cyberspine_topbrain::Review {
             provider: PROVIDER,
@@ -355,13 +471,10 @@ pub(super) fn session_block(session: Session) -> Option<BlockReason> {
     }
 }
 
-fn admit(host: &Mutex<Host>, now: ResidentClock, session: Session) -> Result<(), BlockReason> {
+fn admit(host: &mut Host, now: ResidentClock, session: Session) -> Result<(), BlockReason> {
     if let Some(block) = session_block(session) {
         return Err(block);
     }
-    let mut host = host
-        .lock()
-        .map_err(|_| BlockReason::ResidentStatusUnreadable)?;
     host.audited_status(now, session)
         .map_err(|_| BlockReason::ResidentStatusUnreadable)?;
     if host.policy().quiet() {
@@ -401,6 +514,7 @@ fn consult<T: Transport, C: Clock>(
     brief: &EscalationBrief,
     approved: Availability,
     observed: Availability,
+    lookup: impl FnOnce(&str) -> Option<OsString>,
     mut admit: impl FnMut() -> Result<(), BlockReason>,
 ) -> Result<Option<BriefPlan>, ConsultError> {
     let mut block = None;
@@ -416,7 +530,7 @@ fn consult<T: Transport, C: Clock>(
         audit: &mut |_| {},
         on_block: &mut |_| {},
     }
-    .plan_deepseek_brief(brief)
+    .plan_deepseek_brief_with_env(brief, lookup)
     .map(|outcome| match outcome {
         deepseek::Outcome::NotConfigured => None,
         deepseek::Outcome::Plan(plan) => Some(plan),
@@ -424,6 +538,9 @@ fn consult<T: Transport, C: Clock>(
     .map_err(|kind| match kind {
         Error::DisclosureBlocked => {
             ConsultError::Blocked(block.unwrap_or(BlockReason::BriefTextDisclosure))
+        }
+        Error::BriefDisclosureBlocked(block) => {
+            ConsultError::Blocked(BlockReason::BriefField(block))
         }
         Error::ProviderMismatch => ConsultError::Blocked(BlockReason::RouteMismatch),
         other => ConsultError::Provider(other),

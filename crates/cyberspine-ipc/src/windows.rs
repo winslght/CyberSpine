@@ -150,6 +150,7 @@ impl Server {
             timeout: FRAME_TIMEOUT,
             ask: None,
             dismissal: None,
+            control: None,
             review_feed: None,
             daily_focus: None,
             situation: None,

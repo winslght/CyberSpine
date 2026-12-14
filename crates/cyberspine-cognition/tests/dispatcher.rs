@@ -271,3 +271,27 @@ fn rules_only_matches_situation_judge_through_hysteresis_and_draft_cooldown() {
     }
     assert_eq!(drafts, 2);
 }
+
+#[test]
+fn interruption_discards_pending_advice_and_preserves_the_send_interval() {
+    let mut seat = DispatcherSeat::default();
+    let request = seat
+        .step(0, sample(ONLINE, 5_000), false, true)
+        .request
+        .unwrap();
+    seat.interrupt(1);
+    assert_eq!(
+        seat.finish(2, request, Ok(b"quiet:context_clear")),
+        DispatcherDisposition::RulesOnly(DispatcherFallback::Superseded)
+    );
+    assert_eq!(
+        seat.step(9_999, sample(ONLINE, 15_000), false, true)
+            .request,
+        Err(DispatcherFallback::BudgetExhausted)
+    );
+    assert!(
+        seat.step(10_000, sample(ONLINE, 15_000), false, true)
+            .request
+            .is_ok()
+    );
+}
