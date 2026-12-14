@@ -18,6 +18,11 @@ use std::{
 
 mod admission;
 pub use admission::PeerIdentity;
+mod approval;
+pub use approval::{
+    ActionReceipt, ApprovalFailure, ApprovalHandler, ExecutionFailure, MAX_ACTION_RECEIPTS,
+};
+use approval::{ApprovalFrame, MAX_APPROVAL_REPLY, RECEIPTS_METHOD};
 mod ask_ui;
 pub use ask_ui::AskCompletion;
 mod coarse_status;
@@ -39,11 +44,11 @@ pub use daily_focus::{
     DailyFocusProvider, DailyFocusSummary, DurationBucket, InterruptionBucket, daily_focus_input,
 };
 mod dismissal;
-use dismissal::DismissalFrame;
 pub use dismissal::{
     DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRejectReason, DismissalReply,
     DismissalRequest,
 };
+use dismissal::{DismissalFrame, DismissalMethod};
 mod escalation_draft;
 pub use escalation_draft::{
     EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
@@ -134,6 +139,7 @@ impl std::fmt::Debug for Request {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum IncomingRequest {
+    Approval(ApprovalFrame),
     Dismissal(DismissalFrame),
     Control(ControlFrame),
     Existing(Request),
@@ -170,6 +176,8 @@ enum View {
     AskTimedOut,
     DismissalAck,
     DismissalRejected(DismissalFailure),
+    ApprovalReply(Result<ActionReceipt, ApprovalFailure>),
+    ActionReceipts(Vec<ActionReceipt>),
 }
 
 /// One explicit user Ask over the Ui role. The handler owns gating,
@@ -409,6 +417,7 @@ pub struct ReadServer<L> {
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
     dismissal: Option<Arc<dyn DismissalHandler>>,
+    approval: Option<Arc<dyn ApprovalHandler>>,
     control: Option<Arc<dyn ControlHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
@@ -434,7 +443,9 @@ enum Method {
     DailyFocus,
     ScreenStatus,
     Ask(AskRequest),
-    Dismiss(DismissalRequest),
+    Decline(DismissalMethod, DismissalRequest),
+    Approve(u128),
+    RecentActionReceipts,
 }
 
 #[derive(Clone, Copy)]
@@ -470,6 +481,12 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's handler for authenticated UI dismissals.
     pub fn with_dismissal_handler(mut self, handler: Arc<dyn DismissalHandler>) -> Self {
         self.dismissal = Some(handler);
+        self
+    }
+
+    /// Attach the resident-owned approval and receipt path for authenticated Ui clients.
+    pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
+        self.approval = Some(handler);
         self
     }
 
@@ -547,6 +564,7 @@ impl<L: Listener> ReadServer<L> {
         let incoming: IncomingRequest =
             serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
         let (version, token) = match &incoming {
+            IncomingRequest::Approval(frame) => (frame.version, &frame.token),
             IncomingRequest::Dismissal(frame) => (frame.version, &frame.token),
             IncomingRequest::Control(frame) => (frame.version, &frame.token),
             IncomingRequest::Existing(request) => (request.version, &request.token),
@@ -563,10 +581,15 @@ impl<L: Listener> ReadServer<L> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let request = match incoming {
+            IncomingRequest::Approval(frame) if role == Role::Ui => {
+                return Ok(Method::Approve(frame.proposal_id));
+            }
+            IncomingRequest::Approval(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             IncomingRequest::Dismissal(frame) if role == Role::Ui => {
+                let method = frame.method;
                 return frame
                     .into_request()
-                    .map(Method::Dismiss)
+                    .map(|request| Method::Decline(method, request))
                     .ok_or_else(|| io::ErrorKind::InvalidData.into());
             }
             IncomingRequest::Dismissal(_) => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -592,6 +615,7 @@ impl<L: Listener> ReadServer<L> {
                 Ok(Method::CoarseResidentStatus { with_control: true })
             }
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
+            (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
             (Role::Ui, "ask") => {
@@ -705,6 +729,7 @@ impl<L: Listener> ReadServer<L> {
             } => coarse_status::MAX_RESPONSE,
             Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
             Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
+            Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             _ => MAX_RESPONSE,
@@ -816,8 +841,23 @@ impl<L: Listener> ReadServer<L> {
                 .filter(bounded_screen_status)
                 .map(View::ScreenStatus),
             (Method::Probe, _) => Some(View::Ready),
-            (Method::Dismiss(request), _) => Some(match &self.dismissal {
-                Some(handler) => match handler.dismiss(request) {
+            (Method::Approve(id), _) => Some(View::ApprovalReply(
+                self.approval
+                    .as_ref()
+                    .ok_or(ApprovalFailure::Unavailable)
+                    .and_then(|handler| handler.approve(id)),
+            )),
+            (Method::RecentActionReceipts, _) => self
+                .approval
+                .as_ref()
+                .and_then(|handler| handler.recent_receipts())
+                .filter(|receipts| receipts.len() <= MAX_ACTION_RECEIPTS)
+                .map(View::ActionReceipts),
+            (Method::Decline(method, request), _) => Some(match &self.dismissal {
+                Some(handler) => match match method {
+                    DismissalMethod::Dismiss => handler.dismiss(request),
+                    DismissalMethod::Reject => handler.reject(request),
+                } {
                     Ok(()) => View::DismissalAck,
                     Err(reason) => View::DismissalRejected(reason),
                 },

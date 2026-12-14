@@ -44,6 +44,7 @@ fn workspace_opener_refuses_invalid_directories() {
     let file = std::env::current_exe().unwrap();
     for path in [Path::new("relative"), &missing, &file] {
         assert_eq!(verified_directory(path), Err(OpenError::IdentityUnverified));
+        #[cfg(windows)]
         assert_eq!(WindowsOpener.open(path), Err(OpenError::IdentityUnverified));
     }
 }
@@ -54,7 +55,7 @@ fn non_windows_workspace_opener_refuses_an_existing_directory() {
     let directory = std::env::current_dir().unwrap();
     assert_eq!(
         WindowsOpener.open(&directory),
-        Err(OpenError::IdentityUnverified)
+        Err(OpenError::PlatformUnavailable)
     );
 }
 

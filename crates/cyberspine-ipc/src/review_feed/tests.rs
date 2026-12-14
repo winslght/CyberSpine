@@ -21,6 +21,7 @@ const ITEM: PendingReviewItem = PendingReviewItem {
     proposal_id: u128::MAX,
     action_kind: DismissalActionKind::OpenWorkspace,
     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
+    approve_enabled: false,
 };
 
 fn read_feed(provider: Option<Feed>) -> Option<Vec<PendingReviewItem>> {
@@ -41,6 +42,7 @@ fn authenticated_ui_reads_the_full_bounded_feed() {
     let items: Vec<_> = (0..MAX_PENDING_REVIEW_ITEMS)
         .map(|offset| PendingReviewItem {
             proposal_id: u128::MAX - offset as u128,
+            approve_enabled: true,
             ..ITEM
         })
         .collect();
@@ -139,6 +141,7 @@ fn client_fails_closed_on_invalid_items_or_response_limits() {
         ("proposal_id", json!(1)),
         ("action_kind", json!("unknown")),
         ("expiry_bucket", json!(42)),
+        ("approve_enabled", json!("true")),
     ] {
         let mut invalid = item.clone();
         invalid[field] = value;

@@ -25,13 +25,13 @@ use cyberspine_cognition::wake_gate::{Activity, CoarseContext, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
-    ConsoleShutdown, ControlRevision, DailyCount, DailyCountsBucket, DailyCountsProvider,
-    DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalFailure, DismissalHandler,
-    DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider, EscalationDraftCategory,
-    EscalationDraftProvider, EscalationDraftReason, EscalationDraftSummary,
-    EscalationDurationBucket, Listener, PendingReviewItem, PerceptionFreshness,
-    PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket, ReviewFeedProvider,
-    SituationProvider, SituationStatus, StoppableListener,
+    ActionReceipt, ApprovalFailure, ApprovalHandler, ConsoleShutdown, ControlRevision, DailyCount,
+    DailyCountsBucket, DailyCountsProvider, DailyFocusProvider, DailyFocusSummary,
+    DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRequest, DraftAbsenceReason,
+    DraftAbsenceReasonProvider, EscalationDraftCategory, EscalationDraftProvider,
+    EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, Listener,
+    PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer,
+    ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -386,6 +386,40 @@ where
             Ok(())
         })
     }
+
+    fn reject(&self, request: DismissalRequest) -> Result<(), DismissalFailure> {
+        if request.action_kind.as_str() != ACTION_OPEN_WORKSPACE {
+            return Err(DismissalFailure::Denied);
+        }
+        self.desktop.with_live_reviews(|reviews, now| {
+            if reviews.reject(request.proposal_id, now, (self.monotonic_ms)())? {
+                let _ = writeln!(
+                    stderr().lock(),
+                    "Desktop review rejection recorded kind={ACTION_OPEN_WORKSPACE}"
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+impl<F> ApprovalHandler for DesktopProviders<F>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+{
+    fn approve(&self, proposal_id: u128) -> Result<ActionReceipt, ApprovalFailure> {
+        self.with_live_reviews(|reviews, now| Ok(reviews.approve(proposal_id, now)))
+            .map_err(|failure| match failure {
+                DismissalFailure::Denied => ApprovalFailure::Blocked,
+                _ => ApprovalFailure::Unavailable,
+            })?
+    }
+
+    fn recent_receipts(&self) -> Option<Vec<ActionReceipt>> {
+        self.with_live_reviews(|reviews, _| Ok(reviews.recent_receipts()))
+            .ok()?
+            .ok()
+    }
 }
 
 impl<F> ReviewFeedProvider for DesktopProviders<F>
@@ -395,17 +429,19 @@ where
     fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
         self.with_live_reviews(|reviews, now| {
             let current = reviews
-                .current_review(now)
+                .confirmation(now)
                 .map_err(|_| DismissalFailure::Unavailable)?;
             // WorkspaceReviews holds at most one review, within the feed limit.
-            let Some(review) = current else {
+            let Some(card) = current else {
                 return Ok(Vec::new());
             };
+            let review = card.confirmation.review;
             let Status::Pending { remaining } = review.status else {
                 return Ok(Vec::new());
             };
             Ok(vec![PendingReviewItem {
                 proposal_id: review.identity.proposal_id,
+                approve_enabled: card.blocked.is_none() && card.confirmation.display_name.is_some(),
                 action_kind: DismissalActionKind::OpenWorkspace,
                 expiry_bucket: if remaining <= Duration::from_secs(60) {
                     ReviewExpiryBucket::OneMinuteOrLess
@@ -589,6 +625,7 @@ fn attach_desktop_providers<L: Listener>(
     });
     server
         .with_dismissal_handler(status.clone())
+        .with_approval_handler(desktop.clone())
         .with_review_feed_provider(desktop.clone())
         .with_daily_focus_provider(desktop.clone())
         .with_situation_provider(desktop.clone())
@@ -1037,6 +1074,7 @@ mod tests {
         WorkspaceBlocked, WorkspaceRegistration, WorkspaceReviews,
     };
     use cyberspine_core::review::{Identity, Outcome, Status};
+    use cyberspine_ipc::ApprovalFailure;
     use cyberspine_mcp::Provider;
     use cyberspine_sensing_win::WifiConnectivity;
     use cyberspine_store::approvals::{Ledger, Transition};
@@ -1096,6 +1134,10 @@ mod tests {
 
         impl Desktop {
             fn new(path: &Path) -> Self {
+                Self::with_reviews(WorkspaceReviews::open(&path.join("approvals.db"), &[]).unwrap())
+            }
+
+            fn with_reviews(mut reviews: WorkspaceReviews) -> Self {
                 let activity = Arc::new(Mutex::new(Activity::Unknown));
                 let mut host = Host::start_with_desktop(
                     at(0),
@@ -1112,7 +1154,6 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let mut reviews = WorkspaceReviews::open(&path.join("approvals.db"), &[]).unwrap();
                 for ms in [0, 1_000] {
                     poll_at(
                         &mut host,
@@ -1823,6 +1864,7 @@ mod tests {
                     proposal_id: desktop.request.proposal_id,
                     action_kind: DismissalActionKind::OpenWorkspace,
                     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
+                    approve_enabled: false,
                 }]
             );
             let dismiss = || {
@@ -1950,6 +1992,203 @@ mod tests {
             }
         }
 
+        fn gate2_exchange<T>(
+            desktop: &Desktop,
+            ms: i64,
+            request: impl FnOnce(
+                &cyberspine_ipc::ReadClient<cyberspine_ipc::test_support::PairedStream>,
+            ) -> T,
+        ) -> T {
+            use cyberspine_ipc::{Role, test_support::pair};
+
+            let (server, ui) = pair(Role::Ui).unwrap();
+            let server = attach_desktop_providers(
+                server,
+                desktop.host.clone(),
+                Some(desktop.reviews.clone()),
+                move || Some((at(ms), Session::Unlocked)),
+                move || ms,
+                Arc::default(),
+            );
+            let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+            let provider = agent.provider();
+            std::thread::scope(|scope| {
+                scope.spawn(|| server.serve_one(&provider).unwrap());
+                request(&ui)
+            })
+        }
+
+        #[test]
+        fn gate2_ui_approval_executes_once_and_receipt_survives_restart() {
+            for (outcome, writeback_failure) in [
+                (Ok(()), false),
+                (Err(cyberspine_executor::OpenError::DispatchFailed), false),
+                (Ok(()), true),
+            ] {
+                let scratch = Scratch::new();
+                let entry = scratch.register_directory();
+                let path = scratch.0.join("approvals.db");
+                let opened = Arc::new(Mutex::new(Vec::new()));
+                let reviews = WorkspaceReviews::open_with_opener(
+                    &path,
+                    std::slice::from_ref(&entry),
+                    CountingOpener(opened.clone(), outcome),
+                )
+                .unwrap();
+                let desktop = Desktop::with_reviews(reviews);
+                let id = desktop.request.proposal_id;
+                assert_eq!(
+                    gate2_exchange(&desktop, 2_000, |ui| ui.recent_action_receipts()),
+                    Some(vec![])
+                );
+                assert!(
+                    gate2_exchange(&desktop, 2_000, |ui| ui.pending_reviews()).unwrap()[0]
+                        .approve_enabled
+                );
+                assert_eq!(
+                    gate2_exchange(&desktop, 2_000, |ui| ui.approve(0)),
+                    Some(Err(ApprovalFailure::UnknownProposal))
+                );
+
+                assert!(opened.lock().unwrap().is_empty());
+
+                let receipt = if writeback_failure {
+                    let connection = rusqlite::Connection::open(&path).unwrap();
+                    connection
+                        .execute_batch(
+                            "CREATE TRIGGER fail_receipt BEFORE INSERT ON audit
+                         WHEN NEW.action = 'action_executed'
+                         BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        gate2_exchange(&desktop, 2_000, |ui| ui.approve(id)),
+                        Some(Err(ApprovalFailure::ReceiptUnavailable)),
+                    );
+                    assert_eq!(
+                        gate2_exchange(&desktop, 2_000, |ui| ui.approve(id)),
+                        Some(Err(ApprovalFailure::ClosedProposal)),
+                    );
+                    assert_eq!(
+                        gate2_exchange(&desktop, 2_000, |ui| ui.recent_action_receipts()),
+                        None
+                    );
+                    connection
+                        .execute_batch("DROP TRIGGER fail_receipt")
+                        .unwrap();
+                    gate2_exchange(&desktop, 2_000, |ui| ui.recent_action_receipts()).unwrap()[0]
+                } else {
+                    gate2_exchange(&desktop, 2_000, |ui| ui.approve(id))
+                        .unwrap()
+                        .unwrap()
+                };
+                assert_eq!(receipt.action_kind, DismissalActionKind::OpenWorkspace);
+                assert!(receipt.at_ms >= at(2_000).unix_ms);
+                assert_eq!(
+                    receipt.result,
+                    outcome.map_err(|_| cyberspine_ipc::ExecutionFailure::OpenFailed)
+                );
+                assert_eq!(
+                    gate2_exchange(&desktop, 2_000, |ui| ui.recent_action_receipts()),
+                    Some(vec![receipt])
+                );
+                assert_eq!(
+                    gate2_exchange(&desktop, 2_000, |ui| ui.pending_reviews()),
+                    Some(vec![])
+                );
+                assert_eq!(
+                    gate2_exchange(&desktop, 2_000, |ui| ui.approve(id)),
+                    Some(Err(ApprovalFailure::ClosedProposal))
+                );
+                assert_eq!(
+                    *opened.lock().unwrap(),
+                    [entry.path.canonicalize().unwrap()]
+                );
+
+                drop(desktop);
+                let mut reopened = WorkspaceReviews::open_with_opener(
+                    &path,
+                    &[entry],
+                    CountingOpener(opened.clone(), outcome),
+                )
+                .unwrap();
+                assert_eq!(reopened.recent_receipts().unwrap(), [receipt]);
+                assert_eq!(
+                    reopened.approve(id, at(3_000).unix_ms),
+                    Err(ApprovalFailure::ClosedProposal)
+                );
+                assert_eq!(opened.lock().unwrap().len(), 1);
+            }
+        }
+
+        struct CountingOpener(
+            Arc<Mutex<Vec<PathBuf>>>,
+            Result<(), cyberspine_executor::OpenError>,
+        );
+
+        impl cyberspine_executor::Opener for CountingOpener {
+            fn open(&mut self, path: &Path) -> Result<(), cyberspine_executor::OpenError> {
+                self.0.lock().unwrap().push(path.to_owned());
+                self.1
+            }
+        }
+
+        #[test]
+        fn gate2_ui_declined_blocked_or_expired_review_never_executes() {
+            for decision in ["dismiss", "reject", "blocked", "expired"] {
+                let scratch = Scratch::new();
+                let entry = scratch.register_directory();
+                let opened = Arc::new(Mutex::new(Vec::new()));
+                let reviews = WorkspaceReviews::open_with_opener(
+                    &scratch.0.join("approvals.db"),
+                    std::slice::from_ref(&entry),
+                    CountingOpener(opened.clone(), Ok(())),
+                )
+                .unwrap();
+                let desktop = Desktop::with_reviews(reviews);
+                let ms = if decision == "expired" {
+                    1_000 + REVIEW_MS
+                } else {
+                    2_000
+                };
+                let expected = match decision {
+                    "dismiss" => {
+                        assert_eq!(
+                            gate2_exchange(&desktop, ms, |ui| ui.dismiss(desktop.request)),
+                            Some(DismissalReply::Ack)
+                        );
+                        ApprovalFailure::ClosedProposal
+                    }
+                    "reject" => {
+                        assert_eq!(
+                            gate2_exchange(&desktop, ms, |ui| ui.reject_review(desktop.request)),
+                            Some(DismissalReply::Ack)
+                        );
+                        ApprovalFailure::ClosedProposal
+                    }
+                    "blocked" => {
+                        std::fs::remove_dir(&entry.path).unwrap();
+                        assert!(
+                            !gate2_exchange(&desktop, ms, |ui| ui.pending_reviews()).unwrap()[0]
+                                .approve_enabled
+                        );
+                        ApprovalFailure::Blocked
+                    }
+                    "expired" => ApprovalFailure::ExpiredProposal,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    gate2_exchange(&desktop, ms, |ui| ui.approve(desktop.request.proposal_id)),
+                    Some(Err(expected)),
+                );
+                assert!(opened.lock().unwrap().is_empty());
+                assert_eq!(
+                    gate2_exchange(&desktop, ms, |ui| ui.recent_action_receipts()),
+                    Some(vec![])
+                );
+            }
+        }
+
         #[test]
         fn review_feed_uses_resident_clock_at_the_expiry_boundary() {
             let scratch = Scratch::new();
@@ -1965,6 +2204,7 @@ mod tests {
                 proposal_id: desktop.request.proposal_id,
                 action_kind: DismissalActionKind::OpenWorkspace,
                 expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
+                approve_enabled: false,
             }]);
             assert_eq!(feed(), expected);
             elapsed.store(1_000 + REVIEW_MS - 1, Ordering::Relaxed);
@@ -2565,8 +2805,8 @@ mod tests {
         ));
         let shown = view.confirmation.review.identity;
         assert!(matches!(
-            reviews.approve(shown, now),
-            Err(cyberspine_agent::Error::Rejected)
+            reviews.approve(shown.proposal_id, now),
+            Err(ApprovalFailure::Blocked)
         ));
     }
 
@@ -2593,6 +2833,14 @@ mod tests {
         assert_blocked(&mut reviews, 2, WorkspaceBlocked::Ambiguous);
     }
 
+    struct TestOpener(Result<(), cyberspine_executor::OpenError>);
+
+    impl cyberspine_executor::Opener for TestOpener {
+        fn open(&mut self, _: &std::path::Path) -> Result<(), cyberspine_executor::OpenError> {
+            self.0
+        }
+    }
+
     fn show_registered(reviews: &mut WorkspaceReviews) -> Identity {
         reviews.observe(1, 1, true).unwrap();
         let view = reviews.confirmation(2).unwrap().unwrap();
@@ -2614,8 +2862,8 @@ mod tests {
         std::fs::remove_dir(&entry.path).unwrap();
         // A stale card also fails when the host sends approval without a fresh read.
         assert!(matches!(
-            reviews.approve(shown, 3),
-            Err(cyberspine_agent::Error::Rejected)
+            reviews.approve(shown.proposal_id, 3),
+            Err(ApprovalFailure::Blocked)
         ));
         assert_blocked(
             &mut reviews,
@@ -2651,13 +2899,18 @@ mod tests {
         );
 
         // A fresh registration of the replacement can be explicitly approved.
-        let mut fresh = WorkspaceReviews::open(&scratch.0.join("fresh.db"), &[entry]).unwrap();
+        let mut fresh = WorkspaceReviews::open_with_opener(
+            &scratch.0.join("fresh.db"),
+            &[entry],
+            TestOpener(Ok(())),
+        )
+        .unwrap();
         let shown = show_registered(&mut fresh);
-        fresh.approve(shown, 3).unwrap();
+        fresh.approve(shown.proposal_id, 3).unwrap();
         let view = fresh.confirmation(4).unwrap().unwrap();
         assert_eq!(
             view.confirmation.review.status,
-            Status::Closed(Outcome::Approved)
+            Status::Closed(Outcome::Consumed)
         );
     }
 }

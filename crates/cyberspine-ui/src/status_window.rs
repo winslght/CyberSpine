@@ -8,7 +8,7 @@ use cyberspine_sensing::screen::{ScreenReason, ScreenStatus};
 use std::time::{Duration, Instant};
 
 use crate::confirmation::card::feed::{
-    ReviewDismissal, ReviewFeed, ReviewFeedItem, ReviewFeedView,
+    ReviewDismissal, ReviewFeed, ReviewFeedItem, ReviewFeedView, ReviewItemId,
 };
 use crate::daily_focus::{DailyFocusInput, DailyFocusView};
 use crate::escalation_draft::EscalationDraftSummary;
@@ -32,9 +32,17 @@ pub struct StatusWindowInput {
     pub escalation_draft: Option<EscalationDraftSummary>,
     /// `None` means the feed is unavailable or the read failed. An empty list is a successful read.
     pub reviews: Option<Vec<ReviewFeedItem>>,
+    pub action_receipts: Option<Vec<ActionReceiptLine>>,
     /// `None` means the summary is unavailable or the read failed. `NoData` is a successful read.
     pub daily_focus: Option<DailyFocusInput>,
     pub screen: Option<ScreenStatus>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ActionReceiptLine {
+    pub time: String,
+    pub action: crate::confirmation::ActionKind,
+    pub outcome: &'static str,
 }
 
 impl StatusWindowInput {
@@ -44,6 +52,7 @@ impl StatusWindowInput {
             || self.situation.is_some()
             || self.escalation_draft.is_some()
             || self.reviews.is_some()
+            || self.action_receipts.is_some()
             || self.daily_focus.is_some()
             || self.screen.is_some()
     }
@@ -220,6 +229,23 @@ impl StatusWindowSource {
                 _ => ReviewFeed::Unavailable,
             },
         )
+    }
+
+    pub fn action_receipts(&self, now: Instant) -> Option<&[ActionReceiptLine]> {
+        self.fresh_until(now)?;
+        self.input.action_receipts.as_deref()
+    }
+
+    fn approval_item(&self, now: Instant) -> Option<ReviewItemId> {
+        self.fresh_until(now)?;
+        if self.is_paused(now) {
+            return None;
+        }
+        // The workspace resident holds one review. Fail closed on an ambiguous feed.
+        match self.input.reviews.as_deref()? {
+            [item] if item.approve_enabled && item.kind.is_some() => Some(item.id),
+            _ => None,
+        }
     }
 
     /// Recheck the card shown by the click handler against the latest fresh feed.
@@ -870,6 +896,7 @@ mod tests {
                     id: ReviewItemId(12),
                     kind: Some(ActionKind::OpenWorkspace),
                     remaining: ReviewRemainingBucket::OneMinuteOrLess,
+                    approve_enabled: false,
                 }]),
                 ..Default::default()
             },
@@ -893,6 +920,7 @@ mod tests {
             id: ReviewItemId(12),
             kind: Some(ActionKind::OpenWorkspace),
             remaining: ReviewRemainingBucket::OneMinuteOrLess,
+            approve_enabled: false,
         };
         let next = ReviewFeedItem {
             id: ReviewItemId(13),
@@ -955,12 +983,51 @@ mod tests {
     }
 
     #[test]
+    fn approval_requires_the_fresh_enabled_card_and_continuous_window_focus() {
+        let start = Instant::now();
+        let id = ReviewItemId(17);
+        let make_source = |approve_enabled| {
+            StatusWindowSource::received(
+                StatusWindowInput {
+                    reviews: Some(vec![ReviewFeedItem {
+                        id,
+                        kind: Some(ActionKind::OpenWorkspace),
+                        remaining: ReviewRemainingBucket::OneMinuteOrLess,
+                        approve_enabled,
+                    }]),
+                    ..Default::default()
+                },
+                start,
+            )
+        };
+        let source = make_source(true);
+        let mut interaction = ReviewInteraction::default();
+        let age = crate::confirmation::MIN_FOCUSED_AGE;
+        assert_eq!(
+            interaction.track_approval_focus(&source, true, start),
+            Some(start + age)
+        );
+        assert!(!interaction.can_approve(id, &source, true, start));
+        assert!(interaction.can_approve(id, &source, true, start + age));
+        assert!(!interaction.can_approve(id, &make_source(false), true, start + age));
+        assert!(!interaction.can_approve(ReviewItemId(18), &source, true, start + age));
+        assert!(!interaction.can_approve(id, &source, true, start + STATUS_FRESHNESS_WINDOW));
+        interaction.track_approval_focus(&source, false, start + age);
+        interaction.track_approval_focus(&source, true, start + age);
+        assert!(!interaction.can_approve(id, &source, true, start + age));
+        assert!(interaction.can_approve(id, &source, true, start + 2 * age));
+        interaction.approval_submitted(true);
+        assert!(!interaction.can_approve(id, &source, true, start + 2 * age));
+    }
+
+    #[test]
     fn dismissal_requires_the_selected_item_in_a_fresh_feed() {
         let received_at = Instant::now();
         let item = ReviewFeedItem {
             id: ReviewItemId(8),
             kind: Some(ActionKind::OpenWorkspace),
             remaining: ReviewRemainingBucket::OneMinuteOrLess,
+            approve_enabled: false,
         };
         let source = StatusWindowSource::received(
             StatusWindowInput {

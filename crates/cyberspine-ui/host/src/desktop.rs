@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Instant;
 
-use cyberspine_ui::confirmation::card::feed::{ReviewDismissal, ReviewFeedCard};
+use cyberspine_ui::confirmation::card::feed::{ReviewDismissal, ReviewFeedCard, ReviewItemId};
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
 use cyberspine_ui::resident_status::ResidentStatusCard;
 use cyberspine_ui::shell::DismissalStatus;
@@ -94,21 +94,14 @@ fn render_resident(
         )
 }
 
-fn review_buttons(dismiss: Button, deny_id: impl Into<ElementId>, tokens: FluentTokens) -> Div {
-    div()
-        .flex()
-        .gap(px(f32::from(tokens.spacing_px[2])))
-        .child(dismiss)
-        .child(Button::new(deny_id).label("拒绝").disabled(true))
-}
-
 fn render_review(
     card: &ReviewFeedCard,
     tokens: FluentTokens,
+    approve: Button,
+    reject: Button,
     dismiss: Button,
     disabled_reason: Option<&'static str>,
 ) -> Div {
-    let deny_id = SharedString::from(format!("deny-review-{}", card.id().0));
     card_surface(tokens)
         .child(text(
             tokens.typography.body_strong,
@@ -118,16 +111,23 @@ fn render_review(
             text(tokens.typography.caption, card.remaining().label_zh_cn())
                 .text_color(color(tokens.colors.text_secondary)),
         )
-        .child(review_buttons(dismiss, deny_id, tokens))
+        .child(
+            div()
+                .flex()
+                .gap(px(f32::from(tokens.spacing_px[2])))
+                .child(approve)
+                .child(reject)
+                .child(dismiss),
+        )
         .children(disabled_reason.map(|reason| text(tokens.typography.caption, reason)))
-        .child(text(tokens.typography.caption, "此处无法提交拒绝。"))
 }
 
-// Keep the newest snapshot and carry a dismissal result through any coalesced poll.
+// Keep command results through any coalesced poll that replaces the snapshot.
 #[derive(Default)]
 struct StatusUpdates {
     latest: Option<StatusWindowSource>,
     dismissal: Option<DismissalStatus>,
+    approval: Option<&'static str>,
     waker: Option<Waker>,
 }
 
@@ -140,8 +140,11 @@ struct StatusPolling {
 impl StatusPolling {
     fn start(cx: &mut Context<StatusWindow>) -> std::io::Result<Self> {
         let updates = Arc::new(Mutex::new(StatusUpdates::default()));
-        let poller =
-            StatusPoller::start(crate::resident::read_status, crate::resident::dismiss, {
+        let poller = StatusPoller::start(
+            crate::resident::read_status,
+            crate::resident::decline,
+            crate::resident::approve,
+            {
                 let updates = Arc::clone(&updates);
                 move |update| {
                     let waker = {
@@ -150,19 +153,23 @@ impl StatusPolling {
                         if let Some(dismissal) = update.dismissal {
                             updates.dismissal = Some(dismissal);
                         }
+                        if let Some(approval) = update.approval {
+                            updates.approval = Some(approval);
+                        }
                         updates.waker.take()
                     };
                     if let Some(waker) = waker {
                         waker.wake();
                     }
                 }
-            })?;
+            },
+        )?;
         let task = cx.spawn(async move |view, cx| {
             loop {
-                let (source, dismissal) = poll_fn(|cx| {
+                let (source, dismissal, approval) = poll_fn(|cx| {
                     let mut updates = updates.lock().unwrap();
                     if let Some(source) = updates.latest.take() {
-                        Poll::Ready((source, updates.dismissal.take()))
+                        Poll::Ready((source, updates.dismissal.take(), updates.approval.take()))
                     } else {
                         updates.waker = Some(cx.waker().clone());
                         Poll::Pending
@@ -172,6 +179,7 @@ impl StatusPolling {
                 let updated = view.update(cx, |view, cx| {
                     view.source = source;
                     view.review_interaction.refreshed(dismissal);
+                    view.review_interaction.approval_refreshed(approval);
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -195,7 +203,24 @@ struct StatusWindow {
 }
 
 impl StatusWindow {
-    fn dismiss(&mut self, item: ReviewDismissal, cx: &mut Context<Self>) {
+    fn approve(&mut self, id: ReviewItemId, window: &Window, cx: &mut Context<Self>) {
+        if !self.review_interaction.can_approve(
+            id,
+            &self.source,
+            window.is_window_active(),
+            Instant::now(),
+        ) {
+            return;
+        }
+        let queued = self
+            .polling
+            .as_ref()
+            .is_some_and(|polling| polling.poller.approve(id));
+        self.review_interaction.approval_submitted(queued);
+        cx.notify();
+    }
+
+    fn decline(&mut self, item: ReviewDismissal, rejection: bool, cx: &mut Context<Self>) {
         if !self
             .review_interaction
             .can_submit(item, &self.source, Instant::now())
@@ -205,8 +230,9 @@ impl StatusWindow {
         let queued = self
             .polling
             .as_ref()
-            .is_some_and(|polling| polling.poller.dismiss(item));
-        self.review_interaction.submitted(item, queued);
+            .is_some_and(|polling| polling.poller.decline(item, rejection));
+        self.review_interaction
+            .decline_submitted(item, queued, rejection);
         cx.notify();
     }
 }
@@ -214,7 +240,16 @@ impl StatusWindow {
 impl Render for StatusWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let expires_at = self.source.fresh_until(now);
+        let focused = window.is_window_active();
+        let focus_ready = self
+            .review_interaction
+            .track_approval_focus(&self.source, focused, now);
+        let expires_at = self
+            .source
+            .fresh_until(now)
+            .into_iter()
+            .chain(focus_ready)
+            .min();
         if self.expiry.as_ref().map(|(deadline, _)| *deadline) != expires_at {
             // Keep one redraw scheduled for the current deadline. Replacing the
             // task cancels the previous redraw when the source changes.
@@ -240,15 +275,36 @@ impl Render for StatusWindow {
             let disabled_reason =
                 self.review_interaction
                     .card_disabled_reason(card, &self.source, now);
-            let button_id = SharedString::from(format!("dismiss-review-{}", card.id().0));
-            let button = Button::new(button_id).label("忽略");
-            let dismiss = match (disabled_reason, card.dismissal()) {
-                (None, Some(item)) => {
-                    button.on_click(cx.listener(move |view, _, _, cx| view.dismiss(item, cx)))
-                }
-                _ => button.disabled(true),
+            let id = card.id();
+            let button =
+                Button::new(SharedString::from(format!("approve-review-{}", id.0))).label("批准");
+            let approve = if self
+                .review_interaction
+                .can_approve(id, &self.source, focused, now)
+            {
+                button
+                    .on_click(cx.listener(move |view, _, window, cx| view.approve(id, window, cx)))
+            } else {
+                button.disabled(true)
             };
-            render_review(card, tokens, dismiss, disabled_reason)
+            let decline_button = |label, action, rejection| {
+                let button = Button::new(SharedString::from(format!("{action}-review-{}", id.0)))
+                    .label(label);
+                match (disabled_reason, card.dismissal()) {
+                    (None, Some(item)) => button.on_click(
+                        cx.listener(move |view, _, _, cx| view.decline(item, rejection, cx)),
+                    ),
+                    _ => button.disabled(true),
+                }
+            };
+            render_review(
+                card,
+                tokens,
+                approve,
+                decline_button("拒绝", "reject", true),
+                decline_button("忽略", "dismiss", false),
+                disabled_reason,
+            )
         });
         let confirmation = div()
             .flex()
@@ -257,7 +313,7 @@ impl Render for StatusWindow {
             .child(text(tokens.typography.subtitle, "待确认动作"))
             .children(self.review_interaction.feedback().map(|line| {
                 text(tokens.typography.body, line)
-                    .id("dismissal-status")
+                    .id("review-status")
                     .role(Role::Status)
             }))
             .children(reviews.cards().is_empty().then(|| {
@@ -268,15 +324,26 @@ impl Render for StatusWindow {
                     .id("pending-confirmation")
                     .role(Role::Status)
                     .child(text(tokens.typography.body, reason))
-                    .child(review_buttons(
-                        Button::new("dismiss-review-disabled")
-                            .label("忽略")
-                            .disabled(true),
-                        "deny-review-disabled",
-                        tokens,
-                    ))
             }))
             .children(cards);
+        let receipts = match self.source.action_receipts(now) {
+            Some([]) => vec![text(tokens.typography.body, "暂无执行回执。")],
+            Some(receipts) => receipts
+                .iter()
+                .map(|receipt| {
+                    text(
+                        tokens.typography.body,
+                        format!(
+                            "{} · {} · {}",
+                            receipt.time,
+                            receipt.action.description_zh_cn(),
+                            receipt.outcome,
+                        ),
+                    )
+                })
+                .collect(),
+            None => vec![text(tokens.typography.body, "暂时无法读取执行回执。")],
+        };
         let mut root = div()
             .id("status-window")
             .flex()
@@ -313,7 +380,15 @@ impl Render for StatusWindow {
                             .map(|line| text(tokens.typography.body, line)),
                     ),
             )
-            .child(confirmation);
+            .child(confirmation)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(spacing[2])
+                    .child(text(tokens.typography.subtitle, "最近执行回执"))
+                    .child(card_surface(tokens).children(receipts)),
+            );
         if self.opaque {
             root = root.bg(color(tokens.mica_solid_fallback()));
         }
@@ -348,6 +423,15 @@ pub fn run() -> ExitCode {
             cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
+                cx.observe_window_activation(window, |view: &mut StatusWindow, window, cx| {
+                    view.review_interaction.track_approval_focus(
+                        &view.source,
+                        window.is_window_active(),
+                        Instant::now(),
+                    );
+                    cx.notify();
+                })
+                .detach();
                 let polling = match StatusPolling::start(cx) {
                     Ok(polling) => Some(polling),
                     Err(_) => {

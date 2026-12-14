@@ -71,6 +71,7 @@ fn server() -> ReadServer<QueuedPairs> {
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: Some(Arc::new(Answer)),
         dismissal: None,
+        approval: None,
         control: None,
         review_feed: None,
         daily_focus: None,
