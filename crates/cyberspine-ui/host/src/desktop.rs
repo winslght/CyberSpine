@@ -108,8 +108,15 @@ fn render_review(
             card.description_zh_cn(),
         ))
         .child(
-            text(tokens.typography.caption, card.remaining().label_zh_cn())
-                .text_color(color(tokens.colors.text_secondary)),
+            text(
+                tokens.typography.caption,
+                format!(
+                    "{} · 编号 {}",
+                    card.remaining().label_zh_cn(),
+                    crate::resident::reference(card.id().0)
+                ),
+            )
+            .text_color(color(tokens.colors.text_secondary)),
         )
         .child(
             div()
@@ -334,15 +341,24 @@ impl Render for StatusWindow {
                     text(
                         tokens.typography.body,
                         format!(
-                            "{} · {} · {}",
+                            "{} · {} · {} · 编号 {}",
                             receipt.time,
                             receipt.action.description_zh_cn(),
                             receipt.outcome,
+                            crate::resident::reference(receipt.proposal_id),
                         ),
                     )
                 })
                 .collect(),
             None => vec![text(tokens.typography.body, "暂时无法读取执行回执。")],
+        };
+        let judgements = match self.source.judgements(now) {
+            Some([]) => vec![text(tokens.typography.body, "暂无判断记录。")],
+            Some(rounds) => rounds
+                .iter()
+                .map(|line| text(tokens.typography.body, line.clone()))
+                .collect(),
+            None => vec![text(tokens.typography.body, "暂时无法读取判断记录。")],
         };
         let mut root = div()
             .id("status-window")
@@ -379,6 +395,14 @@ impl Render for StatusWindow {
                             .into_iter()
                             .map(|line| text(tokens.typography.body, line)),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(spacing[2])
+                    .child(text(tokens.typography.subtitle, "最近判断"))
+                    .child(card_surface(tokens).children(judgements)),
             )
             .child(confirmation)
             .child(

@@ -33,6 +33,7 @@ pub struct StatusWindowInput {
     /// `None` means the feed is unavailable or the read failed. An empty list is a successful read.
     pub reviews: Option<Vec<ReviewFeedItem>>,
     pub action_receipts: Option<Vec<ActionReceiptLine>>,
+    pub judgements: Option<Vec<String>>,
     /// `None` means the summary is unavailable or the read failed. `NoData` is a successful read.
     pub daily_focus: Option<DailyFocusInput>,
     pub screen: Option<ScreenStatus>,
@@ -40,6 +41,7 @@ pub struct StatusWindowInput {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActionReceiptLine {
+    pub proposal_id: u128,
     pub time: String,
     pub action: crate::confirmation::ActionKind,
     pub outcome: &'static str,
@@ -53,6 +55,7 @@ impl StatusWindowInput {
             || self.escalation_draft.is_some()
             || self.reviews.is_some()
             || self.action_receipts.is_some()
+            || self.judgements.is_some()
             || self.daily_focus.is_some()
             || self.screen.is_some()
     }
@@ -229,6 +232,11 @@ impl StatusWindowSource {
                 _ => ReviewFeed::Unavailable,
             },
         )
+    }
+
+    pub fn judgements(&self, now: Instant) -> Option<&[String]> {
+        self.fresh_until(now)?;
+        self.input.judgements.as_deref()
     }
 
     pub fn action_receipts(&self, now: Instant) -> Option<&[ActionReceiptLine]> {

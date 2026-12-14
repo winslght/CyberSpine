@@ -10,6 +10,7 @@ use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
+    JudgementRound,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -162,6 +163,32 @@ impl WorkspaceReviews {
     }
 
     pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
+        self.offer(now, tick, edge, None).map(|_| ())
+    }
+
+    pub fn offer_judgement(&mut self, now: i64, tick: i64, id: u128) -> Result<bool, Error> {
+        self.offer(now, tick, true, Some(id))
+    }
+
+    pub fn write_judgement(&mut self, round: JudgementRound) -> Result<(), Error> {
+        self.receipt_audit.write_judgement(round)
+    }
+
+    pub fn recent_judgements(&self) -> Result<Vec<JudgementRound>, Error> {
+        self.receipt_audit.recent_judgements()
+    }
+
+    pub fn new_judgement_id() -> Result<u128, Error> {
+        random_id().map(NonZeroU128::get)
+    }
+
+    fn offer(
+        &mut self,
+        now: i64,
+        tick: i64,
+        edge: bool,
+        judgement_id: Option<u128>,
+    ) -> Result<bool, Error> {
         // A transient audit failure may be recovered without another window request.
         let _ = self.receipt_audit.flush();
         if let Some(expired) = self.pending.take_if(|pending| now >= pending.expires) {
@@ -172,16 +199,20 @@ impl WorkspaceReviews {
             || self.receipt_audit.legacy_scope_busy(now)
             || self.pending.is_some()
         {
-            return Ok(());
+            return Ok(false);
         }
         let expires = now.checked_add(REVIEW_MS).ok_or(Error::Unavailable)?;
-        let id = ProposalId(random_id()?.get());
+        let (id, source) = match judgement_id {
+            Some(id) => (id, Source::TopBrain),
+            None => (random_id()?.get(), Source::LocalMind),
+        };
+        let id = ProposalId(id);
         let nonce = random_id()?;
         let blocked = check_workspace(&self.workspace).err();
         let result = self
             .book
             // The existing LocalMind source also covers deterministic local proposals.
-            .port(&self.review_policy, Source::LocalMind, id, now, expires)
+            .port(&self.review_policy, source, id, now, expires)
             .propose(self.action.clone())
             .and_then(|()| self.book.request_confirmation(id, nonce, now));
         self.book.drain_events();
@@ -192,12 +223,14 @@ impl WorkspaceReviews {
                     expires,
                     challenge,
                     blocked,
-                })
+                });
+                Ok(true)
             }
-            Err(ActionError::ScopeBusy | ActionError::CoolingDown | ActionError::RateLimited) => {}
-            Err(_) => return Err(Error::Unavailable),
+            Err(ActionError::ScopeBusy | ActionError::CoolingDown | ActionError::RateLimited) => {
+                Ok(false)
+            }
+            Err(_) => Err(Error::Unavailable),
         }
-        Ok(())
     }
 
     /// Read the resident's current card and recheck the registered directory.
@@ -280,6 +313,7 @@ impl WorkspaceReviews {
         self.book.drain_events();
         executor.drain_audit();
         let receipt = ActionReceipt {
+            proposal_id: id,
             action_kind: match execution.action_kind() {
                 ActionKindCode::OpenWorkspace => DismissalActionKind::OpenWorkspace,
             },

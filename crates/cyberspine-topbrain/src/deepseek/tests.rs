@@ -49,6 +49,46 @@ fn deepseek_request_keeps_the_brief_shape_and_bounds_completion() {
 }
 
 #[test]
+fn judgement_seats_send_distinct_reviewed_prompts_with_the_same_closed_advice_schema() {
+    for (seat, prompt) in [
+        (JudgementSeat::Local, "You coordinate attention"),
+        (
+            JudgementSeat::TopBrain,
+            "You judge whether to suggest opening",
+        ),
+    ] {
+        let mut sends = 0;
+        let (result, reviewed, _) = call_with(
+            0,
+            FakeTransport(|request: &Request<'_>| {
+                sends += 1;
+                let body: Value = serde_json::from_slice(request.body).unwrap();
+                assert!(
+                    body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(prompt)
+                );
+                assert_eq!(
+                    body["messages"][1]["content"],
+                    "changes=unknown context=observed judgment=prioritize"
+                );
+                Response {
+                    status: 200,
+                    body: completion().to_string().into_bytes(),
+                }
+            }),
+            |gate| gate.judge_deepseek_brief_with_env(seat, &brief(), |_| Some("test-only".into())),
+        );
+        assert!(
+            matches!(result, Ok(Outcome::Plan(plan)) if plan.recommendations.first() == Some(&Advice::AskUser))
+        );
+        assert_eq!(reviewed.len(), 1);
+        assert_eq!(sends, 1);
+    }
+}
+
+#[test]
 fn a_million_observations_fit_in_a_coarse_reviewed_summary_request() {
     use crate::ChangeKind::*;
 

@@ -4,7 +4,10 @@ use crate::{Connector, DismissalActionKind, ReadClient, Role, Token, VERSION, Vi
 use serde::{Deserialize, Serialize};
 
 pub(super) const RECEIPTS_METHOD: &str = "recent_action_receipts";
+pub(super) const JUDGEMENTS_METHOD: &str = "recent_judgements";
 pub(super) const MAX_APPROVAL_REPLY: usize = 1024;
+pub(super) const MAX_JUDGEMENT_REPLY: usize = 2048;
+pub const MAX_JUDGEMENT_ROUNDS: usize = 5;
 pub const MAX_ACTION_RECEIPTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,14 +50,60 @@ impl ExecutionFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionReceipt {
+    #[serde(with = "crate::review_feed::proposal_id")]
+    pub proposal_id: u128,
     pub action_kind: DismissalActionKind,
     pub at_ms: i64,
     pub result: Result<(), ExecutionFailure>,
 }
 
+/// A bounded account of one admitted active foreground change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgementRound {
+    #[serde(with = "crate::review_feed::proposal_id")]
+    pub id: u128,
+    pub at_ms: i64,
+    pub local: LocalVerdict,
+    /// Unknown while the round is in progress or was interrupted by a restart.
+    pub top_called: Option<bool>,
+    pub outcome: JudgementOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalVerdict {
+    Pending,
+    NotRun,
+    Failed,
+    Quiet,
+    Escalate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgementOutcome {
+    Interrupted,
+    ContextBlocked,
+    NotConfigured,
+    TimedOut,
+    Offline,
+    ProviderUnavailable,
+    InvalidAdvice,
+    Quiet,
+    NoActionAdvised,
+    ReviewAdvised,
+    CardPending,
+    CardUnavailable,
+    Superseded,
+}
+
 pub trait ApprovalHandler: Send + Sync {
     fn approve(&self, proposal_id: u128) -> Result<ActionReceipt, ApprovalFailure>;
     fn recent_receipts(&self) -> Option<Vec<ActionReceipt>>;
+    fn recent_judgements(&self) -> Option<Vec<JudgementRound>> {
+        None
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +138,16 @@ impl<C: Connector> ReadClient<C> {
             .ok()?
         {
             View::ApprovalReply(reply) => Some(reply),
+            _ => None,
+        }
+    }
+
+    pub fn recent_judgements(&self) -> Option<Vec<JudgementRound>> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(JUDGEMENTS_METHOD, MAX_JUDGEMENT_REPLY)? {
+            View::JudgementRounds(rounds) if rounds.len() <= MAX_JUDGEMENT_ROUNDS => Some(rounds),
             _ => None,
         }
     }
