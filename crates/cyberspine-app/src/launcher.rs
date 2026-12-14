@@ -134,7 +134,7 @@ fn resident_args(
 }
 
 #[cfg(windows)]
-fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
+pub(crate) fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
     let root = app_data_root()?;
     if needs_counts {
         create_local_dir(&root.join(DAILY_COUNTS))
