@@ -239,9 +239,11 @@ fn opens_canonical_directory_once_even_with_recovered_handle() {
     assert_eq!(accepted.action_kind(), ActionKindCode::OpenWorkspace);
     assert_eq!(accepted.outcome(), OutcomeCode::DispatchAccepted);
     assert_eq!(accepted.reversibility(), Reversibility::NotReversible);
+    assert_eq!(accepted.outcome_line(), "已发出打开工作区的请求。");
     let refused = case.attempt(replay, 6, Err(Refusal::Authorization));
     assert_eq!(refused.outcome(), OutcomeCode::Refused);
     assert_eq!(refused.reversibility(), Reversibility::NotReversible);
+    assert_eq!(refused.outcome_line(), "未打开工作区，确认未通过或已失效。");
     assert_eq!(
         case.executor.opener.calls,
         [case.base.join("root/project").canonicalize().unwrap()]
@@ -265,7 +267,8 @@ fn changed_policy() {
 fn wrong_registration() {
     let (mut case, approval) = setup("root");
     case.executor.pair = OpenWorkspace::new("private-workspace", "other").unwrap();
-    case.attempt(approval, 4, Err(Refusal::WrongTarget));
+    let receipt = case.attempt(approval, 4, Err(Refusal::WrongTarget));
+    assert_eq!(receipt.outcome_line(), "未打开工作区，目标不匹配。");
     assert!(case.executor.opener.calls.is_empty());
 }
 
@@ -286,6 +289,29 @@ fn pending_and_dismissed_proposals_refuse_a_matching_approval_from_another_book(
 
     case.book.dismiss(&challenge, 5).unwrap();
     case.assert_episode_refusal(approved.second_handle(), 6);
+}
+
+#[test]
+fn authorization_receipts_report_only_what_the_executor_knows() {
+    let (mut expired, approval) = setup("root");
+    let expired_receipt = expired.attempt(approval, 10, Err(Refusal::Authorization));
+
+    let (mut mismatched, approval) = setup("root");
+    mismatched.snapshot.expires_at_ms += 1;
+    let mismatched_receipt = mismatched.attempt(approval, 4, Err(Refusal::Authorization));
+
+    let (_, approval) = setup("root");
+    let (mut dismissed, challenge) = setup_pending("root");
+    dismissed.book.dismiss(&challenge, 5).unwrap();
+    let dismissed_receipt = dismissed.attempt(approval, 6, Err(Refusal::Authorization));
+
+    for receipt in [expired_receipt, mismatched_receipt, dismissed_receipt] {
+        assert_eq!(receipt.outcome(), OutcomeCode::Refused);
+        assert_eq!(receipt.outcome_line(), "未打开工作区，确认未通过或已失效。");
+    }
+    for case in [expired, mismatched, dismissed] {
+        assert!(case.executor.opener.calls.is_empty());
+    }
 }
 
 #[test]
@@ -377,7 +403,8 @@ fn journal_error_preserves_an_accepted_dispatch() {
 #[test]
 fn sibling_with_shared_prefix_is_outside() {
     let (mut case, approval) = setup("root-other");
-    case.attempt(approval, 4, Err(Refusal::OutsideRoots));
+    let receipt = case.attempt(approval, 4, Err(Refusal::OutsideRoots));
+    assert_eq!(receipt.outcome_line(), "未打开工作区，目录超出允许范围。");
     assert!(case.executor.opener.calls.is_empty());
 }
 
@@ -405,8 +432,28 @@ fn opener_failure_still_spends_grant() {
     let failed = case.attempt(approval, 5, Err(Refusal::Opener(OpenError::DispatchFailed)));
     assert_eq!(failed.outcome(), OutcomeCode::DispatchFailed);
     assert_eq!(failed.reversibility(), Reversibility::Unknown);
+    assert_eq!(
+        failed.outcome_line(),
+        "打开工作区失败，打开请求返回了错误。"
+    );
     case.attempt(replay, 6, Err(Refusal::Authorization));
     assert_eq!(case.executor.opener.calls.len(), 1);
+}
+
+#[test]
+fn identity_check_refusal_has_a_coarse_outcome_line() {
+    let (mut case, approval) = setup("root");
+    case.executor.opener.error = Some(OpenError::IdentityUnverified);
+    let receipt = case.attempt(
+        approval,
+        5,
+        Err(Refusal::Opener(OpenError::IdentityUnverified)),
+    );
+    assert_eq!(receipt.outcome(), OutcomeCode::Refused);
+    assert_eq!(
+        receipt.outcome_line(),
+        "未打开工作区，打开前的身份验证未通过。"
+    );
 }
 
 #[test]
@@ -445,6 +492,7 @@ fn token_cannot_authorize_another_registered_opener() {
 fn disappeared_target_produces_no_io_diagnostics() {
     let (mut case, approval) = setup("root/project");
     std::fs::remove_dir(case.base.join("root/project")).unwrap();
-    case.attempt(approval, 4, Err(Refusal::InvalidDirectory));
+    let receipt = case.attempt(approval, 4, Err(Refusal::InvalidDirectory));
+    assert_eq!(receipt.outcome_line(), "未打开工作区，目录不可用。");
     assert!(case.executor.opener.calls.is_empty());
 }

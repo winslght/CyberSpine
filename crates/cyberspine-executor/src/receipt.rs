@@ -31,30 +31,15 @@ pub enum Reversibility {
 pub struct ExecutionReceipt {
     action_kind: ActionKindCode,
     minute_bucket: i64,
-    outcome: OutcomeCode,
-    reversibility: Reversibility,
+    result: Result<(), Refusal>,
 }
 
 impl ExecutionReceipt {
-    pub(crate) fn open_workspace(now_ms: i64, outcome: Result<(), Refusal>) -> Self {
-        let (outcome, reversibility) = match outcome {
-            Ok(()) => (OutcomeCode::DispatchAccepted, Reversibility::NotReversible),
-            Err(Refusal::Opener(OpenError::DispatchFailed)) => {
-                (OutcomeCode::DispatchFailed, Reversibility::Unknown)
-            }
-            Err(
-                Refusal::WrongTarget
-                | Refusal::Authorization
-                | Refusal::InvalidDirectory
-                | Refusal::OutsideRoots
-                | Refusal::Opener(OpenError::IdentityUnverified),
-            ) => (OutcomeCode::Refused, Reversibility::NotReversible),
-        };
+    pub(crate) fn open_workspace(now_ms: i64, result: Result<(), Refusal>) -> Self {
         Self {
             action_kind: ActionKindCode::OpenWorkspace,
             minute_bucket: now_ms.div_euclid(MINUTE_MS),
-            outcome,
-            reversibility,
+            result,
         }
     }
 
@@ -68,15 +53,53 @@ impl ExecutionReceipt {
     }
 
     pub fn outcome(&self) -> OutcomeCode {
-        self.outcome
+        match self.result {
+            Ok(()) => OutcomeCode::DispatchAccepted,
+            Err(Refusal::Opener(OpenError::DispatchFailed)) => OutcomeCode::DispatchFailed,
+            Err(
+                Refusal::WrongTarget
+                | Refusal::Authorization
+                | Refusal::InvalidDirectory
+                | Refusal::OutsideRoots
+                | Refusal::Opener(OpenError::IdentityUnverified),
+            ) => OutcomeCode::Refused,
+        }
     }
 
     pub fn reversibility(&self) -> Reversibility {
-        self.reversibility
+        match self.outcome() {
+            OutcomeCode::DispatchAccepted | OutcomeCode::Refused => Reversibility::NotReversible,
+            OutcomeCode::DispatchFailed => Reversibility::Unknown,
+        }
     }
 
     pub fn reversible(&self) -> bool {
-        matches!(self.reversibility, Reversibility::Reversible(_))
+        matches!(self.reversibility(), Reversibility::Reversible(_))
+    }
+
+    /// A single display line built entirely from fixed text and coarse receipt codes.
+    /// Acceptance means that the opener accepted the request.
+    pub fn outcome_line(&self) -> &'static str {
+        use ActionKindCode::OpenWorkspace;
+
+        #[allow(
+            unreachable_patterns,
+            reason = "future receipt codes need an honest fallback"
+        )]
+        match (self.action_kind, self.result) {
+            (OpenWorkspace, Ok(())) => "已发出打开工作区的请求。",
+            (OpenWorkspace, Err(Refusal::Authorization)) => "未打开工作区，确认未通过或已失效。",
+            (OpenWorkspace, Err(Refusal::WrongTarget)) => "未打开工作区，目标不匹配。",
+            (OpenWorkspace, Err(Refusal::InvalidDirectory)) => "未打开工作区，目录不可用。",
+            (OpenWorkspace, Err(Refusal::OutsideRoots)) => "未打开工作区，目录超出允许范围。",
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::IdentityUnverified))) => {
+                "未打开工作区，打开前的身份验证未通过。"
+            }
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::DispatchFailed))) => {
+                "打开工作区失败，打开请求返回了错误。"
+            }
+            _ => "操作结果未知。",
+        }
     }
 }
 
@@ -89,7 +112,7 @@ pub struct UndoIntent {
 
 impl UndoIntent {
     pub fn from_receipt(receipt: &ExecutionReceipt) -> Option<Self> {
-        match (receipt.outcome, receipt.reversibility) {
+        match (receipt.outcome(), receipt.reversibility()) {
             (OutcomeCode::DispatchAccepted, Reversibility::Reversible(kind)) => Some(Self { kind }),
             _ => None,
         }
