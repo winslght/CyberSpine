@@ -10,4 +10,9 @@ license = "MIT"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+cyberspine-ipc = { path = "../cyberspine-ipc" }
 tray-icon = { version = "=0.28.0", default-features = false }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
