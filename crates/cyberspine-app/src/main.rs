@@ -269,9 +269,10 @@ fn print_help() {
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
-         cyberspine --launch [RESIDENT OPTIONS]   Launch and wait for the resident (Windows)\n  \
+         cyberspine --launch [RESIDENT OPTIONS]   Launch the Windows resident with local approvals, daily counts, foreground and idle sensing\n  \
+             --no-sense-foreground / --no-sense-idle disable the corresponding sensor\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
-         cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
+         cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
          --approve-deepseek-brief AVAILABILITY (Windows)   Approve one DeepSeek assessment with unknown changes and Wi-Fi/power availability equal to observed, temporarily_unavailable, or unavailable.\n  \
          cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads and fake UI Ask (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \

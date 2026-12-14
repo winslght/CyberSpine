@@ -1,7 +1,17 @@
 use std::process::ExitCode;
 
 #[cfg(any(windows, test))]
-use std::io::{self, Read, Write};
+use crate::desktop_resident::{Options, WINDOWS_ENDPOINT_FLAG};
+#[cfg(any(windows, test))]
+use std::{
+    io::{self, Read, Write},
+    path::PathBuf,
+};
+
+#[cfg(any(windows, test))]
+const APPROVALS_DB: &str = "approvals.db";
+#[cfg(any(windows, test))]
+const DAILY_COUNTS: &str = "daily-counts";
 
 #[cfg(not(windows))]
 pub fn run(_args: &[String]) -> ExitCode {
@@ -66,13 +76,12 @@ fn spawn(args: &[String], has_console: bool) -> Result<(std::process::Child, boo
 
     let exe = std::env::current_exe().map_err(|_| "Cannot locate desktop resident executable")?;
     let sid = cyberspine_ipc::windows::current_user_sid().map_err(|_| "Cannot read user SID")?;
+    let argv = resident_args(&sid, args, prepare_default_dirs)?;
     let mut tokens = [[0; 32]; 2];
     getrandom::fill(tokens.as_flattened_mut()).map_err(|_| "Cannot generate IPC provisioning")?;
 
     let mut command = Command::new(exe);
-    command
-        .args(resident_args(&sid, args))
-        .stdin(Stdio::piped());
+    command.args(argv).stdin(Stdio::piped());
     if !has_console {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.creation_flags(CREATE_NO_WINDOW);
@@ -87,10 +96,112 @@ fn spawn(args: &[String], has_console: bool) -> Result<(std::process::Child, boo
 }
 
 #[cfg(any(windows, test))]
-fn resident_args<'a>(sid: &'a str, args: &'a [String]) -> impl Iterator<Item = &'a str> {
-    ["--agent", "--serve", "--ipc-user-sid", sid]
-        .into_iter()
-        .chain(args.iter().map(String::as_str))
+fn resident_args(
+    sid: &str,
+    args: &[String],
+    default_root: impl FnOnce(bool) -> Result<PathBuf, &'static str>,
+) -> Result<Vec<String>, &'static str> {
+    let mut argv = Vec::from(["--agent", "--serve", WINDOWS_ENDPOINT_FLAG, sid].map(str::to_owned));
+    argv.extend_from_slice(args);
+    // Use the resident parser so an option spelling inside a value stays a value.
+    // Let the resident report its usual usage and exit code for malformed input.
+    let Some(explicit) = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG) else {
+        return Ok(argv);
+    };
+    let needs_counts = explicit.daily_counts_dir.is_none();
+    if explicit.approvals.is_none() || needs_counts {
+        let root = default_root(needs_counts)?;
+        for (needed, flag, name) in [
+            (explicit.approvals.is_none(), "--approvals", APPROVALS_DB),
+            (needs_counts, "--daily-counts-dir", DAILY_COUNTS),
+        ] {
+            if needed {
+                let path = root.join(name);
+                let path = path
+                    .to_str()
+                    .ok_or("Cannot encode desktop resident data path")?;
+                argv.extend([flag.to_owned(), path.to_owned()]);
+            }
+        }
+    }
+    if explicit.foreground.is_none() {
+        argv.push("--sense-foreground".into());
+    }
+    if explicit.idle.is_none() {
+        argv.push("--sense-idle".into());
+    }
+    Ok(argv)
+}
+
+#[cfg(windows)]
+fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
+    use std::{fs, os::windows::fs::MetadataExt, path::Path};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    fn create_local_dir(path: &Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    let root = local_app_data()
+        .map_err(|_| "Cannot locate local app data for desktop resident")?
+        .join("CyberSpine");
+    // Inherit the profile ACL. SQLite opens or creates the ledger in the resident.
+    create_local_dir(&root).map_err(|_| "Cannot prepare desktop resident data directory")?;
+    if needs_counts {
+        create_local_dir(&root.join(DAILY_COUNTS))
+            .map_err(|_| "Cannot prepare desktop resident daily counts directory")?;
+    }
+    Ok(root)
+}
+
+#[cfg(windows)]
+fn local_app_data() -> io::Result<PathBuf> {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::OsStringExt,
+        path::{Component, Prefix},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
+    };
+
+    // As in IPC discovery, use the current user's known folder and require a
+    // local absolute disk path.
+    let mut path = null_mut();
+    // SAFETY: the GUID and out pointer are valid, and a null token selects this user.
+    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut path) };
+    // SAFETY: a successful result is a NUL-terminated COM allocation. Copy it
+    // before freeing the pointer, which the API permits even on failure.
+    let base = unsafe {
+        let base = (status >= 0 && !path.is_null()).then(|| {
+            let mut len = 0;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)))
+        });
+        CoTaskMemFree(path.cast());
+        base.ok_or(io::ErrorKind::NotFound)?
+    };
+    if !base.is_absolute()
+        || !base.components().next().is_some_and(|part| {
+            matches!(part, Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        })
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(base)
 }
 
 #[cfg(any(windows, test))]
@@ -109,13 +220,44 @@ pub fn read_provisioning(mut input: impl Read) -> io::Result<[[u8; 32]; 2]> {
 mod tests {
     use super::*;
 
+    const SID: &str = "S-1-5-21-42";
+    const PREFIX: [&str; 4] = ["--agent", "--serve", WINDOWS_ENDPOINT_FLAG, SID];
+
     #[test]
-    fn forwards_resident_options_as_separate_arguments_in_order() {
+    fn adds_default_local_paths_and_both_sensors_with_no_options() {
+        let root = PathBuf::from(r"C:\Example User\AppData\Local\CyberSpine");
+        let argv = resident_args(SID, &[], |needs_counts| {
+            assert!(needs_counts);
+            Ok(root.clone())
+        })
+        .unwrap();
+        assert_eq!(&argv[..4], &PREFIX);
+        assert_eq!(
+            &argv[4..],
+            &[
+                "--approvals",
+                root.join("approvals.db").to_str().unwrap(),
+                "--daily-counts-dir",
+                root.join("daily-counts").to_str().unwrap(),
+                "--sense-foreground",
+                "--sense-idle",
+            ]
+        );
+        let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
+        assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
+        assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
+    }
+
+    #[test]
+    fn explicit_paths_and_sensor_choices_win_and_keep_argument_order() {
         let options = [
             "--sense-foreground",
             "--approvals",
             r"C:\My Data\approvals.db",
-            "--sense-idle",
+            "--no-sense-idle",
+            "--daily-counts-dir",
+            r"C:\My Data\Daily Counts",
             "--sense-wifi",
             "--sense-power",
             "--approve-deepseek-brief",
@@ -125,15 +267,70 @@ mod tests {
             r"C:\My Work",
         ];
         let args = options.map(str::to_owned);
-        let sid = "S-1-5-21-42";
-        let actual: Vec<_> = resident_args(sid, &args).collect();
-        assert_eq!(&actual[..4], &["--agent", "--serve", "--ipc-user-sid", sid]);
+        let actual = resident_args(SID, &args, |_| panic!("both paths are explicit")).unwrap();
+        assert_eq!(&actual[..4], &PREFIX);
         assert_eq!(&actual[4..], &options);
+        let parsed = Options::parse(&actual[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(false)));
     }
 
     #[test]
-    fn provisioning_is_exactly_two_raw_tokens_in_role_order() {
-        let tokens = [[0xA5; 32], [0x5A; 32]];
+    fn an_option_spelling_in_a_workspace_label_does_not_suppress_a_default() {
+        let args = [
+            "--workspace",
+            "--approvals",
+            r"C:\My Work",
+            "--daily-counts-dir",
+            r"C:\My Data\Daily Counts",
+            "--no-sense-foreground",
+        ]
+        .map(str::to_owned);
+        let root = PathBuf::from(r"C:\Local State");
+        let argv = resident_args(SID, &args, |needs_counts| {
+            assert!(!needs_counts);
+            Ok(root.clone())
+        })
+        .unwrap();
+        let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
+        assert_eq!(
+            parsed.daily_counts_dir,
+            Some(PathBuf::from(r"C:\My Data\Daily Counts"))
+        );
+        assert_eq!((parsed.foreground, parsed.idle), (Some(false), Some(true)));
+    }
+
+    #[test]
+    fn an_explicit_ledger_still_gets_default_daily_counts() {
+        let ledger = r"C:\My Data\approvals.db";
+        let args = ["--approvals", ledger].map(str::to_owned);
+        let root = PathBuf::from(r"C:\Local State");
+        let argv = resident_args(SID, &args, |needs_counts| {
+            assert!(needs_counts);
+            Ok(root.clone())
+        })
+        .unwrap();
+        let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(parsed.approvals, Some(PathBuf::from(ledger)));
+        assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
+    }
+
+    #[test]
+    fn missing_explicit_value_is_not_filled_by_a_default() {
+        let args = ["--approvals".to_owned()];
+        let argv = resident_args(SID, &args, |_| panic!("invalid options")).unwrap();
+        assert_eq!(&argv[4..], &args);
+        assert!(Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).is_none());
+    }
+
+    #[test]
+    fn provisioning_is_two_raw_tokens_in_role_order_and_absent_from_argv() {
+        let tokens = [[b'M'; 32], [b'U'; 32]];
+        let argv = resident_args(SID, &[], |_| Ok(PathBuf::from(r"C:\Local State"))).unwrap();
+        for token in &tokens {
+            let token = std::str::from_utf8(token).unwrap();
+            assert!(argv.iter().all(|arg| !arg.contains(token)));
+        }
         let mut bytes = Vec::new();
         write_provisioning(&mut bytes, &tokens).unwrap();
         assert_eq!(bytes.len(), 64);
