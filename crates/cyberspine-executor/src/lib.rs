@@ -16,6 +16,10 @@ pub use receipt::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenError {
     IdentityUnverified,
+    IdentityChanged,
+    DirectoryMissing,
+    PlatformUnavailable,
+    ApprovalExpired,
     DispatchFailed,
 }
 
@@ -23,14 +27,18 @@ pub trait Opener {
     fn open(&mut self, directory: &Path) -> Result<(), OpenError>;
 }
 
-#[cfg(any(windows, test))]
+impl Opener for Box<dyn Opener + Send> {
+    fn open(&mut self, directory: &Path) -> Result<(), OpenError> {
+        self.as_mut().open(directory)
+    }
+}
+
 /// Dispatches a verified workspace directory to the Windows shell.
 pub struct WindowsOpener;
 
 #[cfg(windows)]
 mod windows;
 
-#[cfg(any(windows, test))]
 impl Opener for WindowsOpener {
     #[cfg(windows)]
     fn open(&mut self, target: &Path) -> Result<(), OpenError> {
@@ -39,7 +47,7 @@ impl Opener for WindowsOpener {
 
     #[cfg(not(windows))]
     fn open(&mut self, _: &Path) -> Result<(), OpenError> {
-        Err(OpenError::IdentityUnverified)
+        Err(OpenError::PlatformUnavailable)
     }
 }
 
@@ -178,8 +186,8 @@ impl<O: Opener> Executor<O> {
         policy: &Policy,
         now_ms: i64,
     ) -> (Result<(), Refusal>, ExecutionReceipt) {
-        let outcome = self.execute(book, approval, candidate, policy, now_ms);
-        (outcome, ExecutionReceipt::open_workspace(now_ms, outcome))
+        let receipt = self.execute_checked(book, approval, candidate, policy, now_ms, || Ok(()));
+        (receipt.result(), receipt)
     }
 
     /// Pass the exact displayed snapshot and current trusted time and policy.
@@ -191,6 +199,21 @@ impl<O: Opener> Executor<O> {
         policy: &Policy,
         now_ms: i64,
     ) -> Result<(), Refusal> {
+        self.execute_checked(book, approval, candidate, policy, now_ms, || Ok(()))
+            .result()
+    }
+
+    /// Check the registered directory identity at the point of dispatch, after the
+    /// approval has been consumed and the executor's path confinement checks passed.
+    pub fn execute_checked(
+        &mut self,
+        book: &mut ApprovalBook,
+        approval: Approval,
+        candidate: &ActionProposal,
+        policy: &Policy,
+        now_ms: i64,
+        pre_dispatch: impl FnOnce() -> Result<(), OpenError>,
+    ) -> ExecutionReceipt {
         let pair = &candidate.action;
         // Match the v1 ledger scope encoding, including on a mismatch.
         let target_digest = hex_digest(
@@ -206,17 +229,20 @@ impl<O: Opener> Executor<O> {
         } else {
             book.consume(&approval, candidate, policy, now_ms)
                 .map_err(|_| Refusal::Authorization)
-                .and_then(|()| self.open_confined())
+                .and_then(|()| self.open_confined(pre_dispatch))
         };
         self.audit.push(AuditRecord {
             action_kind: ACTION_OPEN_WORKSPACE,
             outcome,
             target_digest,
         });
-        outcome
+        ExecutionReceipt::open_workspace(now_ms, outcome)
     }
 
-    fn open_confined(&mut self) -> Result<(), Refusal> {
+    fn open_confined(
+        &mut self,
+        pre_dispatch: impl FnOnce() -> Result<(), OpenError>,
+    ) -> Result<(), Refusal> {
         let current = directory(&self.target)?;
         if !self.roots.iter().any(|root| current.starts_with(root)) {
             return Err(Refusal::OutsideRoots);
@@ -224,6 +250,7 @@ impl<O: Opener> Executor<O> {
         if current != self.resolved {
             return Err(Refusal::WrongTarget);
         }
+        pre_dispatch().map_err(Refusal::Opener)?;
         self.opener.open(&current).map_err(Refusal::Opener)
     }
 }

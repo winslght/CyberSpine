@@ -2,9 +2,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{
-    DailyCount, DailyCountsBucket, DismissalActionKind, DismissalRejectReason, DismissalReply,
-    DismissalRequest, EpisodeKind, PendingProposalCountBucket, ResidentState, ReviewExpiryBucket,
-    Role, WeeklyCountsBucket, daily_focus_input,
+    ActionReceipt, ApprovalFailure, DailyCount, DailyCountsBucket, DismissalActionKind,
+    DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind, ExecutionFailure,
+    PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role, WeeklyCountsBucket,
+    daily_focus_input,
 };
 use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::feed::{
@@ -15,8 +16,12 @@ use cyberspine_ui::resident_status::{
     LastEpisodeKind, PendingProposalBucket, ResidentState as UiResidentState, ResidentStatusInput,
 };
 use cyberspine_ui::shell::DismissalStatus;
-use cyberspine_ui::status_window::StatusWindowInput;
+use cyberspine_ui::status_window::{ActionReceiptLine, StatusWindowInput};
 use cyberspine_ui::weekly_focus::{FocusCountBucket, RecordedDays, WeeklyFocusCountsInput};
+use windows::Win32::{
+    Foundation::{FILETIME, SYSTEMTIME},
+    System::Time::FileTimeToSystemTime,
+};
 
 fn ui_client() -> Option<Client> {
     // Rediscover for each request so a resident restart can rotate the token.
@@ -27,7 +32,7 @@ fn ui_client() -> Option<Client> {
     Some(Client::open_pipe(Role::Ui, token, verify))
 }
 
-pub(crate) fn dismiss(item: ReviewDismissal) -> DismissalStatus {
+pub(crate) fn decline(item: ReviewDismissal, rejection: bool) -> DismissalStatus {
     let timestamp_ms = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_millis() as i64,
         Err(before_epoch) => -(before_epoch.duration().as_millis() as i64),
@@ -39,7 +44,14 @@ pub(crate) fn dismiss(item: ReviewDismissal) -> DismissalStatus {
         },
         timestamp_ms,
     };
-    match ui_client().and_then(|client| client.dismiss(request)) {
+    let reply = ui_client().and_then(|client| {
+        if rejection {
+            client.reject_review(request)
+        } else {
+            client.dismiss(request)
+        }
+    });
+    match reply {
         Some(DismissalReply::Ack) => DismissalStatus::Acknowledged,
         Some(DismissalReply::Rejected(DismissalRejectReason::Denied)) => DismissalStatus::Denied,
         Some(DismissalReply::Rejected(DismissalRejectReason::Unavailable)) => {
@@ -47,6 +59,50 @@ pub(crate) fn dismiss(item: ReviewDismissal) -> DismissalStatus {
         }
         None => DismissalStatus::NotDelivered,
     }
+}
+
+pub(crate) fn approve(id: ReviewItemId) -> &'static str {
+    match ui_client().and_then(|client| client.approve(id.0)) {
+        Some(Ok(receipt)) => receipt_outcome(receipt),
+        Some(Err(ApprovalFailure::UnknownProposal)) => "批准失败，常驻服务找不到此提案。",
+        Some(Err(ApprovalFailure::ExpiredProposal)) => "批准失败，此提案已过期。",
+        Some(Err(ApprovalFailure::ClosedProposal)) => "批准失败，此提案已关闭。",
+        Some(Err(ApprovalFailure::Blocked)) => "批准受阻，请检查工作区登记和常驻状态。",
+        Some(Err(ApprovalFailure::Unavailable)) => "常驻服务暂时无法处理批准。",
+        Some(Err(ApprovalFailure::ReceiptUnavailable)) => "当前无法写入执行回执，请刷新查看。",
+        None => "未收到批准回复，请刷新查看执行回执。",
+    }
+}
+
+fn receipt_outcome(receipt: ActionReceipt) -> &'static str {
+    match receipt.result {
+        Ok(()) => "资源管理器已接受打开请求。",
+        Err(ExecutionFailure::DirectoryMissing) => "打开失败，已登记目录不存在。",
+        Err(ExecutionFailure::IdentityChanged) => "打开失败，已登记目录的身份已变化。",
+        Err(ExecutionFailure::DirectoryUnavailable) => "打开失败，无法验证已登记目录。",
+        Err(ExecutionFailure::AuthorizationFailed) => "打开失败，执行授权未通过。",
+        Err(ExecutionFailure::ApprovalExpired) => "打开失败，批准在执行前已过期。",
+        Err(ExecutionFailure::OpenFailed) => "打开失败，Windows 返回了错误。",
+        Err(ExecutionFailure::PlatformUnavailable) => "当前平台无法在资源管理器中打开目录。",
+    }
+}
+
+fn receipt_time(unix_ms: i64) -> Option<String> {
+    const UNIX_EPOCH_IN_FILETIME_MS: i64 = 11_644_473_600_000;
+    let ticks = u64::try_from(unix_ms.checked_add(UNIX_EPOCH_IN_FILETIME_MS)?)
+        .ok()?
+        .checked_mul(10_000)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    // SAFETY: Both pointers refer to initialized structures with valid lifetimes.
+    unsafe { FileTimeToSystemTime(&file_time, &mut utc) }.ok()?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond,
+    ))
 }
 
 pub(crate) fn read_status() -> StatusWindowInput {
@@ -84,6 +140,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
             .into_iter()
             .map(|item| ReviewFeedItem {
                 id: ReviewItemId(item.proposal_id),
+                approve_enabled: item.approve_enabled,
                 kind: Some(match item.action_kind {
                     DismissalActionKind::OpenWorkspace => ActionKind::OpenWorkspace,
                 }),
@@ -94,10 +151,23 @@ pub(crate) fn read_status() -> StatusWindowInput {
             })
             .collect()
     });
+    let action_receipts = client.recent_action_receipts().map(|receipts| {
+        receipts
+            .into_iter()
+            .map(|receipt| ActionReceiptLine {
+                action: match receipt.action_kind {
+                    DismissalActionKind::OpenWorkspace => ActionKind::OpenWorkspace,
+                },
+                time: receipt_time(receipt.at_ms).unwrap_or_else(|| "时间不可用".into()),
+                outcome: receipt_outcome(receipt),
+            })
+            .collect()
+    });
     let daily_focus = client.daily_focus().map(daily_focus_input);
     let screen = client.screen_status();
     let probe_confirmed = status.is_none()
         && reviews.is_none()
+        && action_receipts.is_none()
         && daily_focus.is_none()
         && screen.is_none()
         && client.probe();
@@ -107,6 +177,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
         situation,
         escalation_draft,
         reviews,
+        action_receipts,
         daily_focus,
         screen,
     }

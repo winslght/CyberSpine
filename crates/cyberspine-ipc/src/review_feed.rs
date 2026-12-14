@@ -23,6 +23,8 @@ pub struct PendingReviewItem {
     pub proposal_id: u128,
     pub action_kind: DismissalActionKind,
     pub expiry_bucket: ReviewExpiryBucket,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approve_enabled: bool,
 }
 
 /// Supplies the resident's current, safe-to-display pending reviews. The
@@ -47,15 +49,15 @@ impl<C: Connector> ReadClient<C> {
     }
 }
 
-mod proposal_id {
+pub(super) mod proposal_id {
     use super::*;
     use serde::{Deserializer, Serializer, de::Error};
 
-    pub(super) fn serialize<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(id)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<u128, D::Error> {
         let id = String::deserialize(deserializer)?;

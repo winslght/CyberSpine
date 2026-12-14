@@ -25,7 +25,7 @@ unsafe extern "system" {
 }
 
 pub(super) fn open(target: &Path, canonical: &Path) -> Result<(), OpenError> {
-    const SW_SHOWNORMAL: i32 = 1;
+    const SW_SHOWNOACTIVATE: i32 = 4;
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     let explore: Vec<u16> = "explore\0".encode_utf16().collect();
@@ -59,7 +59,7 @@ pub(super) fn open(target: &Path, canonical: &Path) -> Result<(), OpenError> {
             shell_path.as_ptr(),
             null(),
             null(),
-            SW_SHOWNORMAL,
+            SW_SHOWNOACTIVATE,
         );
         CoUninitialize();
         result

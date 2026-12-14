@@ -52,6 +52,10 @@ impl ExecutionReceipt {
         self.minute_bucket
     }
 
+    pub fn result(&self) -> Result<(), Refusal> {
+        self.result
+    }
+
     pub fn outcome(&self) -> OutcomeCode {
         match self.result {
             Ok(()) => OutcomeCode::DispatchAccepted,
@@ -61,7 +65,7 @@ impl ExecutionReceipt {
                 | Refusal::Authorization
                 | Refusal::InvalidDirectory
                 | Refusal::OutsideRoots
-                | Refusal::Opener(OpenError::IdentityUnverified),
+                | Refusal::Opener(_),
             ) => OutcomeCode::Refused,
         }
     }
@@ -97,6 +101,18 @@ impl ExecutionReceipt {
             }
             (OpenWorkspace, Err(Refusal::Opener(OpenError::DispatchFailed))) => {
                 "打开工作区失败，打开请求返回了错误。"
+            }
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::IdentityChanged))) => {
+                "未打开工作区，目录身份已变化。"
+            }
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::DirectoryMissing))) => {
+                "未打开工作区，目录已不存在。"
+            }
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::PlatformUnavailable))) => {
+                "当前平台无法打开工作区。"
+            }
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::ApprovalExpired))) => {
+                "未打开工作区，批准已过期。"
             }
             _ => "操作结果未知。",
         }

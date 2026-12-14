@@ -52,12 +52,17 @@ pub enum DismissalReply {
 /// and cooldown recording. An acknowledged retry must leave the record unchanged.
 pub trait DismissalHandler: Send + Sync {
     fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalFailure>;
+
+    fn reject(&self, _request: DismissalRequest) -> Result<(), DismissalFailure> {
+        Err(DismissalFailure::Denied)
+    }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum DismissalMethod {
+pub(super) enum DismissalMethod {
     Dismiss,
+    Reject,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +70,7 @@ enum DismissalMethod {
 pub(super) struct DismissalFrame {
     pub(super) version: u8,
     pub(super) token: Token,
-    method: DismissalMethod,
+    pub(super) method: DismissalMethod,
     proposal_id: String,
     action_kind: DismissalActionKind,
     timestamp_ms: TimestampMs,
@@ -97,7 +102,19 @@ impl<C: Connector> ReadClient<C> {
     /// Sends one confirmed dismissal over the UI endpoint. `None` means no
     /// valid reply was received or this client does not have the UI role.
     pub fn dismiss(&self, request: DismissalRequest) -> Option<DismissalReply> {
-        Some(match self.dismiss_detailed(request)? {
+        self.decline(request, DismissalMethod::Dismiss)
+    }
+
+    pub fn reject_review(&self, request: DismissalRequest) -> Option<DismissalReply> {
+        self.decline(request, DismissalMethod::Reject)
+    }
+
+    fn decline(
+        &self,
+        request: DismissalRequest,
+        method: DismissalMethod,
+    ) -> Option<DismissalReply> {
+        Some(match self.decline_detailed(request, method)? {
             Ok(()) => DismissalReply::Ack,
             Err(DismissalFailure::Unavailable) => {
                 DismissalReply::Rejected(DismissalRejectReason::Unavailable)
@@ -115,13 +132,21 @@ impl<C: Connector> ReadClient<C> {
         &self,
         request: DismissalRequest,
     ) -> Option<Result<(), DismissalFailure>> {
+        self.decline_detailed(request, DismissalMethod::Dismiss)
+    }
+
+    fn decline_detailed(
+        &self,
+        request: DismissalRequest,
+        method: DismissalMethod,
+    ) -> Option<Result<(), DismissalFailure>> {
         if self.role != Role::Ui {
             return None;
         }
         let frame = DismissalFrame {
             version: VERSION,
             token: self.token,
-            method: DismissalMethod::Dismiss,
+            method,
             proposal_id: request.proposal_id.to_string(),
             action_kind: request.action_kind,
             timestamp_ms: request.timestamp_ms,

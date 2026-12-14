@@ -26,6 +26,7 @@ pub struct ReviewFeedItem {
     /// `None` represents an unrecognized kind.
     pub kind: Option<ActionKind>,
     pub remaining: ReviewRemainingBucket,
+    pub approve_enabled: bool,
 }
 
 pub enum ReviewFeed<'a> {
@@ -122,11 +123,13 @@ mod tests {
                 id: ReviewItemId(21),
                 kind: Some(ActionKind::OpenWorkspace),
                 remaining: ReviewRemainingBucket::OneMinuteOrLess,
+                approve_enabled: false,
             },
             ReviewFeedItem {
                 id: ReviewItemId(34),
                 kind: None,
                 remaining: ReviewRemainingBucket::OverOneMinute,
+                approve_enabled: false,
             },
         ];
         let view = ReviewFeedView::project(ReviewFeed::Current(&items));

@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::confirmation::card::feed::ReviewDismissal;
+use crate::confirmation::card::feed::{ReviewDismissal, ReviewItemId};
 use crate::shell::DismissalStatus;
 use crate::status_window::{StatusHistory, StatusWindowInput, StatusWindowSource};
 
@@ -13,12 +13,14 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 enum Command {
     Stop,
-    Dismiss(ReviewDismissal),
+    Decline(ReviewDismissal, bool),
+    Approve(ReviewItemId),
 }
 
 pub struct StatusUpdate {
     pub source: StatusWindowSource,
     pub dismissal: Option<DismissalStatus>,
+    pub approval: Option<&'static str>,
 }
 
 /// Reads resident status and handles dismissals on one worker. Dropping it stops and joins the worker.
@@ -33,15 +35,17 @@ impl StatusPoller {
     /// Bound the IPC calls and publish without waiting for the UI so shutdown can join.
     pub fn start(
         read: impl FnMut() -> StatusWindowInput + Send + 'static,
-        dismiss: impl FnMut(ReviewDismissal) -> DismissalStatus + Send + 'static,
+        dismiss: impl FnMut(ReviewDismissal, bool) -> DismissalStatus + Send + 'static,
+        approve: impl FnMut(ReviewItemId) -> &'static str + Send + 'static,
         publish: impl FnMut(StatusUpdate) + Send + 'static,
     ) -> io::Result<Self> {
-        Self::spawn(read, dismiss, publish, POLL_INTERVAL)
+        Self::spawn(read, dismiss, approve, publish, POLL_INTERVAL)
     }
 
     fn spawn(
         mut read: impl FnMut() -> StatusWindowInput + Send + 'static,
-        mut dismiss: impl FnMut(ReviewDismissal) -> DismissalStatus + Send + 'static,
+        mut dismiss: impl FnMut(ReviewDismissal, bool) -> DismissalStatus + Send + 'static,
+        mut approve: impl FnMut(ReviewItemId) -> &'static str + Send + 'static,
         mut publish: impl FnMut(StatusUpdate) + Send + 'static,
         interval: Duration,
     ) -> io::Result<Self> {
@@ -52,9 +56,12 @@ impl StatusPoller {
                 let mut wait = Duration::ZERO;
                 let mut history = StatusHistory::default();
                 loop {
-                    let dismissal = match requests.recv_timeout(wait) {
-                        Ok(Command::Dismiss(item)) => Some(dismiss(item)),
-                        Err(RecvTimeoutError::Timeout) => None,
+                    let (dismissal, approval) = match requests.recv_timeout(wait) {
+                        Ok(Command::Decline(item, rejection)) => {
+                            (Some(dismiss(item, rejection)), None)
+                        }
+                        Ok(Command::Approve(id)) => (None, Some(approve(id))),
+                        Err(RecvTimeoutError::Timeout) => (None, None),
                         Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     };
                     // Serialize the refresh with the dismissal so an older read cannot
@@ -63,7 +70,11 @@ impl StatusPoller {
                     let received_at = Instant::now();
                     let source =
                         StatusWindowSource::received(input, received_at).with_history(&mut history);
-                    publish(StatusUpdate { source, dismissal });
+                    publish(StatusUpdate {
+                        source,
+                        dismissal,
+                        approval,
+                    });
                     wait = interval.saturating_sub(received_at.elapsed());
                 }
             })?;
@@ -74,7 +85,17 @@ impl StatusPoller {
     }
 
     pub fn dismiss(&self, item: ReviewDismissal) -> bool {
-        self.commands.send(Command::Dismiss(item)).is_ok()
+        self.decline(item, false)
+    }
+
+    pub fn decline(&self, item: ReviewDismissal, rejection: bool) -> bool {
+        self.commands
+            .send(Command::Decline(item, rejection))
+            .is_ok()
+    }
+
+    pub fn approve(&self, id: ReviewItemId) -> bool {
+        self.commands.send(Command::Approve(id)).is_ok()
     }
 }
 
@@ -117,11 +138,16 @@ mod tests {
         situation: None,
         escalation_draft: None,
         reviews: None,
+        action_receipts: None,
         daily_focus: None,
         screen: None,
     };
 
-    fn unexpected_dismissal(_: ReviewDismissal) -> DismissalStatus {
+    fn unexpected_approval(_: ReviewItemId) -> &'static str {
+        panic!("unexpected approval")
+    }
+
+    fn unexpected_dismissal(_: ReviewDismissal, _: bool) -> DismissalStatus {
         panic!("unexpected dismissal")
     }
 
@@ -134,6 +160,7 @@ mod tests {
             id: ReviewItemId(21),
             kind: Some(ActionKind::OpenWorkspace),
             remaining: ReviewRemainingBucket::OneMinuteOrLess,
+            approve_enabled: false,
         };
         let mut reads = [
             StatusWindowInput::default(),
@@ -152,6 +179,7 @@ mod tests {
         let _poller = StatusPoller::spawn(
             move || reads.next().unwrap_or_default(),
             unexpected_dismissal,
+            unexpected_approval,
             move |update| {
                 let _ = published.send(update);
             },
@@ -205,10 +233,12 @@ mod tests {
             id: ReviewItemId(21),
             kind: Some(ActionKind::OpenWorkspace),
             remaining: ReviewRemainingBucket::OneMinuteOrLess,
+            approve_enabled: false,
         };
         const SELECTED: ReviewFeedItem = ReviewFeedItem {
             id: ReviewItemId(u128::MAX),
             remaining: ReviewRemainingBucket::OverOneMinute,
+            approve_enabled: false,
             ..FIRST
         };
         let pending = Arc::new(Mutex::new(vec![FIRST, SELECTED]));
@@ -233,7 +263,7 @@ mod tests {
                     }
                 }
             },
-            move |item| {
+            move |item, _| {
                 sent.send(item).unwrap();
                 pending
                     .lock()
@@ -241,6 +271,7 @@ mod tests {
                     .retain(|review| (review.id, review.kind) != (item.id, Some(item.kind)));
                 DismissalStatus::Acknowledged
             },
+            unexpected_approval,
             move |update| {
                 let _ = published.send(update);
             },
@@ -305,6 +336,7 @@ mod tests {
                 ..RUNNING
             },
             unexpected_dismissal,
+            unexpected_approval,
             move |update| {
                 let _ = published.send(update);
             },
@@ -348,6 +380,7 @@ mod tests {
                 RUNNING
             },
             unexpected_dismissal,
+            unexpected_approval,
             move |source| {
                 let _ = published.send(source);
             },
@@ -373,6 +406,7 @@ mod tests {
         let poller = StatusPoller::start(
             || RUNNING,
             unexpected_dismissal,
+            unexpected_approval,
             move |source| {
                 let _ = published.send(source);
             },
@@ -404,6 +438,7 @@ mod tests {
                 StatusWindowInput::default()
             },
             unexpected_dismissal,
+            unexpected_approval,
             |_| {},
         )
         .unwrap();

@@ -6,16 +6,25 @@ use cyberspine_agent::{
     Error,
     resident::workspace::{IdentityError, WorkspaceIdentity},
 };
-use cyberspine_core::review::{Identity, Outcome, Status, WorkspaceReview};
-use cyberspine_ipc::DismissalFailure;
+use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
+use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
+use cyberspine_ipc::{
+    ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
+};
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
 use std::{
     num::NonZeroU128,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
+#[path = "workspace_review/receipt_audit.rs"]
+mod receipt_audit;
+use receipt_audit::ReceiptAudit;
+
 const REVIEW_MS: i64 = 60_000;
+const EXPLORER_OPENER_IDENTITY: [u8; 32] = *b"windows-explorer/shell-execute/1";
 // Preserve the existing cognition dismissal window. Use elapsed resident time
 // so a wall-clock correction cannot end the window early or extend it.
 const OPEN_WORKSPACE_DISMISSAL_COOLDOWN_MS: i64 = 60_000;
@@ -65,6 +74,7 @@ struct Pending {
 struct WorkspaceDismissal {
     proposal_id: u128,
     until_tick: i64,
+    rejection: bool,
 }
 
 /// Owned by the desktop resident. The challenge and resolved path stay local.
@@ -73,6 +83,8 @@ pub struct WorkspaceReviews {
     action: OpenWorkspace,
     review_policy: Policy,
     workspace: Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
+    executor: Option<Executor<Box<dyn Opener + Send>>>,
+    receipt_audit: ReceiptAudit,
     pending: Option<Pending>,
     last_expired_proposal_id: Option<u128>,
     dismissal: Option<WorkspaceDismissal>,
@@ -83,25 +95,39 @@ impl WorkspaceReviews {
     /// The wake rule has no workspace selector. Exactly one registration can
     /// resolve its review, and duplicate entries count as multiple matches.
     pub fn open(path: &Path, registrations: &[WorkspaceRegistration]) -> Result<Self, Error> {
-        // Keep task 136's opaque scope ID for dedupe and cooldown across restarts.
-        let action = OpenWorkspace::new("unresolved-workspace", "review-only")
+        Self::open_with_opener(path, registrations, WindowsOpener)
+    }
+
+    pub fn open_with_opener(
+        path: &Path,
+        registrations: &[WorkspaceRegistration],
+        opener: impl Opener + Send + 'static,
+    ) -> Result<Self, Error> {
+        let action = OpenWorkspace::new("registered-workspace", "windows-explorer")
             .map_err(|_| Error::Unavailable)?;
         let mut registry = Registry::new(1);
+        let mut executor = None;
         let workspace = match registrations {
             [] => Err(WorkspaceBlocked::Unregistered),
             [entry] => WorkspaceIdentity::read(&entry.path)
                 .map_err(WorkspaceBlocked::Directory)
                 .and_then(|identity| {
+                    let target = identity.canonical_path();
+                    let opener: Box<dyn Opener + Send> = Box::new(opener);
+                    let registered =
+                        Executor::register(action.clone(), target, &[target.to_owned()], opener)
+                            .map_err(|_| WorkspaceBlocked::Directory(IdentityError::Unavailable))?;
                     registry
                         .register_named(
                             action.clone(),
                             IdentityDigests {
                                 target: identity.digest(),
-                                opener: [0; 32],
+                                opener: EXPLORER_OPENER_IDENTITY,
                             },
                             &entry.display_name,
                         )
                         .map_err(|_| WorkspaceBlocked::InvalidDisplayName)?;
+                    executor = Some(registered);
                     Ok((entry.path.clone(), identity))
                 }),
             _ => Err(WorkspaceBlocked::Ambiguous),
@@ -126,6 +152,8 @@ impl WorkspaceReviews {
             action,
             review_policy,
             workspace,
+            executor,
+            receipt_audit: ReceiptAudit::open(path)?,
             pending: None,
             last_expired_proposal_id: None,
             dismissal: None,
@@ -134,10 +162,16 @@ impl WorkspaceReviews {
     }
 
     pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
+        // A transient audit failure may be recovered without another window request.
+        let _ = self.receipt_audit.flush();
         if let Some(expired) = self.pending.take_if(|pending| now >= pending.expires) {
             self.last_expired_proposal_id = Some(expired.proposal_id);
         }
-        if !edge || self.dismissal_cooldown_active(tick) || self.pending.is_some() {
+        if !edge
+            || self.dismissal_cooldown_active(tick)
+            || self.receipt_audit.legacy_scope_busy(now)
+            || self.pending.is_some()
+        {
             return Ok(());
         }
         let expires = now.checked_add(REVIEW_MS).ok_or(Error::Unavailable)?;
@@ -189,22 +223,77 @@ impl WorkspaceReviews {
         }))
     }
 
-    /// Record an explicit confirmation from the trusted host. The host checks
-    /// the local session and card interaction before calling with the shown identity.
-    pub fn approve(&mut self, shown: Identity, now: i64) -> Result<(), Error> {
-        let view = self.confirmation(now)?.ok_or(Error::Rejected)?;
-        if view.confirmation.review.identity != shown
-            || !matches!(view.confirmation.review.status, Status::Pending { .. })
-            || view.confirmation.display_name.is_none()
+    /// Accept the explicit confirmation of the exact resident-held proposal.
+    pub fn approve(&mut self, id: u128, now: i64) -> Result<ActionReceipt, ApprovalFailure> {
+        use ApprovalFailure::{Blocked, ClosedProposal, ExpiredProposal, Unavailable};
+
+        let start = Instant::now();
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.proposal_id != id)
         {
-            return Err(Error::Rejected);
+            return Err(self.receipt_audit.inactive_proposal(id, now)?);
         }
-        let pending = self.pending.as_ref().ok_or(Error::Rejected)?;
-        self.book
+        let view = self
+            .confirmation(now)
+            .map_err(|_| Unavailable)?
+            .ok_or(Unavailable)?;
+        let remaining = match view.confirmation.review.status {
+            Status::Pending { remaining } => remaining,
+            Status::Closed(Outcome::Expired) => return Err(ExpiredProposal),
+            Status::Closed(_) => return Err(ClosedProposal),
+        };
+        if view.blocked.is_some() || view.confirmation.display_name.is_none() {
+            return Err(Blocked);
+        }
+        // Recover a delayed write before allowing any further external action.
+        self.receipt_audit.prepare()?;
+        let executor = self.executor.as_mut().ok_or(Blocked)?;
+        let pending = self.pending.as_ref().ok_or(Unavailable)?;
+        let candidate = self
+            .book
+            .pending(&pending.challenge)
+            .map_err(|_| Unavailable)?
+            .clone();
+        if start.elapsed() >= remaining {
+            return Err(ExpiredProposal);
+        }
+        let approval = self
+            .book
             .approve(&pending.challenge, now)
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| Unavailable)?;
+        let execution = executor.execute_checked(
+            &mut self.book,
+            approval,
+            &candidate,
+            &self.review_policy,
+            now,
+            || {
+                check_workspace(&self.workspace).map_err(identity_open_error)?;
+                if start.elapsed() >= remaining {
+                    return Err(OpenError::ApprovalExpired);
+                }
+                Ok(())
+            },
+        );
         self.book.drain_events();
-        Ok(())
+        executor.drain_audit();
+        let receipt = ActionReceipt {
+            action_kind: match execution.action_kind() {
+                ActionKindCode::OpenWorkspace => DismissalActionKind::OpenWorkspace,
+            },
+            at_ms: now,
+            result: execution
+                .result()
+                .map_err(|reason| execution_failure(reason, &self.workspace)),
+        };
+        self.receipt_audit.record(id, receipt)?;
+        Ok(receipt)
+    }
+
+    pub fn recent_receipts(&mut self) -> Result<Vec<ActionReceipt>, ApprovalFailure> {
+        self.receipt_audit.recent()
     }
 
     /// Read the checked review for the challenge held by this resident.
@@ -234,15 +323,37 @@ impl WorkspaceReviews {
         now: i64,
         tick: i64,
     ) -> Result<bool, DismissalFailure> {
+        self.decline(proposal_id, now, tick, false)
+    }
+
+    pub fn reject(
+        &mut self,
+        proposal_id: u128,
+        now: i64,
+        tick: i64,
+    ) -> Result<bool, DismissalFailure> {
+        self.decline(proposal_id, now, tick, true)
+    }
+
+    fn decline(
+        &mut self,
+        proposal_id: u128,
+        now: i64,
+        tick: i64,
+        rejection: bool,
+    ) -> Result<bool, DismissalFailure> {
         use DismissalFailure::{Denied, ExpiredProposal, Unavailable, UnknownProposal};
 
-        if self.dismissal_cooldown_active(tick)
-            && self
-                .dismissal
-                .as_ref()
-                .is_some_and(|record| record.proposal_id == proposal_id)
+        if let Some(record) = self
+            .dismissal
+            .as_ref()
+            .filter(|record| tick < record.until_tick && record.proposal_id == proposal_id)
         {
-            return Ok(false);
+            return if record.rejection == rejection {
+                Ok(false)
+            } else {
+                Err(Denied)
+            };
         }
         if self.last_expired_proposal_id == Some(proposal_id) {
             return Err(ExpiredProposal);
@@ -267,16 +378,20 @@ impl WorkspaceReviews {
         let until_tick = tick
             .checked_add(OPEN_WORKSPACE_DISMISSAL_COOLDOWN_MS)
             .ok_or(Unavailable)?;
-        self.book
-            .dismiss(&pending.challenge, now)
-            .map_err(|error| match dismissal_error(error) {
-                Error::Rejected => Denied,
-                _ => Unavailable,
-            })?;
+        let decision = if rejection {
+            self.book.reject(&pending.challenge, now)
+        } else {
+            self.book.dismiss(&pending.challenge, now)
+        };
+        decision.map_err(|error| match dismissal_error(error) {
+            Error::Rejected => Denied,
+            _ => Unavailable,
+        })?;
         self.book.drain_events();
         self.dismissal = Some(WorkspaceDismissal {
             proposal_id,
             until_tick,
+            rejection,
         });
         if let Some(cancel) = self.dispatch_cancel.take() {
             cancel.cancel();
@@ -297,6 +412,42 @@ fn check_workspace(
 ) -> Result<(), WorkspaceBlocked> {
     let (path, identity) = workspace.as_ref().map_err(|reason| *reason)?;
     identity.verify(path).map_err(WorkspaceBlocked::Directory)
+}
+
+fn identity_open_error(reason: WorkspaceBlocked) -> OpenError {
+    match reason {
+        WorkspaceBlocked::Directory(IdentityError::Missing) => OpenError::DirectoryMissing,
+        WorkspaceBlocked::Directory(IdentityError::Changed) => OpenError::IdentityChanged,
+        _ => OpenError::IdentityUnverified,
+    }
+}
+
+fn execution_failure(
+    refusal: Refusal,
+    workspace: &Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
+) -> ExecutionFailure {
+    let error = match refusal {
+        Refusal::Authorization => return ExecutionFailure::AuthorizationFailed,
+        Refusal::Opener(error) => error,
+        Refusal::WrongTarget | Refusal::InvalidDirectory | Refusal::OutsideRoots => {
+            return check_workspace(workspace).err().map_or(
+                ExecutionFailure::DirectoryUnavailable,
+                |reason| match identity_open_error(reason) {
+                    OpenError::DirectoryMissing => ExecutionFailure::DirectoryMissing,
+                    OpenError::IdentityChanged => ExecutionFailure::IdentityChanged,
+                    _ => ExecutionFailure::DirectoryUnavailable,
+                },
+            );
+        }
+    };
+    match error {
+        OpenError::DirectoryMissing => ExecutionFailure::DirectoryMissing,
+        OpenError::IdentityChanged => ExecutionFailure::IdentityChanged,
+        OpenError::IdentityUnverified => ExecutionFailure::DirectoryUnavailable,
+        OpenError::DispatchFailed => ExecutionFailure::OpenFailed,
+        OpenError::PlatformUnavailable => ExecutionFailure::PlatformUnavailable,
+        OpenError::ApprovalExpired => ExecutionFailure::ApprovalExpired,
+    }
 }
 
 fn random_id() -> Result<NonZeroU128, Error> {
