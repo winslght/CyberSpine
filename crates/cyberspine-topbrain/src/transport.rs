@@ -1,4 +1,6 @@
+mod draft;
 pub mod recovery;
+pub use draft::DraftDispatchError;
 
 use super::*;
 use sha2::{Digest, Sha256};
@@ -25,6 +27,7 @@ impl Cancellation {
 
 pub struct TimeoutMs(pub u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportError {
     Refused,
     Transient,
@@ -152,6 +155,17 @@ impl Approval {
         let payload = serde_json::to_vec(body)
             .map_err(|_| Error::InvalidInput)?
             .into_boxed_slice();
+        Self::seal_bytes(provider, origin, api, expires_at_ms, payload, approve)
+    }
+
+    fn seal_bytes(
+        provider: ProviderId,
+        origin: &Origin,
+        api: Api,
+        expires_at_ms: TimestampMs,
+        payload: Box<[u8]>,
+        approve: &mut dyn FnMut(&Review<'_>) -> bool,
+    ) -> Result<Self, Error> {
         if !approve(&Review {
             provider,
             origin,
