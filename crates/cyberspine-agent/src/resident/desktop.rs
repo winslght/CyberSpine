@@ -501,14 +501,29 @@ impl<A: AuditSink> ResidentController<A> {
     /// Consume the active foreground rule's edge immediately after a poll.
     /// The wake gate requires both a foreground change and active idle state.
     pub fn take_active_foreground_review(&mut self, session: Session) -> Result<bool, Error> {
+        self.take_foreground_review(session, false)
+    }
+
+    /// Take the edge for a judgement whose explicit launch approval is still pending.
+    pub fn take_approved_foreground_judgement(&mut self, session: Session) -> Result<bool, Error> {
+        self.take_foreground_review(session, true)
+    }
+
+    fn take_foreground_review(
+        &mut self,
+        session: Session,
+        approved_judgement: bool,
+    ) -> Result<bool, Error> {
         let selection = self.desktop_selection();
         let now = self
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.last_poll.map(|(_, wall)| wall));
         let has_edge = !self.drain_escalation_intents().is_empty();
+        let admission = self.policy.job_admission(session);
         Ok(has_edge
-            && self.policy.job_admission(session) == JobAdmission::Open
+            && (admission == JobAdmission::Open
+                || (approved_judgement && admission == JobAdmission::Quiet))
             && selection.foreground
             && selection.idle
             && !self.agent.state()?.sensitive.is_lockdown()
@@ -1858,14 +1873,18 @@ mod tests {
 
     #[test]
     fn active_foreground_review_obeys_dismissal_cooldown() {
-        let at = noon;
         let cases = [
-            (ACTION_OPEN_WORKSPACE, 1, false),
-            ("other_action", 1, true),
-            (ACTION_OPEN_WORKSPACE, 0, true),
-            (ACTION_OPEN_WORKSPACE, 60_001, true),
+            (false, ACTION_OPEN_WORKSPACE, 1, false),
+            (false, "other_action", 1, true),
+            (false, ACTION_OPEN_WORKSPACE, 0, true),
+            (false, ACTION_OPEN_WORKSPACE, 60_001, true),
+            (true, "other_action", 1, false),
         ];
-        for (kind, dismissed_at, allowed) in cases {
+        for (quiet, kind, dismissed_at, allowed) in cases {
+            let at = |ms| Clock {
+                offset_minutes_east: if quiet { 720 } else { 0 },
+                ..noon(ms)
+            };
             let mut host = ResidentController::start_with_desktop(
                 at(0),
                 vec![],
@@ -1888,7 +1907,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 host.policy.job_admission(Session::Unlocked),
-                JobAdmission::Open
+                if quiet {
+                    JobAdmission::Quiet
+                } else {
+                    JobAdmission::Open
+                }
             );
             assert_eq!(host.desktop_status().pending_escalations, 1);
             assert_eq!(

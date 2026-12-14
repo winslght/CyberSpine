@@ -1,9 +1,9 @@
 //! Coordinates the two advisory seats on one admitted foreground wake.
 use super::{
-    Clock, Error, Session, SourceId, WorkspaceReviews, clock,
+    Clock, Error, Host, Session, SourceId, WorkspaceReviews, clock,
     control::{Control, Flight, Gate},
     session,
-    top_brain::{self, BriefClock, Poll},
+    top_brain::{self, Admission, BlockReason, BriefClock, Poll},
 };
 use cyberspine_cognition::wake_gate::{
     Connectivity,
@@ -36,6 +36,10 @@ pub(super) struct Round {
     recovering: bool,
 }
 
+pub(super) fn approval_pending(approval: Option<Availability>, tick: i64) -> bool {
+    approval.is_some() && tick < EscalationBrief::MAX_LIFETIME_MS
+}
+
 impl Round {
     pub(super) fn prepare(
         approval: &mut Option<Availability>,
@@ -45,8 +49,11 @@ impl Round {
         gate: &mut Gate,
     ) -> Option<(Self, Flight)> {
         let round_requested = poll.wake_allowed && approval.is_some();
-        let approval_expired = poll.tick >= EscalationBrief::MAX_LIFETIME_MS;
-        if poll.blocked.is_some() || approval_expired {
+        let pending = approval_pending(*approval, poll.tick);
+        let blocked = poll
+            .blocked
+            .filter(|&reason| reason != BlockReason::QuietHours || !pending);
+        if blocked.is_some() || !pending {
             *approval = None;
         }
         if !round_requested {
@@ -69,7 +76,7 @@ impl Round {
         if matches!(poll.telemetry, SituationTelemetry::Sample { context, .. } if context.connectivity == Connectivity::Offline)
         {
             record.outcome = Outcome::Offline;
-        } else if poll.blocked.is_none()
+        } else if blocked.is_none()
             && poll.assessment.is_some_and(|assessment| {
                 matches!(
                     assessment.reason,
@@ -189,10 +196,7 @@ impl Round {
         }
 
         let (mut host, mut gate) = control.lock()?;
-        let current = now().filter(|&(now, session, _)| {
-            top_brain::admit(&mut host, now, session).is_ok()
-                && host.policy().may_collect(SourceId::ForegroundApp)
-        });
+        let current = now().filter(|&(now, session, _)| admit(&mut host, now, session));
         gate.sync(&host);
         let mut reviews = reviews.lock().map_err(|_| Error::Unavailable)?;
         if !gate.finish(flight) {
@@ -216,6 +220,11 @@ impl Round {
         write(&mut reviews, self.record);
         Ok(())
     }
+}
+
+fn admit(host: &mut Host, now: Clock, session: Session) -> bool {
+    top_brain::admit(host, now, session, Admission::ApprovedJudgement).is_ok()
+        && host.policy().may_collect(SourceId::ForegroundApp)
 }
 
 fn write(reviews: &mut WorkspaceReviews, record: JudgementRound) {
@@ -295,9 +304,7 @@ fn call(
                 };
                 let allowed = gate.admits(flight)
                     && top_brain::review(disclosure, observed, observed).is_ok()
-                    && super::clock()
-                        .is_some_and(|now| top_brain::admit(&mut host, now, session()).is_ok())
-                    && host.policy().may_collect(SourceId::ForegroundApp);
+                    && super::clock().is_some_and(|now| admit(&mut host, now, session()));
                 gate.sync(&host);
                 allowed && gate.admits(flight)
             },

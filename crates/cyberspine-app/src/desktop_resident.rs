@@ -833,7 +833,7 @@ where
                         &control,
                         || elapsed_ms(start),
                         clock,
-                        |host, detector, activity, now, tick, _revision| {
+                        |host, detector, activity, now, tick, _revision, approved_judgement| {
                             let session = if selected.foreground || selected.idle || sense_screen {
                                 session()
                             } else {
@@ -853,6 +853,7 @@ where
                                     session,
                                     signals.situation_signals(),
                                     activity,
+                                    approved_judgement,
                                 )?
                             } else {
                                 poll(
@@ -937,6 +938,7 @@ impl DesktopLoop {
             Clock,
             i64,
             ControlRevision,
+            bool,
         ) -> Result<(top_brain::Poll, Availability), Error>,
         configured: impl FnOnce() -> bool,
     ) -> Result<Option<(DesktopWork, Flight)>, Error> {
@@ -964,6 +966,7 @@ impl DesktopLoop {
             now,
             tick,
             gate.revision,
+            judgement::approval_pending(self.judgement_approval.flatten(), tick),
         )?;
         if let Some(approval) = &mut self.judgement_approval {
             let Some(reviews) = &self.reviews else {
@@ -1033,9 +1036,14 @@ fn poll_for_judgement(
     session: Session,
     signals: SituationSignals,
     activity: &Mutex<Activity>,
+    approved_judgement: bool,
 ) -> Result<top_brain::Poll, Error> {
     let mut sample = poll(host, now, tick, session, signals, None, activity)?;
-    sample.wake_allowed &= host.take_active_foreground_review(session)?;
+    sample.wake_allowed &= if approved_judgement {
+        host.take_approved_foreground_judgement(session)?
+    } else {
+        host.take_active_foreground_review(session)?
+    };
     Ok(sample)
 }
 
@@ -2112,13 +2120,19 @@ mod tests {
             use cyberspine_topbrain::{Advice, BriefPlan};
             use std::time::Instant;
 
-            for top in [
-                None,
-                Some(Ok(true)),
-                Some(Ok(false)),
-                Some(Err(Outcome::TimedOut)),
-                Some(Err(Outcome::Offline)),
+            for (quiet, session, top) in [
+                (false, Session::Unlocked, None),
+                (false, Session::Unlocked, Some(Ok(true))),
+                (false, Session::Unlocked, Some(Ok(false))),
+                (false, Session::Unlocked, Some(Err(Outcome::TimedOut))),
+                (false, Session::Unlocked, Some(Err(Outcome::Offline))),
+                (true, Session::Unlocked, Some(Ok(true))),
+                (true, Session::Locked, None),
             ] {
+                let at = |ms| Clock {
+                    offset_minutes_east: if quiet { 720 } else { 0 },
+                    ..at(ms)
+                };
                 let scratch = Scratch::new();
                 let entry = scratch.register_directory();
                 let path = scratch.0.join("approvals.db");
@@ -2150,6 +2164,7 @@ mod tests {
                     ))
                 };
                 let host = start_host();
+                assert_eq!(host.lock().unwrap().policy().quiet(), quiet);
                 let control = Control::new(host.clone(), Instant::now()).unwrap();
                 let mut runtime = DesktopLoop {
                     detector: Default::default(),
@@ -2171,7 +2186,7 @@ mod tests {
                             &control,
                             || ms,
                             || Some(at(ms)),
-                            |host, _, activity, now, tick, _| {
+                            |host, _, activity, now, tick, _, approved_judgement| {
                                 let signals = CoarseSignals {
                                     wifi: Some(WifiConnectivity::Connected),
                                     power: Some(PowerState::Ac),
@@ -2181,9 +2196,10 @@ mod tests {
                                         host,
                                         now,
                                         tick,
-                                        Session::Unlocked,
+                                        session,
                                         signals.situation_signals(),
                                         activity,
+                                        approved_judgement,
                                     )?,
                                     signals.availability(),
                                 ))
@@ -2191,6 +2207,13 @@ mod tests {
                             || panic!("legacy dispatcher must not consult in judgement mode"),
                         )
                         .unwrap();
+                    if ms == 0 {
+                        assert!(work.is_none());
+                        assert_eq!(
+                            runtime.judgement_approval,
+                            Some((session == Session::Unlocked).then_some(Availability::Observed))
+                        );
+                    }
                     if let Some((DesktopWork::Judgement(round), flight)) = work {
                         assert_eq!(ms, 1_000, "only the foreground transition starts the round");
                         round
@@ -2223,15 +2246,21 @@ mod tests {
                                         }),
                                     )
                                 },
-                                || Some((at(ms), Session::Unlocked, ms)),
+                                || Some((at(ms), session, ms)),
                             )
                             .unwrap();
                     }
                 }
-                assert_eq!([local_calls, top_calls], [1, usize::from(top.is_some())]);
+                assert_eq!(runtime.judgement_approval, Some(None));
                 let rounds =
                     gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.recent_judgements())
                         .unwrap();
+                if session == Session::Locked {
+                    assert_eq!([local_calls, top_calls], [0, 0]);
+                    assert!(rounds.is_empty());
+                    continue;
+                }
+                assert_eq!([local_calls, top_calls], [1, usize::from(top.is_some())]);
                 assert_eq!(rounds.len(), 1);
                 let round = rounds[0];
                 assert_eq!(round.at_ms, at(1_000).unix_ms);
@@ -2720,7 +2749,7 @@ mod tests {
                     &control,
                     || ms,
                     || Some(at(ms)),
-                    |host, detector, activity, now, ms, _| {
+                    |host, detector, activity, now, ms, _, _| {
                         session_calls.set(session_calls.get() + 1);
                         let coarse = CoarseSignals::read(
                             &permissions,
@@ -2960,6 +2989,15 @@ mod tests {
                 assert_eq!(poll.blocked, Some(top_brain::BlockReason::SessionLocked));
                 assert_eq!(poll.telemetry, SituationTelemetry::Unavailable);
                 assert!(!poll.wake_allowed);
+                assert_eq!(
+                    top_brain::admit(
+                        &mut host,
+                        now,
+                        session,
+                        top_brain::Admission::ApprovedJudgement
+                    ),
+                    Err(top_brain::BlockReason::SessionLocked)
+                );
             } else {
                 assert!(
                     matches!(poll.telemetry, SituationTelemetry::Sample { context, .. } if context.activity == Activity::Active)
@@ -2981,6 +3019,38 @@ mod tests {
             }
         }
         assert!(prepared, "an eligible foreground wake must reach dispatch");
+
+        let midnight = Clock {
+            unix_ms: now.unix_ms + 3_000,
+            offset_minutes_east: 720,
+        };
+        host.refresh_policy(midnight);
+        let poll = dispatch_poll(
+            &host,
+            midnight,
+            3_000,
+            Session::Unlocked,
+            signals,
+            &activity,
+        );
+        assert_eq!(poll.blocked, Some(top_brain::BlockReason::QuietHours));
+        let mut brief = top_brain::Dispatcher::new(Some(Availability::Observed));
+        assert!(
+            brief
+                .prepare_logged(poll, Availability::Observed, || {
+                    panic!("quiet-hours brief must not consult the provider")
+                })
+                .is_none()
+        );
+        assert_eq!(
+            top_brain::admit(
+                &mut host,
+                midnight,
+                Session::Unlocked,
+                top_brain::Admission::Brief
+            ),
+            Err(top_brain::BlockReason::QuietHours)
+        );
     }
 
     #[test]
