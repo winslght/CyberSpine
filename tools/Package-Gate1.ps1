@@ -13,6 +13,10 @@ $artifacts = @(
     @{ Manifest = 'crates/cyberspine-ui/host/Cargo.toml'; Package = 'cyberspine-ui-preview'; Binary = 'cyberspine-ui-preview'; Features = @() }
 )
 $expected = @($artifacts | ForEach-Object { "$($_.Binary).exe" })
+$acceptanceKit = @(
+    'tools/gate2-acceptance/README.md'
+    'tools/gate2-acceptance/Check-Gate2.ps1'
+)
 
 function Assert-GuiExecutable([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -35,9 +39,23 @@ function Assert-GuiExecutable([string]$Path) {
 }
 
 function Assert-Package([string]$Directory) {
-    $actual = @(Get-ChildItem -LiteralPath $Directory -Force | ForEach-Object { $_.Name })
-    if (Compare-Object ($expected + 'VERSION.txt') $actual -CaseSensitive) {
-        throw "Package must contain exactly $($expected -join ', ') and VERSION.txt"
+    $prefix = $Directory.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    $actual = @(Get-ChildItem -LiteralPath $Directory -Force -Recurse | ForEach-Object {
+        $_.FullName.Substring($prefix.Length).Replace('\', '/')
+    })
+    $expectedEntries = $expected + 'VERSION.txt' + @('tools', 'tools/gate2-acceptance') + $acceptanceKit
+    if (Compare-Object $expectedEntries $actual -CaseSensitive) {
+        throw "Package must contain exactly: $($expectedEntries -join ', ')"
+    }
+    foreach ($file in ($expected + 'VERSION.txt' + $acceptanceKit)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) {
+            throw "Expected a file in the package: $file"
+        }
+    }
+    foreach ($directory in @('tools', 'tools/gate2-acceptance')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Directory $directory) -PathType Container)) {
+            throw "Expected a directory in the package: $directory"
+        }
     }
     $lines = @(Get-Content -LiteralPath (Join-Path $Directory 'VERSION.txt'))
     if ($lines.Count -ne 2 -or $lines[0] -cnotmatch '^commit=[0-9a-f]{7,40}$' -or
@@ -70,6 +88,12 @@ if ($CheckManifest) {
 }
 
 if ($env:OS -ne 'Windows_NT') { throw 'Build the Gate 1 package on the Windows PC with the Rust MSVC toolchain.' }
+
+foreach ($file in $acceptanceKit) {
+    if (-not (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
+        throw "Missing acceptance-kit source file: $file"
+    }
+}
 
 $status = git -C $root status --porcelain --untracked-files=no
 if ($LASTEXITCODE -ne 0 -or $status) { throw 'Commit tracked changes before building a fixed version.' }
@@ -109,6 +133,11 @@ $stage = Join-Path $distRoot ".staging-$([Guid]::NewGuid().ToString('N'))"
 try {
     foreach ($exe in $expected) {
         Copy-Item -LiteralPath (Join-Path $build "$target/release/$exe") -Destination $stage
+    }
+    $kitDirectory = Join-Path $stage 'tools/gate2-acceptance'
+    [void][IO.Directory]::CreateDirectory($kitDirectory)
+    foreach ($file in $acceptanceKit) {
+        Copy-Item -LiteralPath (Join-Path $root $file) -Destination $kitDirectory
     }
     $builtUtc = $now.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
     [IO.File]::WriteAllLines((Join-Path $stage 'VERSION.txt'), @("commit=$commit", "built_utc=$builtUtc"))
