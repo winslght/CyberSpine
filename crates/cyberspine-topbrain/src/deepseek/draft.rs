@@ -35,13 +35,8 @@ pub fn shape_draft_request(
         return Err(DraftRequestError::DisclosureBlocked);
     }
     let handoff = build_draft_handoff(draft).map_err(DraftRequestError::Handoff)?;
-    let body = wire::brief_chat_request(model, DRAFT_RULES, &handoff, None)
-        .to_string()
-        .into_bytes();
-    if body.len() > wire::MAX_BRIEF_REQUEST_BYTES {
-        return Err(DraftRequestError::TooLarge);
-    }
-    Ok(body)
+    let request = wire::brief_chat_request(model, DRAFT_RULES, &handoff, None);
+    wire::serialize_brief_request(&request).ok_or(DraftRequestError::TooLarge)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

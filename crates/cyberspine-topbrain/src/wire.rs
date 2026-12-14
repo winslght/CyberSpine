@@ -7,6 +7,12 @@ use std::collections::BTreeMap;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_BRIEF_REQUEST_BYTES: usize = 4 * 1024;
 
+/// Measure the actual compact JSON, including framing and string escaping.
+pub(crate) fn serialize_brief_request(request: &Value) -> Option<Vec<u8>> {
+    let body = request.to_string().into_bytes();
+    (body.len() <= MAX_BRIEF_REQUEST_BYTES).then_some(body)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Api {
     ChatCompletions,
@@ -457,4 +463,23 @@ pub fn parse_response(
         claims,
         recommendations: proposals,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brief_limit_counts_json_escaping_and_accepts_the_exact_boundary() {
+        let empty = brief_chat_request("model", "", "", None);
+        let available = MAX_BRIEF_REQUEST_BYTES - empty.to_string().len();
+        let rules = "\"".repeat(available / 2) + &"a".repeat(available % 2);
+        let request = brief_chat_request("model", &rules, "", None);
+        assert_eq!(
+            serialize_brief_request(&request).unwrap().len(),
+            MAX_BRIEF_REQUEST_BYTES
+        );
+        let request = brief_chat_request("model", &(rules + "a"), "", None);
+        assert!(serialize_brief_request(&request).is_none());
+    }
 }

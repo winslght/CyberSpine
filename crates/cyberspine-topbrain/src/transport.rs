@@ -533,7 +533,11 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         check()?;
         let scope = PlanScope::current();
         let body = shape(a)?;
-        let approval = Approval::seal(a.recipient, &a.origin, a.api, expiry, &body, self.approve)?;
+        let payload = wire::serialize_brief_request(&body)
+            .ok_or(Error::TooLarge)?
+            .into_boxed_slice();
+        let approval =
+            Approval::seal_bytes(a.recipient, &a.origin, a.api, expiry, payload, self.approve)?;
         let dispatch = ApprovedDispatch {
             approval,
             budget: &budget,

@@ -27,13 +27,16 @@ fn completion() -> Value {
 }
 
 #[test]
-fn deepseek_request_keeps_the_openai_brief_shape_without_store() {
+fn deepseek_request_keeps_the_brief_shape_and_bounds_completion() {
     assert_eq!(BASE_URL, "https://api.deepseek.com");
     assert_eq!(PATH, "/chat/completions");
     let brief = brief();
-    let request: Value = serde_json::from_slice(&shape_brief(&brief, 0).unwrap()).unwrap();
+    let mut request: Value = serde_json::from_slice(&shape_brief(&brief, 0).unwrap()).unwrap();
     assert_eq!(request["model"], "deepseek-flash");
     assert!(request.get("store").is_none());
+    let fields = request.as_object_mut().unwrap();
+    assert_eq!(fields.remove("thinking"), Some(json!({"type": "disabled"})));
+    assert_eq!(fields.remove("max_tokens"), Some(json!(128)));
 
     let mut openai = wire::shape_brief(MODEL, &brief, 0).unwrap();
     assert_eq!(
@@ -41,6 +44,73 @@ fn deepseek_request_keeps_the_openai_brief_shape_without_store() {
         Some(json!(false))
     );
     assert_eq!(request, openai);
+}
+
+#[test]
+fn a_million_observations_fit_in_a_coarse_reviewed_summary_request() {
+    use crate::ChangeKind::*;
+
+    let brief = EscalationBrief::from_observations(
+        cyberspine_core::Availability::TemporarilyUnavailable,
+        Judgment::AssessUncertainty,
+        0,
+        100,
+        [Activity, WorkContext, Resource, Schedule, Availability]
+            .into_iter()
+            .cycle()
+            .take(1_000_000),
+    )
+    .unwrap();
+    let expected = "changes=availability=17+,resource=17+,schedule=17+,omitted=17+ \
+                    context=temporarily_unavailable judgment=assess_uncertainty";
+    assert_eq!(brief.summary_line(0).unwrap(), expected);
+    assert!(shape_brief(&brief, 0).unwrap().len() <= wire::MAX_BRIEF_REQUEST_BYTES);
+    let generic = wire::shape_brief(&"a".repeat(128), &brief, 0).unwrap();
+    assert!(generic.to_string().len() <= wire::MAX_BRIEF_REQUEST_BYTES);
+
+    let mut sent = Vec::new();
+    let (result, reviewed, audits) = call_with(
+        0,
+        FakeTransport(|request: &Request<'_>| {
+            sent.extend_from_slice(request.body);
+            let mut reply = completion();
+            reply["choices"][0]["message"]["content"] =
+                json!(r#"{"summary":"Coarse evidence only."}"#);
+            Response {
+                status: 200,
+                body: reply.to_string().into_bytes(),
+            }
+        }),
+        |gate| gate.summarize_deepseek_brief_with_env(&brief, |_| Some("test-only".into())),
+    );
+    assert_eq!(result.unwrap().unwrap().text(), "Coarse evidence only.");
+    assert_eq!(audits, [DispatchAudit::ResponseReceived(0)]);
+    assert!(sent.len() <= wire::MAX_BRIEF_REQUEST_BYTES);
+    let request: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(reviewed, [sent]);
+    assert_eq!(request["messages"][1]["content"], expected);
+}
+
+#[test]
+fn small_request_and_oversized_reply_are_independent() {
+    let brief = brief();
+    let request = summary_request(&brief, 0).unwrap();
+    assert_eq!(
+        request["messages"][1]["content"],
+        "changes=unknown context=observed judgment=prioritize"
+    );
+    assert_eq!(request["thinking"], json!({"type": "disabled"}));
+    assert_eq!(request["max_tokens"], 384);
+    assert!(wire::serialize_brief_request(&request).is_some());
+
+    let mut reply = completion();
+    reply["choices"][0]["message"]["content"] = json!(r#"{"summary":"Coarse evidence only."}"#);
+    reply["choices"][0]["message"]["reasoning_content"] =
+        json!("x".repeat(wire::MAX_RESPONSE_BYTES));
+    assert_eq!(
+        parse_brief_summary(reply.to_string().as_bytes(), &brief),
+        Err(Error::TooLarge)
+    );
 }
 
 #[test]

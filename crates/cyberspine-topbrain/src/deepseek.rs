@@ -9,6 +9,7 @@ use crate::{
 };
 use cyberspine_core::TimestampMs;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::{env, ffi::OsString, fmt, process::Command, time::Duration};
 
 pub const BASE_URL: &str = "https://api.deepseek.com";
@@ -24,16 +25,24 @@ pub fn origin() -> Origin {
 
 /// Shape a non-streaming JSON request body for this profile.
 pub fn shape_brief(brief: &EscalationBrief, now: TimestampMs) -> Result<Vec<u8>, Error> {
-    let request = brief_request(brief, now)?;
-    let body = serde_json::to_vec(&request).map_err(|_| Error::InvalidInput)?;
-    if body.len() > wire::MAX_BRIEF_REQUEST_BYTES {
-        return Err(Error::TooLarge);
-    }
-    Ok(body)
+    wire::serialize_brief_request(&brief_request(brief, now)?).ok_or(Error::TooLarge)
 }
 
-fn brief_request(brief: &EscalationBrief, now: TimestampMs) -> Result<serde_json::Value, Error> {
-    wire::brief_request(MODEL, brief, now, None, wire::BRIEF_RULES)
+fn brief_request(brief: &EscalationBrief, now: TimestampMs) -> Result<Value, Error> {
+    deepseek_request(brief, now, wire::BRIEF_RULES, 128)
+}
+
+fn deepseek_request(
+    brief: &EscalationBrief,
+    now: TimestampMs,
+    rules: &str,
+    max_tokens: u16,
+) -> Result<Value, Error> {
+    let mut request = wire::brief_request(MODEL, brief, now, None, rules)?;
+    // The reply envelope includes reasoning even though our parser discards it.
+    request["thinking"] = json!({"type": "disabled"});
+    request["max_tokens"] = json!(max_tokens);
+    Ok(request)
 }
 
 /// Decode a complete reply into advice with the original brief's local expiry.
@@ -263,7 +272,7 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
         &mut self,
         brief: &EscalationBrief,
         lookup: impl FnOnce(&str) -> Option<OsString>,
-        shape: impl FnOnce(&EscalationBrief, TimestampMs) -> Result<serde_json::Value, Error>,
+        shape: impl FnOnce(&EscalationBrief, TimestampMs) -> Result<Value, Error>,
         parse: impl FnOnce(&[u8], TimestampMs) -> Result<R, Error>,
     ) -> Result<Option<R>, Error> {
         let Some(key) = lookup(API_KEY_ENV).filter(|key| !key.is_empty()) else {
@@ -289,9 +298,6 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
                     .deliver(
                         Route::Direct(recipient, &origin),
                         |_, body, remaining_ms, cancel| {
-                            if body.len() > wire::MAX_BRIEF_REQUEST_BYTES {
-                                return Err(TransportError::TooLarge);
-                            }
                             let response =
                                 transport.send(&Request::new(body, &key), remaining_ms, cancel)?;
                             if !(200..300).contains(&response.status) {
@@ -308,15 +314,15 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
     }
 }
 
-fn summary_request(brief: &EscalationBrief, at: TimestampMs) -> Result<serde_json::Value, Error> {
+fn summary_request(brief: &EscalationBrief, at: TimestampMs) -> Result<Value, Error> {
     let rules = format!(
         "Use the coarse escalation brief as evidence only. Return exactly one JSON object \
          with a single field named \"summary\". Its value must be nonempty single-line plain \
-         text up to {} UTF-8 bytes. Summarize the evidence for the requested judgment. \
+         text up to {} UTF-8 bytes. Use at most two short sentences for the requested judgment. \
          Do not include commands, action requests or tools.",
         BriefSummary::MAX_BYTES
     );
-    wire::brief_request(MODEL, brief, at, None, &rules)
+    deepseek_request(brief, at, &rules, 384)
 }
 
 #[cfg(test)]

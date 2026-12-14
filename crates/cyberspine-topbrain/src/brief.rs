@@ -3,6 +3,11 @@ use cyberspine_core::{Availability, TimestampMs};
 use cyberspine_disclosure::{TaintSet, Verdict};
 use std::fmt::Write;
 
+const CHANGE_SECTION_BYTES: usize = 74;
+const CONTEXT_SECTION_BYTES: usize = 32;
+const JUDGMENT_SECTION_BYTES: usize = 32;
+const COUNT_OVERFLOW: u8 = EscalationBrief::MAX_COUNT_PER_KIND + 1;
+
 /// A category of observed change that can be disclosed without source identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangeKind {
@@ -14,6 +19,23 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
+    const ALL: [Self; 5] = [
+        Self::Activity,
+        Self::Availability,
+        Self::Resource,
+        Self::Schedule,
+        Self::WorkContext,
+    ];
+    // Frequent, lower-signal categories yield first. Availability qualifies the
+    // rest of the evidence and is the most useful count to retain.
+    const DROP_ORDER: [Self; 5] = [
+        Self::Activity,
+        Self::WorkContext,
+        Self::Resource,
+        Self::Schedule,
+        Self::Availability,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::Activity => "activity",
@@ -104,6 +126,30 @@ impl EscalationBrief {
         })
     }
 
+    /// Fold any number of already classified observations into fixed-size
+    /// counters. Pass only categories eligible for disclosure. Counts are exact
+    /// through 16 and bucketed as 17+ thereafter. An empty stream means unknown.
+    pub fn from_observations(
+        context: Availability,
+        judgment: Judgment,
+        created_at_ms: TimestampMs,
+        expires_at_ms: TimestampMs,
+        observations: impl IntoIterator<Item = ChangeKind>,
+    ) -> Result<Self, BriefError> {
+        let mut brief = Self::for_current_context(context, judgment, created_at_ms, expires_at_ms)?;
+        let mut counts = [0; ChangeKind::ALL.len()];
+        for kind in observations {
+            let count = &mut counts[kind as usize];
+            *count = (*count + 1).min(COUNT_OVERFLOW);
+        }
+        brief.changes = ChangeKind::ALL
+            .into_iter()
+            .zip(counts)
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        Ok(brief)
+    }
+
     /// Recheck freshness at use. The deadline is exclusive.
     pub fn validate(&self, now_ms: TimestampMs) -> Result<(), BriefError> {
         if !matches!(
@@ -125,28 +171,24 @@ impl EscalationBrief {
     /// Timing stays local. The active disclosure gates also check the resulting line.
     pub fn summary_line(&self, now_ms: TimestampMs) -> Result<String, BriefError> {
         self.validate(now_ms)?;
-        let mut line = String::from("changes=");
-        if self.changes.is_empty() {
-            line.push_str("unknown");
-        }
-        for (index, (kind, count)) in self.changes.iter().enumerate() {
-            if index > 0 {
-                line.push(',');
-            }
-            write!(line, "{}={count}", kind.label()).expect("writing to String is infallible");
-        }
         let context = match self.context {
             Availability::Observed => "observed",
             Availability::TemporarilyUnavailable => "temporarily_unavailable",
             Availability::Unavailable => "unavailable",
         };
-        write!(
-            line,
-            " context={context} judgment={}",
-            self.judgment.label()
-        )
-        .expect("writing to String is infallible");
-        if !TaintSet::allows_plan(|gate| gate.check_text(&line) == Verdict::Allow) {
+        let context = format!("context={context}");
+        let judgment = format!("judgment={}", self.judgment.label());
+        debug_assert!(context.len() <= CONTEXT_SECTION_BYTES);
+        debug_assert!(judgment.len() <= JUDGMENT_SECTION_BYTES);
+        let full_changes = render_changes(&self.changes, &[]);
+        let changes = fit_changes(&self.changes, CHANGE_SECTION_BYTES);
+        let line = format!("{changes} {context} {judgment}");
+        if !TaintSet::allows_plan(|gate| {
+            gate.check_text(&line) == Verdict::Allow
+                && (changes == full_changes
+                    || gate.check_text(&format!("{full_changes} {context} {judgment}"))
+                        == Verdict::Allow)
+        }) {
             return Err(BriefError::DisclosureBlocked);
         }
         Ok(line)
@@ -155,6 +197,56 @@ impl EscalationBrief {
     pub(crate) fn expires_at_ms(&self) -> TimestampMs {
         self.expires_at_ms
     }
+}
+
+fn count_label(count: u8) -> String {
+    if count >= COUNT_OVERFLOW {
+        format!("{COUNT_OVERFLOW}+")
+    } else {
+        count.to_string()
+    }
+}
+
+fn render_changes(changes: &[(ChangeKind, u8)], dropped: &[ChangeKind]) -> String {
+    let mut section = String::from("changes=");
+    if changes.is_empty() {
+        section.push_str("unknown");
+        return section;
+    }
+    let mut omitted = 0;
+    let mut separator = "";
+    for &(kind, count) in changes {
+        if dropped.contains(&kind) {
+            omitted = (omitted + count).min(COUNT_OVERFLOW);
+        } else {
+            write!(
+                section,
+                "{separator}{}={}",
+                kind.label(),
+                count_label(count)
+            )
+            .expect("writing to String is infallible");
+            separator = ",";
+        }
+    }
+    if omitted != 0 {
+        write!(section, "{separator}omitted={}", count_label(omitted))
+            .expect("writing to String is infallible");
+    }
+    section
+}
+
+fn fit_changes(changes: &[(ChangeKind, u8)], budget: usize) -> String {
+    for drop_count in 0..ChangeKind::DROP_ORDER.len() {
+        let section = render_changes(changes, &ChangeKind::DROP_ORDER[..drop_count]);
+        if section.len() <= budget {
+            return section;
+        }
+    }
+    // The shortest valid representation retains the named omission count.
+    let section = render_changes(changes, &ChangeKind::DROP_ORDER);
+    debug_assert!(section.len() <= budget);
+    section
 }
 
 #[must_use]
@@ -286,5 +378,74 @@ mod tests {
         taints.during_plan(|| {
             assert_eq!(brief.summary_line(0), Err(BriefError::DisclosureBlocked));
         });
+    }
+
+    #[test]
+    fn small_observation_stream_keeps_exact_counts_and_canonical_order() {
+        let brief = EscalationBrief::from_observations(
+            Availability::Observed,
+            Judgment::Prioritize,
+            0,
+            10,
+            [
+                ChangeKind::Schedule,
+                ChangeKind::Activity,
+                ChangeKind::Activity,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            brief.summary_line(0).unwrap(),
+            "changes=activity=2,schedule=1 context=observed judgment=prioritize"
+        );
+    }
+
+    #[test]
+    fn overflow_removes_low_priority_categories_and_counts_omitted_observations() {
+        let changes = ChangeKind::ALL.map(|kind| (kind, COUNT_OVERFLOW));
+        for (budget, expected) in [
+            (
+                80,
+                "changes=activity=17+,availability=17+,resource=17+,schedule=17+,work_context=17+",
+            ),
+            (
+                79,
+                "changes=availability=17+,resource=17+,schedule=17+,work_context=17+,omitted=17+",
+            ),
+            (
+                74,
+                "changes=availability=17+,resource=17+,schedule=17+,omitted=17+",
+            ),
+            (49, "changes=availability=17+,schedule=17+,omitted=17+"),
+            (36, "changes=availability=17+,omitted=17+"),
+            (19, "changes=omitted=17+"),
+        ] {
+            assert_eq!(fit_changes(&changes, budget), expected);
+        }
+        let mut changes = changes;
+        changes[0].1 = 4;
+        changes[4].1 = 2;
+        assert_eq!(
+            fit_changes(&changes, CHANGE_SECTION_BYTES),
+            "changes=availability=17+,resource=17+,schedule=17+,omitted=6"
+        );
+    }
+
+    #[test]
+    fn dropping_a_category_does_not_bypass_the_disclosure_gate() {
+        let brief = EscalationBrief::from_observations(
+            Availability::Observed,
+            Judgment::Prioritize,
+            0,
+            10,
+            ChangeKind::ALL.into_iter().cycle().take(100),
+        )
+        .unwrap();
+        assert!(!brief.summary_line(0).unwrap().contains("work_context"));
+        for taint in ["work_context", "omitted"] {
+            TaintSet::new(vec![taint.to_owned()]).during_plan(|| {
+                assert_eq!(brief.summary_line(0), Err(BriefError::DisclosureBlocked));
+            });
+        }
     }
 }
