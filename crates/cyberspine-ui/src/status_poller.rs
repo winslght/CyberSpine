@@ -118,6 +118,7 @@ mod tests {
         escalation_draft: None,
         reviews: None,
         daily_focus: None,
+        screen: None,
     };
 
     fn unexpected_dismissal(_: ReviewDismissal) -> DismissalStatus {

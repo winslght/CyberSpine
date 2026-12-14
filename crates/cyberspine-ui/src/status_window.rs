@@ -4,6 +4,7 @@ mod review;
 
 pub use review::ReviewInteraction;
 
+use cyberspine_sensing::screen::{ScreenReason, ScreenStatus};
 use std::time::{Duration, Instant};
 
 use crate::confirmation::card::feed::{
@@ -33,6 +34,7 @@ pub struct StatusWindowInput {
     pub reviews: Option<Vec<ReviewFeedItem>>,
     /// `None` means the summary is unavailable or the read failed. `NoData` is a successful read.
     pub daily_focus: Option<DailyFocusInput>,
+    pub screen: Option<ScreenStatus>,
 }
 
 impl StatusWindowInput {
@@ -43,6 +45,7 @@ impl StatusWindowInput {
             || self.escalation_draft.is_some()
             || self.reviews.is_some()
             || self.daily_focus.is_some()
+            || self.screen.is_some()
     }
 }
 
@@ -124,6 +127,47 @@ impl StatusWindowSource {
         }
     }
 
+    pub fn screen_lines(&self, now: Instant) -> Vec<String> {
+        let status = self.fresh_until(now).and(self.input.screen.as_ref());
+        let message = match status {
+            None => "暂时无法读取驻留端的屏幕摘要。",
+            Some(ScreenStatus::Disabled) => "屏幕感知未启用。",
+            Some(ScreenStatus::Waiting) => "暂无屏幕摘要，等待前台窗口或内容变化。",
+            Some(ScreenStatus::Unavailable { reason }) => screen_reason(*reason),
+            Some(ScreenStatus::Observed { summary, .. }) => {
+                let application = summary.application.as_deref().unwrap_or("应用未知");
+                let title = summary.title.as_deref().unwrap_or("无可读窗口标题");
+                let mut lines = vec![format!("{application} · {title}")];
+                if summary.controls.is_empty() {
+                    lines.push(
+                        if summary.partial {
+                            "本次扫描尚未读到可见控件。"
+                        } else {
+                            "应用未报告可见控件。"
+                        }
+                        .into(),
+                    );
+                } else {
+                    let types = summary
+                        .controls
+                        .iter()
+                        .map(|(kind, count)| format!("{} {count}", kind.label()))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    lines.push(types);
+                }
+                if !summary.fragments.is_empty() {
+                    lines.push(summary.fragments.join(" · "));
+                }
+                if summary.partial {
+                    lines.push("本次仅取得部分窗口结构。".into());
+                }
+                return lines;
+            }
+        };
+        vec![message.into()]
+    }
+
     pub fn situation(&self, now: Instant) -> SituationView {
         match (self.connection(now), self.input.situation) {
             (ConnectionStatus::Connected, Some(_))
@@ -198,6 +242,21 @@ impl StatusWindowSource {
     }
 }
 
+fn screen_reason(reason: ScreenReason) -> &'static str {
+    match reason {
+        ScreenReason::SessionLocked => "Windows 会话已锁定。",
+        ScreenReason::SessionUnknown => "无法确认 Windows 会话已解锁。",
+        ScreenReason::ResidentPaused => "驻留感知已暂停。",
+        ScreenReason::ResidentUnavailable => "驻留感知暂不可用。",
+        ScreenReason::NoForeground => "暂无可读取的前台窗口。",
+        ScreenReason::UiaUnavailable => "Windows UI Automation 不可用。",
+        ScreenReason::WindowUnreadable => "当前窗口的 UI Automation 提供程序暂不可读。",
+        ScreenReason::EventHookUnavailable => "无法订阅 Windows 窗口事件。",
+        ScreenReason::WorkerUnavailable => "屏幕感知线程不可用。",
+        ScreenReason::LedgerUnavailable => "屏幕感知本地账本不可用。",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +278,46 @@ mod tests {
         daily_counts: DailyFocusCountsInput::Unknown,
         weekly_counts: WeeklyFocusCountsInput::Unknown,
     };
+
+    #[test]
+    fn screen_section_distinguishes_disabled_waiting_unavailable_and_stale() {
+        use cyberspine_sensing::screen::{ControlKind, ScreenSummary};
+
+        let now = Instant::now();
+        let mut summary = ScreenSummary::start(Some("sample.exe"), "Sample window".chars());
+        summary.add_control(ControlKind::Text);
+        summary.add_fragment(ControlKind::Text, "Visible label".chars());
+        let input = |screen| {
+            StatusWindowSource::received(
+                StatusWindowInput {
+                    screen: Some(screen),
+                    ..Default::default()
+                },
+                now,
+            )
+        };
+        assert_eq!(
+            input(ScreenStatus::Disabled).screen_lines(now),
+            ["屏幕感知未启用。"]
+        );
+        assert!(input(ScreenStatus::Waiting).screen_lines(now)[0].contains("暂无"));
+        assert!(
+            input(ScreenStatus::Unavailable {
+                reason: ScreenReason::WindowUnreadable
+            })
+            .screen_lines(now)[0]
+                .contains("暂不可读")
+        );
+        let observed = input(ScreenStatus::Observed { at_ms: 1, summary });
+        assert_eq!(
+            observed.screen_lines(now),
+            ["sample.exe · Sample window", "文本 1", "Visible label"]
+        );
+        assert_eq!(
+            observed.screen_lines(now + STATUS_FRESHNESS_WINDOW),
+            ["暂时无法读取驻留端的屏幕摘要。"]
+        );
+    }
 
     #[test]
     fn weekly_counts_distinguish_missing_no_data_and_recorded_days() {

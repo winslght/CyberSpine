@@ -8,6 +8,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(windows)]
+pub mod screen;
+
 mod connectivity_power;
 pub use connectivity_power::{
     BatteryLevelBucket, ConnectivityPowerSnapshot, PowerSource, poll_connectivity_power,

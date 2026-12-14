@@ -159,6 +159,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         control: None,
         review_feed: None,
         daily_focus: None,
+        screen_status: None,
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,
@@ -453,6 +454,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         control: None,
         review_feed: None,
         daily_focus: None,
+        screen_status: None,
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,
@@ -707,6 +709,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         control: None,
         review_feed: None,
         daily_focus: None,
+        screen_status: None,
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,
@@ -739,6 +742,62 @@ fn ask_is_ui_only_capped_and_panic_safe() {
     assert_eq!(
         server.audit.lock().unwrap().verify_audit_chain().unwrap(),
         8
+    );
+}
+
+#[test]
+fn screen_status_frames_require_the_ui_role_and_token() {
+    use cyberspine_sensing::screen::ScreenSummary;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Projection(AtomicUsize);
+
+    impl ScreenStatusProvider for Projection {
+        fn screen_status(&self) -> Option<ScreenStatus> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(ScreenStatus::Observed {
+                summary: ScreenSummary::start(Some("sample.exe"), "Local title".chars()),
+                at_ms: 10,
+            })
+        }
+    }
+
+    let (server, incoming) = concurrent_server();
+    let projection = Arc::new(Projection::default());
+    let server = server.with_screen_status_provider(projection.clone());
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let (events, replies) = mpsc::channel();
+    for (role, token) in [
+        (Role::Mcp, [1; 32]),
+        (Role::Ui, [1; 32]),
+        (Role::Ui, [2; 32]),
+    ] {
+        let request = Request {
+            token,
+            method: SCREEN_STATUS_METHOD.into(),
+            ..sensor_request()
+        };
+        incoming
+            .send((role, Connection::new(Some(request), &events)))
+            .unwrap();
+        server.serve_one(&agent.provider()).unwrap();
+        let event = replies.recv().unwrap();
+        if token == [2; 32] {
+            let View::ScreenStatus(ScreenStatus::Observed { summary, .. }) =
+                connection_reply(event)
+            else {
+                panic!("expected a local screen summary");
+            };
+            assert_eq!(summary.title.as_deref(), Some("Local title"));
+        } else {
+            assert!(matches!(event, ConnectionEvent::Closed(bytes) if bytes.is_empty()));
+        }
+    }
+    assert_eq!(projection.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        server.audit.lock().unwrap().verify_audit_chain().unwrap(),
+        3
     );
 }
 

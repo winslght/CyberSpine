@@ -1,7 +1,7 @@
 use super::{PollSource, PollUnavailable, elapsed_idle_seconds};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
-    Foundation::CloseHandle,
+    Foundation::{CloseHandle, HWND},
     System::{
         RemoteDesktop::*,
         SystemInformation::GetTickCount,
@@ -18,7 +18,9 @@ pub struct WindowsPollSource;
 
 impl PollSource for WindowsPollSource {
     fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
-        foreground_basename().ok_or(PollUnavailable::TemporarilyUnavailable)
+        ForegroundWindow::current()
+            .and_then(|window| window.process_basename())
+            .ok_or(PollUnavailable::TemporarilyUnavailable)
     }
 
     fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
@@ -40,41 +42,56 @@ pub(super) fn idle_seconds() -> Result<u32, PollUnavailable> {
     }
 }
 
-fn foreground_basename() -> Option<String> {
-    let mut pid = 0;
-    // SAFETY: HWND is borrowed. Win32 writes a PID only through the live slot.
-    let hwnd = unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
-            return None;
-        }
-        hwnd
-    };
-    let mut path = vec![0u16; 32_768];
-    let mut len = path.len() as u32;
-    // SAFETY: The process handle is closed once on every path after opening.
-    // The query writes at most len UTF-16 units to the live buffer.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let queried = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-        let mut current_pid = 0;
-        let still_foreground = queried != 0
-            && GetForegroundWindow() == hwnd
-            && GetWindowThreadProcessId(hwnd, &mut current_pid) != 0
-            && current_pid == pid;
-        let closed = CloseHandle(process);
-        if !still_foreground || closed == 0 {
-            return None;
-        }
+/// One foreground identity, shared by the desktop poll and screen extraction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ForegroundWindow {
+    hwnd: HWND,
+    pid: u32,
+}
+
+impl ForegroundWindow {
+    pub fn current() -> Option<Self> {
+        let mut pid = 0;
+        // SAFETY: HWND is borrowed and the PID slot is writable.
+        let hwnd = unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
+                return None;
+            }
+            hwnd
+        };
+        Some(Self { hwnd, pid })
     }
-    let basename = path
-        .get(..len as usize)?
-        .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
-        .next()?;
-    String::from_utf16(basename).ok()
+
+    pub fn handle(self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn is_current(self) -> bool {
+        Self::current() == Some(self)
+    }
+
+    pub fn process_basename(self) -> Option<String> {
+        let mut path = vec![0u16; 32_768];
+        let mut len = path.len() as u32;
+        // SAFETY: the process handle is closed once. The output slice is sized by len.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.pid);
+            if process.is_null() {
+                return None;
+            }
+            let queried = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+            let closed = CloseHandle(process);
+            if queried == 0 || closed == 0 || !self.is_current() {
+                return None;
+            }
+        }
+        let basename = path
+            .get(..len as usize)?
+            .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+            .next()?;
+        String::from_utf16(basename).ok()
+    }
 }
 
 /// Return lock state for the calling session only when it is active.

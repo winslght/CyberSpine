@@ -134,7 +134,7 @@ fn resident_args(
 }
 
 #[cfg(windows)]
-fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
+pub(super) fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
     use std::{fs, os::windows::fs::MetadataExt, path::Path};
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -247,6 +247,7 @@ mod tests {
         assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
         assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
+        assert!(!parsed.sense_screen);
     }
 
     #[test]
@@ -260,6 +261,7 @@ mod tests {
             r"C:\My Data\Daily Counts",
             "--sense-wifi",
             "--sense-power",
+            "--sense-screen",
             "--approve-deepseek-brief",
             "observed",
             "--workspace",
@@ -272,6 +274,14 @@ mod tests {
         assert_eq!(&actual[4..], &options);
         let parsed = Options::parse(&actual[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
         assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(false)));
+        assert!(parsed.sense_screen);
+        let mut disabled = actual;
+        disabled.push("--no-sense-screen".into());
+        assert!(
+            !Options::parse(&disabled[2..], WINDOWS_ENDPOINT_FLAG)
+                .unwrap()
+                .sense_screen
+        );
     }
 
     #[test]

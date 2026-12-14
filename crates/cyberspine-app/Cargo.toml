@@ -19,11 +19,13 @@ cyberspine-disclosure = { path = "../cyberspine-disclosure" }
 cyberspine-journal = { path = "../cyberspine-journal" }
 cyberspine-localmodel = { path = "../cyberspine-localmodel" }
 cyberspine-policy = { path = "../cyberspine-policy" }
+cyberspine-sensing = { path = "../cyberspine-sensing" }
 cyberspine-sensing-win = { path = "../cyberspine-sensing-win" }
 cyberspine-topbrain = { path = "../cyberspine-topbrain" }
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+cyberspine-store = { path = "../cyberspine-store" }
 getrandom = "0.4.4"
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console",

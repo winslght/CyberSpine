@@ -12,6 +12,7 @@ test-support = []
 [dependencies]
 cyberspine-agent = { path = "../cyberspine-agent" }
 cyberspine-core = { path = "../cyberspine-core" }
+cyberspine-sensing = { path = "../cyberspine-sensing" }
 cyberspine-store = { path = "../cyberspine-store" }
 cyberspine-mcp = { path = "../cyberspine-mcp" }
 cyberspine-ui = { path = "../cyberspine-ui" }
