@@ -52,6 +52,24 @@ impl Drop for LocalAllocation {
     }
 }
 
+/// Read the user SID from this process's primary access token.
+pub fn current_user_sid() -> io::Result<String> {
+    let mut sid_string = null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle for this process.
+    with_process_user(unsafe { GetCurrentProcess() }, |sid| {
+        // SAFETY: the callback borrows a live SID and sid_string is writable.
+        if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })?;
+    let _sid_string = LocalAllocation(sid_string.cast());
+    // SAFETY: ConvertSidToStringSidW returned a NUL-terminated SID string.
+    Ok(unsafe { copy_wide(sid_string) }
+        .to_string_lossy()
+        .into_owned())
+}
+
 struct PrivateAcl {
     descriptor: LocalAllocation,
     owner: PSID,
@@ -59,19 +77,8 @@ struct PrivateAcl {
 
 impl PrivateAcl {
     fn current_user() -> io::Result<Self> {
-        let mut sid_string = null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle for this process.
-        with_process_user(unsafe { GetCurrentProcess() }, |sid| {
-            // SAFETY: the callback borrows a live SID and sid_string is writable.
-            if unsafe { ConvertSidToStringSidW(sid, &mut sid_string) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })?;
-        let _sid_string = LocalAllocation(sid_string.cast());
-        // SAFETY: ConvertSidToStringSidW returned a NUL-terminated SID string.
-        let sid = unsafe { copy_wide(sid_string) };
-        let sddl: Vec<_> = format!("O:{0}D:P(A;;FA;;;{0})", sid.to_string_lossy())
+        let sid = current_user_sid()?;
+        let sddl: Vec<_> = format!("O:{sid}D:P(A;;FA;;;{sid})")
             .encode_utf16()
             .chain([0])
             .collect();

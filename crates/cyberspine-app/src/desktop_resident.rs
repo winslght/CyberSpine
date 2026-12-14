@@ -61,6 +61,40 @@ struct Options {
     deepseek_approval: Option<Availability>,
 }
 
+enum BindError {
+    AlreadyRunning,
+    PrivateEndpoint,
+    #[cfg(windows)]
+    Provisioning,
+    #[cfg(windows)]
+    UiPublication(std::io::Error),
+}
+
+impl BindError {
+    fn report(self) -> ExitCode {
+        match self {
+            Self::AlreadyRunning => {
+                eprintln!("Local agent already running");
+                #[cfg(windows)]
+                return ExitCode::from(crate::launcher::ALREADY_RUNNING);
+            }
+            Self::PrivateEndpoint => eprintln!("Cannot bind private IPC endpoint"),
+            #[cfg(windows)]
+            Self::Provisioning => {
+                eprintln!("Cannot read IPC provisioning from the trusted launcher");
+            }
+            #[cfg(windows)]
+            Self::UiPublication(error) => {
+                eprintln!(
+                    "Cannot publish desktop resident Ui token ({})",
+                    error.kind()
+                );
+            }
+        }
+        ExitCode::FAILURE
+    }
+}
+
 impl Options {
     fn parse(args: &[String]) -> Option<Self> {
         #[cfg(unix)]
@@ -139,10 +173,7 @@ pub fn serve(args: &[String]) -> ExitCode {
     };
     let server = match bind(&options.endpoint) {
         Ok(server) => server,
-        Err(message) => {
-            eprintln!("{message}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return error.report(),
     };
     #[cfg(windows)]
     let (server, _published_ui_token) = server;
@@ -156,10 +187,10 @@ pub fn serve(args: &[String]) -> ExitCode {
 }
 
 #[cfg(unix)]
-fn bind(dir: &str) -> Result<cyberspine_ipc::Server, &'static str> {
+fn bind(dir: &str) -> Result<cyberspine_ipc::Server, BindError> {
     cyberspine_ipc::Server::bind(dir.as_ref()).map_err(|error| match error.kind() {
-        std::io::ErrorKind::AddrInUse => "Local agent already running",
-        _ => "Cannot bind private IPC endpoint",
+        std::io::ErrorKind::AddrInUse => BindError::AlreadyRunning,
+        _ => BindError::PrivateEndpoint,
     })
 }
 
@@ -169,38 +200,50 @@ fn bind(
 ) -> Result<
     (
         cyberspine_ipc::windows::Server,
-        Option<cyberspine_ipc::windows::PublishedUiToken>,
+        cyberspine_ipc::windows::PublishedUiToken,
     ),
-    &'static str,
+    BindError,
 > {
     use cyberspine_ipc::windows::{BindPipeError, Server, publish_ui_token};
-    use std::io::{IsTerminal, Read, Write, stderr, stdin};
+    use std::io::{IsTerminal, stdin};
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
-    let mut input = stdin().lock();
-    let mut mcp = [0; 32];
-    let mut ui = [0; 32];
-    if input.is_terminal()
-        || input.read_exact(&mut mcp).is_err()
-        || input.read_exact(&mut ui).is_err()
-    {
-        return Err("Cannot read IPC provisioning from the trusted launcher");
+    let input = stdin().lock();
+    if input.is_terminal() {
+        return Err(BindError::Provisioning);
     }
+    let [mcp, ui] =
+        crate::launcher::read_provisioning(input).map_err(|_| BindError::Provisioning)?;
     let server = Server::bind_desktop_pipe(sid, mcp, ui).map_err(|error| match error {
-        BindPipeError::AlreadyRunning(_) => "Local agent already running",
-        BindPipeError::Io(_) => "Cannot bind private IPC endpoint",
+        BindPipeError::AlreadyRunning(_) if resident_is_running() => BindError::AlreadyRunning,
+        _ => BindError::PrivateEndpoint,
     })?;
-    let published_ui_token = match publish_ui_token(&ui) {
-        Ok(guard) => Some(guard),
-        Err(error) => {
-            let _ = writeln!(
-                stderr().lock(),
-                "Cannot publish desktop resident Ui token ({}). Continuing to serve.",
-                error.kind()
-            );
-            None
+    // Fresh tokens give each launch different pipe names. The per-user discovery
+    // lock is the single-owner gate for a discoverable desktop resident.
+    let published_ui_token = publish_ui_token(&ui).map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && resident_is_running() {
+            BindError::AlreadyRunning
+        } else {
+            BindError::UiPublication(error)
         }
-    };
+    })?;
     Ok((server, published_ui_token))
+}
+
+#[cfg(windows)]
+fn resident_is_running() -> bool {
+    use cyberspine_ipc::{
+        Role,
+        windows::{Client, read_ui_token, resident_image_verifier},
+    };
+
+    let Ok(token) = read_ui_token() else {
+        return false;
+    };
+    let Ok(verify) = std::env::current_exe().and_then(resident_image_verifier) else {
+        return false;
+    };
+    Client::open_pipe(Role::Ui, token, verify).probe()
 }
 
 type Host = ResidentController<Vec<DropAudit>>;
