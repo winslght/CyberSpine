@@ -13,6 +13,11 @@ impl FocusCountBucket {
     pub fn from_capped_count(count: u8) -> Option<Self> {
         (count <= Self::CAP).then_some(Self(count))
     }
+
+    /// Validate a source that reports the cap flag separately from the count.
+    pub fn from_count_and_cap(count: u8, capped: bool) -> Option<Self> {
+        Self::from_capped_count(count).filter(|bucket| (bucket.0 == Self::CAP) == capped)
+    }
 }
 
 impl fmt::Display for FocusCountBucket {

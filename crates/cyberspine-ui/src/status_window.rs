@@ -117,6 +117,7 @@ mod tests {
     use crate::confirmation::ActionKind;
     use crate::confirmation::card::CardStatus;
     use crate::confirmation::card::feed::{ReviewItemId, ReviewRemainingBucket};
+    use crate::daily_focus::{DailyFocusCountBucket, DailyFocusCountsInput};
     use crate::resident_status::{
         DraftAbsenceReason, LastEpisodeKind, PendingProposalBucket, PerceptionFreshness,
         ResidentState,
@@ -128,6 +129,7 @@ mod tests {
         last_episode: LastEpisodeKind::Fact,
         perception_freshness: PerceptionFreshness::Unknown,
         draft_absence_reason: DraftAbsenceReason::Unknown,
+        daily_counts: DailyFocusCountsInput::Unknown,
     };
 
     #[test]
@@ -136,6 +138,11 @@ mod tests {
         let input = ResidentStatusInput {
             perception_freshness: PerceptionFreshness::Stale,
             draft_absence_reason: DraftAbsenceReason::Expired,
+            daily_counts: DailyFocusCountsInput::Recorded {
+                sensed: DailyFocusCountBucket::from_count_and_cap(99, true).unwrap(),
+                quiet: DailyFocusCountBucket::from_count_and_cap(98, false).unwrap(),
+                escalated: DailyFocusCountBucket::from_count_and_cap(0, false).unwrap(),
+            },
             ..STATUS
         };
         let source = StatusWindowSource::received(
@@ -161,6 +168,20 @@ mod tests {
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[4],
             "草案 · 未连接"
+        );
+        assert_eq!(
+            source
+                .resident(now, FluentTheme::Light)
+                .daily_counts_line
+                .text,
+            "今天记录到感知99+轮、安静98次、升级0次。"
+        );
+        assert_eq!(
+            source
+                .resident(deadline, FluentTheme::Light)
+                .daily_counts_line
+                .text,
+            "暂时无法读取今天的计数。"
         );
     }
 
@@ -188,6 +209,13 @@ mod tests {
         assert_eq!(
             empty.resident(received_at, FluentTheme::Light).lines[0],
             "连接状态 · 未连接"
+        );
+        assert_eq!(
+            empty
+                .resident(received_at, FluentTheme::Light)
+                .daily_counts_line
+                .text,
+            "暂时无法读取今天的计数。"
         );
         assert_eq!(
             unavailable.resident(received_at, FluentTheme::Light).lines[0],

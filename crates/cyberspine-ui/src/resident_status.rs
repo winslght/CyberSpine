@@ -1,5 +1,6 @@
 //! Portable view model for the first window's resident status card.
 
+use crate::daily_focus::{DailyFocusCountsInput, DailyFocusCountsLine, daily_focus_counts_line};
 use crate::fluent_tokens::{FluentTheme, FluentTokens, Rgba};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub struct ResidentStatusInput {
     pub last_episode: LastEpisodeKind,
     pub perception_freshness: PerceptionFreshness,
     pub draft_absence_reason: DraftAbsenceReason,
+    pub daily_counts: DailyFocusCountsInput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,11 +67,12 @@ pub struct ResidentStatusColors {
     pub accent: Rgba,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentStatusCard {
     pub title: &'static str,
     /// Resident state, requests awaiting review, latest activity, perception freshness, and draft availability.
     pub lines: [&'static str; 5],
+    pub daily_counts_line: DailyFocusCountsLine,
     pub colors: ResidentStatusColors,
 }
 
@@ -120,6 +123,9 @@ impl ResidentStatusCard {
         Self {
             title: "常驻服务状态",
             lines,
+            daily_counts_line: daily_focus_counts_line(
+                input.map(|status| status.daily_counts).unwrap_or_default(),
+            ),
             colors: ResidentStatusColors {
                 surface: palette.card,
                 text: palette.text_primary,
@@ -133,6 +139,7 @@ impl ResidentStatusCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daily_focus::{DailyFocusCountBucket, DailyFocusCountsKind};
 
     const EMPTY: ResidentStatusInput = ResidentStatusInput {
         state: ResidentState::Running,
@@ -140,6 +147,7 @@ mod tests {
         last_episode: LastEpisodeKind::None,
         perception_freshness: PerceptionFreshness::Unknown,
         draft_absence_reason: DraftAbsenceReason::Unknown,
+        daily_counts: DailyFocusCountsInput::Unknown,
     };
 
     #[test]
@@ -157,6 +165,8 @@ mod tests {
                     "草案 · 未连接",
                 ]
             );
+            assert_eq!(card.daily_counts_line.kind, DailyFocusCountsKind::Unknown);
+            assert_eq!(card.daily_counts_line.text, "暂时无法读取今天的计数。");
         }
     }
 
@@ -246,6 +256,41 @@ mod tests {
                 ResidentStatusCard::project(Some(input), FluentTheme::Light).lines[4],
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn daily_counts_distinguish_unknown_no_data_and_recorded_zeros() {
+        let zero = DailyFocusCountBucket::from_capped_count(0).unwrap();
+        for (daily_counts, kind, text) in [
+            (
+                DailyFocusCountsInput::default(),
+                DailyFocusCountsKind::Unknown,
+                "暂时无法读取今天的计数。",
+            ),
+            (
+                DailyFocusCountsInput::NoData,
+                DailyFocusCountsKind::NoData,
+                "今天暂无记录。",
+            ),
+            (
+                DailyFocusCountsInput::Recorded {
+                    sensed: zero,
+                    quiet: zero,
+                    escalated: zero,
+                },
+                DailyFocusCountsKind::Recorded,
+                "今天记录到感知0轮、安静0次、升级0次。",
+            ),
+        ] {
+            let input = ResidentStatusInput {
+                daily_counts,
+                ..EMPTY
+            };
+            let line =
+                ResidentStatusCard::project(Some(input), FluentTheme::Light).daily_counts_line;
+            assert_eq!(line.kind, kind);
+            assert_eq!(line.text, text);
         }
     }
 

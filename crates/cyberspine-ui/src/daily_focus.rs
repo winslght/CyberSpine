@@ -6,11 +6,12 @@ pub use crate::focus_counts::{
 };
 
 /// Evidence available for today's recorded activity counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DailyFocusCountsInput {
     /// The source reported no records for the day.
     NoData,
     /// The counts could not be obtained.
+    #[default]
     Unknown,
     Recorded {
         sensed: DailyFocusCountBucket,
@@ -184,6 +185,16 @@ mod tests {
     #[test]
     fn daily_count_bucket_rejects_values_above_the_source_cap() {
         assert_eq!(DailyFocusCountBucket::from_capped_count(100), None);
+    }
+
+    #[test]
+    fn daily_count_bucket_requires_the_cap_flag_to_match_the_count() {
+        for (count, capped) in [(0, true), (98, true), (99, false), (100, true)] {
+            assert_eq!(
+                DailyFocusCountBucket::from_count_and_cap(count, capped),
+                None
+            );
+        }
     }
 
     #[test]
