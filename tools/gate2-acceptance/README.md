@@ -1,26 +1,20 @@
 # 门槛 2 PC 验收
 
-使用已包含任务 238 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装、已登记的测试工作区和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
+使用已包含任务 242 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
 
-先正常退出已有托盘及常驻。在安装目录的命令提示符中运行下列命令，将示例目录换成已存在的绝对目录。批准轮次要求在启动后 5 分钟内切换前台应用。
-
-```bat
-cyberspine-tray.exe --approve-deepseek-judgement unavailable --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace"
-```
-
-这条托盘命令用于验证参数转发。托盘托管常驻默认关闭 Wi-Fi 和电源感知，因此申报 `unavailable`。现有判断门槛要求 Wi-Fi 和电源状态均已知，托盘命令无法完成下列判断和执行验收。
-
-如果验收配置已获准启用这两项感知，可用同一构建的控制台版 `cyberspine.exe` 验收常驻流程。保持 Wi-Fi 已连接，使用相同的启动命令重启，并在每次启动后的 5 分钟内切换前台应用。
+先正常退出已有托盘及常驻。使用已配置 `DEEPSEEK_API_KEY` 的命令提示符，进入安装目录后运行下列命令，将示例目录换成已存在的本地绝对目录。`--workspace` 为本次常驻登记一个测试工作区。保持 Wi-Fi 已连接，在每次启动常驻后的 5 分钟内切换前台应用。
 
 ```bat
-cyberspine.exe --launch --sense-wifi --sense-power --approve-deepseek-judgement observed --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace" 2>>"%LOCALAPPDATA%\CyberSpine\logs\resident.log"
+cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement observed --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace"
 ```
 
-等手动启动的常驻连通后，再运行同目录的 `cyberspine-tray.exe`。可通过托盘打开状态窗口，也可直接运行同目录的 `cyberspine-ui-preview.exe`。合成点击托盘无效。请真人操作托盘，批准须由真人在状态窗口内点击，或在窗口内用键盘激活「批准」。
+两个感知开关均需显式传入。若 Wi-Fi 或电源状态无法观测而使上下文未知，触发的轮次会在 `resident.log` 中记录 `ContextBlocked`，且不调用 DeepSeek。若已明确判定离线，则记录 `Offline`。
+
+等托盘托管的常驻连通后，通过托盘打开状态窗口，也可直接运行同目录的 `cyberspine-ui-preview.exe`。请真人操作托盘，批准须由真人在状态窗口内点击，或在窗口内用键盘激活「批准」。
 
 ## 六步验收
 
-1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
+1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认本地席位是否升级、顶层席位是否建议确认。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
 
    ```powershell
    .\tools\gate2-acceptance\Check-Gate2.ps1
@@ -35,7 +29,7 @@ cyberspine.exe --launch --sense-wifi --sense-power --approve-deepseek-judgement 
    ```
 
 5. **重启常驻后回读。** 正常停止并重启常驻，沿用原审批数据库和启动参数。重开状态窗口，「最近执行回执」应显示第 3 步相同的 UTC 时间和结果，资源管理器没有新增打开请求。沿用第 1 步基线重跑第 4 步命令，仍为 `delta=1`。若回执未回读，先看窗口反馈，并检查 `resident.log` 的 `Cannot open workspace review ledger`；若重启未连通，查看 `tray.log` 的 `Resident stopped:` 或 `Startup timed out waiting for authenticated resident IPC`。
-6. **忽略后核对没有执行。** 等冷却结束并再次触发卡片，点「忽略」。应看到忽略反馈，卡片退出待确认列表，资源管理器没有新增打开请求，回执列表没有新增记录。继续沿用第 1 步基线重跑第 4 步命令，仍为 `delta=1`。若计数变化，检查 `resident.log` 新增的 `action=action_executed` 或 `action=action_failed` 行；忽略的确认与冷却反馈在状态窗口查看。
+6. **忽略后核对没有执行。** 等任何冷却结束。在第 5 步新常驻的 5 分钟窗口内触发第二张卡片，点「忽略」。每次启动只授权一轮，若该轮已用完或超时，先用同一条托盘命令重新启动。应看到忽略反馈，卡片退出待确认列表，资源管理器没有新增打开请求，回执列表没有新增记录。继续沿用第 1 步基线重跑第 4 步命令，仍为 `delta=1`。若计数变化，检查 `resident.log` 新增的 `action=action_executed` 或 `action=action_failed` 行。忽略的确认与冷却反馈在状态窗口查看。
 
 ## 读脚本结果
 
