@@ -22,9 +22,7 @@ fn ui_client() -> Option<Client> {
     // Rediscover for each request so a resident restart can rotate the token.
     let token = read_ui_token().ok()?;
     // The host and resident are installed together in a trusted directory.
-    let image = std::env::current_exe()
-        .ok()?
-        .with_file_name("cyberspine.exe");
+    let image = super::sibling_resident(&std::env::current_exe().ok()?);
     let verify = resident_image_verifier(image).ok()?;
     Some(Client::open_pipe(Role::Ui, token, verify))
 }

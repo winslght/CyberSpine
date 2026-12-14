@@ -7,6 +7,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
+    process::Child,
     ptr::null,
 };
 
@@ -33,7 +34,7 @@ use windows_sys::{
 
 use crate::status_window::launch_command;
 
-pub(super) fn open(image: &Path) -> io::Result<()> {
+pub(super) fn open(image: &Path, job: &super::lifecycle::ProcessJob) -> io::Result<Option<Child>> {
     // Serialize the check and spawn across tray hosts in this Windows session.
     // SAFETY: the UTF-16 name is NUL-terminated; attributes may be NULL.
     let lock = unsafe { CreateMutexW(null(), 0, w!(r"Local\CyberSpine.StatusWindowLaunch")) };
@@ -45,14 +46,14 @@ pub(super) fn open(image: &Path) -> io::Result<()> {
     // SAFETY: the mutex handle is live. A zero timeout keeps the tray responsive.
     match unsafe { WaitForSingleObject(lock.as_raw_handle(), 0) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => {}
-        WAIT_TIMEOUT => return Ok(()),
+        WAIT_TIMEOUT => return Ok(None),
         _ => return Err(io::Error::last_os_error()),
     }
     let result = already_running(image).and_then(|running| {
-        if !running {
-            launch_command(image).spawn()?;
+        if running {
+            return Ok(None);
         }
-        Ok(())
+        job.spawn(&mut launch_command(image)).map(Some)
     });
     // SAFETY: this thread acquired the mutex and releases it before closing.
     unsafe { ReleaseMutex(lock.as_raw_handle()) };

@@ -2,6 +2,7 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
+    process::Child,
     ptr::{null, null_mut},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -19,7 +20,10 @@ use tray_icon::{
 };
 use windows_sys::Win32::{
     Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
-    System::Threading::{CreateEventW, INFINITE, SetEvent},
+    System::{
+        Environment::GetEnvironmentVariableW,
+        Threading::{CreateEventW, INFINITE, SetEvent},
+    },
     UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
         PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
@@ -34,18 +38,60 @@ use crate::{
     status::{DraftBucket, ResidentBucket},
 };
 
-use super::{create_icon, status_window};
+use super::{
+    create_icon, diagnostics,
+    lifecycle::{self, ProcessJob},
+    status_window,
+};
 
 const PAUSING_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const STARTUP_WAIT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Runs the standalone host on its Windows message-loop thread until the tray quits.
-pub fn run() -> Result<()> {
-    // Same installation convention as the desktop status client.
-    let tray_image = std::env::current_exe()?;
-    let image = resident_launch::sibling_launcher(&tray_image);
-    let window_image = crate::status_window::sibling_of(&tray_image);
+pub(super) fn run(tray_image: &Path, duplicate: &OwnedHandle) -> Result<()> {
+    let log = diagnostics::open("tray.log")
+        .map_err(|error| format!("Cannot open tray.log ({})", error.kind()))?;
+    let job = ProcessJob::new()
+        .map_err(|error| format!("Cannot create desktop process job ({})", error.kind()))?;
+    let image = resident_launch::sibling_launcher(tray_image);
+    let window_image = crate::status_window::sibling_of(tray_image);
+    // SAFETY: the name is NUL-terminated. A zero-size query copies no key data.
+    let key_configured =
+        unsafe { GetEnvironmentVariableW(windows_sys::w!("DEEPSEEK_API_KEY"), null_mut(), 0) > 1 };
+    let deepseek = if key_configured {
+        "DeepSeek · 已配置，连接未验证"
+    } else {
+        "DeepSeek · 未连接（未配置密钥）"
+    };
+    diagnostics::record(&log, format_args!("Tray starting. {deepseek}"));
+    if !window_image.is_file() {
+        diagnostics::record(
+            &log,
+            format_args!("Missing sibling cyberspine-ui-preview.exe"),
+        );
+    }
+    let start = || {
+        let resident_log = diagnostics::open("resident.log").map_err(|error| {
+            diagnostics::record(
+                &log,
+                format_args!("Cannot open resident.log ({})", error.kind()),
+            );
+            "重试启动常驻（无法打开 resident.log）"
+        })?;
+        job.resident(&image, &resident_log).map_err(|error| {
+            diagnostics::record(
+                &log,
+                format_args!("Cannot start sibling cyberspine.exe ({})", error.kind()),
+            );
+            match error.kind() {
+                io::ErrorKind::NotFound => "重试启动常驻（缺少同目录 cyberspine.exe）",
+                io::ErrorKind::PermissionDenied => "重试启动常驻（启动或进程管理被拒绝）",
+                _ => "重试启动常驻（无法启动程序，请查看日志）",
+            }
+        })
+    };
     let latest = Arc::new(Mutex::new((
         StatusRead {
             evidence: StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown),
@@ -68,15 +114,17 @@ pub fn run() -> Result<()> {
     let initial_launch = launch.entry(initial_read.launch_availability(now));
     let launch_item = MenuItem::new(initial_launch.0, initial_launch.1, None);
     let mut registration = RunEntry {
-        tray: &tray_image,
+        tray: tray_image,
         launcher: &image,
     };
     let mut autostart = AutostartMenu::read(&registration, None);
     let (autostart_label, click) = autostart.row();
     let autostart_item = MenuItem::new(autostart_label, true, None);
     let displayed_autostart_click = Arc::new(Mutex::new(click));
+    let provider_item = MenuItem::new(deepseek, false, None);
     let menu = Menu::with_items(&[
         &status_item,
+        &provider_item,
         &control_item,
         &launch_item,
         &autostart_item,
@@ -96,18 +144,32 @@ pub fn run() -> Result<()> {
         let latest = Arc::clone(&latest);
         let refreshed = Arc::clone(&refreshed);
         let image = image.clone();
+        let log = log.try_clone()?;
         move || {
             let mut request = None;
             let mut notice = None;
+            let mut last_control = None;
             loop {
                 if let Some(request) = request.take() {
                     let reply = connect(&image)
                         .ok()
                         .and_then(|client| client.set_control_target(request));
+                    diagnostics::record(
+                        &log,
+                        format_args!("Resident control {:?}: {reply:?}", request.target),
+                    );
                     notice = command_notice(request, reply);
                 }
                 let started_at = Instant::now();
                 let (evidence, control) = read_status(&image);
+                let control_state = control.map(|status| status.state);
+                if last_control != control_state {
+                    diagnostics::record(
+                        &log,
+                        format_args!("Resident control state: {control_state:?}"),
+                    );
+                    last_control = control_state;
+                }
                 if matches!(
                     evidence,
                     StatusEvidence::Snapshot(ResidentStatusSnapshot::Disconnected)
@@ -174,22 +236,41 @@ pub fn run() -> Result<()> {
         }
     })));
 
+    // A failed tray setup must not start background collection.
+    launch.start(start);
+    let mut startup_at = Instant::now();
+    let mut timeout_reported = false;
     let mut run_loop = || -> Result<()> {
         let mut shown = Some(initial);
         let mut attempted = initial;
         let mut status_refreshed = false;
-        let mut open_failed = false;
+        let mut open_failure = None;
         let mut shown_open = open;
         let mut shown_control = (control_label, request);
         let mut shown_launch = initial_launch;
         let mut shown_label = String::from(initial.label);
+        let mut duplicate_notice = false;
+        let mut ui_child: Option<Child> = None;
         loop {
             let (read, notice) = *latest.lock().unwrap();
             let now = Instant::now();
             let desired = read.view_at(now);
             let availability = read.launch_availability(now);
             launch.observe(availability);
-            let launch_entry = launch.entry(availability);
+            let launch_entry = if launch.awaiting_connection()
+                && now.duration_since(startup_at) >= STARTUP_WAIT
+            {
+                if !timeout_reported {
+                    diagnostics::record(
+                        &log,
+                        format_args!("Startup timed out waiting for authenticated resident IPC"),
+                    );
+                    timeout_reported = true;
+                }
+                ("常驻连接超时（请查看日志）", false)
+            } else {
+                launch.entry(availability)
+            };
             if shown_launch != launch_entry {
                 launch_item.set_text(launch_entry.0);
                 launch_item.set_enabled(launch_entry.1);
@@ -202,12 +283,15 @@ pub fn run() -> Result<()> {
                 *displayed_request.lock().unwrap() = entry.1;
                 shown_control = entry;
             }
-            let label = notice
+            let mut label = notice
                 .filter(|_| desired.icon != HostIcon::Unavailable)
                 .map_or_else(
                     || desired.label.to_owned(),
                     |notice| format!("{} · {notice}", desired.label),
                 );
+            if duplicate_notice {
+                label.push_str(" · CyberSpine 已运行");
+            }
             if shown_label != label {
                 status_item.set_text(&label);
                 shown_label = label;
@@ -217,7 +301,9 @@ pub fn run() -> Result<()> {
                 // Explorer can briefly remove the shell icon. Retry on the next
                 // read, while tray-icon handles re-registration on TaskbarCreated.
                 shown = (tray.set_icon(Some(status_icon(desired.icon)?)).is_ok()
-                    && tray.set_tooltip(Some(tooltip(desired))).is_ok())
+                    && tray
+                        .set_tooltip(Some(session_tooltip(desired, duplicate_notice)))
+                        .is_ok())
                 .then_some(desired);
             }
 
@@ -227,18 +313,23 @@ pub fn run() -> Result<()> {
                 .map_or(INFINITE, |expires| {
                     (expires.duration_since(now).as_millis() + 1) as u32
                 });
-            // The formal launcher stays alive while its resident child runs.
-            // Watch for early exit until an authenticated read confirms connection.
-            let child_handle = launch.child().map(AsRawHandle::as_raw_handle);
-            let handles = [
+            let mut handles = vec![
                 quit.as_raw_handle(),
                 refreshed.as_raw_handle(),
                 open_window.as_raw_handle(),
                 start_resident.as_raw_handle(),
                 update_autostart.as_raw_handle(),
-                child_handle.unwrap_or(null_mut()),
+                duplicate.as_raw_handle(),
             ];
-            let handle_count = if child_handle.is_some() { 6 } else { 5 };
+            let resident_index = launch.child().map(|child| {
+                handles.push(child.as_raw_handle());
+                WAIT_OBJECT_0 + handles.len() as u32 - 1
+            });
+            let ui_index = ui_child.as_ref().map(|child| {
+                handles.push(child.as_raw_handle());
+                WAIT_OBJECT_0 + handles.len() as u32 - 1
+            });
+            let handle_count = handles.len() as u32;
             // SAFETY: the event handles stay open throughout the wait. All
             // window messages are processed on the thread that created the tray.
             let wake = unsafe {
@@ -260,10 +351,38 @@ pub fn run() -> Result<()> {
             let opening = wake == WAIT_OBJECT_0 + 2;
             if wake == WAIT_OBJECT_0 + 3 {
                 let availability = latest.lock().unwrap().0.launch_availability(Instant::now());
-                launch.begin(availability, || resident_launch::start(&image));
+                if launch.begin(availability, start) {
+                    startup_at = Instant::now();
+                    timeout_reported = false;
+                }
             }
-            if child_handle.is_some() && wake == WAIT_OBJECT_0 + 5 {
-                launch.launcher_exited();
+            if wake == WAIT_OBJECT_0 + 5 {
+                duplicate_notice = true;
+                let _ = tray.set_tooltip(Some(session_tooltip(desired, true)));
+                diagnostics::record(&log, format_args!("Duplicate launch; existing tray kept"));
+            }
+            if resident_index == Some(wake) {
+                let mut child = launch.take_child().expect("waited resident");
+                let code = child.wait().ok().and_then(|status| status.code());
+                let reason = lifecycle::failure_label(code);
+                diagnostics::record(&log, format_args!("Resident stopped: {reason} ({code:?})"));
+                launch.launcher_exited(reason);
+            }
+            if ui_index == Some(wake) {
+                let mut child = ui_child.take().expect("waited status window");
+                let code = child.wait().ok().and_then(|status| status.code());
+                open_failure = match code {
+                    Some(0) => None,
+                    Some(20) => Some("重试打开状态窗口（窗口创建失败）"),
+                    Some(21) => Some("重试打开状态窗口（状态读取线程启动失败）"),
+                    _ => Some("重试打开状态窗口（进程异常退出）"),
+                };
+                if let Some(reason) = open_failure {
+                    diagnostics::record(
+                        &log,
+                        format_args!("Status window stopped: {reason} ({code:?})"),
+                    );
+                }
             }
             let next_autostart = if status_refreshed {
                 AutostartMenu::read(&registration, Some(autostart))
@@ -280,15 +399,33 @@ pub fn run() -> Result<()> {
                 *displayed_autostart_click.lock().unwrap() = click;
                 autostart = next_autostart;
             }
-            if opening && window_image.is_file() {
-                open_failed = status_window::open(&window_image).is_err();
+            if opening {
+                duplicate_notice = false;
+                let _ = tray.set_tooltip(Some(session_tooltip(desired, false)));
+                if ui_child.is_none() && window_image.is_file() {
+                    match status_window::open(&window_image, &job) {
+                        Ok(child) => {
+                            ui_child = child;
+                            open_failure = None;
+                        }
+                        Err(error) => {
+                            open_failure = Some("重试打开状态窗口（无法启动程序）");
+                            diagnostics::record(
+                                &log,
+                                format_args!(
+                                    "Cannot open sibling cyberspine-ui-preview.exe ({})",
+                                    error.kind()
+                                ),
+                            );
+                        }
+                    }
+                }
             }
-            if status_refreshed || opening {
+            if status_refreshed || opening || ui_index == Some(wake) {
                 let available = window_image.is_file();
-                open_failed &= available;
                 let mut entry = crate::open_status_window_entry(available);
-                if open_failed {
-                    entry.label = "重试打开状态窗口（启动失败）";
+                if available && let Some(reason) = open_failure {
+                    entry.label = reason;
                 }
                 if entry != shown_open {
                     open_item.set_text(entry.label);
@@ -313,9 +450,27 @@ pub fn run() -> Result<()> {
         }
     };
     let result = run_loop();
-    // Cancel the interval wait. A read already underway is read-only and
-    // cannot delay dropping the tray or exiting the standalone process.
     drop(MenuEvent::set_event_handler(previous));
+    if let Some(child) = launch.take_child() {
+        match lifecycle::stop_resident(child) {
+            Ok(true) => {
+                diagnostics::record(&log, format_args!("Resident exited after tray shutdown"))
+            }
+            Ok(false) => diagnostics::record(
+                &log,
+                format_args!("Resident shutdown timed out; closing process job"),
+            ),
+            Err(error) => diagnostics::record(
+                &log,
+                format_args!(
+                    "Cannot wait for resident shutdown ({}); closing process job",
+                    error.kind()
+                ),
+            ),
+        }
+    }
+    drop(job);
+    diagnostics::record(&log, format_args!("Tray exiting"));
     result
 }
 
@@ -404,7 +559,31 @@ fn event() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-fn signal(event: &OwnedHandle) {
+pub(super) fn duplicate_event() -> io::Result<OwnedHandle> {
+    // SAFETY: this named auto-reset event carries only a UI notice.
+    let handle = unsafe {
+        CreateEventW(
+            null(),
+            0,
+            0,
+            windows_sys::w!(r"Local\CyberSpine.Tray.Duplicate"),
+        )
+    };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: transfer the fresh handle once.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn session_tooltip(view: HostView, duplicate: bool) -> String {
+    if duplicate {
+        return "CyberSpine 已运行 · 在托盘菜单打开状态窗口".into();
+    }
+    tooltip(view)
+}
+
+pub(super) fn signal(event: &OwnedHandle) {
     // SAFETY: the event handle is owned for the duration of the call.
     unsafe { SetEvent(event.as_raw_handle()) };
 }

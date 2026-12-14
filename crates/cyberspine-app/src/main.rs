@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "desktop-entry"), windows_subsystem = "windows")]
+
 mod ask;
 mod autostart;
 mod coarse_sensing;
@@ -21,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        None if cfg!(feature = "desktop-entry") => launcher::open_desktop(),
         None | Some("--help" | "-h") => {
             print_help();
             ExitCode::SUCCESS
@@ -32,6 +36,8 @@ fn main() -> ExitCode {
         Some("--status") => print_status(&args[1..]),
         Some("--autostart") => autostart::run(&args[1..]),
         Some("--launch") => launcher::run(&args[1..]),
+        #[cfg(windows)]
+        Some("--tray-resident") if args.len() == 1 => launcher::run_managed(),
         Some("--loop-once") => loop_once::run(&args[1..]),
         Some("--diagnose") => {
             println!(

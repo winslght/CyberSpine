@@ -134,33 +134,39 @@ fn resident_args(
 }
 
 #[cfg(windows)]
-pub(super) fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
-    use std::{fs, os::windows::fs::MetadataExt, path::Path};
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-    fn create_local_dir(path: &Path) -> io::Result<()> {
-        match fs::create_dir(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(())
-    }
-
-    let root = local_app_data()
-        .map_err(|_| "Cannot locate local app data for desktop resident")?
-        .join("CyberSpine");
-    // Inherit the profile ACL. SQLite opens or creates the ledger in the resident.
-    create_local_dir(&root).map_err(|_| "Cannot prepare desktop resident data directory")?;
+fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'static str> {
+    let root = app_data_root()?;
     if needs_counts {
         create_local_dir(&root.join(DAILY_COUNTS))
             .map_err(|_| "Cannot prepare desktop resident daily counts directory")?;
     }
     Ok(root)
+}
+
+#[cfg(windows)]
+fn app_data_root() -> Result<PathBuf, &'static str> {
+    let root = local_app_data()
+        .map_err(|_| "Cannot locate local app data for desktop resident")?
+        .join("CyberSpine");
+    create_local_dir(&root).map_err(|_| "Cannot prepare desktop resident data directory")?;
+    Ok(root)
+}
+
+#[cfg(windows)]
+fn create_local_dir(path: &std::path::Path) -> io::Result<()> {
+    use std::{fs, os::windows::fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -202,6 +208,129 @@ fn local_app_data() -> io::Result<PathBuf> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(base)
+}
+
+#[cfg(windows)]
+pub fn open_desktop() -> ExitCode {
+    use std::{fs::OpenOptions, process::Command};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows_sys::w;
+
+    let result = (|| {
+        let image = std::env::current_exe().map_err(|_| "Cannot locate cyberspine.exe")?;
+        let tray = image.with_file_name("cyberspine-tray.exe");
+        if !tray.is_file() {
+            return Err("Missing sibling cyberspine-tray.exe");
+        }
+        Command::new(&tray)
+            .current_dir(
+                tray.parent()
+                    .ok_or("Cannot locate CyberSpine install directory")?,
+            )
+            .spawn()
+            .map_err(|_| "Cannot start cyberspine-tray.exe")?;
+        Ok(())
+    })();
+    let Err(reason) = result else {
+        return ExitCode::SUCCESS;
+    };
+    let logged = (|| -> io::Result<()> {
+        let root = app_data_root().map_err(io::Error::other)?.join("logs");
+        create_local_dir(&root)?;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root.join("launcher.log"))?;
+        reject_log_reparse_point(&log)?;
+        writeln!(log, "Startup failed: {reason}")
+    })()
+    .is_ok();
+    let message: Vec<u16> = format!(
+        "CyberSpine 启动失败。{reason}\n{}",
+        if logged {
+            r"日志 %LOCALAPPDATA%\CyberSpine\logs\launcher.log"
+        } else {
+            "无法写入启动日志"
+        }
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    // SAFETY: both strings are NUL-terminated and live for the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            w!("CyberSpine"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+    ExitCode::FAILURE
+}
+
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
+#[cfg(windows)]
+fn reject_log_reparse_point(log: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if log.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn run_managed() -> ExitCode {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn prepare() -> Result<(Options, [[u8; 32]; 2]), &'static str> {
+        let sid =
+            cyberspine_ipc::windows::current_user_sid().map_err(|_| "Cannot read user SID")?;
+        let argv = resident_args(&sid, &[], prepare_default_dirs)?;
+        let options = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG)
+            .ok_or("Cannot construct desktop resident defaults")?;
+        let mut tokens = [[0; 32]; 2];
+        getrandom::fill(tokens.as_flattened_mut())
+            .map_err(|_| "Cannot generate IPC provisioning")?;
+        Ok((options, tokens))
+    }
+
+    // The tray releases this gate after assigning us to its process job. Its
+    // private pipe stays open until Quit. No endpoint or credential crosses it.
+    let mut start = [0];
+    if io::stdin().read_exact(&mut start).is_err() || start != [1] {
+        eprintln!("Desktop resident did not receive the tray startup signal");
+        return ExitCode::from(10);
+    }
+    let (options, tokens) = match prepare() {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            eprintln!("{reason}");
+            return ExitCode::from(11);
+        }
+    };
+    let stopping = Arc::new(AtomicBool::new(false));
+    let watcher = std::thread::Builder::new()
+        .name("tray-lifetime".into())
+        .spawn({
+            let stopping = Arc::clone(&stopping);
+            move || {
+                let _ = io::stdin().read(&mut [0]);
+                stopping.store(true, Ordering::Release);
+            }
+        });
+    if watcher.is_err() {
+        eprintln!("Cannot watch the tray shutdown pipe");
+        return ExitCode::from(10);
+    }
+    crate::desktop_resident::serve_managed(options, tokens, || stopping.load(Ordering::Acquire))
 }
 
 #[cfg(any(windows, test))]

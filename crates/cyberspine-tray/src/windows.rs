@@ -5,21 +5,45 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::{TrayAdapter, TrayIntent, TrayMenu};
 
+mod diagnostics;
 mod host;
+mod lifecycle;
 mod status_window;
-pub use host::run as run_host;
 
-/// Handles the standalone tray's startup arguments, then runs the tray host.
+pub fn run_host() -> Result<(), Box<dyn std::error::Error>> {
+    run_with_args(&[])
+}
+
+/// Starts the single tray and its managed resident, including on sign-in.
 pub fn run_with_args(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
     use crate::resident_launch;
 
-    if let Some(launcher) = resident_launch::requested_launcher(args)? {
-        resident_launch::start(launcher)?;
-    }
-    if let Some(_instance) = resident_launch::claim_tray()? {
-        run_host()?;
-    }
-    Ok(())
+    let trigger = host::duplicate_event().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Cannot create duplicate-start signal ({})", error.kind()),
+        )
+    })?;
+    let Some(_instance) = resident_launch::claim_tray().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Cannot claim the tray instance ({})", error.kind()),
+        )
+    })?
+    else {
+        host::signal(&trigger);
+        return Ok(());
+    };
+    let tray = std::env::current_exe()?;
+    resident_launch::validate_requested(args, &resident_launch::sibling_launcher(&tray), |path| {
+        path.canonicalize()
+    })
+    .map_err(|error| format!("Cannot validate tray startup arguments ({})", error.kind()))?;
+    host::run(&tray, &trigger)
+}
+
+pub fn report_failure(error: &dyn std::error::Error) {
+    diagnostics::fatal(&error.to_string());
 }
 
 pub struct WindowsTray {
