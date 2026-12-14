@@ -4,6 +4,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod daily_counts;
+pub use daily_counts::{DailyCountError, DailyCountStore};
+
 pub const MAX_EPISODES: usize = 128;
 const MILLIS_PER_MINUTE: u64 = 60_000;
 static NEXT_EPISODE_ID: AtomicU64 = AtomicU64::new(0);
