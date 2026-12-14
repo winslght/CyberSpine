@@ -416,7 +416,7 @@ impl Dispatch {
         let reply = if gate.admits(&flight) && validated {
             let admitted = mcp_stdio::clock()
                 .ok_or(BlockReason::ResidentStatusUnreadable)
-                .and_then(|now| admit(&mut host, now, mcp_stdio::session()));
+                .and_then(|now| admit(&mut host, now, mcp_stdio::session(), Admission::Brief));
             gate.sync(&host);
             admitted.map_err(ConsultError::Blocked).and(reply)
         } else {
@@ -479,6 +479,7 @@ impl Dispatch {
                     &mut host,
                     mcp_stdio::clock().ok_or(BlockReason::ResidentStatusUnreadable)?,
                     mcp_stdio::session(),
+                    Admission::Brief,
                 );
                 gate.sync(&host);
                 result
@@ -557,17 +558,24 @@ pub(super) fn session_block(session: Session) -> Option<BlockReason> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Brief,
+    ApprovedJudgement,
+}
+
 pub(super) fn admit(
     host: &mut Host,
     now: ResidentClock,
     session: Session,
+    admission: Admission,
 ) -> Result<(), BlockReason> {
     if let Some(block) = session_block(session) {
         return Err(block);
     }
     host.audited_status(now, session)
         .map_err(|_| BlockReason::ResidentStatusUnreadable)?;
-    if host.policy().quiet() {
+    if host.policy().quiet() && admission == Admission::Brief {
         return Err(BlockReason::QuietHours);
     }
     if !host.policy().may_collect(SourceId::IdleTime) {

@@ -1,12 +1,14 @@
 # 门槛 2 PC 验收
 
-使用已包含任务 242 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
+使用已包含任务 243 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
 
 先正常退出已有托盘及常驻。使用已配置 `DEEPSEEK_API_KEY` 的命令提示符，进入安装目录后运行下列命令，将示例目录换成已存在的本地绝对目录。`--workspace` 为本次常驻登记一个测试工作区。保持 Wi-Fi 已连接，在每次启动常驻后的 5 分钟内切换前台应用。
 
 ```bat
 cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement observed --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace"
 ```
+
+显式授权的这一轮在本地默认静默时段（22:00–07:00）内也可运行。未经显式授权的判断轮次和简报路径仍遵守静默时段。
 
 两个感知开关均需显式传入。若 Wi-Fi 或电源状态无法观测而使上下文未知，触发的轮次会在 `resident.log` 中记录 `ContextBlocked`，且不调用 DeepSeek。若已明确判定离线，则记录 `Offline`。
 
