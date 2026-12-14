@@ -1,11 +1,12 @@
 mod top_brain;
+mod weekly_counts;
 
 use crate::coarse_sensing::{CoarseSignals, POWER, TransitionDetector, WIFI, permission_status};
 use crate::mcp_stdio::{clock, session};
 use cyberspine_agent::{
     Error, ResidentController,
     resident::{
-        Clock, DropAudit, PendingReviews, Session, SourceId,
+        Clock, DailyActivitySnapshot, DropAudit, PendingReviews, Session, SourceId,
         desktop::{
             EscalationDraftAvailability, POLL_INTERVAL, PerceptionTickAge, PollSelection,
             SituationSignals,
@@ -19,12 +20,13 @@ use cyberspine_cognition::wake_gate::situation::{
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
-    ConsoleShutdown, DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
-    DismissalRejectReason, DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider,
-    EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
-    EscalationDraftSummary, EscalationDurationBucket, Listener, PendingReviewItem,
-    PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket,
-    ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
+    ConsoleShutdown, DailyCount, DailyCountsBucket, DailyCountsProvider, DailyFocusProvider,
+    DailyFocusSummary, DismissalActionKind, DismissalHandler, DismissalRejectReason,
+    DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider, EscalationDraftCategory,
+    EscalationDraftProvider, EscalationDraftReason, EscalationDraftSummary,
+    EscalationDurationBucket, Listener, PendingReviewItem, PerceptionFreshness,
+    PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket, ReviewFeedProvider,
+    SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -41,12 +43,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use weekly_counts::WeeklyCountsCache;
 
 #[cfg(unix)]
-const USAGE: &str =
-    "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
 
 struct Options {
     selected: PollSelection,
@@ -54,6 +56,7 @@ struct Options {
     sense_power: bool,
     endpoint: String,
     approvals: Option<PathBuf>,
+    daily_counts_dir: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
     deepseek_approval: Option<Availability>,
 }
@@ -72,6 +75,7 @@ impl Options {
             sense_power: false,
             endpoint: String::new(),
             approvals: None,
+            daily_counts_dir: None,
             workspaces: Vec::new(),
             deepseek_approval: None,
         };
@@ -83,6 +87,13 @@ impl Options {
                 }
                 "--approvals" if options.approvals.is_none() => {
                     options.approvals = Some(PathBuf::from(args.next()?));
+                }
+                "--daily-counts-dir" if options.daily_counts_dir.is_none() => {
+                    let directory = args.next()?;
+                    if directory.is_empty() {
+                        return None;
+                    }
+                    options.daily_counts_dir = Some(PathBuf::from(directory));
                 }
                 "--workspace" => options.workspaces.push(WorkspaceRegistration {
                     display_name: args.next()?.clone(),
@@ -445,12 +456,32 @@ where
     }
 }
 
+impl<F, M> DailyCountsProvider for DesktopStatusProviders<F, M>
+where
+    F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+    M: Send + Sync,
+{
+    fn daily_counts(&self) -> Option<DailyCountsBucket> {
+        let mut host = self.desktop.host.try_lock().ok()?;
+        let now = DesktopProviders::<F>::live_idle_clock(&host, (self.desktop.observe)()?)?;
+        Some(match host.daily_activity_snapshot(now) {
+            DailyActivitySnapshot::NoData => DailyCountsBucket::NoData {},
+            DailyActivitySnapshot::Observed(counts) => DailyCountsBucket::Counts {
+                rounds: DailyCount::from_capped_count(counts.rounds)?,
+                quiet: DailyCount::from_capped_count(counts.quiet)?,
+                escalated: DailyCount::from_capped_count(counts.escalated)?,
+            },
+        })
+    }
+}
+
 fn attach_desktop_providers<L: Listener>(
     server: ReadServer<L>,
     host: Arc<Mutex<Host>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
     monotonic_ms: impl Fn() -> i64 + Send + Sync + 'static,
+    weekly_counts: Arc<WeeklyCountsCache>,
 ) -> ReadServer<L> {
     let desktop = Arc::new(DesktopProviders {
         host,
@@ -467,7 +498,9 @@ fn attach_desktop_providers<L: Listener>(
         .with_daily_focus_provider(desktop.clone())
         .with_situation_provider(desktop.clone())
         .with_perception_heartbeat_provider(status.clone())
-        .with_draft_absence_reason_provider(status)
+        .with_draft_absence_reason_provider(status.clone())
+        .with_daily_counts_provider(status)
+        .with_weekly_counts_provider(weekly_counts)
         .with_escalation_draft_provider(desktop)
 }
 
@@ -509,6 +542,7 @@ where
         sense_wifi,
         sense_power,
         approvals,
+        daily_counts_dir,
         workspaces,
         mut deepseek_approval,
         ..
@@ -533,12 +567,14 @@ where
     let observe = || Some((clock()?, session()));
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
     let start = Instant::now();
+    let weekly_counts = Arc::new(WeeklyCountsCache::default());
     let server = attach_desktop_providers(
         server,
         Arc::clone(&host),
         reviews.clone(),
         observe,
         move || elapsed_ms(start),
+        weekly_counts.clone(),
     );
     let stop_listener = AtomicBool::new(false);
     let (poll_result, listener_result) = thread::scope(|scope| {
@@ -569,6 +605,9 @@ where
                         reviews.as_deref(),
                     )?;
                     let now = clock().ok_or(Error::Unavailable)?;
+                    if let Some(root) = &daily_counts_dir {
+                        weekly_counts.refresh(root, now);
+                    }
                     if let Some(approved) = deepseek_approval.take() {
                         top_brain::consult_once(&host, now, approved, signals.availability());
                     }
@@ -681,16 +720,20 @@ mod tests {
     mod unix_ipc {
         use super::*;
         use crate::desktop_resident::{
-            DesktopProviders, DesktopStatusProviders, StopListener, attach_desktop_providers,
+            DesktopProviders, DesktopStatusProviders, StopListener, WeeklyCountsCache,
+            attach_desktop_providers, weekly_counts::beijing_day_start,
         };
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
-            Client, DailyFocusSummary, DismissalActionKind, DismissalRejectReason, DismissalReply,
-            DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider, DurationBucket,
-            EscalationDraftCategory, EscalationDraftReason, EscalationDraftSummary,
-            EscalationDurationBucket, InterruptionBucket, PendingReviewItem, PerceptionFreshness,
+            Client, DailyCount, DailyCountsBucket, DailyFocusSummary, DismissalActionKind,
+            DismissalRejectReason, DismissalReply, DismissalRequest, DraftAbsenceReason,
+            DraftAbsenceReasonProvider, DurationBucket, EscalationDraftCategory,
+            EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket,
+            InterruptionBucket, PendingReviewItem, PerceptionFreshness,
             PerceptionHeartbeatProvider, ReviewExpiryBucket, Server, SituationStatus,
+            WeeklyCountsBucket, WeeklyDayCounts,
         };
+        use cyberspine_journal::episode::{DailyCountStore, MinuteBucket};
         use cyberspine_store::Store;
         use std::{
             io::{Read, Write},
@@ -760,6 +803,7 @@ mod tests {
                     Some(self.reviews.clone()),
                     observe,
                     || 0,
+                    Arc::default(),
                 )
             }
 
@@ -781,6 +825,23 @@ mod tests {
             let provider = agent.provider();
             std::thread::scope(|scope| {
                 scope.spawn(|| server.serve_one(&provider).unwrap());
+                request()
+            })
+        }
+
+        fn exchange_status<T>(
+            server: &Server,
+            provider: &impl Provider,
+            request: impl FnOnce() -> T,
+        ) -> T {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    server
+                        .serve_coarse_until(provider, || stop.load(Ordering::Relaxed))
+                        .unwrap();
+                });
+                let _stop = StopListener(&stop);
                 request()
             })
         }
@@ -811,6 +872,7 @@ mod tests {
                 None,
                 move || Some((at(ms), Session::Unlocked)),
                 move || ms,
+                Arc::default(),
             );
             let ui = Client::open_ui(&scratch.0).unwrap();
             exchange(&server, || ui.daily_focus())
@@ -820,6 +882,133 @@ mod tests {
         fn daily_focus_provider_preserves_no_data() {
             let host = Arc::new(Mutex::new(focus_host()));
             assert_eq!(read_focus(host, 0), Some(DailyFocusSummary::NoData));
+        }
+
+        #[test]
+        fn ui_daily_counts_read_judged_rounds_and_hide_paused_snapshots() {
+            let scratch = Scratch::new();
+            let host = Arc::new(Mutex::new(focus_host()));
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let observe = {
+                let elapsed = elapsed.clone();
+                move || Some((at(elapsed.load(Ordering::Relaxed)), Session::Unlocked))
+            };
+            let path = scratch.0.join("approvals.db");
+            let _reviews = WorkspaceReviews::open(&path, &[]).unwrap();
+            let provider = Host::read_provider_with_approvals(
+                &host,
+                Some(PendingReviews::open(&path).unwrap()),
+                observe.clone(),
+            )
+            .unwrap();
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host.clone(),
+                None,
+                observe,
+                || 0,
+                Arc::default(),
+            );
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let read = || {
+                exchange_status(&server, &provider, || {
+                    ui.ui_resident_status().unwrap().daily_counts
+                })
+            };
+            assert_eq!(read(), DailyCountsBucket::NoData {});
+
+            let offline = CoarseSignals {
+                wifi: Some(WifiConnectivity::NotConnected),
+                power: Some(PowerState::Ac),
+            }
+            .situation_signals();
+            for ms in [0, 1_000, 2_000, 3_000] {
+                host.lock()
+                    .unwrap()
+                    .poll_with_coarse_signals(at(ms), ms, Session::Unlocked, offline)
+                    .unwrap();
+            }
+            elapsed.store(3_000, Ordering::Relaxed);
+            assert_eq!(
+                read(),
+                DailyCountsBucket::Counts {
+                    rounds: DailyCount::from_capped_count(4).unwrap(),
+                    quiet: DailyCount::from_capped_count(3).unwrap(),
+                    escalated: DailyCount::from_capped_count(1).unwrap(),
+                }
+            );
+
+            host.lock().unwrap().pause(at(3_000), Pause::Sensing);
+            assert_eq!(read(), DailyCountsBucket::Unknown {});
+        }
+
+        #[test]
+        fn ui_weekly_counts_read_journal_and_keep_calendar_gaps() {
+            let scratch = Scratch::new();
+            let cache = Arc::new(WeeklyCountsCache::default());
+            let host = Arc::new(Mutex::new(focus_host()));
+            let observe = || Some((at(0), Session::Unlocked));
+            let path = scratch.0.join("approvals.db");
+            let _reviews = WorkspaceReviews::open(&path, &[]).unwrap();
+            let provider = Host::read_provider_with_approvals(
+                &host,
+                Some(PendingReviews::open(&path).unwrap()),
+                observe,
+            )
+            .unwrap();
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host.clone(),
+                None,
+                observe,
+                || 0,
+                cache.clone(),
+            );
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            let read = || {
+                exchange_status(&server, &provider, || {
+                    ui.ui_resident_status().unwrap().weekly_counts
+                })
+            };
+            assert_eq!(read(), WeeklyCountsBucket::Unknown {});
+
+            let now = crate::mcp_stdio::clock().unwrap();
+            let today = beijing_day_start(now).unwrap();
+            cache.refresh(&scratch.0, now);
+            assert_eq!(read(), WeeklyCountsBucket::NoData {});
+
+            let store = DailyCountStore::new(&scratch.0);
+            let three_days_ago =
+                MinuteBucket::from_unix_ms((today.unix_minute() - 3 * 1440) * 60_000);
+            store.record_day(three_days_ago, 1, 0, 0).unwrap();
+            store.record_day(today, 2, 98, 2).unwrap();
+            cache.refresh(&scratch.0, now);
+            let WeeklyCountsBucket::Counts(week) = read() else {
+                panic!("expected persisted weekly counts");
+            };
+            let zero = DailyCount::from_capped_count(0).unwrap();
+            let mut expected_days = [WeeklyDayCounts::NoData {}; 7];
+            expected_days[3] = WeeklyDayCounts::Counts {
+                rounds: zero,
+                quiet: zero,
+                escalated: zero,
+            };
+            expected_days[6] = WeeklyDayCounts::Counts {
+                rounds: DailyCount::from_capped_count(99).unwrap(),
+                quiet: DailyCount::from_capped_count(98).unwrap(),
+                escalated: DailyCount::from_capped_count(2).unwrap(),
+            };
+            assert_eq!(week.days(), &expected_days);
+            assert_eq!(week.recorded_days(), 2);
+            assert!(week.rounds().is_capped());
+
+            let tomorrow = Clock {
+                unix_ms: now.unix_ms + 86_400_000,
+                ..now
+            };
+            assert_eq!(cache.read_at(tomorrow), None);
+            cache.refresh(&scratch.0.join("missing"), now);
+            assert_eq!(read(), WeeklyCountsBucket::Unknown {});
         }
 
         #[test]
@@ -1009,6 +1198,7 @@ mod tests {
                     let elapsed = elapsed.clone();
                     move || elapsed.load(Ordering::Relaxed)
                 },
+                Arc::default(),
             );
             let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
@@ -1053,8 +1243,14 @@ mod tests {
                 observe.clone(),
             )
             .unwrap();
-            let server =
-                attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe, || 0);
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host.clone(),
+                None,
+                observe,
+                || 0,
+                Arc::default(),
+            );
             let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -1116,8 +1312,12 @@ mod tests {
                 observe.clone(),
             )
             .unwrap();
-            let server =
-                attach_desktop_providers(endpoint(&scratch), host.clone(), None, observe, {
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host.clone(),
+                None,
+                observe,
+                {
                     let current = current.clone();
                     move || {
                         current
@@ -1125,7 +1325,9 @@ mod tests {
                             .unwrap()
                             .map_or(0, |(now, _)| now.unix_ms - at(0).unix_ms)
                     }
-                });
+                },
+                Arc::default(),
+            );
             let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -1305,6 +1507,7 @@ mod tests {
                 None,
                 || Some((at(2_000), Session::Unlocked)),
                 || 0,
+                Arc::default(),
             );
             let ui = Client::open_ui(&scratch.0).unwrap();
             let empty = exchange(&server, || ui.dismiss(desktop.request));
