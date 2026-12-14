@@ -6,6 +6,8 @@ use status::{DraftBucket, HeartbeatBucket, ResidentBucket, TooltipState};
 
 #[cfg(any(windows, test))]
 mod host;
+#[cfg(any(windows, test))]
+mod status_window;
 #[cfg(windows)]
 pub mod windows;
 
@@ -86,8 +88,6 @@ pub enum ResidentStatusSnapshot {
 pub enum TrayIntent {
     #[default]
     None,
-    Pause,
-    Resume,
     OpenWindow,
     Quit,
 }
@@ -96,8 +96,6 @@ pub enum TrayIntent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayOutcome {
     NoOp,
-    PauseSensing,
-    ResumeSensing,
     OpenWindow,
     Quit,
 }
@@ -107,8 +105,6 @@ impl TrayIntent {
     pub const fn outcome(self) -> TrayOutcome {
         match self {
             Self::None => TrayOutcome::NoOp,
-            Self::Pause => TrayOutcome::PauseSensing,
-            Self::Resume => TrayOutcome::ResumeSensing,
             Self::OpenWindow => TrayOutcome::OpenWindow,
             Self::Quit => TrayOutcome::Quit,
         }
@@ -142,11 +138,20 @@ impl MenuEntry {
     }
 }
 
+fn open_status_window_entry(available: bool) -> MenuEntry {
+    if available {
+        MenuEntry::new("打开状态窗口", None, TrayIntent::OpenWindow)
+    } else {
+        MenuEntry::new("打开状态窗口（程序缺失或不可访问）", None, TrayIntent::None)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TrayMenu {
     status: TrayStatus,
     draft: DraftBucket,
     pending: Option<PendingConfirmations>,
+    status_window_available: bool,
 }
 
 impl TrayMenu {
@@ -155,6 +160,7 @@ impl TrayMenu {
             status,
             draft: DraftBucket::Unknown,
             pending: None,
+            status_window_available: false,
         }
     }
 
@@ -183,9 +189,9 @@ impl TrayMenu {
         };
         match status {
             TrayStatus::Running => Self {
-                status,
                 draft,
                 pending: pending_reviews,
+                ..Self::new(status)
             },
             TrayStatus::Paused => Self {
                 pending: pending_reviews,
@@ -197,6 +203,11 @@ impl TrayMenu {
 
     pub const fn with_pending_confirmations(mut self, pending: PendingConfirmations) -> Self {
         self.pending = Some(pending);
+        self
+    }
+
+    pub const fn with_status_window_available(mut self, available: bool) -> Self {
+        self.status_window_available = available;
         self
     }
 
@@ -227,23 +238,13 @@ impl TrayMenu {
     }
 
     pub fn entries(self) -> impl Iterator<Item = MenuEntry> {
-        let (status_label, sensing_checked, pause_label, pause_intent) = match self.status {
-            TrayStatus::Unknown => ("状态未知", None, "暂停", TrayIntent::None),
-            TrayStatus::Disconnected => ("未连接", None, "暂停", TrayIntent::None),
-            TrayStatus::NotStarted => (
-                TooltipState::NotStarted.text(),
-                None,
-                "暂停",
-                TrayIntent::None,
-            ),
-            TrayStatus::Stale => ("状态已过期", None, "暂停", TrayIntent::None),
-            TrayStatus::Running => (
-                self.running_summary().text(),
-                Some(true),
-                "暂停",
-                TrayIntent::Pause,
-            ),
-            TrayStatus::Paused => ("已暂停", Some(false), "恢复", TrayIntent::Resume),
+        let (status_label, sensing_checked) = match self.status {
+            TrayStatus::Unknown => ("状态未知", None),
+            TrayStatus::Disconnected => ("未连接", None),
+            TrayStatus::NotStarted => (TooltipState::NotStarted.text(), None),
+            TrayStatus::Stale => ("状态已过期", None),
+            TrayStatus::Running => (self.running_summary().text(), Some(true)),
+            TrayStatus::Paused => ("已暂停", Some(false)),
         };
         let status = MenuEntry::new(status_label, sensing_checked, TrayIntent::None);
         let pending = self
@@ -253,8 +254,7 @@ impl TrayMenu {
             .map(|label| MenuEntry::new(label, None, TrayIntent::None));
 
         std::iter::once(status).chain(pending).chain([
-            MenuEntry::new(pause_label, None, pause_intent),
-            MenuEntry::new("打开窗口", None, TrayIntent::OpenWindow),
+            open_status_window_entry(self.status_window_available),
             MenuEntry::new("退出", None, TrayIntent::Quit),
         ])
     }
@@ -340,7 +340,7 @@ mod tests {
                     Some(MenuEntry::new(label, None, TrayIntent::None))
                 );
             }
-            assert_eq!(entries.next().unwrap().intent(), TrayIntent::Pause);
+            assert_eq!(entries.next(), Some(open_status_window_entry(false)));
         }
     }
 
@@ -392,8 +392,7 @@ mod tests {
                 menu.entries().collect::<Vec<_>>(),
                 [
                     MenuEntry::new(label, None, TrayIntent::None),
-                    MenuEntry::new("暂停", None, TrayIntent::None),
-                    MenuEntry::new("打开窗口", None, TrayIntent::OpenWindow),
+                    open_status_window_entry(false),
                     MenuEntry::new("退出", None, TrayIntent::Quit),
                 ],
             );
@@ -401,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_pause_keeps_known_reviews_and_offers_resume() {
+    fn resident_pause_keeps_known_reviews() {
         let menu = TrayMenu::from_resident_status(ResidentStatusSnapshot::Current {
             resident: ResidentBucket::Paused,
             heartbeat: HeartbeatBucket::Stale,
@@ -414,7 +413,7 @@ mod tests {
             [
                 MenuEntry::new("已暂停", Some(false), TrayIntent::None),
                 MenuEntry::new("待确认 1 项", None, TrayIntent::None),
-                MenuEntry::new("恢复", None, TrayIntent::Resume),
+                open_status_window_entry(false),
             ],
         );
     }
@@ -454,8 +453,6 @@ mod tests {
     fn each_intent_maps_to_its_outcome() {
         for (intent, outcome) in [
             (TrayIntent::None, TrayOutcome::NoOp),
-            (TrayIntent::Pause, TrayOutcome::PauseSensing),
-            (TrayIntent::Resume, TrayOutcome::ResumeSensing),
             (TrayIntent::OpenWindow, TrayOutcome::OpenWindow),
             (TrayIntent::Quit, TrayOutcome::Quit),
         ] {
@@ -464,73 +461,18 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_menu_disables_sensing_actions() {
-        assert_eq!(
-            TrayMenu::new(TrayStatus::Disconnected)
-                .entries()
-                .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
-                .collect::<Vec<_>>(),
-            [
-                ("未连接", false, None, TrayIntent::None),
-                ("暂停", false, None, TrayIntent::None),
-                ("打开窗口", true, None, TrayIntent::OpenWindow),
-                ("退出", true, None, TrayIntent::Quit),
-            ]
-        );
-    }
-
-    #[test]
-    fn unknown_and_stale_menus_report_status_and_disable_sensing_actions() {
-        assert_eq!(TrayMenu::default(), TrayMenu::new(TrayStatus::Unknown));
-        for (status, label) in [
-            (TrayStatus::Unknown, "状态未知"),
-            (TrayStatus::Stale, "状态已过期"),
-        ] {
-            let menu = TrayMenu::new(status).with_pending_confirmations(PendingConfirmations::One);
+    fn library_menu_only_enables_open_when_the_host_supplies_availability() {
+        for available in [false, true] {
+            let menu = TrayMenu::new(TrayStatus::Running).with_status_window_available(available);
             assert_eq!(
-                menu.entries()
-                    .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
-                    .collect::<Vec<_>>(),
+                menu.entries().collect::<Vec<_>>(),
                 [
-                    (label, false, None, TrayIntent::None),
-                    ("暂停", false, None, TrayIntent::None),
-                    ("打开窗口", true, None, TrayIntent::OpenWindow),
-                    ("退出", true, None, TrayIntent::Quit),
+                    MenuEntry::new("感知中", Some(true), TrayIntent::None),
+                    open_status_window_entry(available),
+                    MenuEntry::new("退出", None, TrayIntent::Quit),
                 ]
             );
         }
-    }
-
-    #[test]
-    fn running_menu_checks_sensing_and_offers_pause() {
-        assert_eq!(
-            TrayMenu::new(TrayStatus::Running)
-                .entries()
-                .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
-                .collect::<Vec<_>>(),
-            [
-                ("感知中", false, Some(true), TrayIntent::None),
-                ("暂停", true, None, TrayIntent::Pause),
-                ("打开窗口", true, None, TrayIntent::OpenWindow),
-                ("退出", true, None, TrayIntent::Quit),
-            ]
-        );
-    }
-
-    #[test]
-    fn paused_menu_unchecks_sensing_and_only_offers_resume_for_sensing() {
-        assert_eq!(
-            TrayMenu::new(TrayStatus::Paused)
-                .entries()
-                .map(|entry| (entry.label, entry.enabled(), entry.checked, entry.intent()))
-                .collect::<Vec<_>>(),
-            [
-                ("已暂停", false, Some(false), TrayIntent::None),
-                ("恢复", true, None, TrayIntent::Resume),
-                ("打开窗口", true, None, TrayIntent::OpenWindow),
-                ("退出", true, None, TrayIntent::Quit),
-            ]
-        );
     }
 
     #[test]
@@ -553,19 +495,23 @@ mod tests {
                 assert_eq!(pending.checked, None);
                 assert_eq!(pending.intent(), TrayIntent::None);
             }
-            assert_eq!(entries.next().unwrap().intent(), TrayIntent::Pause);
+            assert_eq!(entries.next(), Some(open_status_window_entry(false)));
         }
     }
 
     #[test]
-    fn pending_confirmation_does_not_replace_paused_status_or_resume_action() {
+    fn pending_confirmation_keeps_the_paused_status_row() {
         let menu =
             TrayMenu::new(TrayStatus::Paused).with_pending_confirmations(PendingConfirmations::One);
         assert_eq!(
             menu.entries().map(|entry| entry.label).collect::<Vec<_>>(),
-            ["已暂停", "待确认 1 项", "恢复", "打开窗口", "退出"]
+            [
+                "已暂停",
+                "待确认 1 项",
+                "打开状态窗口（程序缺失或不可访问）",
+                "退出"
+            ]
         );
-        assert_eq!(menu.entries().nth(2).unwrap().intent(), TrayIntent::Resume);
     }
 
     #[test]

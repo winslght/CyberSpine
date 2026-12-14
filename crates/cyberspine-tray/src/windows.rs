@@ -6,6 +6,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use crate::{TrayAdapter, TrayIntent, TrayMenu};
 
 mod host;
+mod status_window;
 pub use host::run as run_host;
 
 pub struct WindowsTray {

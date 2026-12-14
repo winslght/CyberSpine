@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use crate::{MenuEntry, ResidentStatusSnapshot, TrayIntent, TrayMenu, TrayStatus};
+use crate::{
+    MenuEntry, ResidentStatusSnapshot, TrayIntent, TrayMenu, TrayStatus, open_status_window_entry,
+};
 
 const MAX_AGE: Duration = Duration::from_secs(10);
 
@@ -72,9 +74,10 @@ impl HostView {
         Self { icon, label }
     }
 
-    pub(super) fn entries(self) -> [MenuEntry; 2] {
+    pub(super) fn entries(self, status_window_available: bool) -> [MenuEntry; 3] {
         [
             MenuEntry::new(self.label, None, TrayIntent::None),
+            open_status_window_entry(status_window_available),
             MenuEntry::new("退出托盘", None, TrayIntent::Quit),
         ]
     }
@@ -135,10 +138,25 @@ mod tests {
         ] {
             let view = HostView::from_snapshot(snapshot);
             assert_eq!(view, HostView { icon, label });
-            let [status, quit] = view.entries();
-            assert_eq!((status.label, status.enabled()), (label, false));
-            assert_eq!((quit.label, quit.enabled()), ("退出托盘", true));
-            assert_eq!(quit.intent(), TrayIntent::Quit);
+            // The exact list omits pause/resume as there is no authenticated
+            // sensing control method in IPC Server::authorize for Role::Ui.
+            for (available, open_label, open_intent) in [
+                (true, "打开状态窗口", TrayIntent::OpenWindow),
+                (
+                    false,
+                    "打开状态窗口（程序缺失或不可访问）",
+                    TrayIntent::None,
+                ),
+            ] {
+                assert_eq!(
+                    view.entries(available),
+                    [
+                        MenuEntry::new(label, None, TrayIntent::None),
+                        MenuEntry::new(open_label, None, open_intent),
+                        MenuEntry::new("退出托盘", None, TrayIntent::Quit),
+                    ]
+                );
+            }
         }
     }
 
