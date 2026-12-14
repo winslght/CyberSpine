@@ -48,15 +48,18 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
 
-struct Options {
-    selected: PollSelection,
+pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
+
+pub(super) struct Options {
+    pub(super) foreground: Option<bool>,
+    pub(super) idle: Option<bool>,
     sense_wifi: bool,
     sense_power: bool,
     endpoint: String,
-    approvals: Option<PathBuf>,
-    daily_counts_dir: Option<PathBuf>,
+    pub(super) approvals: Option<PathBuf>,
+    pub(super) daily_counts_dir: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
     deepseek_approval: Option<Availability>,
 }
@@ -96,15 +99,12 @@ impl BindError {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Option<Self> {
-        #[cfg(unix)]
-        let endpoint_flag = "--ipc";
-        #[cfg(windows)]
-        let endpoint_flag = "--ipc-user-sid";
-
+    pub(super) fn parse(args: &[String], endpoint_flag: &str) -> Option<Self> {
+        let windows = endpoint_flag == WINDOWS_ENDPOINT_FLAG;
         let mut endpoint = None;
         let mut options = Self {
-            selected: PollSelection::default(),
+            foreground: None,
+            idle: None,
             sense_wifi: false,
             sense_power: false,
             endpoint: String::new(),
@@ -133,8 +133,7 @@ impl Options {
                     display_name: args.next()?.clone(),
                     path: PathBuf::from(args.next()?),
                 }),
-                #[cfg(windows)]
-                "--approve-deepseek-brief" if options.deepseek_approval.is_none() => {
+                "--approve-deepseek-brief" if windows && options.deepseek_approval.is_none() => {
                     options.deepseek_approval = Some(match args.next()?.as_str() {
                         "observed" => Availability::Observed,
                         "temporarily_unavailable" => Availability::TemporarilyUnavailable,
@@ -142,14 +141,12 @@ impl Options {
                         _ => return None,
                     });
                 }
-                #[cfg(windows)]
-                "--sense-foreground" => options.selected.foreground = true,
-                #[cfg(windows)]
-                "--sense-idle" => options.selected.idle = true,
-                #[cfg(windows)]
-                "--sense-wifi" if !options.sense_wifi => options.sense_wifi = true,
-                #[cfg(windows)]
-                "--sense-power" if !options.sense_power => options.sense_power = true,
+                "--sense-foreground" if windows => options.foreground = Some(true),
+                "--no-sense-foreground" if windows => options.foreground = Some(false),
+                "--sense-idle" if windows => options.idle = Some(true),
+                "--no-sense-idle" if windows => options.idle = Some(false),
+                "--sense-wifi" if windows && !options.sense_wifi => options.sense_wifi = true,
+                "--sense-power" if windows && !options.sense_power => options.sense_power = true,
                 _ => return None,
             }
         }
@@ -159,7 +156,11 @@ impl Options {
 }
 
 pub fn serve(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
+    #[cfg(unix)]
+    let endpoint_flag = "--ipc";
+    #[cfg(windows)]
+    let endpoint_flag = WINDOWS_ENDPOINT_FLAG;
+    let Some(options) = Options::parse(args, endpoint_flag) else {
         eprintln!("{USAGE}");
         #[cfg(windows)]
         eprintln!(
@@ -581,7 +582,8 @@ where
 {
     let initial_clock = clock().ok_or(Error::Unavailable)?;
     let Options {
-        selected,
+        foreground,
+        idle,
         sense_wifi,
         sense_power,
         approvals,
@@ -590,6 +592,10 @@ where
         mut deepseek_approval,
         ..
     } = options;
+    let selected = PollSelection {
+        foreground: foreground.unwrap_or_default(),
+        idle: idle.unwrap_or_default(),
+    };
     let mut permissions = SensorPermissionRegistry::default();
     for (requested, id) in [(sense_wifi, WIFI), (sense_power, POWER)] {
         if requested {
@@ -610,9 +616,17 @@ where
     let approvals = approvals.as_deref();
     let reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
-        .and_then(|path| WorkspaceReviews::open(path, &workspaces).ok())
+        .and_then(|path| {
+            WorkspaceReviews::open(path, &workspaces)
+                .inspect_err(|_| eprintln!("Cannot open workspace review ledger"))
+                .ok()
+        })
         .map(|reviews| Arc::new(Mutex::new(reviews)));
-    let approvals = approvals.and_then(|path| PendingReviews::open(path).ok());
+    let approvals = approvals.and_then(|path| {
+        PendingReviews::open(path)
+            .inspect_err(|_| eprintln!("Cannot open pending review ledger"))
+            .ok()
+    });
     let observe = || Some((clock()?, session()));
     let provider = ResidentController::read_provider_with_approvals(&host, approvals, observe)?;
     let start = Instant::now();

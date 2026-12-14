@@ -25,7 +25,10 @@ serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.4.4"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console",
+    "Win32_UI_Shell",
+] }
 
 [[bin]]
 name = "cyberspine"
