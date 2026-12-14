@@ -284,18 +284,18 @@ fn reject_log_reparse_point(log: &std::fs::File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub fn run_managed() -> ExitCode {
+pub fn run_managed(args: &[String]) -> ExitCode {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
-    fn prepare() -> Result<(Options, [[u8; 32]; 2]), &'static str> {
+    fn prepare(args: &[String]) -> Result<(Options, [[u8; 32]; 2]), &'static str> {
         let sid =
             cyberspine_ipc::windows::current_user_sid().map_err(|_| "Cannot read user SID")?;
-        let argv = resident_args(&sid, &[], prepare_default_dirs)?;
+        let argv = resident_args(&sid, args, prepare_default_dirs)?;
         let options = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG)
-            .ok_or("Cannot construct desktop resident defaults")?;
+            .ok_or("Cannot construct managed desktop resident arguments")?;
         let mut tokens = [[0; 32]; 2];
         getrandom::fill(tokens.as_flattened_mut())
             .map_err(|_| "Cannot generate IPC provisioning")?;
@@ -309,7 +309,7 @@ pub fn run_managed() -> ExitCode {
         eprintln!("Desktop resident did not receive the tray startup signal");
         return ExitCode::from(10);
     }
-    let (options, tokens) = match prepare() {
+    let (options, tokens) = match prepare(args) {
         Ok(prepared) => prepared,
         Err(reason) => {
             eprintln!("{reason}");
@@ -377,6 +377,30 @@ mod tests {
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
         assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
         assert!(!parsed.sense_screen);
+    }
+
+    #[test]
+    fn forwarded_judgement_and_workspace_keep_managed_defaults() {
+        let args = [
+            "--approve-deepseek-judgement",
+            "unavailable",
+            "--workspace",
+            "Test Workspace",
+            r"C:\Test Workspace",
+        ]
+        .map(str::to_owned);
+        let root = PathBuf::from(r"C:\Local State");
+        let argv = resident_args(SID, &args, |needs_counts| {
+            assert!(needs_counts);
+            Ok(root.clone())
+        })
+        .unwrap();
+        assert_eq!(&argv[..4], &PREFIX);
+        assert_eq!(&argv[4..4 + args.len()], &args);
+        let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
+        assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
+        assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
     }
 
     #[test]

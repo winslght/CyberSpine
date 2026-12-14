@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Write},
     os::windows::{
@@ -10,6 +11,7 @@ use std::{
     ptr::{from_ref, null},
 };
 
+use crate::resident_launch::resident_command;
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
@@ -65,11 +67,10 @@ impl ProcessJob {
         Ok(child)
     }
 
-    pub(super) fn resident(&self, image: &Path, log: &File) -> io::Result<Child> {
+    pub(super) fn resident(&self, image: &Path, log: &File, args: &[&OsStr]) -> io::Result<Child> {
         let mut child = self.spawn(
-            Command::new(image)
+            resident_command(image, args)
                 .current_dir(image.parent().ok_or(io::ErrorKind::InvalidInput)?)
-                .arg("--tray-resident")
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::piped())
                 .stdout(log.try_clone()?)
