@@ -380,10 +380,12 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_judgement_and_workspace_keep_managed_defaults() {
+    fn forwarded_sensing_judgement_and_workspace_keep_managed_defaults() {
         let args = [
+            "--sense-wifi",
+            "--sense-power",
             "--approve-deepseek-judgement",
-            "unavailable",
+            "observed",
             "--workspace",
             "Test Workspace",
             r"C:\Test Workspace",

@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-const USAGE: &str = "Usage: cyberspine-tray.exe [--launch-resident PATH] [--approve-deepseek-judgement AVAILABILITY] [--workspace LABEL ABS_DIR]\nAVAILABILITY: observed, temporarily_unavailable, or unavailable";
+const USAGE: &str = "Usage: cyberspine-tray.exe [--launch-resident PATH] [--sense-wifi] [--sense-power] [--approve-deepseek-judgement AVAILABILITY] [--workspace LABEL ABS_DIR]\nAVAILABILITY: observed, temporarily_unavailable, or unavailable";
 
 pub(crate) struct StartupArgs<'a> {
     launcher: Option<&'a Path>,
@@ -20,6 +20,8 @@ impl<'a> StartupArgs<'a> {
         };
         let mut judgement = false;
         let mut workspace = false;
+        let mut sense_wifi = false;
+        let mut sense_power = false;
         while let Some(flag) = args.first() {
             let count = match (flag.to_str(), args) {
                 (Some("--launch-resident"), [_, path, ..])
@@ -48,6 +50,14 @@ impl<'a> StartupArgs<'a> {
                 {
                     workspace = true;
                     3
+                }
+                (Some("--sense-wifi"), _) if !sense_wifi => {
+                    sense_wifi = true;
+                    1
+                }
+                (Some("--sense-power"), _) if !sense_power => {
+                    sense_power = true;
+                    1
                 }
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
             };
@@ -180,6 +190,12 @@ mod tests {
             assert!(parse(&[workspace, "工作区", absolute, judgement, availability]).is_ok());
         }
         assert!(parse(&[workspace, "工作区", absolute]).is_ok());
+        for sensor in ["--sense-wifi", "--sense-power"] {
+            assert!(parse(&[sensor]).is_ok());
+            for invalid in [[sensor, sensor], [sensor, "true"]] {
+                assert_eq!(parse(&invalid).unwrap_err().to_string(), USAGE);
+            }
+        }
         for invalid in [
             &[judgement, "observed", judgement, "unavailable"][..],
             &[workspace, "One", absolute, workspace, "Two", absolute],
@@ -203,6 +219,8 @@ mod tests {
         let directory = std::env::temp_dir().join("Workspace With Spaces 工作区");
         let image = directory.join("cyberspine.exe");
         let resident_args = [
+            "--sense-wifi".into(),
+            "--sense-power".into(),
             "--approve-deepseek-judgement".into(),
             "observed".into(),
             "--workspace".into(),
