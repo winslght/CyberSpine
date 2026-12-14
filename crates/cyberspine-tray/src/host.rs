@@ -1,10 +1,7 @@
 use cyberspine_ipc::{
     ControlRequest, ControlState, ControlStatus, ControlTarget, PerceptionFreshness,
 };
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use crate::{
     MenuEntry, ResidentStatusSnapshot, TrayIntent, TrayMenu, TrayStatus, open_status_window_entry,
@@ -147,19 +144,21 @@ pub(super) enum LaunchAvailability {
 pub(super) enum ResidentLaunch<T> {
     Idle,
     Starting(T),
-    Failed,
+    Running(T),
+    Failed(&'static str),
 }
 
 impl<T> ResidentLaunch<T> {
     pub(super) fn entry(&self, availability: LaunchAvailability) -> (&'static str, bool) {
         match availability {
+            _ if let Self::Failed(reason) = self => {
+                (*reason, availability == LaunchAvailability::Available)
+            }
             LaunchAvailability::Connected => ("启动常驻（常驻已连接）", false),
-            _ if self.child().is_some() => ("正在启动常驻 · 等待连接", false),
+            _ if matches!(self, Self::Starting(_)) => ("正在启动常驻 · 等待连接", false),
+            _ if matches!(self, Self::Running(_)) => ("常驻待重新连接", false),
             LaunchAvailability::Unknown => ("启动常驻（等待常驻状态）", false),
             LaunchAvailability::Stale => ("启动常驻（常驻状态已过期）", false),
-            LaunchAvailability::Available if matches!(self, Self::Failed) => {
-                ("重试启动常驻（启动失败）", true)
-            }
             LaunchAvailability::Available => ("启动常驻", true),
         }
     }
@@ -167,31 +166,53 @@ impl<T> ResidentLaunch<T> {
     pub(super) fn begin(
         &mut self,
         availability: LaunchAvailability,
-        start: impl FnOnce() -> io::Result<T>,
-    ) {
-        if self.entry(availability).1 {
-            *self = match start() {
-                Ok(child) => Self::Starting(child),
-                Err(_) => Self::Failed,
-            };
+        start: impl FnOnce() -> Result<T, &'static str>,
+    ) -> bool {
+        if !self.entry(availability).1 {
+            return false;
         }
+        self.start(start);
+        true
+    }
+
+    pub(super) fn start(&mut self, start: impl FnOnce() -> Result<T, &'static str>) {
+        *self = match start() {
+            Ok(child) => Self::Starting(child),
+            Err(reason) => Self::Failed(reason),
+        };
     }
 
     pub(super) fn observe(&mut self, availability: LaunchAvailability) {
-        if availability == LaunchAvailability::Connected {
-            *self = Self::Idle;
+        if availability == LaunchAvailability::Connected
+            && matches!(self, Self::Starting(_))
+            && let Self::Starting(child) = std::mem::replace(self, Self::Idle)
+        {
+            *self = Self::Running(child);
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn awaiting_connection(&self) -> bool {
+        matches!(self, Self::Starting(_))
     }
 
     pub(super) fn child(&self) -> Option<&T> {
         match self {
-            Self::Starting(child) => Some(child),
+            Self::Starting(child) | Self::Running(child) => Some(child),
             _ => None,
         }
     }
 
-    pub(super) fn launcher_exited(&mut self) {
-        *self = Self::Failed;
+    #[cfg(windows)]
+    pub(super) fn take_child(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Starting(child) | Self::Running(child) => Some(child),
+            _ => None,
+        }
+    }
+
+    pub(super) fn launcher_exited(&mut self, reason: &'static str) {
+        *self = Self::Failed(reason);
     }
 }
 
@@ -323,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_is_single_flight_until_connection_evidence_arrives() {
+    fn launch_keeps_ownership_after_connection_and_blocks_duplicates() {
         use LaunchAvailability::{Available, Connected, Stale};
 
         let mut launch = ResidentLaunch::Idle;
@@ -336,8 +357,12 @@ mod tests {
 
         launch.observe(Connected);
         assert_eq!(launch.entry(Connected), ("启动常驻（常驻已连接）", false));
-        assert!(launch.child().is_none());
-        assert_eq!(launch.entry(Available), ("启动常驻", true));
+        launch.observe(Connected);
+        assert!(launch.child().is_some());
+        assert_eq!(launch.entry(Available), ("常驻待重新连接", false));
+        launch.begin(Available, || {
+            panic!("lost ownership after a disconnected read")
+        });
     }
 
     #[test]
@@ -345,16 +370,30 @@ mod tests {
         use LaunchAvailability::{Available, Connected};
 
         let mut launch = ResidentLaunch::Idle;
-        launch.begin(Available, || Err(io::ErrorKind::NotFound.into()));
-        assert_eq!(launch.entry(Available), ("重试启动常驻（启动失败）", true));
+        launch.begin(Available, || {
+            Err("重试启动常驻（缺少同目录 cyberspine.exe）")
+        });
+        assert_eq!(
+            launch.entry(Available),
+            ("重试启动常驻（缺少同目录 cyberspine.exe）", true)
+        );
 
         launch.begin(Available, || Ok(()));
-        launch.launcher_exited();
-        assert_eq!(launch.entry(Available), ("重试启动常驻（启动失败）", true));
+        launch.launcher_exited("重试启动常驻（IPC 绑定失败）");
+        assert_eq!(
+            launch.entry(Available),
+            ("重试启动常驻（IPC 绑定失败）", true)
+        );
 
         launch.observe(Connected);
-        assert_eq!(launch.entry(Connected), ("启动常驻（常驻已连接）", false));
-        assert_eq!(launch.entry(Available), ("启动常驻", true));
+        assert_eq!(
+            launch.entry(Connected),
+            ("重试启动常驻（IPC 绑定失败）", false)
+        );
+        assert_eq!(
+            launch.entry(Available),
+            ("重试启动常驻（IPC 绑定失败）", true)
+        );
     }
 
     #[test]

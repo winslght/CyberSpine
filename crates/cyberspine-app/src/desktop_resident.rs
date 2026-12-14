@@ -181,13 +181,17 @@ pub fn serve(args: &[String]) -> ExitCode {
         eprintln!("Cannot install desktop resident shutdown handler");
         return ExitCode::FAILURE;
     };
-    let server = match bind(&options.endpoint) {
+    #[cfg(windows)]
+    let bound = launcher_tokens().and_then(|tokens| bind(&options.endpoint, tokens));
+    #[cfg(unix)]
+    let bound = bind(&options.endpoint);
+    let server = match bound {
         Ok(server) => server,
         Err(error) => return error.report(),
     };
     #[cfg(windows)]
     let (server, _published_ui_token) = server;
-    match run(server, &shutdown, options) {
+    match run(server, || shutdown.requested(), options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("Desktop resident stopped after a local error");
@@ -205,8 +209,50 @@ fn bind(dir: &str) -> Result<cyberspine_ipc::Server, BindError> {
 }
 
 #[cfg(windows)]
+pub(super) fn serve_managed(
+    options: Options,
+    tokens: [[u8; 32]; 2],
+    stopping: impl Fn() -> bool + Sync,
+) -> ExitCode {
+    if stopping() {
+        return ExitCode::SUCCESS;
+    }
+    let (server, _published_ui_token) = match bind(&options.endpoint, tokens) {
+        Ok(bound) => bound,
+        Err(error) => {
+            let code = match &error {
+                BindError::AlreadyRunning => crate::launcher::ALREADY_RUNNING,
+                BindError::UiPublication(_) => 13,
+                _ => 12,
+            };
+            let _ = error.report();
+            return ExitCode::from(code);
+        }
+    };
+    match run(server, stopping, options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("Desktop resident stopped after a local error");
+            ExitCode::from(14)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn launcher_tokens() -> Result<[[u8; 32]; 2], BindError> {
+    use std::io::{IsTerminal, stdin};
+
+    let input = stdin().lock();
+    if input.is_terminal() {
+        return Err(BindError::Provisioning);
+    }
+    crate::launcher::read_provisioning(input).map_err(|_| BindError::Provisioning)
+}
+
+#[cfg(windows)]
 fn bind(
     sid: &str,
+    [mcp, ui]: [[u8; 32]; 2],
 ) -> Result<
     (
         cyberspine_ipc::windows::Server,
@@ -215,15 +261,8 @@ fn bind(
     BindError,
 > {
     use cyberspine_ipc::windows::{BindPipeError, Server, publish_ui_token};
-    use std::io::{IsTerminal, stdin};
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
-    let input = stdin().lock();
-    if input.is_terminal() {
-        return Err(BindError::Provisioning);
-    }
-    let [mcp, ui] =
-        crate::launcher::read_provisioning(input).map_err(|_| BindError::Provisioning)?;
     let server = Server::bind_desktop_pipe(sid, mcp, ui).map_err(|error| match error {
         BindPipeError::AlreadyRunning(_) if resident_is_running() => BindError::AlreadyRunning,
         _ => BindError::PrivateEndpoint,
@@ -632,7 +671,11 @@ impl Drop for StopListener<'_> {
     }
 }
 
-fn run<L>(server: ReadServer<L>, shutdown: &ConsoleShutdown, options: Options) -> Result<(), Error>
+fn run<L>(
+    server: ReadServer<L>,
+    stopping: impl Fn() -> bool + Sync,
+    options: Options,
+) -> Result<(), Error>
 where
     L: StoppableListener + Sync,
     L::Stream: Send,
@@ -715,7 +758,7 @@ where
     let (poll_result, listener_result) = thread::scope(|scope| {
         let listener = scope.spawn(|| {
             server.serve_coarse_until(&provider, || {
-                shutdown.requested() || stop_listener.load(Ordering::Relaxed)
+                stopping() || stop_listener.load(Ordering::Relaxed)
             })
         });
         let poll_result: Result<(), Error> = {
@@ -728,7 +771,7 @@ where
                 permission_status(&permissions)
             );
             (|| {
-                while !shutdown.requested() && !listener.is_finished() {
+                while !stopping() && !listener.is_finished() {
                     #[cfg(windows)]
                     let mut screen_ticked = false;
                     let tick = runtime.prepare_tick(

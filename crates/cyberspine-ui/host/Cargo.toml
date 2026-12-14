@@ -8,10 +8,8 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
-[dependencies]
-cyberspine-ui = { path = ".." }
-
 [target.'cfg(windows)'.dependencies]
+cyberspine-ui = { path = ".." }
 cyberspine-ipc = { path = "../../cyberspine-ipc" }
 gpui-kit = "=0.13.0"
 windows = { version = "=0.62.2", features = [

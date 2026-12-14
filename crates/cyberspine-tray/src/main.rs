@@ -8,7 +8,7 @@ fn main() -> ExitCode {
     match cyberspine_tray::windows::run_with_args(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("CyberSpine tray stopped: {error}");
+            cyberspine_tray::windows::report_failure(error.as_ref());
             ExitCode::FAILURE
         }
     }

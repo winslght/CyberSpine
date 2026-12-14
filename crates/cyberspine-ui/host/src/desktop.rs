@@ -1,4 +1,7 @@
+use std::cell::Cell;
 use std::future::poll_fn;
+use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Instant;
@@ -318,8 +321,10 @@ impl Render for StatusWindow {
     }
 }
 
-pub fn run() {
+pub fn run() -> ExitCode {
     let force_opaque = std::env::args_os().any(|arg| arg == "--opaque");
+    let result = Rc::new(Cell::new(ExitCode::SUCCESS));
+    let window_result = Rc::clone(&result);
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         let opaque = force_opaque || !mica_supported();
@@ -337,15 +342,17 @@ pub fn run() {
             },
             ..Default::default()
         };
-        cx.open_window(options, move |window, cx| {
+        let polling_result = Rc::clone(&window_result);
+        let window = cx.open_window(options, move |window, cx| {
             window.set_window_title("CyberSpine");
             cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
                 let polling = match StatusPolling::start(cx) {
                     Ok(polling) => Some(polling),
-                    Err(error) => {
-                        eprintln!("Could not start resident status worker: {error}");
+                    Err(_) => {
+                        polling_result.set(ExitCode::from(21));
+                        cx.quit();
                         None
                     }
                 };
@@ -357,7 +364,14 @@ pub fn run() {
                     polling,
                 }
             })
+        });
+        cx.spawn(async move |cx| {
+            if window.await.is_err() {
+                window_result.set(ExitCode::from(20));
+                cx.update(|cx| cx.quit());
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
     });
+    result.get()
 }

@@ -8,16 +8,17 @@ pub(crate) fn sibling_of(tray_image: &Path) -> PathBuf {
 }
 
 pub(crate) fn launch_command(image: &Path) -> Command {
-    let command = Command::new(image);
+    let mut command = Command::new(image);
+    if let Some(directory) = image.parent() {
+        command.current_dir(directory);
+    }
     #[cfg(windows)]
-    let command = {
+    {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-        let mut command = command;
         command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
+    }
     command
 }
 
@@ -36,6 +37,7 @@ mod tests {
             command.get_program(),
             tray.parent().unwrap().join("cyberspine-ui-preview.exe")
         );
+        assert_eq!(command.get_current_dir(), tray.parent());
         assert_eq!(command.get_args().len(), 0);
         assert_eq!(command.get_envs().len(), 0);
     }

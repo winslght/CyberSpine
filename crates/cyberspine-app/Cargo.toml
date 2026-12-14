@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The fixed Windows package uses the GUI subsystem. CLI builds keep their console.
+desktop-entry = []
+
 [dependencies]
 cyberspine-actions = { path = "../cyberspine-actions" }
 cyberspine-agent = { path = "../cyberspine-agent" }
@@ -29,7 +33,7 @@ cyberspine-store = { path = "../cyberspine-store" }
 getrandom = "0.4.4"
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console",
-    "Win32_System_Registry", "Win32_UI_Shell",
+    "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [[bin]]
