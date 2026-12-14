@@ -98,6 +98,7 @@ mod tests {
     use crate::confirmation::ActionKind;
     use crate::confirmation::card::CardStatus;
     use crate::confirmation::card::feed::{ReviewFeedItem, ReviewItemId, ReviewRemainingBucket};
+    use crate::daily_focus::DailyFocusCountsInput;
     use crate::resident_status::{
         DraftAbsenceReason, LastEpisodeKind, PendingProposalBucket, PerceptionFreshness,
         ResidentState, ResidentStatusInput,
@@ -110,6 +111,7 @@ mod tests {
             last_episode: LastEpisodeKind::Fact,
             perception_freshness: PerceptionFreshness::Unknown,
             draft_absence_reason: DraftAbsenceReason::Unknown,
+            daily_counts: DailyFocusCountsInput::Unknown,
         }),
         situation: None,
         escalation_draft: None,
