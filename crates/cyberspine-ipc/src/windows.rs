@@ -4,7 +4,7 @@ use super::*;
 pub use crate::pipe::BindPipeError;
 mod discovery;
 mod verifier;
-pub use discovery::{PublishedUiToken, publish_ui_token, read_ui_token};
+pub use discovery::{PublishedUiToken, current_user_sid, publish_ui_token, read_ui_token};
 use std::{
     cell::Cell,
     fs::{File, OpenOptions},

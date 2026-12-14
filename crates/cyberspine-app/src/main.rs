@@ -3,6 +3,7 @@ mod coarse_sensing;
 mod composition;
 #[cfg(any(unix, windows))]
 mod desktop_resident;
+mod launcher;
 mod loop_once;
 mod mcp_stdio;
 #[cfg(unix)]
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--status") => print_status(&args[1..]),
+        Some("--launch") => launcher::run(&args[1..]),
         Some("--loop-once") => loop_once::run(&args[1..]),
         Some("--diagnose") => {
             println!(
@@ -267,6 +269,7 @@ fn print_help() {
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
+         cyberspine --launch [RESIDENT OPTIONS]   Launch and wait for the resident (Windows)\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
          cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--sense-foreground] [--sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
          --approve-deepseek-brief AVAILABILITY (Windows)   Approve one DeepSeek assessment with unknown changes and Wi-Fi/power availability equal to observed, temporarily_unavailable, or unavailable.\n  \
