@@ -58,6 +58,7 @@ impl ReviewFeedView {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remove_acknowledged(&mut self, acknowledged: &[ReviewDismissal]) {
         self.cards.retain(|card| {
             !card
