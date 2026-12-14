@@ -125,6 +125,80 @@ mod tests {
     }
 
     #[test]
+    fn polling_recovers_from_missing_resident_and_invalidates_disconnected_actions() {
+        use crate::fluent_tokens::FluentTheme;
+        use crate::status_window::ReviewInteraction;
+
+        let item = ReviewFeedItem {
+            id: ReviewItemId(21),
+            kind: Some(ActionKind::OpenWorkspace),
+            remaining: ReviewRemainingBucket::OneMinuteOrLess,
+        };
+        let mut reads = [
+            StatusWindowInput::default(),
+            StatusWindowInput {
+                reviews: Some(vec![item]),
+                ..RUNNING
+            },
+            StatusWindowInput::default(),
+            StatusWindowInput {
+                reviews: Some(vec![item]),
+                ..RUNNING
+            },
+        ]
+        .into_iter();
+        let (published, updates) = mpsc::channel();
+        let _poller = StatusPoller::spawn(
+            move || reads.next().unwrap_or_default(),
+            unexpected_dismissal,
+            move |update| {
+                let _ = published.send(update);
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        let initial = updates.recv_timeout(Duration::from_secs(1)).unwrap().source;
+        let running = updates.recv_timeout(Duration::from_secs(1)).unwrap().source;
+        let lost = updates.recv_timeout(Duration::from_secs(1)).unwrap().source;
+        let recovered = updates.recv_timeout(Duration::from_secs(1)).unwrap().source;
+        let now = Instant::now();
+        let interaction = ReviewInteraction::default();
+        let feed = interaction.feed(&running, now);
+        let card = &feed.cards()[0];
+        let dismissal = card.dismissal().unwrap();
+        assert!(interaction.can_submit(dismissal, &running, now));
+        for (source, status, reason) in [
+            (
+                &initial,
+                CardStatus::Unavailable,
+                "常驻不可用，无法忽略待确认动作。",
+            ),
+            (
+                &lost,
+                CardStatus::Stale,
+                "常驻不可用，待确认列表已过期，暂时无法忽略。",
+            ),
+        ] {
+            assert!(source.resident(now, FluentTheme::Light).lines[0].starts_with("常驻不可用"));
+            let feed = interaction.feed(source, now);
+            assert_eq!(feed.status(), status);
+            assert!(feed.cards().is_empty());
+            assert_eq!(interaction.empty_feed_reason(status, source, now), reason);
+            assert!(
+                interaction
+                    .card_disabled_reason(card, source, now)
+                    .is_some()
+            );
+            assert!(!interaction.can_submit(dismissal, source, now));
+        }
+        assert_eq!(
+            recovered.resident(now, FluentTheme::Light).lines[0],
+            "连接状态 · 已连接（运行中）"
+        );
+        assert!(interaction.can_submit(dismissal, &recovered, now));
+    }
+
+    #[test]
     fn dismissal_sends_the_selected_id_and_kind_before_refresh_and_next_poll() {
         const FIRST: ReviewFeedItem = ReviewFeedItem {
             id: ReviewItemId(21),

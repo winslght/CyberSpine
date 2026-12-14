@@ -379,7 +379,7 @@ mod tests {
         );
         assert_eq!(
             unavailable.resident(deadline, FluentTheme::Light).lines[0],
-            "连接状态 · 未收到新回复，上次连接状态已过期"
+            "常驻不可用 · 未收到新回复，上次状态已过期"
         );
         for (source, now, status) in [
             (&empty, received_at, CardStatus::NoPending),
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(source.daily_focus(expired), DailyFocusView::Stale(focus));
         assert_eq!(
             source.resident(expired, FluentTheme::Light).lines[0],
-            "连接状态 · 未收到新回复，上次连接状态已过期"
+            "常驻不可用 · 未收到新回复，上次状态已过期"
         );
     }
 
@@ -748,13 +748,9 @@ mod tests {
             (
                 &source,
                 now + STATUS_FRESHNESS_WINDOW,
-                "待确认列表已过期，请等待常驻服务更新。",
+                "常驻不可用，待确认列表已过期，暂时无法忽略。",
             ),
-            (
-                &unavailable,
-                now,
-                "未收到常驻服务回复，无法读取待确认列表。",
-            ),
+            (&unavailable, now, "常驻不可用，无法忽略待确认动作。"),
             (&live_without_feed, now, "已连接，暂时无法读取待确认列表。"),
         ] {
             let feed = interaction.feed(source, observed_at);

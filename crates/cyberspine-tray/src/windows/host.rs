@@ -84,7 +84,11 @@ pub fn run() -> Result<()> {
                 }
                 let started_at = Instant::now();
                 let (evidence, control) = read_status(&image);
-                if control.is_some() && notice == Some(WAITING) {
+                if matches!(
+                    evidence,
+                    StatusEvidence::Snapshot(ResidentStatusSnapshot::Disconnected)
+                ) || (control.is_some() && notice == Some(WAITING))
+                {
                     notice = None;
                 }
                 *latest.lock().unwrap() = (
@@ -157,10 +161,12 @@ pub fn run() -> Result<()> {
                 *displayed_request.lock().unwrap() = entry.1;
                 shown_control = entry;
             }
-            let label = notice.map_or_else(
-                || desired.label.to_owned(),
-                |notice| format!("{} · {notice}", desired.label),
-            );
+            let label = notice
+                .filter(|_| desired.icon != HostIcon::Unavailable)
+                .map_or_else(
+                    || desired.label.to_owned(),
+                    |notice| format!("{} · {notice}", desired.label),
+                );
             if shown_label != label {
                 status_item.set_text(&label);
                 shown_label = label;
@@ -264,12 +270,8 @@ fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>) {
     use ResidentStatusSnapshot as Snapshot;
     use StatusEvidence as Evidence;
 
-    let client = match connect(image) {
-        Ok(client) => client,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (Evidence::Snapshot(Snapshot::Disconnected), None);
-        }
-        Err(_) => return (Evidence::Snapshot(Snapshot::Unknown), None),
+    let Ok(client) = connect(image) else {
+        return (Evidence::Snapshot(Snapshot::Disconnected), None);
     };
     if let Some(status) = client.ui_resident_status_with_control() {
         return status_evidence(status);
@@ -283,7 +285,7 @@ fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>) {
     let evidence = if client.probe() {
         Evidence::Ready
     } else {
-        Evidence::Snapshot(Snapshot::Unknown)
+        Evidence::Snapshot(Snapshot::Disconnected)
     };
     (evidence, None)
 }

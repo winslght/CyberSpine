@@ -19,7 +19,7 @@ impl TooltipState {
     pub(crate) const fn text(self) -> &'static str {
         match self {
             Self::NotStarted => "常驻服务未启动",
-            Self::Disconnected => "未连接",
+            Self::Disconnected => "常驻不可用 · 未连接",
             Self::Paused => "感知已暂停",
             Self::Stale => "状态已过期",
             Self::Running => "感知中",

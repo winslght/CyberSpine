@@ -80,18 +80,26 @@ impl StatusRead {
     }
 
     pub(super) fn control_entry(self, now: Instant) -> (&'static str, Option<ControlRequest>) {
-        let unavailable = ("暂停/恢复感知（控制不可用）", None);
-        let Some(control) = self
-            .control
-            .filter(|_| self.expires_at().is_some_and(|expires| now < expires))
-        else {
-            return unavailable;
+        if self.expires_at().is_some_and(|expires| now >= expires) {
+            return ("暂停/恢复感知（常驻状态已过期）", None);
+        }
+        let Some(control) = self.control else {
+            let label = match self.evidence {
+                StatusEvidence::Snapshot(ResidentStatusSnapshot::Disconnected) => {
+                    "暂停/恢复感知（常驻不可用）"
+                }
+                StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown) => {
+                    "暂停/恢复感知（等待常驻状态）"
+                }
+                _ => "暂停/恢复感知（控制不可用）",
+            };
+            return (label, None);
         };
         let (label, target) = match control.state {
             ControlState::Running => ("暂停感知", ControlTarget::PauseFull),
             ControlState::Paused => ("恢复感知", ControlTarget::Resume),
             ControlState::Pausing => return ("暂停处理中", None),
-            ControlState::Unavailable => return unavailable,
+            ControlState::Unavailable => return ("暂停/恢复感知（控制不可用）", None),
         };
         (
             label,
@@ -126,10 +134,10 @@ impl HostView {
             TrayStatus::Running => (HostIcon::Running, menu.tooltip_text()),
             TrayStatus::Paused => (HostIcon::Paused, "已暂停感知"),
             TrayStatus::Stale if current => (HostIcon::Stale, "常驻已连接 · 感知过期"),
-            TrayStatus::Stale => (HostIcon::Stale, menu.tooltip_text()),
+            TrayStatus::Stale => (HostIcon::Unavailable, "常驻不可用 · 上次状态已过期"),
             TrayStatus::Unknown if current => (HostIcon::Connected, "常驻已连接 · 感知未知"),
-            TrayStatus::Unknown => (HostIcon::Unavailable, "常驻状态不可用"),
-            TrayStatus::Disconnected => (HostIcon::Unavailable, "常驻未连接"),
+            TrayStatus::Unknown => (HostIcon::Unavailable, "常驻连接状态未知"),
+            TrayStatus::Disconnected => (HostIcon::Unavailable, menu.tooltip_text()),
             TrayStatus::NotStarted => (HostIcon::Unavailable, menu.tooltip_text()),
         };
         Self { icon, label }
@@ -174,9 +182,17 @@ mod tests {
         use ResidentStatusSnapshot as Snapshot;
 
         for (snapshot, icon, label) in [
-            (Snapshot::Unknown, HostIcon::Unavailable, "常驻状态不可用"),
-            (Snapshot::Disconnected, HostIcon::Unavailable, "常驻未连接"),
-            (Snapshot::Stale, HostIcon::Stale, "状态已过期"),
+            (Snapshot::Unknown, HostIcon::Unavailable, "常驻连接状态未知"),
+            (
+                Snapshot::Disconnected,
+                HostIcon::Unavailable,
+                "常驻不可用 · 未连接",
+            ),
+            (
+                Snapshot::Stale,
+                HostIcon::Unavailable,
+                "常驻不可用 · 上次状态已过期",
+            ),
             (
                 current(Resident::Running, Heartbeat::Fresh),
                 HostIcon::Running,
@@ -185,7 +201,7 @@ mod tests {
             (
                 current(Resident::Paused, Heartbeat::Stale),
                 HostIcon::Paused,
-                "常驻报告暂停",
+                "已暂停感知",
             ),
             (
                 current(Resident::Running, Heartbeat::Stale),
@@ -241,15 +257,23 @@ mod tests {
             live.view_at(expires - Duration::from_millis(1)).icon,
             HostIcon::Running
         );
-        assert_eq!(live.view_at(expires).label, "状态已过期");
+        assert_eq!(live.view_at(expires).label, "常驻不可用 · 上次状态已过期");
+        assert_eq!(
+            live.control_entry(expires),
+            ("暂停/恢复感知（常驻状态已过期）", None)
+        );
 
         let failed = StatusRead {
             started_at: expires,
             control: None,
-            evidence: StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown),
+            evidence: StatusEvidence::Snapshot(ResidentStatusSnapshot::Disconnected),
         };
         assert_eq!(failed.expires_at(), None);
         assert_eq!(failed.view_at(expires).icon, HostIcon::Unavailable);
+        assert_eq!(
+            failed.control_entry(expires),
+            ("暂停/恢复感知（常驻不可用）", None)
+        );
         let recovered = StatusRead {
             started_at: expires,
             ..live
@@ -266,6 +290,7 @@ mod tests {
         let read = |started_at, snapshot| StatusRead {
             started_at,
             evidence: StatusEvidence::Snapshot(snapshot),
+            control: None,
         };
         let running = read(started_at, current(Resident::Running, Heartbeat::Fresh));
         assert_eq!(running.view_at(started_at).icon, HostIcon::Running);
@@ -278,11 +303,11 @@ mod tests {
                 paused.view_at(now),
                 HostView {
                     icon: HostIcon::Paused,
-                    label: "常驻报告暂停",
+                    label: "已暂停感知",
                 }
             );
         }
-        assert_eq!(paused.view_at(expires).icon, HostIcon::Stale);
+        assert_eq!(paused.view_at(expires).icon, HostIcon::Unavailable);
 
         let resumed = read(expires, current(Resident::Running, Heartbeat::Stale));
         assert_eq!(resumed.view_at(expires).label, "常驻已连接 · 感知过期");
@@ -323,7 +348,7 @@ mod tests {
         );
         assert_eq!(
             read.view_at(read.expires_at().unwrap()).icon,
-            HostIcon::Stale
+            HostIcon::Unavailable
         );
     }
     #[test]

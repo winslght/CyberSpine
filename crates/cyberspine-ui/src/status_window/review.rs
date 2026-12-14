@@ -10,6 +10,8 @@ use crate::situation::{SituationStatus, SituationView};
 
 use super::StatusWindowSource;
 
+const RESIDENT_UNAVAILABLE: &str = "常驻不可用，无法忽略待确认动作。";
+
 #[derive(Default)]
 pub struct ReviewInteraction {
     in_flight: Option<ReviewDismissal>,
@@ -71,6 +73,9 @@ impl ReviewInteraction {
         source: &StatusWindowSource,
         now: Instant,
     ) -> Option<&'static str> {
+        if source.connection(now) != ConnectionStatus::Connected {
+            return Some(RESIDENT_UNAVAILABLE);
+        }
         if self.in_flight.is_some() {
             return Some("正在提交忽略请求，请等待常驻服务回复。");
         }
@@ -94,15 +99,18 @@ impl ReviewInteraction {
         source: &StatusWindowSource,
         now: Instant,
     ) -> &'static str {
+        if source.connection(now) != ConnectionStatus::Connected {
+            return if status == CardStatus::Stale {
+                "常驻不可用，待确认列表已过期，暂时无法忽略。"
+            } else {
+                RESIDENT_UNAVAILABLE
+            };
+        }
         match status {
             CardStatus::Unavailable if source.is_paused(now) => {
                 "常驻服务已暂停，暂时无法读取待确认列表。"
             }
-            CardStatus::Unavailable if source.connection(now) == ConnectionStatus::Connected => {
-                "已连接，暂时无法读取待确认列表。"
-            }
-            CardStatus::Unavailable => "未收到常驻服务回复，无法读取待确认列表。",
-            CardStatus::Stale => "待确认列表已过期，请等待常驻服务更新。",
+            CardStatus::Unavailable => "已连接，暂时无法读取待确认列表。",
             CardStatus::NoPending
                 if source.situation(now)
                     == SituationView::Current(SituationStatus::WatchDismissalCooldown) =>

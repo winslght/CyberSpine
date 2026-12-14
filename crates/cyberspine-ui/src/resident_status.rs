@@ -142,14 +142,14 @@ impl ResidentStatusCard {
         let stale = connection == ConnectionStatus::Stale;
         let lines = match (connection, input) {
             (ConnectionStatus::Unavailable, _) => [
-                "连接状态 · 未连接，请确认常驻服务已启动",
+                "常驻不可用 · 未收到回复，请确认常驻服务已启动",
                 "待审核请求 · 未连接，无法读取",
                 "最近活动 · 未连接，无法读取",
                 "感知 · 未连接，无法读取",
                 "草案 · 未连接，无法读取",
             ],
             (ConnectionStatus::Stale, _) => [
-                "连接状态 · 未收到新回复，上次连接状态已过期",
+                "常驻不可用 · 未收到新回复，上次状态已过期",
                 if evidence.status {
                     "待审核请求 · 上次计数已过期"
                 } else {
@@ -266,7 +266,7 @@ mod tests {
             assert_eq!(
                 card.lines,
                 [
-                    "连接状态 · 未连接，请确认常驻服务已启动",
+                    "常驻不可用 · 未收到回复，请确认常驻服务已启动",
                     "待审核请求 · 未连接，无法读取",
                     "最近活动 · 未连接，无法读取",
                     "感知 · 未连接，无法读取",

@@ -240,7 +240,7 @@ impl TrayMenu {
     pub fn entries(self) -> impl Iterator<Item = MenuEntry> {
         let (status_label, sensing_checked) = match self.status {
             TrayStatus::Unknown => ("状态未知", None),
-            TrayStatus::Disconnected => ("未连接", None),
+            TrayStatus::Disconnected => (TooltipState::Disconnected.text(), None),
             TrayStatus::NotStarted => (TooltipState::NotStarted.text(), None),
             TrayStatus::Stale => ("状态已过期", None),
             TrayStatus::Running => (self.running_summary().text(), Some(true)),
@@ -362,7 +362,11 @@ mod tests {
             "感知中 · 有待确认"
         );
         for (snapshot, tooltip, label) in [
-            (Snapshot::Disconnected, "未连接", "未连接"),
+            (
+                Snapshot::Disconnected,
+                "常驻不可用 · 未连接",
+                "常驻不可用 · 未连接",
+            ),
             (Snapshot::Stale, "状态已过期", "状态已过期"),
             (Snapshot::Unknown, "感知状态未知", "状态未知"),
             (
@@ -436,7 +440,7 @@ mod tests {
                 (TrayStatus::Running, running),
                 (TrayStatus::Paused, "感知已暂停"),
                 (TrayStatus::Stale, "状态已过期"),
-                (TrayStatus::Disconnected, "未连接"),
+                (TrayStatus::Disconnected, "常驻不可用 · 未连接"),
                 (TrayStatus::Unknown, "感知状态未知"),
             ] {
                 let tooltip = TrayMenu::new(status)
