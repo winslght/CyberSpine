@@ -36,7 +36,7 @@ fn launch_command(launcher: &Path) -> Command {
 }
 
 #[cfg(windows)]
-pub(crate) fn start(requested: &Path) -> io::Result<()> {
+pub(crate) fn start(requested: &Path) -> io::Result<std::process::Child> {
     use std::fs;
 
     let launcher = sibling_launcher(&std::env::current_exe()?);
@@ -46,8 +46,7 @@ pub(crate) fn start(requested: &Path) -> io::Result<()> {
             "Startup must target the sibling CyberSpine launcher",
         ));
     }
-    launch_command(&launcher).spawn()?;
-    Ok(())
+    launch_command(&launcher).spawn()
 }
 
 #[cfg(windows)]

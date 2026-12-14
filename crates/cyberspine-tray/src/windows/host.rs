@@ -28,7 +28,8 @@ use windows_sys::Win32::{
 
 use crate::{
     PendingConfirmations, ResidentStatusSnapshot,
-    host::{HostIcon, HostView, StatusEvidence, StatusRead, heartbeat},
+    host::{HostIcon, HostView, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
+    resident_launch,
     status::{DraftBucket, ResidentBucket},
 };
 
@@ -42,7 +43,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn run() -> Result<()> {
     // Same installation convention as the desktop status client.
     let tray_image = std::env::current_exe()?;
-    let image = tray_image.with_file_name("cyberspine.exe");
+    let image = resident_launch::sibling_launcher(&tray_image);
     let window_image = crate::status_window::sibling_of(&tray_image);
     let latest = Arc::new(Mutex::new((
         StatusRead {
@@ -62,16 +63,27 @@ pub fn run() -> Result<()> {
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
     let control_item = MenuItem::new(control_label, false, None);
-    let menu = Menu::with_items(&[&status_item, &control_item, &open_item, &quit_item])?;
+    let mut launch = ResidentLaunch::Idle;
+    let initial_launch = launch.entry(initial_read.launch_availability(now));
+    let launch_item = MenuItem::new(initial_launch.0, initial_launch.1, None);
+    let menu = Menu::with_items(&[
+        &status_item,
+        &control_item,
+        &launch_item,
+        &open_item,
+        &quit_item,
+    ])?;
     let tray = create_icon(status_icon(initial.icon)?, &tooltip(initial), menu)?;
 
     let refreshed = Arc::new(event()?);
     let quit = Arc::new(event()?);
     let open_window = Arc::new(event()?);
+    let start_resident = Arc::new(event()?);
     let (commands, requests) = mpsc::sync_channel::<ControlRequest>(1);
     let _worker = thread::Builder::new().name("tray-status".into()).spawn({
         let latest = Arc::clone(&latest);
         let refreshed = Arc::clone(&refreshed);
+        let image = image.clone();
         move || {
             let mut request = None;
             let mut notice = None;
@@ -120,15 +132,19 @@ pub fn run() -> Result<()> {
     let quit_id = quit_item.id().clone();
     let open_id = open_item.id().clone();
     let control_id = control_item.id().clone();
+    let launch_id = launch_item.id().clone();
     let previous = MenuEvent::set_event_handler(Some(Arc::new({
         let quit = Arc::clone(&quit);
         let open_window = Arc::clone(&open_window);
+        let start_resident = Arc::clone(&start_resident);
         let displayed_request = displayed_request.clone();
         move |event| {
             if event.id == quit_id {
                 signal(&quit);
             } else if event.id == open_id {
                 signal(&open_window);
+            } else if event.id == launch_id {
+                signal(&start_resident);
             } else if event.id == control_id
                 && let Some(request) = *displayed_request.lock().unwrap()
             {
@@ -137,23 +153,27 @@ pub fn run() -> Result<()> {
         }
     })));
 
-    let handles = [
-        quit.as_raw_handle(),
-        refreshed.as_raw_handle(),
-        open_window.as_raw_handle(),
-    ];
-    let run_loop = || -> Result<()> {
+    let mut run_loop = || -> Result<()> {
         let mut shown = Some(initial);
         let mut attempted = initial;
-        let mut refreshed = false;
+        let mut status_refreshed = false;
         let mut open_failed = false;
         let mut shown_open = open;
         let mut shown_control = (control_label, request);
+        let mut shown_launch = initial_launch;
         let mut shown_label = String::from(initial.label);
         loop {
             let (read, notice) = *latest.lock().unwrap();
             let now = Instant::now();
             let desired = read.view_at(now);
+            let availability = read.launch_availability(now);
+            launch.observe(availability);
+            let launch_entry = launch.entry(availability);
+            if shown_launch != launch_entry {
+                launch_item.set_text(launch_entry.0);
+                launch_item.set_enabled(launch_entry.1);
+                shown_launch = launch_entry;
+            }
             let entry = read.control_entry(now);
             if shown_control != entry {
                 control_item.set_text(entry.0);
@@ -171,7 +191,7 @@ pub fn run() -> Result<()> {
                 status_item.set_text(&label);
                 shown_label = label;
             }
-            if Some(desired) != shown && (refreshed || desired != attempted) {
+            if Some(desired) != shown && (status_refreshed || desired != attempted) {
                 attempted = desired;
                 // Explorer can briefly remove the shell icon. Retry on the next
                 // read, while tray-icon handles re-registration on TaskbarCreated.
@@ -186,11 +206,22 @@ pub fn run() -> Result<()> {
                 .map_or(INFINITE, |expires| {
                     (expires.duration_since(now).as_millis() + 1) as u32
                 });
+            // The formal launcher stays alive while its resident child runs.
+            // Watch for early exit until an authenticated read confirms connection.
+            let child_handle = launch.child().map(AsRawHandle::as_raw_handle);
+            let handles = [
+                quit.as_raw_handle(),
+                refreshed.as_raw_handle(),
+                open_window.as_raw_handle(),
+                start_resident.as_raw_handle(),
+                child_handle.unwrap_or(null_mut()),
+            ];
+            let handle_count = if child_handle.is_some() { 5 } else { 4 };
             // SAFETY: the event handles stay open throughout the wait. All
             // window messages are processed on the thread that created the tray.
             let wake = unsafe {
                 MsgWaitForMultipleObjectsEx(
-                    handles.len() as u32,
+                    handle_count,
                     handles.as_ptr(),
                     timeout,
                     QS_ALLINPUT,
@@ -203,12 +234,19 @@ pub fn run() -> Result<()> {
             if wake == WAIT_OBJECT_0 {
                 return Ok(());
             }
-            refreshed = wake == WAIT_OBJECT_0 + 1;
+            status_refreshed = wake == WAIT_OBJECT_0 + 1;
             let opening = wake == WAIT_OBJECT_0 + 2;
+            if wake == WAIT_OBJECT_0 + 3 {
+                let availability = latest.lock().unwrap().0.launch_availability(Instant::now());
+                launch.begin(availability, || resident_launch::start(&image));
+            }
+            if handle_count == 5 && wake == WAIT_OBJECT_0 + 4 {
+                launch.launcher_exited();
+            }
             if opening && window_image.is_file() {
                 open_failed = status_window::open(&window_image).is_err();
             }
-            if refreshed || opening {
+            if status_refreshed || opening {
                 let available = window_image.is_file();
                 open_failed &= available;
                 let mut entry = crate::open_status_window_entry(available);
@@ -221,7 +259,7 @@ pub fn run() -> Result<()> {
                     shown_open = entry;
                 }
             }
-            if wake == WAIT_OBJECT_0 + handles.len() as u32 {
+            if wake == WAIT_OBJECT_0 + handle_count {
                 let mut message = MSG::default();
                 // SAFETY: MSG is writable. PeekMessage initializes it for dispatch.
                 if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {

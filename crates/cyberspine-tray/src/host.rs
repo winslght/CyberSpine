@@ -1,7 +1,10 @@
 use cyberspine_ipc::{
     ControlRequest, ControlState, ControlStatus, ControlTarget, PerceptionFreshness,
 };
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use crate::{
     MenuEntry, ResidentStatusSnapshot, TrayIntent, TrayMenu, TrayStatus, open_status_window_entry,
@@ -109,6 +112,87 @@ impl StatusRead {
             }),
         )
     }
+
+    pub(super) fn launch_availability(self, now: Instant) -> LaunchAvailability {
+        use ResidentStatusSnapshot as Snapshot;
+        use StatusEvidence::{Ready, Snapshot as Observed};
+
+        if self.expires_at().is_some_and(|expires| now >= expires) {
+            return LaunchAvailability::Stale;
+        }
+        if self.control.is_some() {
+            return LaunchAvailability::Connected;
+        }
+        match self.evidence {
+            Observed(Snapshot::Disconnected)
+            | Observed(Snapshot::Current {
+                resident: ResidentBucket::NotStarted,
+                ..
+            }) => LaunchAvailability::Available,
+            Ready | Observed(Snapshot::Current { .. }) => LaunchAvailability::Connected,
+            Observed(Snapshot::Unknown) => LaunchAvailability::Unknown,
+            Observed(Snapshot::Stale) => LaunchAvailability::Stale,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LaunchAvailability {
+    Available,
+    Connected,
+    Unknown,
+    Stale,
+}
+
+pub(super) enum ResidentLaunch<T> {
+    Idle,
+    Starting(T),
+    Failed,
+}
+
+impl<T> ResidentLaunch<T> {
+    pub(super) fn entry(&self, availability: LaunchAvailability) -> (&'static str, bool) {
+        match availability {
+            LaunchAvailability::Connected => ("启动常驻（常驻已连接）", false),
+            _ if self.child().is_some() => ("正在启动常驻 · 等待连接", false),
+            LaunchAvailability::Unknown => ("启动常驻（等待常驻状态）", false),
+            LaunchAvailability::Stale => ("启动常驻（常驻状态已过期）", false),
+            LaunchAvailability::Available if matches!(self, Self::Failed) => {
+                ("重试启动常驻（启动失败）", true)
+            }
+            LaunchAvailability::Available => ("启动常驻", true),
+        }
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        availability: LaunchAvailability,
+        start: impl FnOnce() -> io::Result<T>,
+    ) {
+        if self.entry(availability).1 {
+            *self = match start() {
+                Ok(child) => Self::Starting(child),
+                Err(_) => Self::Failed,
+            };
+        }
+    }
+
+    pub(super) fn observe(&mut self, availability: LaunchAvailability) {
+        if availability == LaunchAvailability::Connected {
+            *self = Self::Idle;
+        }
+    }
+
+    pub(super) fn child(&self) -> Option<&T> {
+        match self {
+            Self::Starting(child) => Some(child),
+            _ => None,
+        }
+    }
+
+    pub(super) fn launcher_exited(&mut self) {
+        *self = Self::Failed;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,6 +257,104 @@ mod tests {
             draft: DraftBucket::Present,
             pending_reviews: Some(PendingConfirmations::One),
         }
+    }
+
+    #[test]
+    fn launch_menu_uses_fresh_resident_connection_evidence() {
+        use HeartbeatBucket as Heartbeat;
+        use ResidentBucket as Resident;
+        use ResidentStatusSnapshot as Snapshot;
+
+        let now = Instant::now();
+        for (evidence, age, expected) in [
+            (
+                StatusEvidence::Snapshot(Snapshot::Disconnected),
+                Duration::ZERO,
+                ("启动常驻", true),
+            ),
+            (
+                StatusEvidence::Snapshot(current(Resident::NotStarted, Heartbeat::Fresh)),
+                Duration::ZERO,
+                ("启动常驻", true),
+            ),
+            (
+                StatusEvidence::Snapshot(current(Resident::Running, Heartbeat::Fresh)),
+                Duration::ZERO,
+                ("启动常驻（常驻已连接）", false),
+            ),
+            (
+                StatusEvidence::Snapshot(current(Resident::Paused, Heartbeat::Stale)),
+                Duration::ZERO,
+                ("启动常驻（常驻已连接）", false),
+            ),
+            (
+                StatusEvidence::Snapshot(current(Resident::Running, Heartbeat::Stale)),
+                Duration::ZERO,
+                ("启动常驻（常驻已连接）", false),
+            ),
+            (
+                StatusEvidence::Ready,
+                Duration::ZERO,
+                ("启动常驻（常驻已连接）", false),
+            ),
+            (
+                StatusEvidence::Ready,
+                MAX_AGE,
+                ("启动常驻（常驻状态已过期）", false),
+            ),
+            (
+                StatusEvidence::Snapshot(Snapshot::Unknown),
+                Duration::ZERO,
+                ("启动常驻（等待常驻状态）", false),
+            ),
+        ] {
+            let read = StatusRead {
+                evidence,
+                started_at: now,
+                control: None,
+            };
+            let availability = read.launch_availability(now + age);
+            let mut launch = ResidentLaunch::<()>::Idle;
+            assert_eq!(launch.entry(availability), expected);
+            if !expected.1 {
+                launch.begin(availability, || panic!("disabled entry launched a process"));
+            }
+        }
+    }
+
+    #[test]
+    fn launch_is_single_flight_until_connection_evidence_arrives() {
+        use LaunchAvailability::{Available, Connected, Stale};
+
+        let mut launch = ResidentLaunch::Idle;
+        launch.begin(Available, || Ok(()));
+        launch.observe(Available);
+        launch.observe(Stale);
+        assert_eq!(launch.entry(Available), ("正在启动常驻 · 等待连接", false));
+        launch.begin(Available, || panic!("duplicate launch"));
+        assert!(launch.child().is_some());
+
+        launch.observe(Connected);
+        assert_eq!(launch.entry(Connected), ("启动常驻（常驻已连接）", false));
+        assert!(launch.child().is_none());
+        assert_eq!(launch.entry(Available), ("启动常驻", true));
+    }
+
+    #[test]
+    fn spawn_failure_and_early_exit_offer_named_retry() {
+        use LaunchAvailability::{Available, Connected};
+
+        let mut launch = ResidentLaunch::Idle;
+        launch.begin(Available, || Err(io::ErrorKind::NotFound.into()));
+        assert_eq!(launch.entry(Available), ("重试启动常驻（启动失败）", true));
+
+        launch.begin(Available, || Ok(()));
+        launch.launcher_exited();
+        assert_eq!(launch.entry(Available), ("重试启动常驻（启动失败）", true));
+
+        launch.observe(Connected);
+        assert_eq!(launch.entry(Connected), ("启动常驻（常驻已连接）", false));
+        assert_eq!(launch.entry(Available), ("启动常驻", true));
     }
 
     #[test]

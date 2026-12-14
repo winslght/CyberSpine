@@ -9,6 +9,19 @@ mod host;
 mod status_window;
 pub use host::run as run_host;
 
+/// Handles the standalone tray's startup arguments, then runs the tray host.
+pub fn run_with_args(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::resident_launch;
+
+    if let Some(launcher) = resident_launch::requested_launcher(args)? {
+        resident_launch::start(launcher)?;
+    }
+    if let Some(_instance) = resident_launch::claim_tray()? {
+        run_host()?;
+    }
+    Ok(())
+}
+
 pub struct WindowsTray {
     icon: TrayIcon,
     intents: Vec<(MenuId, TrayIntent)>,

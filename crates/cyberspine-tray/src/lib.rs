@@ -7,6 +7,8 @@ use status::{DraftBucket, HeartbeatBucket, ResidentBucket, TooltipState};
 #[cfg(any(windows, test))]
 mod host;
 #[cfg(any(windows, test))]
+mod resident_launch;
+#[cfg(any(windows, test))]
 mod status_window;
 #[cfg(windows)]
 pub mod windows;
