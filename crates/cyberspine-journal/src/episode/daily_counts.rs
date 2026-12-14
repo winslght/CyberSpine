@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const DAYS: usize = 7;
@@ -119,6 +119,38 @@ impl Window {
 /// a window leaves the retained snapshots in place.
 pub struct DailyCountStore<'a> {
     root: &'a Path,
+}
+
+/// Binds the resident's single writer to the same directory as weekly reads.
+/// Pass the day start and capture time in Unix milliseconds, then the
+/// process-local cumulative quiet and escalated counts. Calls advance by day.
+pub fn resident_daily_count_sink(
+    root: PathBuf,
+) -> impl FnMut(u64, u64, u8, u8) -> Result<(), DailyCountError> + Send {
+    let mut baseline = None;
+    move |day_start_ms, captured_at_ms, quiet, escalated| {
+        let day = MinuteBucket::from_unix_ms(day_start_ms);
+        let store = DailyCountStore::new(&root);
+        let (prior_quiet, prior_escalated) = match baseline {
+            Some((date, counts)) if date == day => counts,
+            _ => {
+                let counts = match store.last_seven_days(day)?[DAYS - 1] {
+                    DailyEpisodeSummary::NoData => (0, 0),
+                    DailyEpisodeSummary::Observed(counts) => (counts.quiet, counts.escalated),
+                };
+                // Freeze the restart baseline before writing. A failed write
+                // may already have replaced the file.
+                baseline = Some((day, counts));
+                counts
+            }
+        };
+        store.record_day(
+            day,
+            captured_at_ms,
+            prior_quiet.saturating_add(quiet),
+            prior_escalated.saturating_add(escalated),
+        )
+    }
 }
 
 impl<'a> DailyCountStore<'a> {

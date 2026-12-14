@@ -857,6 +857,133 @@ mod tests {
         );
     }
 
+    const BEIJING_MIDNIGHT_MS: i64 = 144_000_000;
+
+    fn around_midnight(ms: i64) -> Clock {
+        Clock {
+            unix_ms: BEIJING_MIDNIGHT_MS + ms,
+            offset_minutes_east: 0,
+        }
+    }
+
+    #[test]
+    fn daily_activity_writes_only_judged_snapshots_and_finalizes_across_midnight() {
+        use std::sync::{Arc, Mutex};
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink_writes = Arc::clone(&writes);
+        let mut host = ResidentController::start_with_desktop(
+            around_midnight(-66_000),
+            vec![],
+            Samples {
+                idle: [0; 7].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap()
+        .with_daily_activity_sink(Some(move |day, at, quiet, escalated| {
+            sink_writes
+                .lock()
+                .unwrap()
+                .push((day, at, quiet, escalated));
+            Ok::<_, ()>(())
+        }));
+        let check_poll = |host: &mut ResidentController<Vec<_>>, ms, signals| {
+            host.poll_with_coarse_signals(
+                around_midnight(ms),
+                ms + 66_000,
+                Session::Unlocked,
+                signals,
+            )
+            .unwrap();
+        };
+        check_poll(&mut host, -66_000, SituationSignals::default());
+        assert!(writes.lock().unwrap().is_empty());
+        // After a gap the first sample is stale and the next can be judged.
+        for ms in [-65_000, -64_000, -6_000, -5_000, -4_000] {
+            check_poll(&mut host, ms, ONLINE);
+        }
+        let yesterday = 57_600_000;
+        let first = (yesterday, 143_935_000, 1, 0);
+        let periodic = (yesterday, 143_995_000, 3, 0);
+        assert_eq!(*writes.lock().unwrap(), [first, periodic]);
+
+        host.pause(around_midnight(0), Pause::Sensing);
+        assert_eq!(host.daily_activity_snapshot(around_midnight(0)), NoData);
+        check_poll(&mut host, 0, ONLINE);
+        assert_eq!(*writes.lock().unwrap(), [first, periodic]);
+        host.resume(around_midnight(0));
+        check_poll(&mut host, 0, ONLINE);
+        assert_eq!(
+            *writes.lock().unwrap(),
+            [
+                first,
+                periodic,
+                (yesterday, 143_996_000, 4, 0),
+                (144_000_000, 144_000_000, 1, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn daily_activity_write_failures_back_off_across_midnight_and_recover() {
+        use std::sync::{Arc, Mutex};
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let sink_attempts = Arc::clone(&attempts);
+        let mut host = ResidentController::start_with_desktop(
+            around_midnight(-1_000),
+            vec![],
+            Samples {
+                idle: [0; 10].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap()
+        .with_daily_activity_sink(Some(move |_day, at, quiet, _escalated| {
+            let mut attempts = sink_attempts.lock().unwrap();
+            attempts.push((at, quiet));
+            if attempts.len() == 3 { Ok(()) } else { Err(()) }
+        }));
+        for ms in [
+            -1_000, 1_000, 2_000, 58_000, 59_000, 118_000, 119_000, 120_000, 178_000, 179_000,
+        ] {
+            host.poll_with_coarse_signals(
+                around_midnight(ms),
+                ms + 1_000,
+                Session::Unlocked,
+                ONLINE,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [
+                (143_999_000, 1),
+                (144_059_000, 3),
+                (144_119_000, 4),
+                (144_179_000, 6)
+            ]
+        );
+        let failures: Vec<_> = host
+            .audit()
+            .iter()
+            .filter(|entry| entry.action == "daily_counts_write_failed")
+            .collect();
+        assert_eq!(failures.len(), 2);
+        assert!(
+            failures
+                .iter()
+                .all(|entry| entry.subject == "journal" && entry.detail.is_null())
+        );
+        assert_eq!(
+            host.daily_activity_snapshot(around_midnight(179_000)),
+            activity_counts(6, 6, 0)
+        );
+    }
+
     #[test]
     fn daily_activity_skips_a_round_that_errors_after_the_situation_decision() {
         struct EmptySensor(SensorDescriptor);

@@ -54,6 +54,36 @@ fn observed(quiet: u8, escalated: u8) -> DailyEpisodeSummary {
 }
 
 #[test]
+fn resident_snapshots_overwrite_and_continue_saved_totals_on_same_day_restart() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let first_day = day(2).unix_minute() * 60_000;
+    let later_day = day(4).unix_minute() * 60_000;
+    let mut first = resident_daily_count_sink(temp.0.clone());
+    first(first_day, first_day + 1, 1, 0).unwrap();
+    first(first_day, first_day + 60_001, 4, 1).unwrap();
+    drop(first);
+
+    let mut restarted = resident_daily_count_sink(temp.0.clone());
+    let temp_path = temp.0.join(TEMP_FILE);
+    fs::create_dir(&temp_path).unwrap();
+    assert_eq!(
+        restarted(first_day, first_day + 61_001, 1, 0),
+        Err(WriteFailed)
+    );
+    fs::remove_dir(&temp_path).unwrap();
+    restarted(first_day, first_day + 121_001, 2, 0).unwrap();
+    restarted(first_day, first_day + 121_001, 2, 0).unwrap();
+    restarted(later_day, later_day + 1, 0, 1).unwrap();
+
+    let days = store.last_seven_days(day(4)).unwrap();
+    assert_eq!(
+        days[4..],
+        [observed(6, 1), DailyEpisodeSummary::NoData, observed(0, 1)]
+    );
+}
+
+#[test]
 fn reopening_preserves_calendar_gaps_and_recorded_zero_for_weekly_summary() {
     let temp = Temp::new();
     let store = temp.store();
