@@ -557,7 +557,13 @@ where
         }
     }
     let mut detector = TransitionDetector::default();
-    let host = Arc::new(Mutex::new(start_host(initial_clock, selected)?));
+    let host = Arc::new(Mutex::new(
+        start_host(initial_clock, selected)?.with_daily_activity_sink(
+            daily_counts_dir
+                .clone()
+                .map(cyberspine_journal::episode::resident_daily_count_sink),
+        ),
+    ));
     let approvals = approvals.as_deref();
     let reviews = approvals
         .filter(|_| selected.foreground && selected.idle)

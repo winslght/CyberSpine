@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod daily_counts;
-pub use daily_counts::{DailyCountError, DailyCountStore};
+pub use daily_counts::{DailyCountError, DailyCountStore, resident_daily_count_sink};
 
 pub const MAX_EPISODES: usize = 128;
 const MILLIS_PER_MINUTE: u64 = 60_000;

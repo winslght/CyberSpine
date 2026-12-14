@@ -1,6 +1,8 @@
 //! Synchronous host. No collector or provider can run between commands.
 mod coarse_status;
 pub use coarse_status::PendingReviews;
+mod daily_activity;
+pub use daily_activity::DailyActivitySink;
 pub mod desktop;
 mod generation;
 pub use generation::SourceCallback;
@@ -20,7 +22,7 @@ use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_mcp::ResidentStatus;
 pub use cyberspine_resident::Session;
 pub use cyberspine_resident::daily_activity::DailyActivitySnapshot;
-use cyberspine_resident::daily_activity::{DailyActivityCounter, DayKey, PollOutcome};
+use cyberspine_resident::daily_activity::PollOutcome;
 pub use cyberspine_resident::{Clock, Pause, SourceId};
 use cyberspine_resident::{
     Command, LifecycleSnapshot, QuietHours, Resident, RestartPolicy, Startup, State,
@@ -28,6 +30,7 @@ use cyberspine_resident::{
 use cyberspine_scheduler::Scheduler;
 pub use cyberspine_scheduler::{Job, JobId, JobKind, MissedRun, Schedule};
 pub use cyberspine_sensing::{Sensor, SensorDescriptor};
+use daily_activity::DailyActivity;
 pub use jobs::JobOutcome;
 pub use projection::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -127,7 +130,7 @@ pub struct ResidentController<A: AuditSink> {
     policy: Resident,
     bindings: BTreeMap<SourceId, String>,
     desktop: Option<desktop::Desktop>,
-    daily_activity: DailyActivityCounter,
+    daily_activity: DailyActivity,
     audit: A,
     settings: Settings,
     generations: generation::Generations,
@@ -226,7 +229,7 @@ impl<A: AuditSink> ResidentController<A> {
             scheduler: Scheduler::new(std::num::NonZeroUsize::MAX, None),
             bindings: BTreeMap::new(),
             desktop: None,
-            daily_activity: DailyActivityCounter::default(),
+            daily_activity: DailyActivity::default(),
             audit,
             ask_epoch: Arc::new(()),
             ask_controller: Arc::new(()),
@@ -353,9 +356,7 @@ impl<A: AuditSink> ResidentController<A> {
     /// Counts for the current Beijing calendar day. A day without a completed,
     /// judged round returns NoData. Supply the current trusted wall clock.
     pub fn daily_activity_snapshot(&mut self, clock: Clock) -> DailyActivitySnapshot {
-        calendar_day(clock, BEIJING_OFFSET_MINUTES).map_or(DailyActivitySnapshot::NoData, |day| {
-            self.daily_activity.snapshot(DayKey(day))
-        })
+        self.daily_activity.snapshot(clock)
     }
 
     pub fn poll(&mut self, clock: Clock) -> Result<usize, Error> {
@@ -422,8 +423,9 @@ impl<A: AuditSink> ResidentController<A> {
             Some(SituationDecision::Quiet | SituationDecision::Watch) => Some(PollOutcome::Quiet),
             Some(SituationDecision::Unjudged) | None => None,
         };
-        if let (Some(outcome), Some(day)) = (outcome, calendar_day(clock, BEIJING_OFFSET_MINUTES)) {
-            self.daily_activity.record(DayKey(day), outcome);
+        if let Some(outcome) = outcome {
+            self.daily_activity
+                .record(clock, monotonic_ms, outcome, &mut self.audit);
         }
         Ok(inserted)
     }
