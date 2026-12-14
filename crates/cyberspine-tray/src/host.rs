@@ -63,7 +63,9 @@ impl HostView {
         let current = matches!(snapshot, ResidentStatusSnapshot::Current { .. });
         let (icon, label) = match menu.status {
             TrayStatus::Running => (HostIcon::Running, menu.tooltip_text()),
-            TrayStatus::Paused => (HostIcon::Paused, menu.tooltip_text()),
+            // The status reply reports the resident lifecycle only. It has no
+            // acknowledgement that every sampler or provider has quiesced.
+            TrayStatus::Paused => (HostIcon::Paused, "常驻报告暂停"),
             TrayStatus::Stale if current => (HostIcon::Stale, "常驻已连接 · 感知过期"),
             TrayStatus::Stale => (HostIcon::Stale, menu.tooltip_text()),
             TrayStatus::Unknown if current => (HostIcon::Connected, "常驻已连接 · 感知未知"),
@@ -118,7 +120,7 @@ mod tests {
             (
                 current(Resident::Paused, Heartbeat::Stale),
                 HostIcon::Paused,
-                "感知已暂停",
+                "常驻报告暂停",
             ),
             (
                 current(Resident::Running, Heartbeat::Stale),
@@ -188,6 +190,55 @@ mod tests {
             ..live
         };
         assert_eq!(recovered.view_at(expires).icon, HostIcon::Running);
+    }
+
+    #[test]
+    fn pause_and_resume_follow_current_status_and_perception_evidence() {
+        use HeartbeatBucket as Heartbeat;
+        use ResidentBucket as Resident;
+
+        let started_at = Instant::now();
+        let read = |started_at, snapshot| StatusRead {
+            started_at,
+            evidence: StatusEvidence::Snapshot(snapshot),
+        };
+        let running = read(started_at, current(Resident::Running, Heartbeat::Fresh));
+        assert_eq!(running.view_at(started_at).icon, HostIcon::Running);
+
+        let paused_at = started_at + Duration::from_secs(1);
+        let paused = read(paused_at, current(Resident::Paused, Heartbeat::Fresh));
+        let expires = paused.expires_at().unwrap();
+        for now in [paused_at, expires - Duration::from_millis(1)] {
+            assert_eq!(
+                paused.view_at(now),
+                HostView {
+                    icon: HostIcon::Paused,
+                    label: "常驻报告暂停",
+                }
+            );
+        }
+        assert_eq!(paused.view_at(expires).icon, HostIcon::Stale);
+
+        let resumed = read(expires, current(Resident::Running, Heartbeat::Stale));
+        assert_eq!(resumed.view_at(expires).label, "常驻已连接 · 感知过期");
+
+        let fresh_at = expires + Duration::from_secs(1);
+        let fresh = read(
+            fresh_at,
+            ResidentStatusSnapshot::Current {
+                resident: Resident::Running,
+                heartbeat: Heartbeat::Fresh,
+                draft: DraftBucket::None,
+                pending_reviews: Some(PendingConfirmations::None),
+            },
+        );
+        assert_eq!(
+            fresh.view_at(fresh_at),
+            HostView {
+                icon: HostIcon::Running,
+                label: "感知中 · 无待看草案",
+            }
+        );
     }
 
     #[test]
