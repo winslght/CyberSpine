@@ -80,7 +80,8 @@ fn render_resident(card: ResidentStatusCard, situation: &'static str, tokens: Fl
                 .child(text(typography.body, perception))
                 .child(text(typography.body, situation))
                 .child(text(typography.body, draft))
-                .child(text(typography.body, card.daily_counts_line.text)),
+                .child(text(typography.body, card.daily_counts_line.text))
+                .child(text(typography.body, card.weekly_counts_line.text)),
         )
 }
 
