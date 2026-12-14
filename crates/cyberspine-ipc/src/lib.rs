@@ -40,7 +40,8 @@ pub use daily_focus::{
 mod dismissal;
 use dismissal::DismissalFrame;
 pub use dismissal::{
-    DismissalActionKind, DismissalHandler, DismissalRejectReason, DismissalReply, DismissalRequest,
+    DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRejectReason, DismissalReply,
+    DismissalRequest,
 };
 mod escalation_draft;
 pub use escalation_draft::{
@@ -152,7 +153,7 @@ enum View {
     AskBusy,
     AskTimedOut,
     DismissalAck,
-    DismissalRejected(DismissalRejectReason),
+    DismissalRejected(DismissalFailure),
 }
 
 /// One explicit user Ask over the Ui role. The handler owns gating,
@@ -789,7 +790,7 @@ impl<L: Listener> ReadServer<L> {
                     Ok(()) => View::DismissalAck,
                     Err(reason) => View::DismissalRejected(reason),
                 },
-                None => View::DismissalRejected(DismissalRejectReason::Unavailable),
+                None => View::DismissalRejected(DismissalFailure::Unavailable),
             }),
             (Method::Ask(request), _) => Some(match &self.ask {
                 None => View::Unavailable,

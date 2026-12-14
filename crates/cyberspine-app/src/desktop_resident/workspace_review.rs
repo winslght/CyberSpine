@@ -6,14 +6,19 @@ use cyberspine_agent::{
     Error,
     resident::workspace::{IdentityError, WorkspaceIdentity},
 };
-use cyberspine_core::review::{Identity, Status, WorkspaceReview};
+use cyberspine_core::review::{Identity, Outcome, Status, WorkspaceReview};
+use cyberspine_ipc::DismissalFailure;
 use cyberspine_policy::Policy;
+use cyberspine_topbrain::Cancellation;
 use std::{
     num::NonZeroU128,
     path::{Path, PathBuf},
 };
 
 const REVIEW_MS: i64 = 60_000;
+// Preserve the existing cognition dismissal window. Use elapsed resident time
+// so a wall-clock correction cannot end the window early or extend it.
+const OPEN_WORKSPACE_DISMISSAL_COOLDOWN_MS: i64 = 60_000;
 
 pub struct WorkspaceRegistration {
     pub display_name: String,
@@ -51,9 +56,15 @@ pub struct WorkspaceReviewView<'a> {
 }
 
 struct Pending {
+    proposal_id: u128,
     expires: i64,
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
+}
+
+struct WorkspaceDismissal {
+    proposal_id: u128,
+    until_tick: i64,
 }
 
 /// Owned by the desktop resident. The challenge and resolved path stay local.
@@ -63,6 +74,9 @@ pub struct WorkspaceReviews {
     review_policy: Policy,
     workspace: Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
     pending: Option<Pending>,
+    last_expired_proposal_id: Option<u128>,
+    dismissal: Option<WorkspaceDismissal>,
+    dispatch_cancel: Option<Cancellation>,
 }
 
 impl WorkspaceReviews {
@@ -113,12 +127,17 @@ impl WorkspaceReviews {
             review_policy,
             workspace,
             pending: None,
+            last_expired_proposal_id: None,
+            dismissal: None,
+            dispatch_cancel: None,
         })
     }
 
-    pub fn observe(&mut self, now: i64, edge: bool) -> Result<(), Error> {
-        self.pending.take_if(|pending| now >= pending.expires);
-        if !edge || self.pending.is_some() {
+    pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
+        if let Some(expired) = self.pending.take_if(|pending| now >= pending.expires) {
+            self.last_expired_proposal_id = Some(expired.proposal_id);
+        }
+        if !edge || self.dismissal_cooldown_active(tick) || self.pending.is_some() {
             return Ok(());
         }
         let expires = now.checked_add(REVIEW_MS).ok_or(Error::Unavailable)?;
@@ -135,6 +154,7 @@ impl WorkspaceReviews {
         match result {
             Ok(challenge) => {
                 self.pending = Some(Pending {
+                    proposal_id: id.0,
                     expires,
                     challenge,
                     blocked,
@@ -196,20 +216,72 @@ impl WorkspaceReviews {
             .map_err(dismissal_error)
     }
 
-    /// Close the exact live review held by the desktop resident.
-    pub fn dismiss(&mut self, proposal_id: u128, now: i64) -> Result<(), Error> {
-        let review = self.current_review(now)?.ok_or(Error::Rejected)?;
-        if review.identity.proposal_id != proposal_id
-            || !matches!(review.status, Status::Pending { .. })
+    pub fn dismissal_cooldown_active(&self, tick: i64) -> bool {
+        self.dismissal
+            .as_ref()
+            .is_some_and(|record| tick < record.until_tick)
+    }
+
+    /// Called under the resident lock when the dispatcher reserves a foreground consult.
+    pub fn track_dispatch(&mut self, cancel: Cancellation) {
+        self.dispatch_cancel = Some(cancel);
+    }
+
+    /// Close the exact live review. Return true only for a newly recorded dismissal.
+    pub fn dismiss(
+        &mut self,
+        proposal_id: u128,
+        now: i64,
+        tick: i64,
+    ) -> Result<bool, DismissalFailure> {
+        use DismissalFailure::{Denied, ExpiredProposal, Unavailable, UnknownProposal};
+
+        if self.dismissal_cooldown_active(tick)
+            && self
+                .dismissal
+                .as_ref()
+                .is_some_and(|record| record.proposal_id == proposal_id)
         {
-            return Err(Error::Rejected);
+            return Ok(false);
         }
-        let pending = self.pending.as_ref().ok_or(Error::Rejected)?;
+        if self.last_expired_proposal_id == Some(proposal_id) {
+            return Err(ExpiredProposal);
+        }
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.proposal_id == proposal_id)
+            .ok_or(UnknownProposal)?;
+        if now >= pending.expires {
+            return Err(ExpiredProposal);
+        }
+        let review = self
+            .book
+            .workspace_review(&pending.challenge, now)
+            .map_err(|_| Unavailable)?;
+        match review.status {
+            Status::Pending { .. } => {}
+            Status::Closed(Outcome::Expired) => return Err(ExpiredProposal),
+            Status::Closed(_) => return Err(Denied),
+        }
+        let until_tick = tick
+            .checked_add(OPEN_WORKSPACE_DISMISSAL_COOLDOWN_MS)
+            .ok_or(Unavailable)?;
         self.book
             .dismiss(&pending.challenge, now)
-            .map_err(dismissal_error)?;
+            .map_err(|error| match dismissal_error(error) {
+                Error::Rejected => Denied,
+                _ => Unavailable,
+            })?;
         self.book.drain_events();
-        Ok(())
+        self.dismissal = Some(WorkspaceDismissal {
+            proposal_id,
+            until_tick,
+        });
+        if let Some(cancel) = self.dispatch_cancel.take() {
+            cancel.cancel();
+        }
+        Ok(true)
     }
 }
 

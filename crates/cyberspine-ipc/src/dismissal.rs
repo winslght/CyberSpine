@@ -31,6 +31,17 @@ pub enum DismissalRejectReason {
     Unavailable,
 }
 
+/// Resident rejection codes carried on the wire. The status window projects
+/// card-specific failures to its existing Denied state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissalFailure {
+    Denied,
+    Unavailable,
+    UnknownProposal,
+    ExpiredProposal,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DismissalReply {
     Ack,
@@ -38,9 +49,9 @@ pub enum DismissalReply {
 }
 
 /// Handles an authenticated UI dismissal. The resident owns proposal validation
-/// and cooldown recording. Return `Ok(())` once the dismissal has been recorded.
+/// and cooldown recording. An acknowledged retry must leave the record unchanged.
 pub trait DismissalHandler: Send + Sync {
-    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason>;
+    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalFailure>;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +97,24 @@ impl<C: Connector> ReadClient<C> {
     /// Sends one confirmed dismissal over the UI endpoint. `None` means no
     /// valid reply was received or this client does not have the UI role.
     pub fn dismiss(&self, request: DismissalRequest) -> Option<DismissalReply> {
+        Some(match self.dismiss_detailed(request)? {
+            Ok(()) => DismissalReply::Ack,
+            Err(DismissalFailure::Unavailable) => {
+                DismissalReply::Rejected(DismissalRejectReason::Unavailable)
+            }
+            Err(
+                DismissalFailure::Denied
+                | DismissalFailure::UnknownProposal
+                | DismissalFailure::ExpiredProposal,
+            ) => DismissalReply::Rejected(DismissalRejectReason::Denied),
+        })
+    }
+
+    /// Sends a dismissal and returns the resident's specific rejection reason.
+    pub fn dismiss_detailed(
+        &self,
+        request: DismissalRequest,
+    ) -> Option<Result<(), DismissalFailure>> {
         if self.role != Role::Ui {
             return None;
         }
@@ -98,8 +127,8 @@ impl<C: Connector> ReadClient<C> {
             timestamp_ms: request.timestamp_ms,
         };
         match self.request_with(frame, self.timeout).ok()? {
-            View::DismissalAck => Some(DismissalReply::Ack),
-            View::DismissalRejected(reason) => Some(DismissalReply::Rejected(reason)),
+            View::DismissalAck => Some(Ok(())),
+            View::DismissalRejected(reason) => Some(Err(reason)),
             _ => None,
         }
     }

@@ -67,6 +67,7 @@ fn dispatch_poll(
         },
         assessment: Some(SituationAssessment { decision, reason }),
         wake_allowed: true,
+        dismissal_cooldown: false,
         blocked: None,
     }
 }

@@ -11,11 +11,11 @@ use std::{
 
 struct Dismissals {
     calls: Mutex<Vec<DismissalRequest>>,
-    result: Result<(), DismissalRejectReason>,
+    result: Result<(), DismissalFailure>,
 }
 
 impl DismissalHandler for Dismissals {
-    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason> {
+    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalFailure> {
         self.calls.lock().unwrap().push(request);
         self.result
     }
@@ -91,7 +91,7 @@ fn malformed_ui_dismissals_never_reach_the_handler() {
     check_rejected(Role::Ui, &repeated);
 }
 
-fn check_reply(result: Result<(), DismissalRejectReason>, expected: DismissalReply) {
+fn check_reply(result: Result<(), DismissalFailure>, expected: DismissalReply) {
     let (server, client) = pair(Role::Ui).unwrap();
     let handler = Arc::new(Dismissals {
         calls: Mutex::default(),
@@ -114,6 +114,14 @@ fn valid_ui_dismissal_invokes_handler_once_and_acknowledges() {
 
 #[test]
 fn handler_rejection_surfaces_as_a_typed_reject() {
-    let reason = DismissalRejectReason::Denied;
-    check_reply(Err(reason), DismissalReply::Rejected(reason));
+    for reason in [
+        DismissalFailure::Denied,
+        DismissalFailure::UnknownProposal,
+        DismissalFailure::ExpiredProposal,
+    ] {
+        check_reply(
+            Err(reason),
+            DismissalReply::Rejected(DismissalRejectReason::Denied),
+        );
+    }
 }

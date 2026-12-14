@@ -24,12 +24,12 @@ use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
     ConsoleShutdown, ControlRevision, DailyCount, DailyCountsBucket, DailyCountsProvider,
-    DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalHandler,
-    DismissalRejectReason, DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider,
-    EscalationDraftCategory, EscalationDraftProvider, EscalationDraftReason,
-    EscalationDraftSummary, EscalationDurationBucket, Listener, PendingReviewItem,
-    PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket,
-    ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
+    DailyFocusProvider, DailyFocusSummary, DismissalActionKind, DismissalFailure, DismissalHandler,
+    DismissalRequest, DraftAbsenceReason, DraftAbsenceReasonProvider, EscalationDraftCategory,
+    EscalationDraftProvider, EscalationDraftReason, EscalationDraftSummary,
+    EscalationDurationBucket, Listener, PendingReviewItem, PerceptionFreshness,
+    PerceptionHeartbeatProvider, ReadServer, ReviewExpiryBucket, ReviewFeedProvider,
+    SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -264,17 +264,13 @@ where
 {
     fn with_live_reviews<T>(
         &self,
-        use_reviews: impl FnOnce(
-            &mut Host,
-            &mut WorkspaceReviews,
-            i64,
-        ) -> Result<T, DismissalRejectReason>,
-    ) -> Result<T, DismissalRejectReason> {
-        use DismissalRejectReason::{Denied, Unavailable};
+        use_reviews: impl FnOnce(&mut WorkspaceReviews, i64) -> Result<T, DismissalFailure>,
+    ) -> Result<T, DismissalFailure> {
+        use DismissalFailure::{Denied, Unavailable};
 
         let reviews = self.reviews.as_ref().ok_or(Unavailable)?;
         // Polling takes the same locks in this order.
-        let mut host = self.host.lock().map_err(|_| Unavailable)?;
+        let host = self.host.lock().map_err(|_| Unavailable)?;
         let mut reviews = reviews.lock().map_err(|_| Unavailable)?;
         if host.policy().state() != LifecycleState::Running {
             return Err(Denied);
@@ -296,7 +292,7 @@ where
         {
             return Err(Unavailable);
         }
-        use_reviews(&mut host, &mut reviews, now.unix_ms)
+        use_reviews(&mut reviews, now.unix_ms)
     }
 
     fn live_idle_host(&self) -> Option<(MutexGuard<'_, Host>, Clock)> {
@@ -326,29 +322,24 @@ where
     }
 }
 
-impl<F> DismissalHandler for DesktopProviders<F>
+impl<F, M> DismissalHandler for DesktopStatusProviders<F, M>
 where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
+    M: Fn() -> i64 + Send + Sync,
 {
-    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalRejectReason> {
-        use DismissalRejectReason::{Denied, Unavailable};
-
+    fn dismiss(&self, request: DismissalRequest) -> Result<(), DismissalFailure> {
         if request.action_kind.as_str() != ACTION_OPEN_WORKSPACE {
-            return Err(Denied);
+            return Err(DismissalFailure::Denied);
         }
-        self.with_live_reviews(|host, reviews, now| {
-            // Use the resident clock for expiry and cooldown, including on retries.
-            reviews
-                .dismiss(request.proposal_id, now)
-                .map_err(|error| match error {
-                    Error::Rejected => Denied,
-                    _ => Unavailable,
-                })?;
-            host.record_dismissal(ACTION_OPEN_WORKSPACE, now);
+        self.desktop.with_live_reviews(|reviews, now| {
+            if reviews.dismiss(request.proposal_id, now, (self.monotonic_ms)())? {
+                let _ = writeln!(
+                    stderr().lock(),
+                    "Desktop review dismissal recorded kind={ACTION_OPEN_WORKSPACE}"
+                );
+            }
             Ok(())
-        })?;
-        let _ = writeln!(stderr().lock(), "Desktop review dismissal recorded");
-        Ok(())
+        })
     }
 }
 
@@ -357,10 +348,10 @@ where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
     fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
-        self.with_live_reviews(|_, reviews, now| {
+        self.with_live_reviews(|reviews, now| {
             let current = reviews
                 .current_review(now)
-                .map_err(|_| DismissalRejectReason::Unavailable)?;
+                .map_err(|_| DismissalFailure::Unavailable)?;
             // WorkspaceReviews holds at most one review, within the feed limit.
             let Some(review) = current else {
                 return Ok(Vec::new());
@@ -552,7 +543,7 @@ fn attach_desktop_providers<L: Listener>(
         monotonic_ms,
     });
     server
-        .with_dismissal_handler(desktop.clone())
+        .with_dismissal_handler(status.clone())
         .with_review_feed_provider(desktop.clone())
         .with_daily_focus_provider(desktop.clone())
         .with_situation_provider(desktop.clone())
@@ -696,6 +687,7 @@ where
         detector: TransitionDetector::default(),
         dispatcher: top_brain::Dispatcher::new(deepseek_approval),
         activity,
+        reviews: reviews.clone(),
         revision: control.lock()?.1.revision,
     };
     let weekly_counts = Arc::new(WeeklyCountsCache::default());
@@ -782,6 +774,7 @@ struct DesktopLoop {
     detector: TransitionDetector,
     dispatcher: top_brain::Dispatcher,
     activity: Arc<Mutex<Activity>>,
+    reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     revision: ControlRevision,
 }
 
@@ -815,10 +808,19 @@ impl DesktopLoop {
             return Ok(None);
         }
         let (poll, observed) = collect(&mut host, &mut self.detector, &self.activity, now, tick)?;
-        Ok(self
-            .dispatcher
-            .prepare_logged(poll, observed, configured)
-            .map(|work| (work, gate.begin())))
+        let Some(work) = self.dispatcher.prepare_logged(poll, observed, configured) else {
+            return Ok(None);
+        };
+        let mut reviews = self
+            .reviews
+            .as_ref()
+            .map(|reviews| reviews.lock().map_err(|_| Error::Unavailable))
+            .transpose()?;
+        let flight = gate.begin();
+        if let Some(reviews) = reviews.as_deref_mut() {
+            reviews.track_dispatch(flight.cancel.clone());
+        }
+        Ok(Some((work, flight)))
     }
 }
 
@@ -836,7 +838,10 @@ fn poll(
         .map(|reviews| reviews.lock().map_err(|_| Error::Unavailable))
         .transpose()?;
     let admitted = poll_at(host, now, tick, session, signals, reviews.as_deref_mut())?;
-    let dispatch_poll = dispatch_poll(host, now, tick, session, signals, activity);
+    let mut dispatch_poll = dispatch_poll(host, now, tick, session, signals, activity);
+    dispatch_poll.dismissal_cooldown = reviews
+        .as_ref()
+        .is_some_and(|reviews| reviews.dismissal_cooldown_active(tick));
     let wake = host.desktop_status().wake_decision;
     drop(reviews);
     if admitted != 0 {
@@ -904,6 +909,7 @@ fn dispatch_poll(
                 Some(WakeReason::ActiveForeground | WakeReason::Coalesced)
             )
             && host.policy().may_collect(SourceId::IdleTime),
+        dismissal_cooldown: false,
         blocked,
     }
 }
@@ -916,12 +922,30 @@ fn poll_at(
     signals: SituationSignals,
     reviews: Option<&mut WorkspaceReviews>,
 ) -> Result<usize, Error> {
+    let cooling_down = reviews
+        .as_ref()
+        .is_some_and(|reviews| reviews.dismissal_cooldown_active(monotonic_ms));
+    let previous_draft = cooling_down
+        .then(|| host.desktop_status().latest_escalation_draft(clock))
+        .flatten();
     let admitted = host.poll_with_coarse_signals(clock, monotonic_ms, session, signals)?;
+    // A new sustained outage warrants the existing local advisory during
+    // workspace cooldown. The card and dispatcher stay gated independently.
+    if cooling_down
+        && let Some(draft) = host.desktop_status().latest_escalation_draft(clock)
+        && Some(draft) != previous_draft
+        && draft.advice.reason == SituationReason::OfflineSustained
+    {
+        let _ = writeln!(
+            stderr().lock(),
+            "Desktop dismissal cooldown bypass kind={ACTION_OPEN_WORKSPACE} reason=offline_sustained effect=local_draft"
+        );
+    }
     if host.policy().state() == LifecycleState::Running
         && let Some(reviews) = reviews
     {
         let edge = host.take_active_foreground_review(session)?;
-        reviews.observe(clock.unix_ms, edge)?;
+        reviews.observe(clock.unix_ms, monotonic_ms, edge)?;
     }
     Ok(admitted)
 }
@@ -958,16 +982,17 @@ mod tests {
     mod unix_ipc {
         use super::*;
         use crate::desktop_resident::{
-            DesktopProviders, DesktopStatusProviders, StopListener, WeeklyCountsCache,
-            attach_desktop_providers, weekly_counts::beijing_day_start,
+            Activity, DesktopProviders, DesktopStatusProviders, DispatchPollSource, StopListener,
+            WeeklyCountsCache, attach_desktop_providers, poll, top_brain,
+            weekly_counts::beijing_day_start,
         };
         use cyberspine_agent::{Agent, resident::Pause};
         use cyberspine_ipc::{
             Client, DailyCount, DailyCountsBucket, DailyFocusSummary, DismissalActionKind,
-            DismissalRejectReason, DismissalReply, DismissalRequest, DraftAbsenceReason,
-            DraftAbsenceReasonProvider, DurationBucket, EscalationDraftCategory,
-            EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket,
-            InterruptionBucket, PendingReviewItem, PerceptionFreshness,
+            DismissalFailure, DismissalRejectReason, DismissalReply, DismissalRequest,
+            DraftAbsenceReason, DraftAbsenceReasonProvider, DurationBucket,
+            EscalationDraftCategory, EscalationDraftReason, EscalationDraftSummary,
+            EscalationDurationBucket, InterruptionBucket, PendingReviewItem, PerceptionFreshness,
             PerceptionHeartbeatProvider, ReviewExpiryBucket, Server, SituationStatus,
             WeeklyCountsBucket, WeeklyDayCounts,
         };
@@ -992,14 +1017,21 @@ mod tests {
             host: Arc<Mutex<Host>>,
             reviews: Arc<Mutex<WorkspaceReviews>>,
             request: DismissalRequest,
+            activity: Arc<Mutex<Activity>>,
         }
 
         impl Desktop {
             fn new(path: &Path) -> Self {
+                let activity = Arc::new(Mutex::new(Activity::Unknown));
                 let mut host = Host::start_with_desktop(
                     at(0),
                     vec![],
-                    Samples(["A.exe", "B.exe", "B.exe", "B.exe", "C.exe", "D.exe"].into()),
+                    DispatchPollSource {
+                        source: Samples(
+                            ["A.exe", "B.exe", "B.exe", "B.exe", "C.exe", "D.exe"].into(),
+                        ),
+                        activity: activity.clone(),
+                    },
                     PollSelection {
                         foreground: true,
                         idle: true,
@@ -1027,34 +1059,36 @@ mod tests {
                     },
                     host: Arc::new(Mutex::new(host)),
                     reviews: Arc::new(Mutex::new(reviews)),
+                    activity,
                 }
             }
 
             fn attach(
                 &self,
                 server: Server,
-                observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
+                observe: impl Fn() -> Option<(Clock, Session)> + Clone + Send + Sync + 'static,
             ) -> Server {
                 attach_desktop_providers(
                     server,
                     self.host.clone(),
                     Some(self.reviews.clone()),
-                    observe,
-                    || 0,
+                    observe.clone(),
+                    move || observe().unwrap().0.unix_ms - at(0).unix_ms,
                     Arc::default(),
                 )
             }
 
-            fn poll(&self, ms: i64) {
-                poll_at(
+            fn poll(&self, ms: i64, signals: &CoarseSignals) -> top_brain::Poll {
+                poll(
                     &mut self.host.lock().unwrap(),
                     at(ms),
                     ms,
                     Session::Unlocked,
-                    SituationSignals::default(),
-                    Some(&mut self.reviews.lock().unwrap()),
+                    signals.situation_signals(),
+                    Some(&self.reviews),
+                    &self.activity,
                 )
-                .unwrap();
+                .unwrap()
             }
         }
 
@@ -1726,18 +1760,38 @@ mod tests {
                     })
                 })
             };
+            let cancellation = cyberspine_topbrain::Cancellation::default();
+            desktop
+                .reviews
+                .lock()
+                .unwrap()
+                .track_dispatch(cancellation.clone());
             assert_eq!(dismiss(), Some(DismissalReply::Ack));
+            assert!(cancellation.is_cancelled());
             assert_eq!(exchange(&server, || ui.pending_reviews()), Some(Vec::new()));
             elapsed.store(10_000, Ordering::Relaxed);
-            assert_eq!(
-                dismiss(),
-                Some(DismissalReply::Rejected(DismissalRejectReason::Denied))
-            );
+            assert_eq!(dismiss(), Some(DismissalReply::Ack));
 
             // At 61s the original card and ledger backoff have expired. The
             // next wake edge is suppressed, and another passes at the deadline.
+            let online = CoarseSignals {
+                wifi: Some(WifiConnectivity::Connected),
+                power: Some(PowerState::Ac),
+            };
+            let availability = online.availability();
+            let mut dispatcher = top_brain::Dispatcher::new(Some(availability));
             for ms in [60_000, 61_000, 62_000] {
-                desktop.poll(ms);
+                let poll = desktop.poll(ms, &online);
+                if ms == 61_000 {
+                    assert!(poll.wake_allowed);
+                }
+                assert!(
+                    dispatcher
+                        .prepare_logged(poll, availability, || panic!(
+                            "cooldown must gate configuration"
+                        ))
+                        .is_none()
+                );
             }
             assert_eq!(
                 desktop
@@ -1757,7 +1811,19 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            desktop.poll(63_000);
+            assert!(
+                dispatcher
+                    .prepare_logged(desktop.poll(63_000, &online), availability, || true)
+                    .is_some()
+            );
+            elapsed.store(63_000, Ordering::Relaxed);
+            let new_items = exchange(&server, || ui.pending_reviews()).unwrap();
+            assert_eq!(new_items.len(), 1);
+            assert_ne!(new_items[0].proposal_id, desktop.request.proposal_id);
+            assert_eq!(
+                exchange(&server, || ui.dismiss_detailed(desktop.request)),
+                Some(Err(DismissalFailure::ExpiredProposal))
+            );
             let ledger = Ledger::open(scratch.0.join("approvals.db")).unwrap();
             let records = ledger.records().unwrap();
             let dismissals: Vec<_> = records
@@ -1772,6 +1838,42 @@ mod tests {
                     .any(|record| record.at_ms == at(63_000).unix_ms
                         && matches!(record.metadata.transition, Transition::Proposed { .. }))
             );
+        }
+
+        #[test]
+        fn sustained_offline_can_emit_a_local_draft_during_workspace_cooldown() {
+            let scratch = Scratch::new();
+            let desktop = Desktop::new(&scratch.0);
+            let server =
+                desktop.attach(endpoint(&scratch), || Some((at(2_000), Session::Unlocked)));
+            let ui = Client::open_ui(&scratch.0).unwrap();
+            assert_eq!(
+                exchange(&server, || ui.dismiss(desktop.request)),
+                Some(DismissalReply::Ack)
+            );
+            let offline = CoarseSignals {
+                wifi: Some(WifiConnectivity::NotConnected),
+                power: Some(PowerState::Battery),
+            };
+            let availability = offline.availability();
+            let mut dispatcher = top_brain::Dispatcher::new(Some(availability));
+            for ms in [3_000, 4_000, 5_000] {
+                let poll = desktop.poll(ms, &offline);
+                assert!(poll.dismissal_cooldown);
+                assert!(
+                    dispatcher
+                        .prepare_logged(poll, availability, || panic!(
+                            "local draft must not consult"
+                        ))
+                        .is_none()
+                );
+                let host = desktop.host.lock().unwrap();
+                let draft = host.desktop_status().latest_escalation_draft(at(ms));
+                assert_eq!(
+                    draft.map(|draft| draft.advice.reason.code()),
+                    (ms == 5_000).then_some("offline_sustained")
+                );
+            }
         }
 
         #[test]
@@ -1795,6 +1897,17 @@ mod tests {
             assert_eq!(feed(), expected);
             elapsed.store(1_000 + REVIEW_MS, Ordering::Relaxed);
             assert_eq!(feed(), Some(Vec::new()));
+            assert_eq!(
+                exchange(&server, || ui.dismiss_detailed(desktop.request)),
+                Some(Err(DismissalFailure::ExpiredProposal))
+            );
+            assert!(
+                !desktop
+                    .reviews
+                    .lock()
+                    .unwrap()
+                    .dismissal_cooldown_active(1_000 + REVIEW_MS)
+            );
         }
 
         #[test]
@@ -1825,6 +1938,10 @@ mod tests {
                 proposal_id: 0,
                 ..desktop.request
             };
+            assert_eq!(
+                exchange(&server, || ui.dismiss_detailed(unknown)),
+                Some(Err(DismissalFailure::UnknownProposal))
+            );
             assert_eq!(
                 exchange(&server, || ui.dismiss(unknown)),
                 Some(DismissalReply::Rejected(Denied))
@@ -1998,6 +2115,7 @@ mod tests {
             detector: Default::default(),
             dispatcher: top_brain::Dispatcher::new(Some(Availability::Observed)),
             activity,
+            reviews: None,
             revision: control.status().unwrap().revision,
         };
         let mut permissions = SensorPermissionRegistry::default();
@@ -2383,7 +2501,7 @@ mod tests {
         let scratch = Scratch::new();
         let _unregistered = scratch.register_directory();
         let mut reviews = WorkspaceReviews::open(&scratch.0.join("approvals.db"), &[]).unwrap();
-        reviews.observe(1, true).unwrap();
+        reviews.observe(1, 1, true).unwrap();
         assert_blocked(&mut reviews, 2, WorkspaceBlocked::Unregistered);
     }
 
@@ -2397,12 +2515,12 @@ mod tests {
         };
         let mut reviews =
             WorkspaceReviews::open(&scratch.0.join("approvals.db"), &[entry, duplicate]).unwrap();
-        reviews.observe(1, true).unwrap();
+        reviews.observe(1, 1, true).unwrap();
         assert_blocked(&mut reviews, 2, WorkspaceBlocked::Ambiguous);
     }
 
     fn show_registered(reviews: &mut WorkspaceReviews) -> Identity {
-        reviews.observe(1, true).unwrap();
+        reviews.observe(1, 1, true).unwrap();
         let view = reviews.confirmation(2).unwrap().unwrap();
         assert_eq!(view.blocked, None);
         assert_eq!(view.confirmation.display_name, Some("Workspace"));

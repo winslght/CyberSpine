@@ -151,6 +151,7 @@ pub(super) struct Poll {
     pub(super) telemetry: SituationTelemetry,
     pub(super) assessment: Option<SituationAssessment>,
     pub(super) wake_allowed: bool,
+    pub(super) dismissal_cooldown: bool,
     pub(super) blocked: Option<BlockReason>,
 }
 
@@ -336,6 +337,9 @@ impl Dispatcher {
         if poll.tick >= EscalationBrief::MAX_LIFETIME_MS {
             self.approval = None;
         }
+        if poll.dismissal_cooldown {
+            return Err(Audit::rules(SituationReason::DismissalCooldown.code()));
+        }
         let Some(assessment) = poll.assessment else {
             return Err(Audit::rules("unavailable_telemetry"));
         };
@@ -492,6 +496,9 @@ impl<T: Transport> Transport for LoggedTransport<T> {
         remaining_ms: u64,
         cancel: &Cancellation,
     ) -> Result<deepseek::Response, TransportError> {
+        if cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         eprintln!("Desktop dispatcher consult=send_attempt provider=deepseek");
         self.0.send(request, remaining_ms, cancel)
     }
