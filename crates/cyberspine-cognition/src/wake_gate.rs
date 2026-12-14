@@ -3,6 +3,7 @@
 use cyberspine_core::{Availability, Fact, PrivacyLevel, TimestampMs};
 
 mod context;
+pub mod dispatcher;
 mod explanation;
 pub mod residue;
 pub mod situation;
