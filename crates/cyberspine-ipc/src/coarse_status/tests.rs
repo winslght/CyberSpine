@@ -484,9 +484,8 @@ fn failed_daily_counts_reads_use_unknown() {
     );
 }
 
-#[test]
-fn wire_daily_counts_preserves_independent_cap_flags_and_fits_status_frame() {
-    let mut reply = json!({
+fn full_status_reply() -> serde_json::Value {
+    json!({
         "version": VERSION,
         "result": { METHOD: {
             "state": "running",
@@ -501,7 +500,12 @@ fn wire_daily_counts_preserves_independent_cap_flags_and_fits_status_frame() {
             "perception_freshness": "recent",
             "draft_absence_reason": "unreadable",
         }},
-    });
+    })
+}
+
+#[test]
+fn wire_daily_counts_preserves_independent_cap_flags_and_fits_status_frame() {
+    let mut reply = full_status_reply();
     let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
     let View::CoarseResidentStatus(status) = decoded.result else {
         panic!("expected coarse status");
@@ -558,6 +562,170 @@ fn wire_daily_counts_rejects_invalid_counts_flags_and_extra_detail() {
     }
 }
 
+struct WeeklyCounts(Option<WeeklyCountsBucket>);
+
+impl WeeklyCountsProvider for WeeklyCounts {
+    fn weekly_counts(&self) -> Option<WeeklyCountsBucket> {
+        self.0
+    }
+}
+
+fn recorded_day(rounds: u8, quiet: u8, escalated: u8) -> WeeklyDayCounts {
+    WeeklyDayCounts::Counts {
+        rounds: DailyCount::from_capped_count(rounds).unwrap(),
+        quiet: DailyCount::from_capped_count(quiet).unwrap(),
+        escalated: DailyCount::from_capped_count(escalated).unwrap(),
+    }
+}
+
+#[test]
+fn ui_status_preserves_weekly_gaps_and_distinguishes_no_data_from_unknown() {
+    use WeeklyCountsBucket::{NoData, Unknown};
+    let mut days = [WeeklyDayCounts::NoData {}; 7];
+    days[1] = recorded_day(0, 0, 0);
+    let counts = WeeklyCountsBucket::from_days(days);
+    for (provider, expected) in [
+        (None, Unknown {}),
+        (Some(WeeklyCounts(None)), Unknown {}),
+        (
+            Some(WeeklyCounts(Some(WeeklyCountsBucket::from_days(
+                [WeeklyDayCounts::NoData {}; 7],
+            )))),
+            NoData {},
+        ),
+        (Some(WeeklyCounts(Some(counts))), counts),
+    ] {
+        let (mut server, client) = pair(Role::Ui).unwrap();
+        if let Some(provider) = provider {
+            server = server.with_weekly_counts_provider(Arc::new(provider));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (role, stream) = server.listener.accept().unwrap();
+                let peer = server.listener.identity(&stream);
+                server
+                    .handle(
+                        role,
+                        stream,
+                        peer,
+                        Reads::CoarseStatus(&Resident),
+                        server.timeout,
+                        Instant::now,
+                    )
+                    .unwrap();
+            });
+            let status = client.ui_resident_status().unwrap();
+            assert_eq!(status.weekly_counts, expected);
+            if let WeeklyCountsBucket::Counts(week) = status.weekly_counts {
+                assert_eq!(week.days(), &days);
+                assert_eq!(week.recorded_days(), 1);
+                for total in [week.rounds(), week.quiet(), week.escalated()] {
+                    assert_eq!((total.count(), total.is_capped()), (0, false));
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn panicking_and_late_weekly_counts_reads_use_unknown() {
+    struct Panicking;
+
+    impl WeeklyCountsProvider for Panicking {
+        fn weekly_counts(&self) -> Option<WeeklyCountsBucket> {
+            panic!("test provider panicked");
+        }
+    }
+
+    let timeout = Duration::from_millis(10);
+    assert_eq!(
+        read_weekly_counts(&Panicking, timeout, &Instant::now),
+        WeeklyCountsBucket::Unknown {},
+    );
+    let simulated_time = Cell::new(Instant::now());
+    let now = || {
+        let time = simulated_time.get();
+        simulated_time.set(time + timeout);
+        time
+    };
+    let counts = WeeklyCountsBucket::from_days([recorded_day(0, 0, 0); 7]);
+    assert_eq!(
+        read_weekly_counts(&WeeklyCounts(Some(counts)), timeout, &now),
+        WeeklyCountsBucket::Unknown {},
+    );
+}
+
+#[test]
+fn weekly_counts_wire_is_backward_readable_and_fits_the_status_frame() {
+    let mut reply = full_status_reply();
+    let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
+    let View::CoarseResidentStatus(status) = &decoded.result else {
+        panic!("expected coarse status");
+    };
+    assert_eq!(status.weekly_counts, WeeklyCountsBucket::Unknown {});
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
+
+    // Two-digit, uncapped counts have the longest wire representation.
+    reply["result"][METHOD]["daily_counts"] = serde_json::to_value(DailyCountsBucket::Counts {
+        rounds: DailyCount::from_capped_count(98).unwrap(),
+        quiet: DailyCount::from_capped_count(98).unwrap(),
+        escalated: DailyCount::from_capped_count(98).unwrap(),
+    })
+    .unwrap();
+    let counts = WeeklyCountsBucket::from_days([recorded_day(98, 98, 98); 7]);
+    reply["result"][METHOD]["weekly_counts"] = serde_json::to_value(counts).unwrap();
+    let decoded = serde_json::from_value::<Response>(reply.clone()).unwrap();
+    let View::CoarseResidentStatus(status) = &decoded.result else {
+        panic!("expected coarse status");
+    };
+    assert_eq!(status.weekly_counts, counts);
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), reply);
+    assert_eq!(reply["result"][METHOD]["weekly_counts"]["recorded_days"], 7);
+    let mut frame = Vec::new();
+    assert!(crate::write_frame(&mut frame, &decoded, 512 + 160).is_err());
+    crate::write_frame(&mut frame, &decoded, MAX_RESPONSE).unwrap();
+}
+
+#[test]
+fn weekly_counts_cap_independently_and_reject_invalid_or_sensitive_fields() {
+    let mut days = [WeeklyDayCounts::NoData {}; 7];
+    days[0] = recorded_day(50, 0, 99);
+    days[6] = recorded_day(49, 98, 1);
+    let counts = WeeklyCountsBucket::from_days(days);
+    let wire = serde_json::to_value(counts).unwrap();
+    assert_eq!(wire["recorded_days"], 2);
+    assert_eq!(wire["rounds"], json!({"count": 99, "capped": true}));
+    assert_eq!(wire["quiet"], json!({"count": 98, "capped": false}));
+    assert_eq!(wire["escalated"], json!({"count": 99, "capped": true}));
+    assert_eq!(wire["days"][1], json!({"status": "no_data"}));
+    assert_eq!(wire["days"][0]["escalated"], wire["escalated"]);
+    for invalid in [
+        json!({"recorded_days": 0}),
+        json!({"recorded_days": 8}),
+        json!({"recorded_days": 3}),
+        json!({"days": []}),
+        json!({"rounds": {"count": 98, "capped": false}}),
+        json!({"timestamp": 123}),
+    ] {
+        let mut modified = wire.clone();
+        modified
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<WeeklyCountsBucket>(modified).is_err());
+    }
+    for invalid_day in [
+        json!({"status": "unknown"}),
+        json!({"status": "no_data", "content": "text"}),
+        json!({"status": "counts", "rounds": {"count": 100, "capped": true}, "quiet": wire["quiet"], "escalated": wire["escalated"]}),
+        json!({"status": "counts", "rounds": {"count": 99, "capped": false}, "quiet": wire["quiet"], "escalated": wire["escalated"]}),
+    ] {
+        let mut modified = wire.clone();
+        modified["days"][1] = invalid_day;
+        assert!(serde_json::from_value::<WeeklyCountsBucket>(modified).is_err());
+    }
+}
+
 #[test]
 fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
     struct MustNotRun;
@@ -602,17 +770,29 @@ fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
         }
     }
 
+    #[derive(Default)]
+    struct WeeklyCountsSpy(AtomicBool);
+
+    impl WeeklyCountsProvider for WeeklyCountsSpy {
+        fn weekly_counts(&self) -> Option<WeeklyCountsBucket> {
+            self.0.store(true, Ordering::Relaxed);
+            Some(WeeklyCountsBucket::NoData {})
+        }
+    }
+
     for role in [Role::Mcp, Role::Ui] {
         let (server, mut client) = pair(role).unwrap();
         let heartbeat = Arc::new(HeartbeatSpy::default());
         let draft_absence = Arc::new(DraftAbsenceSpy::default());
         let daily_counts = Arc::new(DailyCountsSpy::default());
+        let weekly_counts = Arc::new(WeeklyCountsSpy::default());
         let server = server
             .with_situation_provider(Arc::new(MustNotRun))
             .with_escalation_draft_provider(Arc::new(MustNotRun))
             .with_perception_heartbeat_provider(heartbeat.clone())
             .with_draft_absence_reason_provider(draft_absence.clone())
-            .with_daily_counts_provider(daily_counts.clone());
+            .with_daily_counts_provider(daily_counts.clone())
+            .with_weekly_counts_provider(weekly_counts.clone());
         client.token = [1; 32]; // Valid MCP token only.
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -635,5 +815,6 @@ fn mcp_and_wrong_ui_tokens_cannot_read_ui_status_providers() {
         assert!(!heartbeat.0.load(Ordering::Relaxed));
         assert!(!draft_absence.0.load(Ordering::Relaxed));
         assert!(!daily_counts.0.load(Ordering::Relaxed));
+        assert!(!weekly_counts.0.load(Ordering::Relaxed));
     }
 }

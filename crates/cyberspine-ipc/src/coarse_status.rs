@@ -12,8 +12,13 @@ use std::{
 use crate::escalation_draft::{self, EscalationDraftSummary};
 
 pub(super) const METHOD: &str = "coarse_resident_status";
-// Keep the existing status budget and allow up to 160 more bytes for the counts projection.
-pub(super) const MAX_RESPONSE: usize = 512 + 160;
+// Preserve the existing budget and reserve space for the weekly field with
+// seven count-bearing days and the weekly totals.
+pub(super) const MAX_RESPONSE: usize = 512 + 160 + 1107;
+
+mod weekly_counts;
+pub(super) use weekly_counts::read_weekly_counts;
+pub use weekly_counts::{RecordedWeek, WeeklyCountsBucket, WeeklyCountsProvider, WeeklyDayCounts};
 
 /// Supplies the current resident judgment through the authenticated Ui status
 /// read. Return None when there is no current assessment to report.
@@ -190,6 +195,9 @@ pub struct UiResidentStatus {
     /// Responses without a daily counts projection decode as unknown.
     #[serde(default, skip_serializing_if = "DailyCountsBucket::is_unknown")]
     pub daily_counts: DailyCountsBucket,
+    /// Responses without a weekly counts projection decode as unknown.
+    #[serde(default, skip_serializing_if = "WeeklyCountsBucket::is_unknown")]
+    pub weekly_counts: WeeklyCountsBucket,
 }
 
 fn perception_is_unknown(value: &PerceptionFreshness) -> bool {

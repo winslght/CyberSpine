@@ -23,8 +23,8 @@ mod coarse_status;
 pub use coarse_status::{
     CoarseResidentStatus, DailyCount, DailyCountsBucket, DailyCountsProvider, DraftAbsenceReason,
     DraftAbsenceReasonProvider, EpisodeKind, PendingProposalCountBucket, PerceptionFreshness,
-    PerceptionHeartbeatProvider, ResidentState, SituationProvider, SituationStatus,
-    UiResidentStatus,
+    PerceptionHeartbeatProvider, RecordedWeek, ResidentState, SituationProvider, SituationStatus,
+    UiResidentStatus, WeeklyCountsBucket, WeeklyCountsProvider, WeeklyDayCounts,
 };
 mod daily_focus;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
@@ -390,6 +390,7 @@ pub struct ReadServer<L> {
     perception_heartbeat: Option<Arc<dyn PerceptionHeartbeatProvider>>,
     draft_absence_reason: Option<Arc<dyn DraftAbsenceReasonProvider>>,
     daily_counts: Option<Arc<dyn DailyCountsProvider>>,
+    weekly_counts: Option<Arc<dyn WeeklyCountsProvider>>,
     seen_asks: Mutex<std::collections::VecDeque<u64>>,
     shed: [AtomicU64; 2],
 }
@@ -484,6 +485,12 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's daily counts provider for the authenticated Ui status read.
     pub fn with_daily_counts_provider(mut self, provider: Arc<dyn DailyCountsProvider>) -> Self {
         self.daily_counts = Some(provider);
+        self
+    }
+
+    /// Attach the resident's weekly counts provider for the authenticated Ui status read.
+    pub fn with_weekly_counts_provider(mut self, provider: Arc<dyn WeeklyCountsProvider>) -> Self {
+        self.weekly_counts = Some(provider);
         self
     }
 
@@ -683,6 +690,13 @@ impl<L: Listener> ReadServer<L> {
                             .as_deref()
                             .map(|provider| {
                                 coarse_status::read_daily_counts(provider, timeout, &now)
+                            })
+                            .unwrap_or_default(),
+                        weekly_counts: self
+                            .weekly_counts
+                            .as_deref()
+                            .map(|provider| {
+                                coarse_status::read_weekly_counts(provider, timeout, &now)
                             })
                             .unwrap_or_default(),
                     })

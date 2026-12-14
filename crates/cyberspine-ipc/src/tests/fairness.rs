@@ -78,6 +78,7 @@ fn server() -> ReadServer<QueuedPairs> {
         perception_heartbeat: None,
         draft_absence_reason: None,
         daily_counts: None,
+        weekly_counts: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     }

@@ -157,6 +157,7 @@ impl Server {
             perception_heartbeat: None,
             draft_absence_reason: None,
             daily_counts: None,
+            weekly_counts: None,
             seen_asks: Mutex::new(std::collections::VecDeque::new()),
             shed: Default::default(),
         })
