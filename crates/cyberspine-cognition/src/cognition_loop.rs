@@ -17,17 +17,17 @@ pub struct Step {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Backoff {
+pub(crate) struct Backoff {
     delay_ms: TimestampMs,
     retry_at: Option<TimestampMs>,
 }
 
 impl Backoff {
-    fn blocked(&self, now: TimestampMs) -> bool {
+    pub(crate) fn blocked(&self, now: TimestampMs) -> bool {
         self.retry_at.is_some_and(|at| now < at)
     }
 
-    fn fail(&mut self, now: TimestampMs) {
+    pub(crate) fn fail(&mut self, now: TimestampMs) {
         self.delay_ms = (self.delay_ms * 2).clamp(1_000, 60_000);
         self.retry_at = Some(now.saturating_add(self.delay_ms));
     }
