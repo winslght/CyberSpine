@@ -28,6 +28,7 @@ use windows_sys::Win32::{
 
 use crate::{
     PendingConfirmations, ResidentStatusSnapshot,
+    autostart::{MenuState as AutostartMenu, RunEntry},
     host::{HostIcon, HostView, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
@@ -66,10 +67,19 @@ pub fn run() -> Result<()> {
     let mut launch = ResidentLaunch::Idle;
     let initial_launch = launch.entry(initial_read.launch_availability(now));
     let launch_item = MenuItem::new(initial_launch.0, initial_launch.1, None);
+    let mut registration = RunEntry {
+        tray: &tray_image,
+        launcher: &image,
+    };
+    let mut autostart = AutostartMenu::read(&registration, None);
+    let (autostart_label, click) = autostart.row();
+    let autostart_item = MenuItem::new(autostart_label, true, None);
+    let displayed_autostart_click = Arc::new(Mutex::new(click));
     let menu = Menu::with_items(&[
         &status_item,
         &control_item,
         &launch_item,
+        &autostart_item,
         &open_item,
         &quit_item,
     ])?;
@@ -79,6 +89,8 @@ pub fn run() -> Result<()> {
     let quit = Arc::new(event()?);
     let open_window = Arc::new(event()?);
     let start_resident = Arc::new(event()?);
+    let update_autostart = Arc::new(event()?);
+    let (autostart_clicks, pending_autostart_clicks) = mpsc::sync_channel(1);
     let (commands, requests) = mpsc::sync_channel::<ControlRequest>(1);
     let _worker = thread::Builder::new().name("tray-status".into()).spawn({
         let latest = Arc::clone(&latest);
@@ -133,10 +145,13 @@ pub fn run() -> Result<()> {
     let open_id = open_item.id().clone();
     let control_id = control_item.id().clone();
     let launch_id = launch_item.id().clone();
+    let autostart_id = autostart_item.id().clone();
     let previous = MenuEvent::set_event_handler(Some(Arc::new({
         let quit = Arc::clone(&quit);
         let open_window = Arc::clone(&open_window);
         let start_resident = Arc::clone(&start_resident);
+        let update_autostart = Arc::clone(&update_autostart);
+        let displayed_autostart_click = Arc::clone(&displayed_autostart_click);
         let displayed_request = displayed_request.clone();
         move |event| {
             if event.id == quit_id {
@@ -145,6 +160,12 @@ pub fn run() -> Result<()> {
                 signal(&open_window);
             } else if event.id == launch_id {
                 signal(&start_resident);
+            } else if event.id == autostart_id {
+                // Capture the action the user saw even if a refresh wakes first.
+                let click = *displayed_autostart_click.lock().unwrap();
+                if autostart_clicks.try_send(click).is_ok() {
+                    signal(&update_autostart);
+                }
             } else if event.id == control_id
                 && let Some(request) = *displayed_request.lock().unwrap()
             {
@@ -214,9 +235,10 @@ pub fn run() -> Result<()> {
                 refreshed.as_raw_handle(),
                 open_window.as_raw_handle(),
                 start_resident.as_raw_handle(),
+                update_autostart.as_raw_handle(),
                 child_handle.unwrap_or(null_mut()),
             ];
-            let handle_count = if child_handle.is_some() { 5 } else { 4 };
+            let handle_count = if child_handle.is_some() { 6 } else { 5 };
             // SAFETY: the event handles stay open throughout the wait. All
             // window messages are processed on the thread that created the tray.
             let wake = unsafe {
@@ -240,8 +262,23 @@ pub fn run() -> Result<()> {
                 let availability = latest.lock().unwrap().0.launch_availability(Instant::now());
                 launch.begin(availability, || resident_launch::start(&image));
             }
-            if handle_count == 5 && wake == WAIT_OBJECT_0 + 4 {
+            if child_handle.is_some() && wake == WAIT_OBJECT_0 + 5 {
                 launch.launcher_exited();
+            }
+            let next_autostart = if status_refreshed {
+                AutostartMenu::read(&registration, Some(autostart))
+            } else if wake == WAIT_OBJECT_0 + 4
+                && let Ok(click) = pending_autostart_clicks.try_recv()
+            {
+                AutostartMenu::click(click, &mut registration)
+            } else {
+                autostart
+            };
+            if next_autostart != autostart {
+                let (label, click) = next_autostart.row();
+                autostart_item.set_text(label);
+                *displayed_autostart_click.lock().unwrap() = click;
+                autostart = next_autostart;
             }
             if opening && window_image.is_file() {
                 open_failed = status_window::open(&window_image).is_err();

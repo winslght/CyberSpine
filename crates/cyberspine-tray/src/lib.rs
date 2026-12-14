@@ -5,6 +5,8 @@ pub mod status;
 use status::{DraftBucket, HeartbeatBucket, ResidentBucket, TooltipState};
 
 #[cfg(any(windows, test))]
+mod autostart;
+#[cfg(any(windows, test))]
 mod host;
 #[cfg(any(windows, test))]
 mod resident_launch;
