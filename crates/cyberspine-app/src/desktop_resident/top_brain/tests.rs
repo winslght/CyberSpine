@@ -220,7 +220,7 @@ fn deepseek_resident_falsifiers() {
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("RequestTextDisclosure"),
+            Some("BriefTextDisclosure"),
         ),
         (
             "mismatch",
