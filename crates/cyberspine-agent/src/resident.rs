@@ -14,10 +14,13 @@ pub mod synthetic;
 pub mod workspace;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
+use cyberspine_cognition::wake_gate::situation::SituationDecision;
 use cyberspine_core::TimestampMs;
 use cyberspine_disclosure::{TaintSet, Verdict};
 use cyberspine_mcp::ResidentStatus;
 pub use cyberspine_resident::Session;
+pub use cyberspine_resident::daily_activity::DailyActivitySnapshot;
+use cyberspine_resident::daily_activity::{DailyActivityCounter, DayKey, PollOutcome};
 pub use cyberspine_resident::{Clock, Pause, SourceId};
 use cyberspine_resident::{
     Command, LifecycleSnapshot, QuietHours, Resident, RestartPolicy, Startup, State,
@@ -28,6 +31,15 @@ pub use cyberspine_sensing::{Sensor, SensorDescriptor};
 pub use jobs::JobOutcome;
 pub use projection::{MAX_HISTORY_BYTES, MAX_HISTORY_ITEMS};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+const BEIJING_OFFSET_MINUTES: i16 = 480;
+
+fn calendar_day(clock: Clock, offset_minutes_east: i16) -> Option<i64> {
+    // Keep invalid clock samples unavailable. The configured offset selects the day.
+    clock.valid_offset().then(|| {
+        (clock.unix_ms.div_euclid(60_000) + i64::from(offset_minutes_east)).div_euclid(1440)
+    })
+}
 
 /// Inputs to Store::append_audit, before the ledger assigns an ID and hashes.
 #[derive(Debug, PartialEq, Eq)]
@@ -115,6 +127,7 @@ pub struct ResidentController<A: AuditSink> {
     policy: Resident,
     bindings: BTreeMap<SourceId, String>,
     desktop: Option<desktop::Desktop>,
+    daily_activity: DailyActivityCounter,
     audit: A,
     settings: Settings,
     generations: generation::Generations,
@@ -213,6 +226,7 @@ impl<A: AuditSink> ResidentController<A> {
             scheduler: Scheduler::new(std::num::NonZeroUsize::MAX, None),
             bindings: BTreeMap::new(),
             desktop: None,
+            daily_activity: DailyActivityCounter::default(),
             audit,
             ask_epoch: Arc::new(()),
             ask_controller: Arc::new(()),
@@ -336,6 +350,14 @@ impl<A: AuditSink> ResidentController<A> {
         result
     }
 
+    /// Counts for the current Beijing calendar day. A day without a completed,
+    /// judged round returns NoData. Supply the current trusted wall clock.
+    pub fn daily_activity_snapshot(&mut self, clock: Clock) -> DailyActivitySnapshot {
+        calendar_day(clock, BEIJING_OFFSET_MINUTES).map_or(DailyActivitySnapshot::NoData, |day| {
+            self.daily_activity.snapshot(DayKey(day))
+        })
+    }
+
     pub fn poll(&mut self, clock: Clock) -> Result<usize, Error> {
         self.poll_with_session(clock, 0, Session::Unknown)
     }
@@ -372,7 +394,7 @@ impl<A: AuditSink> ResidentController<A> {
         signals: Option<desktop::SituationSignals>,
     ) -> Result<usize, Error> {
         self.apply(clock, Command::Tick);
-        let mut inserted = self.poll_desktop(clock, monotonic_ms, session, signals)?;
+        let (mut inserted, decision) = self.poll_desktop(clock, monotonic_ms, session, signals)?;
         if self.policy.state() != State::Running {
             return Ok(inserted);
         }
@@ -393,6 +415,15 @@ impl<A: AuditSink> ResidentController<A> {
                     Err(error) => return Err(error),
                 }
             }
+        }
+        let outcome = match decision {
+            Some(SituationDecision::Escalate) => Some(PollOutcome::Escalated),
+            // Watch is a judged round that did not escalate.
+            Some(SituationDecision::Quiet | SituationDecision::Watch) => Some(PollOutcome::Quiet),
+            Some(SituationDecision::Unjudged) | None => None,
+        };
+        if let (Some(outcome), Some(day)) = (outcome, calendar_day(clock, BEIJING_OFFSET_MINUTES)) {
+            self.daily_activity.record(DayKey(day), outcome);
         }
         Ok(inserted)
     }

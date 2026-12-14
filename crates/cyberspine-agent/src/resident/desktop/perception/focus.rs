@@ -1,5 +1,5 @@
 use super::LIVE_MS;
-use crate::resident::Clock;
+use crate::resident::{Clock, calendar_day};
 use cyberspine_sensing::activity::{
     ActivityState, DailyFocusSummary, DurationBucket, InterruptionBucket,
 };
@@ -30,11 +30,7 @@ impl DailyFocus {
     }
 
     fn local_day(&self, clock: Clock) -> Option<i64> {
-        // Keep invalid clock samples unavailable. The configured offset selects the day.
-        clock.valid_offset().then(|| {
-            (clock.unix_ms.div_euclid(60_000) + i64::from(self.day_boundary_offset_minutes))
-                .div_euclid(1440)
-        })
+        calendar_day(clock, self.day_boundary_offset_minutes)
     }
 
     pub(super) fn observe(&mut self, clock: Clock, tick: i64, state: ActivityState) {

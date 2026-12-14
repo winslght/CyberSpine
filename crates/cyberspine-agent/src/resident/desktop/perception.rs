@@ -203,7 +203,7 @@ impl Perception {
         context: CoarseContext,
         coarse_supplied: bool,
         cooldown: bool,
-    ) -> Option<WorkSessionEvent> {
+    ) -> (SituationAssessment, Option<WorkSessionEvent>) {
         let wall = clock.unix_ms;
         let gap = self.previous.is_some_and(|(previous_tick, previous_wall)| {
             !(0..LIVE_MS).contains(&tick.saturating_sub(previous_tick))
@@ -285,6 +285,6 @@ impl Perception {
             covered_until_ms: tick.saturating_add(LIVE_MS - 1),
             state,
         });
-        incomplete.or(event)
+        (assessment, incomplete.or(event))
     }
 }

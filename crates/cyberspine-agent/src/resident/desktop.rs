@@ -1,6 +1,7 @@
 //! Opt-in desktop collection on the resident's synchronous poll path.
 use super::{
-    AuditSink, Clock, Error, Fact, ResidentController, SensorDescriptor, Session, SourceId, State,
+    AuditSink, BEIJING_OFFSET_MINUTES, Clock, Error, Fact, ResidentController, SensorDescriptor,
+    Session, SourceId, State,
 };
 mod perception;
 
@@ -8,7 +9,7 @@ use crate::memory::Memory;
 use cyberspine_cognition::wake_gate::{
     Activity, CoalescedCount, CoarseContext, DesktopSignals, SessionLock, WakeDecision,
     WakeExplanation, WakeGate, WakeRequest,
-    situation::{EscalationDraft, SituationAssessment},
+    situation::{EscalationDraft, SituationAssessment, SituationDecision},
 };
 pub use cyberspine_cognition::wake_gate::{Connectivity, Power};
 use cyberspine_core::{Availability, PrivacyLevel};
@@ -37,7 +38,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_MS: i64 = 5_000;
 const RETENTION_INTERVAL_MS: i64 = 60_000;
 const ESCALATION_CAPACITY: usize = 16;
-const DEFAULT_FOCUS_DAY_OFFSET_MINUTES: i16 = 480; // Beijing (UTC+08:00).
 
 /// Coarse elapsed time since the desktop collector last completed a poll.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,9 +395,7 @@ impl<A: AuditSink> ResidentController<A> {
         };
         host.desktop = Some(Desktop {
             long_idle,
-            perception: Perception::with_focus_day_boundary_offset(
-                DEFAULT_FOCUS_DAY_OFFSET_MINUTES,
-            ),
+            perception: Perception::with_focus_day_boundary_offset(BEIJING_OFFSET_MINUTES),
             adapter: DesktopAdapter::new(source, POLL_INTERVAL.as_millis() as i64, 30, 120)
                 .map_err(|_| Error::Unavailable)?,
             last_poll: None,
@@ -554,10 +552,10 @@ impl<A: AuditSink> ResidentController<A> {
         monotonic_ms: i64,
         session: Session,
         signals: Option<SituationSignals>,
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, Option<SituationDecision>), Error> {
         let selection = self.desktop_selection();
         let Some(desktop) = &mut self.desktop else {
-            return Ok(0);
+            return Ok((0, None));
         };
         let selected = selection.foreground || selection.idle;
         let blocked = session != Session::Unlocked || !selected;
@@ -579,7 +577,7 @@ impl<A: AuditSink> ResidentController<A> {
                     Session::Locked => SessionLock::Locked,
                     _ => SessionLock::Unknown,
                 };
-                let event = desktop.perception.observe(
+                let (_, event) = desktop.perception.observe(
                     monotonic_ms,
                     clock,
                     CoarseContext {
@@ -607,7 +605,7 @@ impl<A: AuditSink> ResidentController<A> {
             desktop.last_retention_ms = clock.unix_ms;
         }
         if blocked {
-            return Ok(0);
+            return Ok((0, None));
         }
         if let Some((previous_tick, previous_wall)) = desktop.last_poll {
             let elapsed = monotonic_ms.saturating_sub(previous_tick);
@@ -615,10 +613,10 @@ impl<A: AuditSink> ResidentController<A> {
                 desktop.fail_quiet();
                 let event = desktop.interrupt_perception();
                 self.record_work_session(clock, event)?;
-                return Ok(0);
+                return Ok((0, None));
             }
             if elapsed < POLL_INTERVAL.as_millis() as i64 {
-                return Ok(0);
+                return Ok((0, None));
             }
             if elapsed >= LIVE_MS || clock.unix_ms.saturating_sub(previous_wall) >= LIVE_MS {
                 // A long gap or forward wall-clock jump can expire a pending sample.
@@ -665,6 +663,7 @@ impl<A: AuditSink> ResidentController<A> {
                 }
             }
         }
+        let mut decision = None;
         if let Some(desktop) = &mut self.desktop {
             if idle.is_some() {
                 desktop.idle_sample = idle;
@@ -686,7 +685,7 @@ impl<A: AuditSink> ResidentController<A> {
                         .agent
                         .cognition
                         .allows_proposal(ACTION_OPEN_WORKSPACE, clock.unix_ms);
-                let event = desktop.perception.observe(
+                let (assessment, event) = desktop.perception.observe(
                     monotonic_ms,
                     clock,
                     context,
@@ -694,9 +693,10 @@ impl<A: AuditSink> ResidentController<A> {
                     cooldown,
                 );
                 self.record_work_session(clock, event)?;
+                decision = Some(assessment.decision);
             }
         }
-        Ok(inserted)
+        Ok((inserted, decision))
     }
 
     fn record_work_session(
@@ -726,6 +726,10 @@ mod tests {
     };
     use cyberspine_cognition::wake_gate::situation::{
         SituationDecision::*, SituationReason::*, SustainedDuration::*,
+    };
+    use cyberspine_resident::daily_activity::{
+        DailyActivityCounts,
+        DailyActivitySnapshot::{self, *},
     };
     use cyberspine_store::SummaryCategory;
 
@@ -775,6 +779,198 @@ mod tests {
         connectivity: Connectivity::Online,
         ..OFFLINE
     };
+
+    #[test]
+    fn daily_activity_counts_completed_situation_decisions_once() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 6].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        assert_eq!(host.daily_activity_snapshot(noon(0)), NoData);
+        for (tick, (signals, decision, expected)) in [
+            (SituationSignals::default(), Unjudged, NoData),
+            (ONLINE, Quiet, activity_counts(1, 1, 0)),
+            (OFFLINE, Watch, activity_counts(2, 2, 0)),
+            (OFFLINE, Watch, activity_counts(3, 3, 0)),
+            (OFFLINE, Escalate, activity_counts(4, 3, 1)),
+            (OFFLINE, Watch, activity_counts(5, 4, 1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ms = tick as i64 * 1_000;
+            let inserted = host
+                .poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
+                .unwrap();
+            if tick > 0 {
+                assert_eq!(inserted, 0, "no new idle fact at tick {tick}");
+            }
+            assert_eq!(host.desktop_status().situation.unwrap().decision, decision);
+            assert_eq!(host.daily_activity_snapshot(noon(ms)), expected);
+        }
+    }
+
+    #[test]
+    fn daily_activity_skips_throttled_locked_and_paused_polls() {
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 1].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        host.poll_with_coarse_signals(noon(0), 0, Session::Unlocked, ONLINE)
+            .unwrap();
+        for (ms, session) in [
+            (500, Session::Unlocked),
+            (1_000, Session::Locked),
+            (2_000, Session::Unknown),
+        ] {
+            assert_eq!(
+                host.poll_with_coarse_signals(noon(ms), ms, session, ONLINE)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                host.daily_activity_snapshot(noon(ms)),
+                activity_counts(1, 1, 0)
+            );
+        }
+        host.pause(noon(3_000), Pause::Sensing);
+        assert_eq!(
+            host.poll_with_coarse_signals(noon(3_000), 3_000, Session::Unlocked, ONLINE)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            host.daily_activity_snapshot(noon(3_000)),
+            activity_counts(1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn daily_activity_skips_a_round_that_errors_after_the_situation_decision() {
+        struct EmptySensor(SensorDescriptor);
+
+        impl crate::resident::Sensor for EmptySensor {
+            fn descriptor(&self) -> &SensorDescriptor {
+                &self.0
+            }
+
+            fn collect(&mut self, _: i64) -> Result<Vec<Fact>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut host = ResidentController::start_with_desktop(
+            noon(0),
+            vec![],
+            Samples {
+                idle: [0; 2].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        host.poll_with_coarse_signals(noon(0), 0, Session::Unlocked, ONLINE)
+            .unwrap();
+
+        let path = std::env::temp_dir().join(format!("daily-activity-{}.db", std::process::id()));
+        drop(crate::Store::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE current_state")
+            .unwrap();
+        host.install_test_store(crate::Store::open(&path).unwrap());
+        host.agent.registry.register(
+            Box::new(EmptySensor(SensorDescriptor {
+                id: "test.empty".into(),
+                display_name: "Empty test sensor".into(),
+                capabilities: vec![],
+                collected_fields: vec![],
+                never_collected_fields: vec![],
+                privacy: PrivacyLevel::Internal,
+                event_driven: false,
+            })),
+            true,
+        );
+
+        // The unchanged idle sample requires no ledger write. The later empty
+        // batch fails when the resident tries to clear that source's current state.
+        assert!(matches!(
+            host.poll_with_coarse_signals(noon(1_000), 1_000, Session::Unlocked, OFFLINE),
+            Err(Error::Store(_))
+        ));
+        assert_eq!(host.desktop_status().situation.unwrap().decision, Watch);
+        assert_eq!(
+            host.daily_activity_snapshot(noon(1_000)),
+            activity_counts(1, 1, 0)
+        );
+        drop(host);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn daily_activity_rolls_over_with_daily_focus_and_keeps_the_counter_cap() {
+        let utc = |ms| Clock {
+            unix_ms: 57_600_000 + ms,
+            offset_minutes_east: 0,
+        };
+        let mut host = ResidentController::start_with_desktop(
+            utc(-1_001),
+            vec![],
+            Samples {
+                idle: [0; 103].into(),
+                ..Samples::default()
+            },
+            IDLE_ONLY,
+        )
+        .unwrap();
+        for ms in [-1_001, -1] {
+            host.poll_with_coarse_signals(utc(ms), ms + 1_001, Session::Unlocked, ONLINE)
+                .unwrap();
+        }
+        assert_eq!(
+            host.daily_activity_snapshot(utc(-1)),
+            activity_counts(2, 2, 0)
+        );
+        assert_ne!(host.daily_focus(utc(-1)), DailyFocusSummary::NoData);
+        assert_eq!(host.daily_activity_snapshot(utc(0)), NoData);
+        assert_eq!(host.daily_focus(utc(0)), DailyFocusSummary::NoData);
+
+        for tick in 1..=101 {
+            let ms = tick * 1_000 - 1;
+            host.poll_with_coarse_signals(utc(ms), ms + 1_001, Session::Unlocked, ONLINE)
+                .unwrap();
+            if tick == 1 {
+                assert_eq!(
+                    host.daily_activity_snapshot(utc(ms)),
+                    activity_counts(1, 1, 0)
+                );
+            }
+        }
+        assert_eq!(
+            host.daily_activity_snapshot(utc(101_000)),
+            activity_counts(99, 99, 0)
+        );
+    }
+
+    fn activity_counts(rounds: u8, quiet: u8, escalated: u8) -> DailyActivitySnapshot {
+        Observed(DailyActivityCounts {
+            rounds,
+            quiet,
+            escalated,
+        })
+    }
 
     #[test]
     fn perception_tick_age_is_unknown_before_collection() {
