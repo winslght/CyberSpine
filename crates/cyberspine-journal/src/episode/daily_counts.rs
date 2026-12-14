@@ -70,7 +70,12 @@ impl Window {
     fn encode(&self) -> [u8; BODY_BYTES] {
         let mut body = [0; BODY_BYTES];
         body[..8].copy_from_slice(&self.newest_day.to_be_bytes());
-        for (slot, day) in body[8..].chunks_exact_mut(SLOT_BYTES).zip(self.days) {
+        for (slot, day) in body[8..]
+            .as_chunks_mut::<SLOT_BYTES>()
+            .0
+            .iter_mut()
+            .zip(self.days)
+        {
             if let Some(snapshot) = day {
                 slot[0] = 1;
                 slot[1..9].copy_from_slice(&snapshot.captured_at_ms.to_be_bytes());
@@ -84,8 +89,8 @@ impl Window {
     fn decode(body: [u8; BODY_BYTES]) -> Result<Self, DailyCountError> {
         let newest_day = u64::from_be_bytes(body[..8].try_into().unwrap());
         let mut days = [None; DAYS];
-        for (age, slot) in body[8..].chunks_exact(SLOT_BYTES).enumerate() {
-            if slot == [0; SLOT_BYTES] {
+        for (age, slot) in body[8..].as_chunks::<SLOT_BYTES>().0.iter().enumerate() {
+            if *slot == [0; SLOT_BYTES] {
                 continue;
             }
             if slot[0] != 1
