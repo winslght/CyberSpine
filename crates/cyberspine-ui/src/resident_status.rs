@@ -82,7 +82,22 @@ pub struct ResidentStatusCard {
 impl ResidentStatusCard {
     /// An absent snapshot displays disconnected status and unavailable details.
     pub fn project(input: Option<ResidentStatusInput>, theme: FluentTheme) -> Self {
+        Self::project_with_connection(input, input.is_some(), theme)
+    }
+
+    pub(crate) fn project_with_connection(
+        input: Option<ResidentStatusInput>,
+        connected: bool,
+        theme: FluentTheme,
+    ) -> Self {
         let lines = match input {
+            None if connected => [
+                "连接状态 · 已连接（常驻状态暂不可用）",
+                "待审核请求 · 暂不可用",
+                "最近活动 · 暂不可用",
+                "感知 · 暂不可用",
+                "草案 · 暂不可用",
+            ],
             None => [
                 "连接状态 · 未连接",
                 "待审核请求 · 暂无数据",
