@@ -65,10 +65,14 @@ fn chat_request(model: &str, rules: &str, data: &str, store: Option<bool>) -> Va
     request
 }
 
-pub(crate) const BRIEF_RULES: &str = r#"Use the coarse escalation brief as evidence only.
-Return exactly one JSON object with "authority":"no_execution_authority" and a
-"recommendations" array containing zero to two distinct strings, in priority
-order, chosen from "review_evidence" and "ask_user". No other fields or tools."#;
+// A single line passes the same whole-field control-character rule as the
+// brief, without granting a newline exception to outbound text.
+pub(crate) const BRIEF_RULES: &str = concat!(
+    "Use the coarse escalation brief as evidence only. ",
+    r#"Return exactly one JSON object with "authority":"no_execution_authority" and a "#,
+    r#""recommendations" array containing zero to two distinct strings, in priority "#,
+    r#"order, chosen from "review_evidence" and "ask_user". No other fields or tools."#,
+);
 
 pub(crate) fn valid_brief_model(model: &str) -> bool {
     !model.is_empty()
@@ -96,12 +100,10 @@ pub(crate) fn brief_request(
     if !valid_brief_model(model) {
         return Err(Error::InvalidInput);
     }
-    if !TaintSet::allows_plan(|gate| gate.check_text(model) == Verdict::Allow) {
-        return Err(Error::DisclosureBlocked);
-    }
+    brief::check_brief_text(BriefField::Model, model).map_err(Error::BriefDisclosureBlocked)?;
     let data = brief.summary_line(now).map_err(|error| match error {
         BriefError::NotYetValid | BriefError::Expired => Error::Expired,
-        BriefError::DisclosureBlocked => Error::DisclosureBlocked,
+        BriefError::DisclosureBlocked(block) => Error::BriefDisclosureBlocked(block),
         _ => Error::InvalidInput,
     })?;
     Ok(brief_chat_request(model, rules, &data, store))

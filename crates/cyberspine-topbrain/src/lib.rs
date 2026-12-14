@@ -29,6 +29,7 @@ pub enum Error {
     InvalidConfiguration,
     Privacy,
     DisclosureBlocked,
+    BriefDisclosureBlocked(BriefDisclosureBlock),
     InvalidInput,
     InvalidEvidence,
     StaleEvidence,

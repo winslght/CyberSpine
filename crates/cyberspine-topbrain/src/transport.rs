@@ -488,7 +488,10 @@ impl<T, C: Clock> GatedProvider<'_, T, C> {
         self.sensitive
             .during_plan(|| self.plan_brief_once(brief, at, shape, send, parse))
             .inspect_err(|error| {
-                if *error == Error::DisclosureBlocked {
+                if matches!(
+                    error,
+                    Error::DisclosureBlocked | Error::BriefDisclosureBlocked(_)
+                ) {
                     (self.on_block)(at);
                 }
             })
@@ -562,7 +565,9 @@ impl<T: Transport, C: Clock> cyberspine_cognition::TopBrain for GatedProvider<'_
             .map_err(|error| match error {
                 Error::Expired => CognitionError::ExpiredPlan,
                 Error::InvalidEvidence | Error::StaleEvidence => CognitionError::InvalidEvidence,
-                Error::Privacy | Error::DisclosureBlocked => CognitionError::Privacy,
+                Error::Privacy | Error::DisclosureBlocked | Error::BriefDisclosureBlocked(_) => {
+                    CognitionError::Privacy
+                }
                 Error::ForbiddenAction => CognitionError::DirectExecution,
                 Error::InvalidEnvelope
                 | Error::InvalidPlan

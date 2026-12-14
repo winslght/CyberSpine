@@ -268,11 +268,17 @@ impl TaintSet {
     }
 
     pub fn allows_plan(check: impl Fn(&DisclosureGate<'_>) -> bool) -> bool {
+        Self::try_plan(|gate| check(gate).then_some(()).ok_or(())).is_ok()
+    }
+
+    /// Return the first refusal across all active scopes, in stack order.
+    /// Even without a session scope, apply the default content rules.
+    pub fn try_plan<E>(check: impl Fn(&DisclosureGate<'_>) -> Result<(), E>) -> Result<(), E> {
         SCOPES.with_borrow(|stack| {
             if stack.is_empty() {
                 check(&DisclosureGate::new(&[]))
             } else {
-                stack.iter().all(|scope| scope.with_gate(&check))
+                stack.iter().try_for_each(|scope| scope.with_gate(&check))
             }
         })
     }

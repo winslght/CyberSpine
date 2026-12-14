@@ -1,7 +1,9 @@
 use super::*;
-use crate::{Adapter, Advice, Api, DispatchAudit, Judgment, ProviderId, TimeoutMs};
+use crate::{
+    Adapter, Advice, Api, BriefDisclosureBlock, DispatchAudit, Judgment, ProviderId, TimeoutMs,
+};
 use cyberspine_core::Availability;
-use cyberspine_disclosure::TaintSet;
+use cyberspine_disclosure::{DisclosureGate, Reason, TaintSet, Verdict};
 use serde_json::{Value, json};
 
 #[cfg(unix)]
@@ -180,12 +182,8 @@ fn call(
     })
 }
 
-fn call_with<T: Transport, R>(
-    now: TimestampMs,
-    transport: T,
-    consult: impl FnOnce(&mut GatedProvider<'_, T, FixedClock>) -> Result<R, Error>,
-) -> (Result<R, Error>, Vec<Vec<u8>>, Vec<DispatchAudit>) {
-    let mut adapter = Adapter {
+fn fake_adapter<T>(now: TimestampMs, transport: T) -> Adapter<T, FixedClock> {
+    Adapter {
         recipient: ProviderId(1),
         origin: origin(),
         api: Api::ChatCompletions,
@@ -194,13 +192,30 @@ fn call_with<T: Transport, R>(
         clock: FixedClock(now),
         cancel: Cancellation::default(),
         timeout: TimeoutMs(1_000),
-    };
+    }
+}
+
+fn call_with<T: Transport, R>(
+    now: TimestampMs,
+    transport: T,
+    consult: impl FnOnce(&mut GatedProvider<'_, T, FixedClock>) -> Result<R, Error>,
+) -> (Result<R, Error>, Vec<Vec<u8>>, Vec<DispatchAudit>) {
+    let mut adapter = fake_adapter(now, transport);
     let mut reviewed = Vec::new();
     let mut audits = Vec::new();
     let result = consult(&mut GatedProvider {
         provider: &mut adapter,
         sensitive: &TaintSet::default(),
         approve: &mut |review| {
+            let body: Value = serde_json::from_slice(review.payload).unwrap();
+            let gate = DisclosureGate::new(&[]);
+            for field in [
+                &body["model"],
+                &body["messages"][0]["content"],
+                &body["messages"][1]["content"],
+            ] {
+                assert_eq!(gate.check_text(field.as_str().unwrap()), Verdict::Allow);
+            }
             reviewed.push(review.payload.to_vec());
             true
         },
@@ -399,5 +414,58 @@ fn non_success_status_and_malformed_json_fail_without_a_plan() {
                 kind: expected
             }]
         );
+    }
+}
+
+#[test]
+fn whole_field_gate_names_system_instruction_rules() {
+    let brief = brief();
+    for (rules, rule) in [
+        ("Use coarse evidence.\nReturn one object.", Reason::Control),
+        ("Use sk-test-canary as evidence.", Reason::Credential),
+        ("Use fixture@example as evidence.", Reason::Address),
+        ("Use C:\\fixture as evidence.", Reason::Path),
+    ] {
+        assert_eq!(
+            deepseek_request(&brief, 0, rules, 128),
+            Err(Error::BriefDisclosureBlocked(BriefDisclosureBlock {
+                field: BriefField::SystemInstructions,
+                rule,
+            }))
+        );
+    }
+}
+
+#[test]
+fn sensitive_brief_fields_are_named_in_the_audit_and_never_sent() {
+    for (canary, field) in [
+        ("deepseek-flash", BriefField::Model),
+        ("context=observed", BriefField::CoarseBrief),
+        ("no_execution_authority", BriefField::SystemInstructions),
+    ] {
+        let mut adapter = fake_adapter(
+            0,
+            FakeTransport(|_: &Request<'_>| panic!("blocked brief reached transport")),
+        );
+        let mut events = Vec::new();
+        let mut blocked = Vec::new();
+        let result = TaintSet::new(vec![canary.into()]).during_plan(|| {
+            GatedProvider {
+                provider: &mut adapter,
+                sensitive: &TaintSet::default(),
+                approve: &mut |_| panic!("blocked brief reached host approval"),
+                audit: &mut |event| events.push(event),
+                on_block: &mut |at| blocked.push(at),
+            }
+            .plan_deepseek_brief_with_env(&brief(), |_| Some("test-only".into()))
+        });
+        let kind = Error::BriefDisclosureBlocked(BriefDisclosureBlock {
+            field,
+            rule: Reason::Sensitive,
+        });
+        assert_eq!(result, Err(kind));
+        assert_eq!(events, [DispatchAudit::BriefFailed { at: 0, kind }]);
+        assert_eq!(blocked, [0]);
+        assert!(!format!("{result:?} {events:?}").contains(canary));
     }
 }

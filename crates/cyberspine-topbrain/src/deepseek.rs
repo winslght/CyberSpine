@@ -4,8 +4,9 @@ mod draft;
 pub use draft::{DraftRequestError, DraftResponseError, parse_draft_response, shape_draft_request};
 
 use crate::{
-    Adapter, Api, BriefPlan, Cancellation, Clock, Error, EscalationBrief, GatedProvider, Origin,
-    ProviderId, Route, Scheme, TimeoutMs, TransportError, endpoint::curl, http::valid_bearer, wire,
+    Adapter, Api, BriefField, BriefPlan, Cancellation, Clock, Error, EscalationBrief,
+    GatedProvider, Origin, ProviderId, Route, Scheme, TimeoutMs, TransportError,
+    brief::check_brief_text, endpoint::curl, http::valid_bearer, wire,
 };
 use cyberspine_core::TimestampMs;
 use serde::Deserialize;
@@ -39,6 +40,8 @@ fn deepseek_request(
     max_tokens: u16,
 ) -> Result<Value, Error> {
     let mut request = wire::brief_request(MODEL, brief, now, None, rules)?;
+    check_brief_text(BriefField::SystemInstructions, rules)
+        .map_err(Error::BriefDisclosureBlocked)?;
     // The reply envelope includes reasoning even though our parser discards it.
     request["thinking"] = json!({"type": "disabled"});
     request["max_tokens"] = json!(max_tokens);

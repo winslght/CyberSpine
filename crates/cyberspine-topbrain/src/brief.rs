@@ -1,12 +1,35 @@
 use cyberspine_cognition::PLAN_WINDOW_MS;
 use cyberspine_core::{Availability, TimestampMs};
-use cyberspine_disclosure::{TaintSet, Verdict};
+use cyberspine_disclosure::{Reason, TaintSet, Verdict};
 use std::fmt::Write;
 
 const CHANGE_SECTION_BYTES: usize = 74;
 const CONTEXT_SECTION_BYTES: usize = 32;
 const JUDGMENT_SECTION_BYTES: usize = 32;
 const COUNT_OVERFLOW: u8 = EscalationBrief::MAX_COUNT_PER_KIND + 1;
+
+/// The role of a blocked field, independent of its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BriefField {
+    Model,
+    SystemInstructions,
+    CoarseBrief,
+    UnbudgetedCoarseBrief,
+}
+
+/// Safe to include in diagnostics. Contains only enums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BriefDisclosureBlock {
+    pub field: BriefField,
+    pub rule: Reason,
+}
+
+pub(crate) fn check_brief_text(field: BriefField, text: &str) -> Result<(), BriefDisclosureBlock> {
+    TaintSet::try_plan(|gate| match gate.check_text(text) {
+        Verdict::Allow => Ok(()),
+        Verdict::Block(rule) => Err(BriefDisclosureBlock { field, rule }),
+    })
+}
 
 /// A category of observed change that can be disclosed without source identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,7 +97,7 @@ pub enum BriefError {
     InvalidLifetime,
     NotYetValid,
     Expired,
-    DisclosureBlocked,
+    DisclosureBlocked(BriefDisclosureBlock),
 }
 
 /// A time-limited request containing coarse change counts and context availability.
@@ -183,13 +206,13 @@ impl EscalationBrief {
         let full_changes = render_changes(&self.changes, &[]);
         let changes = fit_changes(&self.changes, CHANGE_SECTION_BYTES);
         let line = format!("{changes} {context} {judgment}");
-        if !TaintSet::allows_plan(|gate| {
-            gate.check_text(&line) == Verdict::Allow
-                && (changes == full_changes
-                    || gate.check_text(&format!("{full_changes} {context} {judgment}"))
-                        == Verdict::Allow)
-        }) {
-            return Err(BriefError::DisclosureBlocked);
+        check_brief_text(BriefField::CoarseBrief, &line).map_err(BriefError::DisclosureBlocked)?;
+        if changes != full_changes {
+            check_brief_text(
+                BriefField::UnbudgetedCoarseBrief,
+                &format!("{full_changes} {context} {judgment}"),
+            )
+            .map_err(BriefError::DisclosureBlocked)?;
         }
         Ok(line)
     }
@@ -376,7 +399,13 @@ mod tests {
             .unwrap();
         let taints = TaintSet::new(vec!["activity".to_owned()]);
         taints.during_plan(|| {
-            assert_eq!(brief.summary_line(0), Err(BriefError::DisclosureBlocked));
+            assert_eq!(
+                brief.summary_line(0),
+                Err(BriefError::DisclosureBlocked(BriefDisclosureBlock {
+                    field: BriefField::CoarseBrief,
+                    rule: Reason::Sensitive,
+                }))
+            );
         });
     }
 
@@ -442,9 +471,18 @@ mod tests {
         )
         .unwrap();
         assert!(!brief.summary_line(0).unwrap().contains("work_context"));
-        for taint in ["work_context", "omitted"] {
+        for (taint, field) in [
+            ("work_context", BriefField::UnbudgetedCoarseBrief),
+            ("omitted", BriefField::CoarseBrief),
+        ] {
             TaintSet::new(vec![taint.to_owned()]).during_plan(|| {
-                assert_eq!(brief.summary_line(0), Err(BriefError::DisclosureBlocked));
+                assert_eq!(
+                    brief.summary_line(0),
+                    Err(BriefError::DisclosureBlocked(BriefDisclosureBlock {
+                        field,
+                        rule: Reason::Sensitive,
+                    }))
+                );
             });
         }
     }
