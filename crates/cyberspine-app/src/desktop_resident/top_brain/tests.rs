@@ -80,6 +80,22 @@ fn online() -> Poll {
 }
 
 #[test]
+fn current_context_brief_passes_both_disclosure_checks_for_each_availability() {
+    for availability in [
+        Availability::Observed,
+        Availability::TemporarilyUnavailable,
+        Availability::Unavailable,
+    ] {
+        let expires = NOW.unix_ms + 1_000;
+        let brief = brief(availability, NOW.unix_ms, expires).unwrap();
+        assert_eq!(
+            review_projection(&brief, availability, availability, NOW.unix_ms, expires),
+            Ok(())
+        );
+    }
+}
+
+#[test]
 fn offline_keeps_local_escalation_and_unconfigured_keeps_local_quiet() {
     let mut dispatcher = Dispatcher::new(Some(Availability::Observed));
     for tick in 0..3 {
@@ -205,7 +221,7 @@ fn blocked_context_never_reaches_the_provider_and_revokes_launch_approval() {
 fn deepseek_resident_falsifiers() {
     // Keep the existing process isolation for the provider's environment lookup.
     let test = "desktop_resident::top_brain::tests::deepseek_case";
-    for (case, key, source, reason, block) in [
+    for (case, key, source, reason, detail) in [
         ("absent", None, "rule-only", "not_configured", None),
         ("empty", Some(""), "rule-only", "not_configured", None),
         (
@@ -213,63 +229,70 @@ fn deepseek_resident_falsifiers() {
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("BriefTextDisclosure field=CoarseBrief rule=Sensitive"),
+            Some("block=BriefTextDisclosure field=coarse_brief rule=Sensitive"),
         ),
         (
             "request-text",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("BriefTextDisclosure field=SystemInstructions rule=Sensitive"),
+            Some("block=BriefTextDisclosure field=system rule=Sensitive"),
+        ),
+        (
+            "host-review",
+            None,
+            "rule-only",
+            "disclosure_blocked",
+            Some("block=RequestTextDisclosure field=system rule=Sensitive"),
         ),
         (
             "mismatch",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("AvailabilityMismatch"),
+            Some("block=AvailabilityMismatch"),
         ),
         (
             "wrong-provider",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("RouteMismatch"),
+            Some("block=RouteMismatch"),
         ),
         (
             "wrong-origin",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("RouteMismatch"),
+            Some("block=RouteMismatch"),
         ),
         (
             "locked",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("SessionLocked"),
+            Some("block=SessionLocked"),
         ),
         (
             "session-unknown",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("SessionUnknown"),
+            Some("block=SessionUnknown"),
         ),
         (
             "quiet",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("QuietHours"),
+            Some("block=QuietHours"),
         ),
         (
             "unreadable",
             Some(TEST_KEY),
             "rule-only",
             "disclosure_blocked",
-            Some("ResidentStatusUnreadable"),
+            Some("block=ResidentStatusUnreadable"),
         ),
         (
             "accepted",
@@ -290,21 +313,28 @@ fn deepseek_resident_falsifiers() {
             Some(TEST_KEY),
             "cloud-unavailable",
             "timeout",
-            None,
+            Some("error=Timeout"),
         ),
         (
             "http",
             Some(TEST_KEY),
             "cloud-unavailable",
             "unavailable",
-            None,
+            Some("error=HttpStatus"),
         ),
         (
             "malformed",
             Some(TEST_KEY),
             "cloud-unavailable",
             "malformed",
-            None,
+            Some("error=ForbiddenAction"),
+        ),
+        (
+            "too-large",
+            Some(TEST_KEY),
+            "cloud-unavailable",
+            "malformed",
+            Some("error=TooLarge"),
         ),
         ("late", Some(TEST_KEY), "cloud-unavailable", "timeout", None),
     ] {
@@ -323,8 +353,8 @@ fn deepseek_resident_falsifiers() {
             "{case}: child test did not run"
         );
         let mut line = format!("Desktop dispatcher source={source} reason={reason}");
-        if let Some(block) = block {
-            line.push_str(&format!(" block={block}"));
+        if let Some(detail) = detail {
+            line.push_str(&format!(" {detail}"));
         }
         assert_eq!(stderr.lines().collect::<Vec<_>>(), [line], "{case}");
         for private in [
@@ -350,6 +380,24 @@ fn deepseek_case() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
+    if case == "host-review" {
+        // Shape real outbound bytes before entering the host's taint scope.
+        let expires = NOW.unix_ms + 1_000;
+        let brief = brief(Availability::Observed, NOW.unix_ms, expires).unwrap();
+        let payload = deepseek::shape_brief(&brief, NOW.unix_ms).unwrap();
+        let review = cyberspine_topbrain::Review {
+            provider: PROVIDER,
+            origin: &deepseek::origin(),
+            api: Api::ChatCompletions,
+            payload: &payload,
+            expires_at_ms: expires,
+        };
+        let block = TaintSet::new(vec!["coarse escalation brief".into()])
+            .during_plan(|| super::review(&review, Availability::Observed, Availability::Observed))
+            .unwrap_err();
+        Dispatcher::new(None).log(Audit::blocked(block));
+        return;
+    }
     let recommendations = match case.as_str() {
         "vetoed" => vec!["ask_user"],
         "malformed" => vec![CANARY],
@@ -374,6 +422,7 @@ fn deepseek_case() {
             .unwrap(),
         })),
         "transport" => Some(Err(TransportError::Timeout)),
+        "too-large" => Some(Err(TransportError::TooLarge)),
         "http" => Some(Ok(deepseek::Response {
             status: 503,
             body: CANARY.as_bytes().to_vec(),
@@ -441,7 +490,7 @@ fn deepseek_case() {
             },
         )
     });
-    eprintln!("{audit}");
+    dispatcher.log(audit);
     assert_eq!(adapter.transport.requests.len(), usize::from(should_send));
     if let Some(request) = adapter.transport.requests.first() {
         assert_eq!(request["model"], deepseek::MODEL);

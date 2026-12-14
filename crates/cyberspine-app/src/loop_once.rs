@@ -6,7 +6,7 @@ use cyberspine_cognition::wake_gate::{
     Activity, CoarseContext, CoarseDecision, Connectivity, Power, WakeReason,
 };
 use cyberspine_core::TimestampMs;
-use cyberspine_disclosure::TaintSet;
+use cyberspine_disclosure::{Reason, TaintSet, Verdict};
 use cyberspine_journal::episode::{Code, EpisodeJournal, LimbOutcome, MinuteBucket, WriteError};
 use cyberspine_localmodel::{Decision, WakeAudit, WakeModelState, WakeReason as AuditReason};
 use cyberspine_policy::sensor_permissions::{
@@ -14,9 +14,10 @@ use cyberspine_policy::sensor_permissions::{
 };
 use cyberspine_sensing_win::{IdleBucket, WifiConnectivity, WifiUnknownReason, poll_idle};
 use cyberspine_topbrain::{
-    Adapter, Advice, Api, BriefPlan, Cancellation, Clock, EnvHttp, Error, EscalationBrief,
-    GatedProvider, Judgment, ProviderId, Review, TimeoutMs,
+    Adapter, Advice, Api, BriefDisclosureBlock, BriefField, BriefPlan, Cancellation, Clock,
+    EnvHttp, Error, EscalationBrief, GatedProvider, Judgment, ProviderId, Review, TimeoutMs,
 };
+use std::fmt;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -122,38 +123,117 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 fn with_disclosure_gate<T>(
     adapter: &mut Adapter<T, LoopClock>,
     plan: impl FnOnce(&mut GatedProvider<'_, T, LoopClock>) -> Result<BriefPlan, Error>,
-) -> Result<BriefPlan, Error> {
-    plan(&mut GatedProvider {
+) -> Result<BriefPlan, BriefCallError> {
+    let mut refusal = None;
+    let result = plan(&mut GatedProvider {
         provider: adapter,
         sensitive: &TaintSet::default(),
-        approve: &mut approve_brief_disclosure,
+        approve: &mut |review| {
+            refusal = review_brief_disclosure(review).err();
+            refusal.is_none()
+        },
         // The validated result below drives the episode and payload-free report.
         audit: &mut |_| {},
         on_block: &mut |_| {},
+    });
+    result.map_err(|error| match (error, refusal) {
+        (Error::DisclosureBlocked, Some(refusal)) => BriefCallError::Review(refusal),
+        _ => error.into(),
     })
 }
 
-pub(super) fn approve_brief_disclosure(review: &Review<'_>) -> bool {
-    use cyberspine_disclosure::Verdict;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BriefReviewError {
+    WrongApi,
+    InvalidJson,
+    MissingOrNonText(BriefField),
+    Field(BriefDisclosureBlock),
+}
 
-    review.api == Api::ChatCompletions
-        && serde_json::from_slice::<serde_json::Value>(review.payload).is_ok_and(|body| {
-            let fields = [
-                &body["model"],
-                &body["messages"][0]["content"],
-                &body["messages"][1]["content"],
-            ];
-            TaintSet::allows_plan(|gate| {
-                fields.iter().all(|field| {
-                    field.as_str().is_some_and(|text| {
-                        !text.is_empty()
-                            && text
-                                .lines()
-                                .all(|line| gate.check_text(line) == Verdict::Allow)
-                    })
-                })
-            })
-        })
+impl fmt::Display for BriefReviewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn field_name(field: BriefField) -> &'static str {
+            match field {
+                BriefField::Model => "model",
+                BriefField::SystemInstructions => "system",
+                BriefField::CoarseBrief => "coarse_brief",
+                BriefField::UnbudgetedCoarseBrief => "unbudgeted_coarse_brief",
+            }
+        }
+
+        match *self {
+            Self::WrongApi => f.write_str("review=WrongApi"),
+            Self::InvalidJson => f.write_str("review=InvalidJson"),
+            Self::MissingOrNonText(field) => {
+                write!(f, "field={} review=MissingOrNonText", field_name(field))
+            }
+            Self::Field(BriefDisclosureBlock { field, rule }) => {
+                write!(f, "field={} rule={rule:?}", field_name(field))
+            }
+        }
+    }
+}
+
+pub(super) fn review_brief_disclosure(review: &Review<'_>) -> Result<(), BriefReviewError> {
+    if review.api != Api::ChatCompletions {
+        return Err(BriefReviewError::WrongApi);
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(review.payload).map_err(|_| BriefReviewError::InvalidJson)?;
+    let fields = [
+        (BriefField::Model, &body["model"]),
+        (
+            BriefField::SystemInstructions,
+            &body["messages"][0]["content"],
+        ),
+        (BriefField::CoarseBrief, &body["messages"][1]["content"]),
+    ];
+    TaintSet::try_plan(|gate| {
+        for (field, value) in fields {
+            let text = value
+                .as_str()
+                .ok_or(BriefReviewError::MissingOrNonText(field))?;
+            if text.is_empty() {
+                return Err(BriefReviewError::Field(BriefDisclosureBlock {
+                    field,
+                    rule: Reason::Empty,
+                }));
+            }
+            for line in text.lines() {
+                if let Verdict::Block(rule) = gate.check_text(line) {
+                    return Err(BriefReviewError::Field(BriefDisclosureBlock {
+                        field,
+                        rule,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BriefCallError {
+    Provider(Error),
+    Review(BriefReviewError),
+}
+
+impl From<Error> for BriefCallError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::BriefDisclosureBlocked(block) => Self::Review(BriefReviewError::Field(block)),
+            error => Self::Provider(error),
+        }
+    }
+}
+
+impl fmt::Display for BriefCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Provider(error) => write!(f, "{error:?}"),
+            Self::Review(refusal) => write!(f, "DisclosureBlocked {refusal}"),
+        }
+    }
 }
 
 fn report(
@@ -161,7 +241,7 @@ fn report(
     power: Option<PowerState>,
     idle: IdleStatus,
     clock: LoopClock,
-    consult: impl FnOnce(&EscalationBrief) -> Result<BriefPlan, Error>,
+    consult: impl FnOnce(&EscalationBrief) -> Result<BriefPlan, BriefCallError>,
     mut emit: impl FnMut(String),
 ) -> Result<ExitCode, WriteError> {
     let now_ms = clock.now_ms();
@@ -254,7 +334,7 @@ fn report(
             now_ms,
             now_ms.saturating_add(EscalationBrief::MAX_LIFETIME_MS),
         )
-        .map_err(|_| Error::InvalidInput)
+        .map_err(|_| BriefCallError::from(Error::InvalidInput))
         .and_then(|brief| consult(&brief))
     });
     let finished = MinuteBucket::from_unix_ms(clock.now_ms() as u64);
@@ -267,7 +347,9 @@ fn report(
             journal.record(id, finished, Code::PlanReceived)?;
             ("advisory-received", ExitCode::SUCCESS)
         }
-        Some(Err(Error::NotConfigured)) => ("not-connected", ExitCode::SUCCESS),
+        Some(Err(BriefCallError::Provider(Error::NotConfigured))) => {
+            ("not-connected", ExitCode::SUCCESS)
+        }
         Some(Err(_)) => ("failed", ExitCode::FAILURE),
     };
     journal.record_limb_receipt(id, finished, LimbOutcome::NotRun)?;
@@ -294,8 +376,8 @@ fn report(
                 "decision=advisory stage=top-brain recommendations={total} review_evidence={reviews} ask_user={asks}"
             ));
         }
-        Some(Err(error)) if error != Error::NotConfigured => {
-            emit(format!("top-brain:failed reason={error:?}"));
+        Some(Err(error)) if error != Error::NotConfigured.into() => {
+            emit(format!("top-brain:failed reason={error}"));
         }
         _ => {}
     }
@@ -472,6 +554,7 @@ mod tests {
         for (reply, error) in [
             (Err(TransportError::HttpStatus), "HttpStatus"),
             (Err(TransportError::Timeout), "Timeout"),
+            (Err(TransportError::TooLarge), "TooLarge"),
             (Ok(b"private-response-canary".to_vec()), "InvalidEnvelope"),
             (Ok(response(&["open_workspace"])), "ForbiddenAction"),
         ] {
@@ -501,7 +584,11 @@ mod tests {
         assert_eq!(status, ExitCode::FAILURE);
         assert!(requests.is_empty());
         assert!(lines[0].contains("journal=in-memory"));
-        assert_eq!(lines[2], "top-brain:failed reason=DisclosureBlocked");
+        assert_eq!(
+            lines[2],
+            "top-brain:failed reason=DisclosureBlocked field=system rule=Sensitive"
+        );
+        assert!(!lines.join("\n").contains("priority"));
     }
 
     #[test]
@@ -517,7 +604,7 @@ mod tests {
             None,
             idle,
             test_clock(),
-            |_| Err(Error::NotConfigured),
+            |_| Err(Error::NotConfigured.into()),
             |line| lines.push(line),
         )
         .unwrap();
@@ -579,7 +666,7 @@ mod tests {
                 None,
                 idle,
                 test_clock(),
-                |_| Err(Error::NotConfigured),
+                |_| Err(Error::NotConfigured.into()),
                 |line| lines.push(line),
             )
             .unwrap();

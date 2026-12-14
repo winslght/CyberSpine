@@ -2,7 +2,10 @@ use super::{
     Host,
     control::{Control, Flight},
 };
-use crate::{loop_once::approve_brief_disclosure, mcp_stdio};
+use crate::{
+    loop_once::{BriefReviewError, review_brief_disclosure},
+    mcp_stdio,
+};
 use cyberspine_agent::resident::{Clock as ResidentClock, Session, SourceId};
 use cyberspine_cognition::wake_gate::{
     dispatcher::{
@@ -50,9 +53,9 @@ impl Clock for BriefClock {
 pub(super) enum BlockReason {
     AvailabilityMismatch,
     RouteMismatch,
-    BriefTextDisclosure,
+    DisclosureUnclassified,
     BriefField(BriefDisclosureBlock),
-    RequestTextDisclosure,
+    RequestTextDisclosure(BriefReviewError),
     SessionLocked,
     SessionUnknown,
     ResidentStatusUnreadable,
@@ -72,6 +75,7 @@ pub(super) struct Audit {
     source: Source,
     reason: &'static str,
     block: Option<BlockReason>,
+    provider_error: Option<Error>,
 }
 
 impl Audit {
@@ -80,6 +84,7 @@ impl Audit {
             source: Source::Rules,
             reason,
             block: None,
+            provider_error: None,
         }
     }
 
@@ -108,12 +113,18 @@ impl std::fmt::Display for Audit {
             Some(BlockReason::BriefField(block)) => {
                 write!(
                     f,
-                    " block=BriefTextDisclosure field={:?} rule={:?}",
-                    block.field, block.rule
+                    " block=BriefTextDisclosure {}",
+                    BriefReviewError::Field(block)
                 )?;
+            }
+            Some(BlockReason::RequestTextDisclosure(refusal)) => {
+                write!(f, " block=RequestTextDisclosure {refusal}")?;
             }
             Some(block) => write!(f, " block={block:?}")?,
             None => {}
+        }
+        if let Some(error) = self.provider_error {
+            write!(f, " error={error:?}")?;
         }
         Ok(())
     }
@@ -198,9 +209,15 @@ impl Dispatcher {
                     brief(observed, at, expiry).map_err(|_| Audit::rules("budget_exhausted"))?;
                 // Review the exact projection before opening the seat. The provider
                 // checks the same bytes again when it seals the shorter-lived send.
-                if let Err(block) = review_projection(&brief, approved, observed, at, expiry) {
+                if let Err(error) = review_projection(&brief, approved, observed, at, expiry) {
                     self.approval = None;
-                    return Err(Audit::blocked(block));
+                    return Err(match error {
+                        ConsultError::Blocked(block) => Audit::blocked(block),
+                        ConsultError::Provider(error) => Audit {
+                            provider_error: Some(error),
+                            ..Audit::rules("brief_projection_failed")
+                        },
+                    });
                 }
                 Ok(approved)
             });
@@ -246,7 +263,7 @@ impl Dispatcher {
             Err(error) => Err(error.failure()),
         };
         let disposition = self.seat.finish(tick, work.request, value);
-        match reply {
+        let mut audit = match reply {
             Err(ConsultError::Blocked(block)) => Audit::blocked(block),
             Ok(None) => Audit::rules("not_configured"),
             _ => match disposition {
@@ -264,7 +281,11 @@ impl Dispatcher {
                 },
                 DispatcherDisposition::RulesOnly(reason) => Audit::rules(reason.code()),
             },
+        };
+        if let Err(ConsultError::Provider(error)) = reply {
+            audit.provider_error = Some(error);
         }
+        audit
     }
 
     fn eligibility(
@@ -429,11 +450,9 @@ fn review_projection(
     observed: Availability,
     at: i64,
     expiry: i64,
-) -> Result<(), BlockReason> {
-    let payload = deepseek::shape_brief(brief, at).map_err(|error| match error {
-        Error::BriefDisclosureBlocked(block) => BlockReason::BriefField(block),
-        _ => BlockReason::BriefTextDisclosure,
-    })?;
+) -> Result<(), ConsultError> {
+    let payload = deepseek::shape_brief(brief, at)
+        .map_err(|error| ConsultError::from_provider(error, None))?;
     review(
         &cyberspine_topbrain::Review {
             provider: PROVIDER,
@@ -445,6 +464,7 @@ fn review_projection(
         approved,
         observed,
     )
+    .map_err(ConsultError::Blocked)
 }
 
 fn review(
@@ -456,10 +476,8 @@ fn review(
         Err(BlockReason::AvailabilityMismatch)
     } else if review.provider != PROVIDER || *review.origin != deepseek::origin() {
         Err(BlockReason::RouteMismatch)
-    } else if !approve_brief_disclosure(review) {
-        Err(BlockReason::RequestTextDisclosure)
     } else {
-        Ok(())
+        review_brief_disclosure(review).map_err(BlockReason::RequestTextDisclosure)
     }
 }
 
@@ -493,6 +511,17 @@ enum ConsultError {
 }
 
 impl ConsultError {
+    fn from_provider(error: Error, refusal: Option<BlockReason>) -> Self {
+        match error {
+            Error::DisclosureBlocked => {
+                Self::Blocked(refusal.unwrap_or(BlockReason::DisclosureUnclassified))
+            }
+            Error::BriefDisclosureBlocked(block) => Self::Blocked(BlockReason::BriefField(block)),
+            Error::ProviderMismatch => Self::Blocked(BlockReason::RouteMismatch),
+            other => Self::Provider(other),
+        }
+    }
+
     fn failure(self) -> DispatcherFailure {
         match self {
             Self::Provider(Error::Timeout | Error::Expired | Error::Cancelled) => {
@@ -535,16 +564,7 @@ fn consult<T: Transport, C: Clock>(
         deepseek::Outcome::NotConfigured => None,
         deepseek::Outcome::Plan(plan) => Some(plan),
     })
-    .map_err(|kind| match kind {
-        Error::DisclosureBlocked => {
-            ConsultError::Blocked(block.unwrap_or(BlockReason::BriefTextDisclosure))
-        }
-        Error::BriefDisclosureBlocked(block) => {
-            ConsultError::Blocked(BlockReason::BriefField(block))
-        }
-        Error::ProviderMismatch => ConsultError::Blocked(BlockReason::RouteMismatch),
-        other => ConsultError::Provider(other),
-    })
+    .map_err(|kind| ConsultError::from_provider(kind, block))
 }
 
 fn advice_code(plan: &BriefPlan) -> &'static [u8] {
