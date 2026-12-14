@@ -1,4 +1,5 @@
 mod ask;
+mod autostart;
 mod coarse_sensing;
 mod composition;
 #[cfg(any(unix, windows))]
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--status") => print_status(&args[1..]),
+        Some("--autostart") => autostart::run(&args[1..]),
         Some("--launch") => launcher::run(&args[1..]),
         Some("--loop-once") => loop_once::run(&args[1..]),
         Some("--diagnose") => {
@@ -271,6 +273,7 @@ fn print_help() {
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --launch [RESIDENT OPTIONS]   Launch the Windows resident with local approvals, daily counts, foreground and idle sensing\n  \
              --no-sense-foreground / --no-sense-idle disable the corresponding sensor\n  \
+         cyberspine --autostart enable|disable|status   Manage current-user Windows sign-in startup\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
          cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
          --approve-deepseek-brief AVAILABILITY (Windows)   Approve one DeepSeek assessment on an eligible resident wake within five minutes of launch. The brief has unknown changes and the specified Wi-Fi/power availability.\n  \
