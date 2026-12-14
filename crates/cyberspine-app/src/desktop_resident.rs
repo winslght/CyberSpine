@@ -9,14 +9,15 @@ use cyberspine_agent::{
         Clock, DailyActivitySnapshot, DropAudit, PendingReviews, Session, SourceId,
         desktop::{
             EscalationDraftAvailability, POLL_INTERVAL, PerceptionTickAge, PollSelection,
-            SituationSignals,
+            SituationSignals, WakeReason,
         },
     },
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_cognition::wake_gate::situation::{
-    SituationDecision, SituationReason, SustainedDuration,
+    SituationDecision, SituationReason, SituationTelemetry, SustainedDuration,
 };
+use cyberspine_cognition::wake_gate::{Activity, CoarseContext, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
@@ -552,15 +553,60 @@ fn elapsed_ms(start: Instant) -> i64 {
     start.elapsed().as_millis() as i64
 }
 
-fn start_host(clock: Clock, selected: PollSelection) -> Result<Host, Error> {
+// Share only the bucket from the resident's existing selected idle read.
+#[cfg(any(windows, test))]
+struct DispatchPollSource<S> {
+    source: S,
+    activity: Arc<Mutex<Activity>>,
+}
+
+#[cfg(any(windows, test))]
+impl<S: cyberspine_agent::resident::desktop::PollSource>
+    cyberspine_agent::resident::desktop::PollSource for DispatchPollSource<S>
+{
+    fn foreground_app(
+        &mut self,
+    ) -> Result<String, cyberspine_agent::resident::desktop::PollUnavailable> {
+        self.source.foreground_app()
+    }
+
+    fn idle_seconds(
+        &mut self,
+    ) -> Result<u32, cyberspine_agent::resident::desktop::PollUnavailable> {
+        let reading = self.source.idle_seconds();
+        if let Ok(mut activity) = self.activity.lock() {
+            *activity = match reading {
+                // Match the resident adapter's 30-second Active boundary.
+                Ok(0..=29) => Activity::Active,
+                Ok(seconds) => Activity::idle_for(Duration::from_secs(seconds.into())),
+                Err(_) => Activity::Unknown,
+            };
+        }
+        reading
+    }
+}
+
+fn start_host(
+    clock: Clock,
+    selected: PollSelection,
+    activity: Arc<Mutex<Activity>>,
+) -> Result<Host, Error> {
     #[cfg(windows)]
     {
         use cyberspine_agent::resident::desktop::WindowsPollSource;
-        ResidentController::start_with_desktop(clock, Vec::new(), WindowsPollSource, selected)
+        ResidentController::start_with_desktop(
+            clock,
+            Vec::new(),
+            DispatchPollSource {
+                source: WindowsPollSource,
+                activity,
+            },
+            selected,
+        )
     }
     #[cfg(unix)]
     {
-        let _ = selected;
+        let _ = (selected, activity);
         let mut host = ResidentController::new(clock, None, std::time::Duration::ZERO, Vec::new())?;
         host.start(clock);
         Ok(host)
@@ -589,7 +635,7 @@ where
         approvals,
         daily_counts_dir,
         workspaces,
-        mut deepseek_approval,
+        deepseek_approval,
         ..
     } = options;
     let selected = PollSelection {
@@ -606,8 +652,10 @@ where
         }
     }
     let mut detector = TransitionDetector::default();
+    let mut dispatcher = top_brain::Dispatcher::new(deepseek_approval);
+    let activity = Arc::new(Mutex::new(Activity::Unknown));
     let host = Arc::new(Mutex::new(
-        start_host(initial_clock, selected)?.with_daily_activity_sink(
+        start_host(initial_clock, selected, activity.clone())?.with_daily_activity_sink(
             daily_counts_dir
                 .clone()
                 .map(cyberspine_journal::episode::resident_daily_count_sink),
@@ -654,25 +702,21 @@ where
                 selected.idle,
                 permission_status(&permissions)
             );
-            if deepseek_approval.is_none() {
-                top_brain::report_idle(initial_clock.unix_ms);
-            }
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
                     let signals = CoarseSignals::poll(&permissions);
-                    poll(
+                    let dispatch_poll = poll(
                         &host,
                         start,
                         selected,
                         signals.situation_signals(),
                         reviews.as_deref(),
+                        &activity,
                     )?;
+                    dispatcher.observe(&host, start, dispatch_poll, signals.availability());
                     let now = clock().ok_or(Error::Unavailable)?;
                     if let Some(root) = &daily_counts_dir {
                         weekly_counts.refresh(root, now);
-                    }
-                    if let Some(approved) = deepseek_approval.take() {
-                        top_brain::consult_once(&host, now, approved, signals.availability());
                     }
                     signals.emit_transitions(
                         &mut detector,
@@ -702,7 +746,8 @@ fn poll(
     selected: PollSelection,
     signals: SituationSignals,
     reviews: Option<&Mutex<WorkspaceReviews>>,
-) -> Result<(), Error> {
+    activity: &Mutex<Activity>,
+) -> Result<top_brain::Poll, Error> {
     let mut host = host.lock().map_err(|_| Error::Unavailable)?;
     let session = if selected.foreground || selected.idle {
         session()
@@ -713,14 +758,17 @@ fn poll(
     let mut reviews = reviews
         .map(|reviews| reviews.lock().map_err(|_| Error::Unavailable))
         .transpose()?;
+    let now = clock().ok_or(Error::Unavailable)?;
+    let tick = elapsed_ms(start);
     let admitted = poll_at(
         &mut host,
-        clock().ok_or(Error::Unavailable)?,
-        elapsed_ms(start),
+        now,
+        tick,
         session,
         signals,
         reviews.as_deref_mut(),
     )?;
+    let dispatch_poll = dispatch_poll(&host, now, tick, session, signals, activity);
     let wake = host.desktop_status().wake_decision;
     drop(reviews);
     drop(host);
@@ -732,7 +780,65 @@ fn poll(
     {
         println!("Desktop wake {} ({})", wake.decision(), wake.code());
     }
-    Ok(())
+    Ok(dispatch_poll)
+}
+
+fn dispatch_poll(
+    host: &Host,
+    now: Clock,
+    tick: i64,
+    session: Session,
+    signals: SituationSignals,
+    activity: &Mutex<Activity>,
+) -> top_brain::Poll {
+    let status = host.desktop_status();
+    let activity = activity
+        .lock()
+        .map(|mut bucket| std::mem::take(&mut *bucket))
+        .unwrap_or_default();
+    let blocked = top_brain::session_block(session)
+        .or_else(|| {
+            host.policy()
+                .quiet()
+                .then_some(top_brain::BlockReason::QuietHours)
+        })
+        .or_else(|| {
+            host.policy()
+                .recovery()
+                .is_some()
+                .then_some(top_brain::BlockReason::ResidentStatusUnreadable)
+        });
+    let telemetry = if activity == Activity::Unknown {
+        SituationTelemetry::Unavailable
+    } else {
+        SituationTelemetry::Sample {
+            context: CoarseContext {
+                activity,
+                session_lock: match session {
+                    Session::Unlocked => SessionLock::Unlocked,
+                    Session::Locked => SessionLock::Locked,
+                    Session::Unknown => SessionLock::Unknown,
+                },
+                connectivity: signals.connectivity,
+                power: signals.power,
+            },
+            // Keep the dispatch window shorter than the resident's live sample lifetime.
+            valid_until_ms: tick.saturating_add(2 * POLL_INTERVAL.as_millis() as i64),
+        }
+    };
+    top_brain::Poll {
+        now,
+        tick,
+        telemetry,
+        assessment: status.situation,
+        wake_allowed: activity != Activity::Unknown
+            && matches!(
+                status.wake_decision,
+                Some(WakeReason::ActiveForeground | WakeReason::Coalesced)
+            )
+            && host.policy().may_collect(SourceId::IdleTime),
+        blocked,
+    }
 }
 
 fn poll_at(
@@ -1751,6 +1857,63 @@ mod tests {
                 Some(SituationAssessment { decision, reason })
             );
         }
+    }
+
+    #[test]
+    fn resident_wake_uses_the_existing_idle_read_for_dispatch() {
+        use super::{Activity, DispatchPollSource, SituationTelemetry, dispatch_poll, top_brain};
+
+        let now = Clock {
+            unix_ms: 43_200_000,
+            offset_minutes_east: 0,
+        };
+        let activity = Arc::new(Mutex::new(Activity::Unknown));
+        let mut host = Host::start_with_desktop(
+            now,
+            vec![],
+            DispatchPollSource {
+                source: Samples(["A.exe", "B.exe"].into()),
+                activity: activity.clone(),
+            },
+            PollSelection {
+                foreground: true,
+                idle: true,
+            },
+        )
+        .unwrap();
+        let signals = CoarseSignals {
+            wifi: Some(WifiConnectivity::Connected),
+            power: Some(PowerState::Ac),
+        }
+        .situation_signals();
+        let mut eligible = false;
+        for (tick, session) in [
+            (0, Session::Unlocked),
+            (1_000, Session::Unlocked),
+            (2_000, Session::Locked),
+        ] {
+            let now = Clock {
+                unix_ms: now.unix_ms + tick,
+                ..now
+            };
+            poll_at(&mut host, now, tick, session, signals, None).unwrap();
+            let poll = dispatch_poll(&host, now, tick, session, signals, &activity);
+            if session == Session::Locked {
+                assert_eq!(poll.blocked, Some(top_brain::BlockReason::SessionLocked));
+                assert_eq!(poll.telemetry, SituationTelemetry::Unavailable);
+                assert!(!poll.wake_allowed);
+            } else {
+                assert!(
+                    matches!(poll.telemetry, SituationTelemetry::Sample { context, .. } if context.activity == Activity::Active)
+                );
+                assert_eq!(
+                    poll.assessment.unwrap().reason,
+                    super::SituationReason::ContextClear
+                );
+                eligible |= poll.wake_allowed;
+            }
+        }
+        assert!(eligible, "the app must forward an eligible foreground wake");
     }
 
     #[test]
