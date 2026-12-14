@@ -815,13 +815,10 @@ impl DesktopLoop {
             return Ok(None);
         }
         let (poll, observed) = collect(&mut host, &mut self.detector, &self.activity, now, tick)?;
-        match self.dispatcher.prepare(poll, observed, configured) {
-            Ok(work) => Ok(Some((work, gate.begin()))),
-            Err(audit) => {
-                self.dispatcher.log(audit);
-                Ok(None)
-            }
-        }
+        Ok(self
+            .dispatcher
+            .prepare_logged(poll, observed, configured)
+            .map(|work| (work, gate.begin())))
     }
 }
 
@@ -2214,7 +2211,10 @@ mod tests {
 
     #[test]
     fn resident_wake_uses_the_existing_idle_read_for_dispatch() {
-        use super::{Activity, DispatchPollSource, SituationTelemetry, dispatch_poll, top_brain};
+        use super::{
+            Activity, DispatchPollSource, SituationTelemetry, WakeReason, dispatch_poll, top_brain,
+        };
+        use cyberspine_core::Availability;
 
         let now = Clock {
             unix_ms: 43_200_000,
@@ -2239,7 +2239,8 @@ mod tests {
             power: Some(PowerState::Ac),
         }
         .situation_signals();
-        let mut eligible = false;
+        let mut dispatcher = top_brain::Dispatcher::new(Some(Availability::Observed));
+        let mut prepared = false;
         for (tick, session) in [
             (0, Session::Unlocked),
             (1_000, Session::Unlocked),
@@ -2263,10 +2264,19 @@ mod tests {
                     poll.assessment.unwrap().reason,
                     super::SituationReason::ContextClear
                 );
-                eligible |= poll.wake_allowed;
+                let woke =
+                    host.desktop_status().wake_decision == Some(WakeReason::ActiveForeground);
+                let dispatched = dispatcher
+                    .prepare_logged(poll, Availability::Observed, || {
+                        assert!(woke);
+                        true
+                    })
+                    .is_some();
+                assert_eq!(dispatched, woke);
+                prepared |= dispatched;
             }
         }
-        assert!(eligible, "the app must forward an eligible foreground wake");
+        assert!(prepared, "an eligible foreground wake must reach dispatch");
     }
 
     #[test]

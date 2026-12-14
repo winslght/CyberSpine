@@ -12,13 +12,13 @@ use cyberspine_cognition::wake_gate::{
         DispatcherDisposition, DispatcherFailure, DispatcherFallback, DispatcherRequest,
         DispatcherSeat,
     },
-    situation::{SituationAssessment, SituationReason, SituationTelemetry},
+    situation::{SituationAssessment, SituationDecision, SituationReason, SituationTelemetry},
 };
 use cyberspine_core::Availability;
 use cyberspine_disclosure::TaintSet;
 use cyberspine_topbrain::{
-    Adapter, Advice, Api, BriefDisclosureBlock, BriefPlan, Clock, Error, EscalationBrief,
-    GatedProvider, Judgment, ProviderId, TimeoutMs,
+    Adapter, Advice, Api, BriefDisclosureBlock, BriefPlan, Cancellation, Clock, Error,
+    EscalationBrief, GatedProvider, Judgment, ProviderId, TimeoutMs, TransportError,
     deepseek::{self, Transport},
 };
 use std::{ffi::OsString, time::Instant};
@@ -76,6 +76,7 @@ pub(super) struct Audit {
     reason: &'static str,
     block: Option<BlockReason>,
     provider_error: Option<Error>,
+    validated_response: Option<bool>,
 }
 
 impl Audit {
@@ -85,6 +86,7 @@ impl Audit {
             reason,
             block: None,
             provider_error: None,
+            validated_response: None,
         }
     }
 
@@ -93,6 +95,11 @@ impl Audit {
             block: Some(block),
             ..Self::rules("disclosure_blocked")
         }
+    }
+
+    fn completed(mut self, validated_response: bool) -> Self {
+        self.validated_response = Some(validated_response);
+        self
     }
 }
 
@@ -125,6 +132,14 @@ impl std::fmt::Display for Audit {
         }
         if let Some(error) = self.provider_error {
             write!(f, " error={error:?}")?;
+        }
+        if let Some(validated) = self.validated_response {
+            let response = if validated {
+                "validated"
+            } else {
+                "not_validated"
+            };
+            write!(f, " approval=consumed response={response}")?;
         }
         Ok(())
     }
@@ -159,11 +174,29 @@ impl Dispatcher {
         self.seat.interrupt(tick);
     }
 
-    pub(super) fn log(&mut self, audit: Audit) {
-        if self.last_audit != Some(audit) {
+    fn log(&mut self, audit: Audit, wake_or_escalation: bool) {
+        if wake_or_escalation
+            || audit.validated_response.is_some()
+            || self.last_audit != Some(audit)
+        {
             eprintln!("{audit}");
             self.last_audit = Some(audit);
         }
+    }
+
+    pub(super) fn prepare_logged(
+        &mut self,
+        poll: Poll,
+        observed: Availability,
+        configured: impl FnOnce() -> bool,
+    ) -> Option<Dispatch> {
+        let wake_or_escalation = poll.wake_allowed
+            || poll
+                .assessment
+                .is_some_and(|a| a.decision == SituationDecision::Escalate);
+        self.prepare(poll, observed, configured)
+            .inspect_err(|&audit| self.log(audit, wake_or_escalation))
+            .ok()
     }
 
     #[cfg(test)]
@@ -191,7 +224,7 @@ impl Dispatcher {
         self.finish(now_tick(), work, reply)
     }
 
-    pub(super) fn prepare(
+    fn prepare(
         &mut self,
         poll: Poll,
         observed: Availability,
@@ -240,6 +273,8 @@ impl Dispatcher {
             .saturating_add(deadline.saturating_sub(poll.tick));
         let brief = brief(observed, poll.now.unix_ms, expires)
             .map_err(|_| Audit::rules("budget_exhausted"))?;
+        // Reserve the only approved attempt before handing it to transport.
+        // A failed or superseded completion cannot authorize a replay.
         self.approval = None;
         Ok(Dispatch {
             brief,
@@ -285,7 +320,7 @@ impl Dispatcher {
         if let Err(ConsultError::Provider(error)) = reply {
             audit.provider_error = Some(error);
         }
-        audit
+        audit.completed(matches!(reply, Ok(Some(_))))
     }
 
     fn eligibility(
@@ -367,8 +402,14 @@ impl Dispatch {
             start,
         };
         let reply = consult(&self, control, &flight, clock);
-        let (mut host, mut gate) = control.lock()?;
-        let reply = if gate.admits(&flight) && matches!(reply, Ok(Some(_))) {
+        let validated = matches!(reply, Ok(Some(_)));
+        let (mut host, mut gate) = control.lock().inspect_err(|_| {
+            dispatcher.log(
+                Audit::blocked(BlockReason::ResidentStatusUnreadable).completed(validated),
+                false,
+            );
+        })?;
+        let reply = if gate.admits(&flight) && validated {
             let admitted = mcp_stdio::clock()
                 .ok_or(BlockReason::ResidentStatusUnreadable)
                 .and_then(|now| admit(&mut host, now, mcp_stdio::session()));
@@ -377,10 +418,12 @@ impl Dispatch {
         } else {
             reply
         };
-        if gate.finish(&flight) {
-            let audit = dispatcher.finish(clock.tick(), self, reply);
-            dispatcher.log(audit);
-        }
+        let audit = if gate.finish(&flight) {
+            dispatcher.finish(clock.tick(), self, reply)
+        } else {
+            Audit::rules(DispatcherFallback::Superseded.code())
+        };
+        dispatcher.log(audit.completed(validated), false);
         Ok(())
     }
 
@@ -398,12 +441,16 @@ impl Dispatch {
         if remaining <= 0 {
             return Err(ConsultError::Provider(Error::Timeout));
         }
-        let mut adapter = deepseek::adapter(
-            PROVIDER,
+        let mut adapter = Adapter {
+            recipient: PROVIDER,
+            origin: deepseek::origin(),
+            api: Api::ChatCompletions,
+            model: deepseek::MODEL.into(),
+            transport: LoggedTransport(deepseek::CurlTransport),
             clock,
-            flight.cancel.clone(),
-            TimeoutMs(remaining as u32),
-        );
+            cancel: flight.cancel.clone(),
+            timeout: TimeoutMs(remaining as u32),
+        };
         consult(
             &mut adapter,
             &self.brief,
@@ -433,6 +480,20 @@ impl Dispatch {
                 result
             },
         )
+    }
+}
+
+struct LoggedTransport<T>(T);
+
+impl<T: Transport> Transport for LoggedTransport<T> {
+    fn send(
+        &mut self,
+        request: &deepseek::Request<'_>,
+        remaining_ms: u64,
+        cancel: &Cancellation,
+    ) -> Result<deepseek::Response, TransportError> {
+        eprintln!("Desktop dispatcher consult=send_attempt provider=deepseek");
+        self.0.send(request, remaining_ms, cancel)
     }
 }
 

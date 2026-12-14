@@ -131,6 +131,7 @@ fn offline_keeps_local_escalation_and_unconfigured_keeps_local_quiet() {
             }),
         );
     }
+    assert_eq!(dispatcher.approval, Some(Availability::Observed));
 
     for (approval, reason) in [
         (None, "no_approval"),
@@ -148,6 +149,41 @@ fn offline_keeps_local_escalation_and_unconfigured_keeps_local_quiet() {
             Audit::rules(reason),
         );
     }
+}
+
+#[test]
+fn quiet_and_no_wake_keeps_approval_for_the_next_eligible_wake() {
+    let mut dispatcher = Dispatcher::new(Some(Availability::Observed));
+    let mut poll = online();
+    poll.wake_allowed = false;
+    assert_eq!(
+        dispatcher.decide(
+            poll,
+            Availability::Observed,
+            || panic!("checked configuration without a wake"),
+            || 11,
+            |_, _, _| panic!("consulted without a wake")
+        ),
+        Audit::rules("no_wake"),
+    );
+    let mut poll = online();
+    poll.tick += 1;
+    let audit = dispatcher.decide(
+        poll,
+        Availability::Observed,
+        || true,
+        || 12,
+        |_, _, _| {
+            Ok(Some(BriefPlan {
+                recommendations: vec![Advice::AskUser],
+                expires_at_ms: NOW.unix_ms + 1_000,
+            }))
+        },
+    );
+    assert_eq!(audit.source, Source::CloudVetoed);
+    assert_eq!(audit.reason, "context_clear");
+    assert_eq!(audit.validated_response, Some(true));
+    assert_eq!(dispatcher.approval, None);
 }
 
 #[test]
@@ -222,6 +258,7 @@ fn deepseek_resident_falsifiers() {
     // Keep the existing process isolation for the provider's environment lookup.
     let test = "desktop_resident::top_brain::tests::deepseek_case";
     for (case, key, source, reason, detail) in [
+        ("repeat-no-approval", None, "rule-only", "no_approval", None),
         ("absent", None, "rule-only", "not_configured", None),
         ("empty", Some(""), "rule-only", "not_configured", None),
         (
@@ -356,7 +393,29 @@ fn deepseek_resident_falsifiers() {
         if let Some(detail) = detail {
             line.push_str(&format!(" {detail}"));
         }
-        assert_eq!(stderr.lines().collect::<Vec<_>>(), [line], "{case}");
+        if !matches!(
+            case,
+            "repeat-no-approval" | "brief-text" | "request-text" | "host-review" | "mismatch"
+        ) {
+            let response = if matches!(case, "accepted" | "vetoed" | "late") {
+                "validated"
+            } else {
+                "not_validated"
+            };
+            line.push_str(&format!(" approval=consumed response={response}"));
+        }
+        let mut expected = Vec::new();
+        if matches!(
+            case,
+            "accepted" | "vetoed" | "transport" | "http" | "malformed" | "too-large" | "late"
+        ) {
+            expected.push("Desktop dispatcher consult=send_attempt provider=deepseek");
+        }
+        expected.push(line.as_str());
+        if case == "repeat-no-approval" {
+            expected.push(line.as_str());
+        }
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), expected, "{case}");
         for private in [
             TEST_KEY,
             CANARY,
@@ -380,6 +439,21 @@ fn deepseek_case() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
+    if case == "repeat-no-approval" {
+        let mut dispatcher = Dispatcher::new(None);
+        for tick in [10, 20] {
+            let mut poll = online();
+            poll.tick = tick;
+            assert!(
+                dispatcher
+                    .prepare_logged(poll, Availability::Observed, || {
+                        panic!("checked configuration without approval")
+                    })
+                    .is_none()
+            );
+        }
+        return;
+    }
     if case == "host-review" {
         // Shape real outbound bytes before entering the host's taint scope.
         let expires = NOW.unix_ms + 1_000;
@@ -395,7 +469,7 @@ fn deepseek_case() {
         let block = TaintSet::new(vec!["coarse escalation brief".into()])
             .during_plan(|| super::review(&review, Availability::Observed, Availability::Observed))
             .unwrap_err();
-        Dispatcher::new(None).log(Audit::blocked(block));
+        Dispatcher::new(None).log(Audit::blocked(block), false);
         return;
     }
     let recommendations = match case.as_str() {
@@ -443,10 +517,10 @@ fn deepseek_case() {
         },
         api: Api::ChatCompletions,
         model: deepseek::MODEL.into(),
-        transport: FakeTransport {
+        transport: LoggedTransport(FakeTransport {
             requests: Vec::new(),
             reply,
-        },
+        }),
         clock: FixedClock,
         cancel: Cancellation::default(),
         timeout: TimeoutMs(1_000),
@@ -490,9 +564,9 @@ fn deepseek_case() {
             },
         )
     });
-    dispatcher.log(audit);
-    assert_eq!(adapter.transport.requests.len(), usize::from(should_send));
-    if let Some(request) = adapter.transport.requests.first() {
+    dispatcher.log(audit, false);
+    assert_eq!(adapter.transport.0.requests.len(), usize::from(should_send));
+    if let Some(request) = adapter.transport.0.requests.first() {
         assert_eq!(request["model"], deepseek::MODEL);
         assert_eq!(
             request["messages"][1]["content"],
@@ -606,5 +680,8 @@ fn pause_cancels_in_flight_dispatch_and_waits_until_transport_returns() {
         );
         assert!(!control.lock().unwrap().1.admits(&stale_flight));
     });
-    assert_eq!(dispatcher.last_audit, None);
+    assert_eq!(
+        dispatcher.last_audit,
+        Some(Audit::rules("superseded").completed(true))
+    );
 }
