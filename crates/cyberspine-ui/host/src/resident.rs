@@ -2,20 +2,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{
-    DailyCountsBucket, DismissalActionKind, DismissalRejectReason, DismissalReply,
+    DailyCount, DailyCountsBucket, DismissalActionKind, DismissalRejectReason, DismissalReply,
     DismissalRequest, EpisodeKind, PendingProposalCountBucket, ResidentState, ReviewExpiryBucket,
-    Role, daily_focus_input,
+    Role, WeeklyCountsBucket, daily_focus_input,
 };
 use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::feed::{
     ReviewDismissal, ReviewFeedItem, ReviewItemId, ReviewRemainingBucket,
 };
-use cyberspine_ui::daily_focus::{DailyFocusCountBucket, DailyFocusCountsInput};
+use cyberspine_ui::daily_focus::DailyFocusCountsInput;
 use cyberspine_ui::resident_status::{
     LastEpisodeKind, PendingProposalBucket, ResidentState as UiResidentState, ResidentStatusInput,
 };
 use cyberspine_ui::shell::DismissalStatus;
 use cyberspine_ui::status_window::StatusWindowInput;
+use cyberspine_ui::weekly_focus::{FocusCountBucket, RecordedDays, WeeklyFocusCountsInput};
 
 fn ui_client() -> Option<Client> {
     // Rediscover for each request so a resident restart can rotate the token.
@@ -61,6 +62,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
         perception_freshness: status.perception_freshness,
         draft_absence_reason: status.draft_absence_reason,
         daily_counts: daily_counts_input(status.daily_counts),
+        weekly_counts: weekly_counts_input(status.weekly_counts),
         state: match status.state {
             ResidentState::Running => UiResidentState::Running,
             ResidentState::Paused => UiResidentState::Paused,
@@ -104,6 +106,10 @@ pub(crate) fn read_status() -> StatusWindowInput {
     }
 }
 
+fn focus_count_bucket(count: DailyCount) -> Option<FocusCountBucket> {
+    FocusCountBucket::from_count_and_cap(count.count(), count.is_capped())
+}
+
 fn daily_counts_input(bucket: DailyCountsBucket) -> DailyFocusCountsInput {
     match bucket {
         DailyCountsBucket::Unknown {} => DailyFocusCountsInput::Unknown,
@@ -114,9 +120,9 @@ fn daily_counts_input(bucket: DailyCountsBucket) -> DailyFocusCountsInput {
             escalated,
         } => {
             let (Some(sensed), Some(quiet), Some(escalated)) = (
-                DailyFocusCountBucket::from_count_and_cap(rounds.count(), rounds.is_capped()),
-                DailyFocusCountBucket::from_count_and_cap(quiet.count(), quiet.is_capped()),
-                DailyFocusCountBucket::from_count_and_cap(escalated.count(), escalated.is_capped()),
+                focus_count_bucket(rounds),
+                focus_count_bucket(quiet),
+                focus_count_bucket(escalated),
             ) else {
                 return DailyFocusCountsInput::Unknown;
             };
@@ -129,11 +135,66 @@ fn daily_counts_input(bucket: DailyCountsBucket) -> DailyFocusCountsInput {
     }
 }
 
+fn weekly_counts_input(bucket: WeeklyCountsBucket) -> WeeklyFocusCountsInput {
+    match bucket {
+        WeeklyCountsBucket::Unknown {} => WeeklyFocusCountsInput::Unknown,
+        WeeklyCountsBucket::NoData {} => WeeklyFocusCountsInput::NoData,
+        WeeklyCountsBucket::Counts(week) => {
+            let (Some(days), Some(sensed), Some(quiet), Some(escalated)) = (
+                RecordedDays::new(week.recorded_days()),
+                focus_count_bucket(week.rounds()),
+                focus_count_bucket(week.quiet()),
+                focus_count_bucket(week.escalated()),
+            ) else {
+                return WeeklyFocusCountsInput::Unknown;
+            };
+            WeeklyFocusCountsInput::Recorded {
+                days,
+                sensed,
+                quiet,
+                escalated,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cyberspine_ipc::DailyCount;
+    use cyberspine_ipc::WeeklyDayCounts;
     use cyberspine_ui::daily_focus::daily_focus_counts_line;
+    use cyberspine_ui::weekly_focus::weekly_focus_counts_line;
+
+    #[test]
+    fn maps_weekly_unknown_and_no_data_without_inventing_counts() {
+        assert_eq!(
+            weekly_counts_input(WeeklyCountsBucket::default()),
+            WeeklyFocusCountsInput::Unknown
+        );
+        assert_eq!(
+            weekly_counts_input(WeeklyCountsBucket::NoData {}),
+            WeeklyFocusCountsInput::NoData
+        );
+    }
+
+    #[test]
+    fn passes_weekly_totals_and_recorded_days_through() {
+        let mut days = [WeeklyDayCounts::NoData {}; 7];
+        for (index, counts) in [(0, [98, 0, 3]), (6, [1, 0, 0])] {
+            let [rounds, quiet, escalated] =
+                counts.map(|count| DailyCount::from_capped_count(count).unwrap());
+            days[index] = WeeklyDayCounts::Counts {
+                rounds,
+                quiet,
+                escalated,
+            };
+        }
+        let input = weekly_counts_input(WeeklyCountsBucket::from_days(days));
+        assert_eq!(
+            weekly_focus_counts_line(input).text,
+            "近七日记录到感知99+轮、安静0次、升级3次（有记录 2 天）。"
+        );
+    }
 
     #[test]
     fn maps_unknown_and_no_data_without_inventing_counts() {

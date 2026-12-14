@@ -122,6 +122,9 @@ mod tests {
         DraftAbsenceReason, LastEpisodeKind, PendingProposalBucket, PerceptionFreshness,
         ResidentState,
     };
+    use crate::weekly_focus::{
+        FocusCountBucket, FocusCountsKind, RecordedDays, WeeklyFocusCountsInput,
+    };
 
     const STATUS: ResidentStatusInput = ResidentStatusInput {
         state: ResidentState::Running,
@@ -130,7 +133,73 @@ mod tests {
         perception_freshness: PerceptionFreshness::Unknown,
         draft_absence_reason: DraftAbsenceReason::Unknown,
         daily_counts: DailyFocusCountsInput::Unknown,
+        weekly_counts: WeeklyFocusCountsInput::Unknown,
     };
+
+    #[test]
+    fn weekly_counts_distinguish_missing_no_data_and_recorded_days() {
+        let now = Instant::now();
+        let zero = FocusCountBucket::from_capped_count(0).unwrap();
+        let unknown_text = "暂时无法读取近七日的计数。";
+        let disconnected = StatusWindowSource::default()
+            .resident(now, FluentTheme::Light)
+            .weekly_counts_line;
+        assert_eq!(disconnected.kind, FocusCountsKind::Unknown);
+        assert_eq!(disconnected.text, unknown_text);
+
+        for (weekly_counts, kind, text) in [
+            (
+                WeeklyFocusCountsInput::Unknown,
+                FocusCountsKind::Unknown,
+                unknown_text,
+            ),
+            (
+                WeeklyFocusCountsInput::NoData,
+                FocusCountsKind::NoData,
+                "近七日暂无记录。",
+            ),
+            (
+                WeeklyFocusCountsInput::Recorded {
+                    days: RecordedDays::new(2).unwrap(),
+                    sensed: FocusCountBucket::from_capped_count(99).unwrap(),
+                    quiet: zero,
+                    escalated: FocusCountBucket::from_capped_count(3).unwrap(),
+                },
+                FocusCountsKind::Recorded,
+                "近七日记录到感知99+轮、安静0次、升级3次（有记录 2 天）。",
+            ),
+            (
+                WeeklyFocusCountsInput::Recorded {
+                    days: RecordedDays::new(1).unwrap(),
+                    sensed: zero,
+                    quiet: zero,
+                    escalated: zero,
+                },
+                FocusCountsKind::Recorded,
+                "近七日记录到感知0轮、安静0次、升级0次（有记录 1 天）。",
+            ),
+        ] {
+            let source = StatusWindowSource::received(
+                StatusWindowInput {
+                    status: Some(ResidentStatusInput {
+                        weekly_counts,
+                        ..STATUS
+                    }),
+                    ..Default::default()
+                },
+                now,
+            );
+            let current = source.resident(now, FluentTheme::Light).weekly_counts_line;
+            assert_eq!(current.kind, kind);
+            assert_eq!(current.text, text);
+
+            let expired = source
+                .resident(now + STATUS_FRESHNESS_WINDOW, FluentTheme::Light)
+                .weekly_counts_line;
+            assert_eq!(expired.kind, FocusCountsKind::Unknown);
+            assert_eq!(expired.text, unknown_text);
+        }
+    }
 
     #[test]
     fn expired_resident_snapshot_displays_disconnected_over_reported_status() {

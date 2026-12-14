@@ -103,6 +103,7 @@ mod tests {
         DraftAbsenceReason, LastEpisodeKind, PendingProposalBucket, PerceptionFreshness,
         ResidentState, ResidentStatusInput,
     };
+    use crate::weekly_focus::WeeklyFocusCountsInput;
 
     const RUNNING: StatusWindowInput = StatusWindowInput {
         status: Some(ResidentStatusInput {
@@ -112,6 +113,7 @@ mod tests {
             perception_freshness: PerceptionFreshness::Unknown,
             draft_absence_reason: DraftAbsenceReason::Unknown,
             daily_counts: DailyFocusCountsInput::Unknown,
+            weekly_counts: WeeklyFocusCountsInput::Unknown,
         }),
         situation: None,
         escalation_draft: None,

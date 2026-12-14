@@ -2,6 +2,7 @@
 
 use crate::daily_focus::{DailyFocusCountsInput, DailyFocusCountsLine, daily_focus_counts_line};
 use crate::fluent_tokens::{FluentTheme, FluentTokens, Rgba};
+use crate::weekly_focus::{FocusCountsLine, WeeklyFocusCountsInput, weekly_focus_counts_line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentState {
@@ -56,6 +57,7 @@ pub struct ResidentStatusInput {
     pub perception_freshness: PerceptionFreshness,
     pub draft_absence_reason: DraftAbsenceReason,
     pub daily_counts: DailyFocusCountsInput,
+    pub weekly_counts: WeeklyFocusCountsInput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct ResidentStatusCard {
     /// Resident state, requests awaiting review, latest activity, perception freshness, and draft availability.
     pub lines: [&'static str; 5],
     pub daily_counts_line: DailyFocusCountsLine,
+    pub weekly_counts_line: FocusCountsLine,
     pub colors: ResidentStatusColors,
 }
 
@@ -126,6 +129,11 @@ impl ResidentStatusCard {
             daily_counts_line: daily_focus_counts_line(
                 input.map(|status| status.daily_counts).unwrap_or_default(),
             ),
+            weekly_counts_line: weekly_focus_counts_line(
+                input.map_or(WeeklyFocusCountsInput::Unknown, |status| {
+                    status.weekly_counts
+                }),
+            ),
             colors: ResidentStatusColors {
                 surface: palette.card,
                 text: palette.text_primary,
@@ -148,6 +156,7 @@ mod tests {
         perception_freshness: PerceptionFreshness::Unknown,
         draft_absence_reason: DraftAbsenceReason::Unknown,
         daily_counts: DailyFocusCountsInput::Unknown,
+        weekly_counts: WeeklyFocusCountsInput::Unknown,
     };
 
     #[test]
