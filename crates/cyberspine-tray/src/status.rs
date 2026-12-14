@@ -2,6 +2,35 @@
 
 const FRESH_DRAFT_LABEL: &str = "感知有更新 · 有待看草案";
 
+pub(crate) enum TooltipState {
+    NotStarted,
+    Disconnected,
+    Paused,
+    Stale,
+    Running,
+    PendingConfirmation,
+    DraftPresent,
+    FreshQuiet,
+    Unknown,
+}
+
+impl TooltipState {
+    /// Returns a fixed, single-line tooltip of at most 16 UTF-16 code units.
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::NotStarted => "常驻服务未启动",
+            Self::Disconnected => "未连接",
+            Self::Paused => "感知已暂停",
+            Self::Stale => "状态已过期",
+            Self::Running => "感知中",
+            Self::PendingConfirmation => "感知中 · 有待确认",
+            Self::DraftPresent => "感知中 · 有待看草案",
+            Self::FreshQuiet => "感知中 · 无待看草案",
+            Self::Unknown => "感知状态未知",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HeartbeatBucket {
     Fresh,
@@ -86,15 +115,18 @@ impl TrayStatusProjection {
 
     /// Returns a fixed, single-line tooltip of at most 16 UTF-16 code units.
     pub fn tooltip_text(self) -> &'static str {
-        match self.icon {
-            TrayIconState::NotStarted => "常驻服务未启动",
-            TrayIconState::Paused => "感知已暂停",
-            TrayIconState::Stale => "状态已过期",
-            TrayIconState::FreshQuiet => "感知中 · 无待看草案",
+        let state = match self.icon {
+            TrayIconState::NotStarted => TooltipState::NotStarted,
+            TrayIconState::Paused => TooltipState::Paused,
+            TrayIconState::Stale => TooltipState::Stale,
+            TrayIconState::FreshQuiet => TooltipState::FreshQuiet,
             // The draft icon can also accompany an unknown resident or heartbeat.
-            TrayIconState::DraftPresent if self.label == FRESH_DRAFT_LABEL => "感知中 · 有待看草案",
-            TrayIconState::DraftPresent | TrayIconState::Unknown => "感知状态未知",
-        }
+            TrayIconState::DraftPresent if self.label == FRESH_DRAFT_LABEL => {
+                TooltipState::DraftPresent
+            }
+            TrayIconState::DraftPresent | TrayIconState::Unknown => TooltipState::Unknown,
+        };
+        state.text()
     }
 }
 

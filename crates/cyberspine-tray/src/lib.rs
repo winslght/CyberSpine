@@ -2,6 +2,8 @@
 
 pub mod status;
 
+use status::TooltipState;
+
 #[cfg(windows)]
 pub mod windows;
 
@@ -131,6 +133,23 @@ impl TrayMenu {
         self
     }
 
+    /// Returns the hover text for this host-supplied snapshot.
+    pub const fn tooltip_text(self) -> &'static str {
+        let state = match self.status {
+            TrayStatus::Unknown => TooltipState::Unknown,
+            TrayStatus::Disconnected => TooltipState::Disconnected,
+            TrayStatus::Stale => TooltipState::Stale,
+            TrayStatus::Paused => TooltipState::Paused,
+            TrayStatus::Running => match self.pending {
+                PendingConfirmations::None => TooltipState::Running,
+                PendingConfirmations::One
+                | PendingConfirmations::TwoToNine
+                | PendingConfirmations::TenOrMore => TooltipState::PendingConfirmation,
+            },
+        };
+        state.text()
+    }
+
     pub fn entries(self) -> impl Iterator<Item = MenuEntry> {
         let (status_label, sensing_checked, pause_label, pause_intent) = match self.status {
             TrayStatus::Unknown => ("状态未知", None, "暂停", TrayIntent::None),
@@ -164,6 +183,37 @@ pub trait TrayAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_tooltips_prioritize_connection_and_sensing() {
+        assert_eq!(TrayMenu::default().tooltip_text(), "感知状态未知");
+        for pending in [
+            PendingConfirmations::None,
+            PendingConfirmations::One,
+            PendingConfirmations::TwoToNine,
+            PendingConfirmations::TenOrMore,
+        ] {
+            let running = if pending == PendingConfirmations::None {
+                "感知中"
+            } else {
+                "感知中 · 有待确认"
+            };
+            for (status, expected) in [
+                (TrayStatus::Running, running),
+                (TrayStatus::Paused, "感知已暂停"),
+                (TrayStatus::Stale, "状态已过期"),
+                (TrayStatus::Disconnected, "未连接"),
+                (TrayStatus::Unknown, "感知状态未知"),
+            ] {
+                let tooltip = TrayMenu::new(status)
+                    .with_pending_confirmations(pending)
+                    .tooltip_text();
+                assert_eq!(tooltip, expected, "{status:?}, {pending:?}");
+                assert!((1..=16).contains(&tooltip.encode_utf16().count()));
+                assert!(!tooltip.chars().any(char::is_control));
+            }
+        }
+    }
 
     #[test]
     fn each_intent_maps_to_its_outcome() {

@@ -13,10 +13,11 @@ pub struct WindowsTray {
 impl WindowsTray {
     /// Call on the host's message-loop thread and keep the adapter on that thread.
     pub fn new(icon: Icon, menu: TrayMenu) -> Result<Self, Box<dyn std::error::Error>> {
+        let tooltip = menu.tooltip_text();
         let (menu, intents) = build_menu(menu)?;
         let icon = TrayIconBuilder::new()
             .with_icon(icon)
-            .with_tooltip("CyberSpine")
+            .with_tooltip(tooltip)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()?;
@@ -33,10 +34,12 @@ impl WindowsTray {
 }
 
 impl TrayAdapter for WindowsTray {
-    type Error = menu::Error;
+    type Error = Box<dyn std::error::Error>;
 
-    fn update_menu(&mut self, menu: TrayMenu) -> menu::Result<()> {
+    fn update_menu(&mut self, menu: TrayMenu) -> Result<(), Self::Error> {
+        let tooltip = menu.tooltip_text();
         let (menu, intents) = build_menu(menu)?;
+        self.icon.set_tooltip(Some(tooltip))?;
         self.icon.set_menu(Some(Box::new(menu)));
         self.intents = intents;
         Ok(())
