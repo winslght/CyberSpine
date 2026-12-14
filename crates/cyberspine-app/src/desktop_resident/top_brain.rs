@@ -38,6 +38,18 @@ impl Clock for BriefClock {
 enum Audit {
     NotConfigured(i64),
     Dispatch(DispatchAudit),
+    DisclosureBlocked { at: i64, gate: BlockReason },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockReason {
+    AvailabilityMismatch,
+    RouteMismatch,
+    BriefTextDisclosure,
+    RequestTextDisclosure,
+    SessionLocked,
+    SessionUnknown,
+    ResidentStatusUnreadable,
 }
 
 pub(super) fn report_idle(now: i64) {
@@ -82,22 +94,32 @@ fn journal_summary(summary: &BriefSummary) {
     );
 }
 
-fn admit(host: &Mutex<Host>, now: ResidentClock, session: Session) -> bool {
-    session == Session::Unlocked
-        && host.lock().is_ok_and(|mut host| {
-            host.audited_status(now, session).is_ok() && !host.policy().quiet()
-        })
+fn admit(host: &Mutex<Host>, now: ResidentClock, session: Session) -> Result<(), BlockReason> {
+    match session {
+        Session::Locked => return Err(BlockReason::SessionLocked),
+        Session::Unknown => return Err(BlockReason::SessionUnknown),
+        Session::Unlocked => {}
+    }
+    let mut host = host
+        .lock()
+        .map_err(|_| BlockReason::ResidentStatusUnreadable)?;
+    // The explicit one-shot launch approval is independent of the schedule
+    // that suppresses proactive work. The audited status read is still required.
+    host.audited_status(now, session)
+        .map(|_| ())
+        .map_err(|_| BlockReason::ResidentStatusUnreadable)
 }
 
 fn consult<T: Transport, C: Clock>(
     adapter: &mut Adapter<T, C>,
     approved: Availability,
     observed: Availability,
-    mut admit: impl FnMut() -> bool,
+    mut admit: impl FnMut() -> Result<(), BlockReason>,
     mut record: impl FnMut(Audit),
 ) {
     let at = adapter.clock.now_ms();
-    let mut adapter_audited = false;
+    let mut dispatch_audit = None;
+    let mut block = None;
     let result = EscalationBrief::for_current_context(
         observed,
         Judgment::AssessUncertainty,
@@ -112,29 +134,51 @@ fn consult<T: Transport, C: Clock>(
             approve: &mut |review| {
                 // The launch approval names this brief's availability explicitly.
                 // The provider seals the reviewed bytes against the route and expiry.
-                approved == observed
-                    && review.provider == PROVIDER
-                    && *review.origin == deepseek::origin()
-                    && approve_brief_disclosure(review)
-                    && admit()
+                block = if approved != observed {
+                    Some(BlockReason::AvailabilityMismatch)
+                } else if review.provider != PROVIDER || *review.origin != deepseek::origin() {
+                    Some(BlockReason::RouteMismatch)
+                } else if !approve_brief_disclosure(review) {
+                    Some(BlockReason::RequestTextDisclosure)
+                } else {
+                    admit().err()
+                };
+                block.is_none()
             },
-            audit: &mut |event| {
-                adapter_audited = true;
-                record(Audit::Dispatch(event));
-            },
+            audit: &mut |event| dispatch_audit = Some(event),
             on_block: &mut |_| {},
         }
         .summarize_deepseek_brief(&brief)
     });
 
-    // Credential and configuration checks can return before the adapter's audit hook.
-    match result {
-        Ok(Some(summary)) => journal_summary(&summary),
-        Ok(None) if !adapter_audited => record(Audit::NotConfigured(at)),
-        Err(kind) if !adapter_audited => {
-            record(Audit::Dispatch(DispatchAudit::BriefFailed { at, kind }));
+    if let Some(event) = dispatch_audit {
+        let audit = match event {
+            DispatchAudit::BriefFailed {
+                at,
+                kind: Error::DisclosureBlocked,
+            } => {
+                // The adapter checks the model and brief line before invoking review.
+                Audit::DisclosureBlocked {
+                    at,
+                    gate: block.unwrap_or(BlockReason::BriefTextDisclosure),
+                }
+            }
+            other => Audit::Dispatch(other),
+        };
+        record(audit);
+    } else {
+        // Credential and configuration checks can return before the audit hook.
+        match &result {
+            Ok(None) => record(Audit::NotConfigured(at)),
+            Err(kind) => record(Audit::Dispatch(DispatchAudit::BriefFailed {
+                at,
+                kind: *kind,
+            })),
+            Ok(Some(_)) => {}
         }
-        _ => {}
+    }
+    if let Ok(Some(summary)) = result {
+        journal_summary(&summary);
     }
 }
 
@@ -152,6 +196,21 @@ fn report_audit(audit: &Audit) {
         }
         Audit::Dispatch(DispatchAudit::Failed(_)) => {
             let _ = writeln!(status, "Desktop top brain status=Failed");
+        }
+        Audit::DisclosureBlocked { at, gate } => {
+            let _ = writeln!(
+                status,
+                "Desktop top brain status=Failed reason=DisclosureBlocked block={gate:?}"
+            );
+            let event = DispatchAudit::BriefFailed {
+                at: *at,
+                kind: Error::DisclosureBlocked,
+            };
+            let _ = writeln!(
+                stderr().lock(),
+                "Desktop top brain audit=Dispatch({event:?}) block={gate:?}"
+            );
+            return;
         }
     }
     let _ = writeln!(stderr().lock(), "Desktop top brain audit={audit:?}");
