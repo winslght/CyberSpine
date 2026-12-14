@@ -23,14 +23,14 @@ use cyberspine_topbrain::{
 };
 use std::{ffi::OsString, time::Instant};
 
-const PROVIDER: ProviderId = ProviderId(1);
+pub(super) const PROVIDER: ProviderId = ProviderId(1);
 
 // Use one elapsed clock for the sample, transport, and advice completion.
 #[derive(Clone, Copy)]
-struct BriefClock {
-    wall_at_poll: i64,
-    tick_at_poll: i64,
-    start: Instant,
+pub(super) struct BriefClock {
+    pub(super) wall_at_poll: i64,
+    pub(super) tick_at_poll: i64,
+    pub(super) start: Instant,
 }
 
 impl BriefClock {
@@ -535,7 +535,7 @@ fn review_projection(
     .map_err(ConsultError::Blocked)
 }
 
-fn review(
+pub(super) fn review(
     review: &cyberspine_topbrain::Review<'_>,
     approved: Availability,
     observed: Availability,
@@ -557,7 +557,11 @@ pub(super) fn session_block(session: Session) -> Option<BlockReason> {
     }
 }
 
-fn admit(host: &mut Host, now: ResidentClock, session: Session) -> Result<(), BlockReason> {
+pub(super) fn admit(
+    host: &mut Host,
+    now: ResidentClock,
+    session: Session,
+) -> Result<(), BlockReason> {
     if let Some(block) = session_block(session) {
         return Err(block);
     }

@@ -20,9 +20,12 @@ mod admission;
 pub use admission::PeerIdentity;
 mod approval;
 pub use approval::{
-    ActionReceipt, ApprovalFailure, ApprovalHandler, ExecutionFailure, MAX_ACTION_RECEIPTS,
+    ActionReceipt, ApprovalFailure, ApprovalHandler, ExecutionFailure, JudgementOutcome,
+    JudgementRound, LocalVerdict, MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
 };
-use approval::{ApprovalFrame, MAX_APPROVAL_REPLY, RECEIPTS_METHOD};
+use approval::{
+    ApprovalFrame, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY, MAX_JUDGEMENT_REPLY, RECEIPTS_METHOD,
+};
 mod ask_ui;
 pub use ask_ui::AskCompletion;
 mod coarse_status;
@@ -178,6 +181,7 @@ enum View {
     DismissalRejected(DismissalFailure),
     ApprovalReply(Result<ActionReceipt, ApprovalFailure>),
     ActionReceipts(Vec<ActionReceipt>),
+    JudgementRounds(Vec<JudgementRound>),
 }
 
 /// One explicit user Ask over the Ui role. The handler owns gating,
@@ -446,6 +450,7 @@ enum Method {
     Decline(DismissalMethod, DismissalRequest),
     Approve(u128),
     RecentActionReceipts,
+    RecentJudgements,
 }
 
 #[derive(Clone, Copy)]
@@ -615,6 +620,7 @@ impl<L: Listener> ReadServer<L> {
                 Ok(Method::CoarseResidentStatus { with_control: true })
             }
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
+            (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
             (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
@@ -730,6 +736,7 @@ impl<L: Listener> ReadServer<L> {
             Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
             Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
             Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
+            Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             _ => MAX_RESPONSE,
@@ -847,6 +854,12 @@ impl<L: Listener> ReadServer<L> {
                     .ok_or(ApprovalFailure::Unavailable)
                     .and_then(|handler| handler.approve(id)),
             )),
+            (Method::RecentJudgements, _) => self
+                .approval
+                .as_ref()
+                .and_then(|handler| handler.recent_judgements())
+                .filter(|rounds| rounds.len() <= MAX_JUDGEMENT_ROUNDS)
+                .map(View::JudgementRounds),
             (Method::RecentActionReceipts, _) => self
                 .approval
                 .as_ref()

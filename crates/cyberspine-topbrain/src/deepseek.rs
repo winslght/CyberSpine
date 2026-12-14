@@ -33,6 +33,29 @@ fn brief_request(brief: &EscalationBrief, now: TimestampMs) -> Result<Value, Err
     deepseek_request(brief, now, wire::BRIEF_RULES, 128)
 }
 
+/// Fixed prompts for the two resident judgement seats. Both use the same
+/// closed advice schema and disclosure checks as the existing brief.
+#[derive(Clone, Copy)]
+pub enum JudgementSeat {
+    Local,
+    TopBrain,
+}
+
+impl JudgementSeat {
+    fn request(self, brief: &EscalationBrief, now: TimestampMs) -> Result<Value, Error> {
+        let instruction = match self {
+            Self::Local => {
+                "You coordinate attention. A work context change alone usually needs no response. An availability change means connectivity is recovering. Return no recommendations to stay quiet. Return only ask_user if a second judgement about offering a workspace review is worthwhile."
+            }
+            Self::TopBrain => {
+                "You judge whether to suggest opening the single workspace already registered by the user. An availability change means connectivity is recovering. Recommend ask_user only when offering that confirmation would be useful now. Otherwise return no recommendations or review_evidence."
+            }
+        };
+        let rules = format!("{instruction} {}", wire::BRIEF_RULES);
+        deepseek_request(brief, now, &rules, 128)
+    }
+}
+
 fn deepseek_request(
     brief: &EscalationBrief,
     now: TimestampMs,
@@ -270,6 +293,21 @@ impl<T: Transport, C: Clock> GatedProvider<'_, T, C> {
     ) -> Result<Outcome, Error> {
         self.dispatch_deepseek_brief(brief, lookup, brief_request, wire::parse_brief)
             .map(|plan| plan.map_or(Outcome::NotConfigured, Outcome::Plan))
+    }
+
+    pub fn judge_deepseek_brief_with_env(
+        &mut self,
+        seat: JudgementSeat,
+        brief: &EscalationBrief,
+        lookup: impl FnOnce(&str) -> Option<OsString>,
+    ) -> Result<Outcome, Error> {
+        self.dispatch_deepseek_brief(
+            brief,
+            lookup,
+            |brief, now| seat.request(brief, now),
+            wire::parse_brief,
+        )
+        .map(|plan| plan.map_or(Outcome::NotConfigured, Outcome::Plan))
     }
 
     fn dispatch_deepseek_brief<R>(

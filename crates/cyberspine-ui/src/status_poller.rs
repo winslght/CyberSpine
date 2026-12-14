@@ -139,6 +139,7 @@ mod tests {
         escalation_draft: None,
         reviews: None,
         action_receipts: None,
+        judgements: None,
         daily_focus: None,
         screen: None,
     };

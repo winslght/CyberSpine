@@ -1,4 +1,5 @@
 mod control;
+mod judgement;
 #[cfg(windows)]
 mod screen;
 mod top_brain;
@@ -29,8 +30,8 @@ use cyberspine_ipc::{
     DailyCountsBucket, DailyCountsProvider, DailyFocusProvider, DailyFocusSummary,
     DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRequest, DraftAbsenceReason,
     DraftAbsenceReasonProvider, EscalationDraftCategory, EscalationDraftProvider,
-    EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, Listener,
-    PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer,
+    EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, JudgementRound,
+    Listener, PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer,
     ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
 };
 use cyberspine_policy::{
@@ -53,7 +54,7 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
@@ -68,6 +69,7 @@ pub(super) struct Options {
     pub(super) daily_counts_dir: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
     deepseek_approval: Option<Availability>,
+    judgement_approval: Option<Availability>,
 }
 
 enum BindError {
@@ -119,6 +121,7 @@ impl Options {
             daily_counts_dir: None,
             workspaces: Vec::new(),
             deepseek_approval: None,
+            judgement_approval: None,
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -140,13 +143,22 @@ impl Options {
                     display_name: args.next()?.clone(),
                     path: PathBuf::from(args.next()?),
                 }),
-                "--approve-deepseek-brief" if windows && options.deepseek_approval.is_none() => {
-                    options.deepseek_approval = Some(match args.next()?.as_str() {
+                "--approve-deepseek-brief" | "--approve-deepseek-judgement"
+                    if windows
+                        && options.deepseek_approval.is_none()
+                        && options.judgement_approval.is_none() =>
+                {
+                    let availability = match args.next()?.as_str() {
                         "observed" => Availability::Observed,
                         "temporarily_unavailable" => Availability::TemporarilyUnavailable,
                         "unavailable" => Availability::Unavailable,
                         _ => return None,
-                    });
+                    };
+                    if arg == "--approve-deepseek-judgement" {
+                        options.judgement_approval = Some(availability);
+                    } else {
+                        options.deepseek_approval = Some(availability);
+                    }
                 }
                 "--sense-foreground" if windows => options.foreground = Some(true),
                 "--no-sense-foreground" if windows => options.foreground = Some(false),
@@ -413,6 +425,10 @@ where
                 DismissalFailure::Denied => ApprovalFailure::Blocked,
                 _ => ApprovalFailure::Unavailable,
             })?
+    }
+
+    fn recent_judgements(&self) -> Option<Vec<JudgementRound>> {
+        self.reviews.as_ref()?.lock().ok()?.recent_judgements().ok()
     }
 
     fn recent_receipts(&self) -> Option<Vec<ActionReceipt>> {
@@ -728,6 +744,7 @@ where
         daily_counts_dir,
         workspaces,
         deepseek_approval,
+        judgement_approval,
         ..
     } = options;
     let selected = PollSelection {
@@ -773,6 +790,7 @@ where
     let mut runtime = DesktopLoop {
         detector: TransitionDetector::default(),
         dispatcher: top_brain::Dispatcher::new(deepseek_approval),
+        judgement_approval: judgement_approval.map(Some),
         activity,
         reviews: reviews.clone(),
         revision: control.lock()?.1.revision,
@@ -827,15 +845,26 @@ where
                                 screen.tick(now.unix_ms, session, _revision);
                             }
                             let signals = CoarseSignals::poll(&permissions);
-                            let poll = poll(
-                                host,
-                                now,
-                                tick,
-                                session,
-                                signals.situation_signals(),
-                                reviews.as_deref(),
-                                activity,
-                            )?;
+                            let poll = if judgement_approval.is_some() {
+                                poll_for_judgement(
+                                    host,
+                                    now,
+                                    tick,
+                                    session,
+                                    signals.situation_signals(),
+                                    activity,
+                                )?
+                            } else {
+                                poll(
+                                    host,
+                                    now,
+                                    tick,
+                                    session,
+                                    signals.situation_signals(),
+                                    reviews.as_deref(),
+                                    activity,
+                                )?
+                            };
                             if let Some(root) = &daily_counts_dir {
                                 weekly_counts.refresh(root, now);
                             }
@@ -855,7 +884,15 @@ where
                         screen.suspend();
                     }
                     if let Some((work, flight)) = tick {
-                        work.run(&control, start, flight, &mut runtime.dispatcher)?;
+                        match work {
+                            DesktopWork::Diagnostic(work) => {
+                                work.run(&control, start, flight, &mut runtime.dispatcher)?;
+                            }
+                            DesktopWork::Judgement(round) => {
+                                let reviews = reviews.as_deref().ok_or(Error::Unavailable)?;
+                                round.run(&control, start, flight, reviews)?;
+                            }
+                        }
                     }
                     thread::sleep(POLL_INTERVAL);
                 }
@@ -873,9 +910,15 @@ where
         .map_err(|_| Error::Unavailable)
 }
 
+enum DesktopWork {
+    Diagnostic(top_brain::Dispatch),
+    Judgement(judgement::Round),
+}
+
 struct DesktopLoop {
     detector: TransitionDetector,
     dispatcher: top_brain::Dispatcher,
+    judgement_approval: Option<Option<Availability>>,
     activity: Arc<Mutex<Activity>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     revision: ControlRevision,
@@ -896,7 +939,7 @@ impl DesktopLoop {
             ControlRevision,
         ) -> Result<(top_brain::Poll, Availability), Error>,
         configured: impl FnOnce() -> bool,
-    ) -> Result<Option<(top_brain::Dispatch, Flight)>, Error> {
+    ) -> Result<Option<(DesktopWork, Flight)>, Error> {
         let (mut host, mut gate) = control.lock()?;
         let now = clock().ok_or(Error::Unavailable)?;
         host.refresh_policy(now);
@@ -907,6 +950,9 @@ impl DesktopLoop {
             self.detector = TransitionDetector::default();
             *self.activity.lock().map_err(|_| Error::Unavailable)? = Activity::Unknown;
             self.dispatcher.interrupt(tick.saturating_sub(1));
+            if let Some(approval) = &mut self.judgement_approval {
+                *approval = None;
+            }
         }
         if !gate.running() {
             return Ok(None);
@@ -919,6 +965,20 @@ impl DesktopLoop {
             tick,
             gate.revision,
         )?;
+        if let Some(approval) = &mut self.judgement_approval {
+            let Some(reviews) = &self.reviews else {
+                return Ok(None);
+            };
+            let mut reviews = reviews.lock().map_err(|_| Error::Unavailable)?;
+            return Ok(judgement::Round::prepare(
+                approval,
+                poll,
+                observed,
+                &mut reviews,
+                &mut gate,
+            )
+            .map(|(work, flight)| (DesktopWork::Judgement(work), flight)));
+        }
         let Some(work) = self.dispatcher.prepare_logged(poll, observed, configured) else {
             return Ok(None);
         };
@@ -931,7 +991,7 @@ impl DesktopLoop {
         if let Some(reviews) = reviews.as_deref_mut() {
             reviews.track_dispatch(flight.cancel.clone());
         }
-        Ok(Some((work, flight)))
+        Ok(Some((DesktopWork::Diagnostic(work), flight)))
     }
 }
 
@@ -964,6 +1024,19 @@ fn poll(
         println!("Desktop wake {} ({})", wake.decision(), wake.code());
     }
     Ok(dispatch_poll)
+}
+
+fn poll_for_judgement(
+    host: &mut Host,
+    now: Clock,
+    tick: i64,
+    session: Session,
+    signals: SituationSignals,
+    activity: &Mutex<Activity>,
+) -> Result<top_brain::Poll, Error> {
+    let mut sample = poll(host, now, tick, session, signals, None, activity)?;
+    sample.wake_allowed &= host.take_active_foreground_review(session)?;
+    Ok(sample)
 }
 
 fn dispatch_poll(
@@ -1999,13 +2072,24 @@ mod tests {
                 &cyberspine_ipc::ReadClient<cyberspine_ipc::test_support::PairedStream>,
             ) -> T,
         ) -> T {
+            gate2_exchange_with(&desktop.host, &desktop.reviews, ms, request)
+        }
+
+        fn gate2_exchange_with<T>(
+            host: &Arc<Mutex<Host>>,
+            reviews: &Arc<Mutex<WorkspaceReviews>>,
+            ms: i64,
+            request: impl FnOnce(
+                &cyberspine_ipc::ReadClient<cyberspine_ipc::test_support::PairedStream>,
+            ) -> T,
+        ) -> T {
             use cyberspine_ipc::{Role, test_support::pair};
 
             let (server, ui) = pair(Role::Ui).unwrap();
             let server = attach_desktop_providers(
                 server,
-                desktop.host.clone(),
-                Some(desktop.reviews.clone()),
+                Arc::clone(host),
+                Some(Arc::clone(reviews)),
                 move || Some((at(ms), Session::Unlocked)),
                 move || ms,
                 Arc::default(),
@@ -2016,6 +2100,193 @@ mod tests {
                 scope.spawn(|| server.serve_one(&provider).unwrap());
                 request(&ui)
             })
+        }
+
+        #[test]
+        fn gate2_foreground_judgement_correlates_card_and_receipt_across_restart() {
+            use crate::desktop_resident::{
+                Control, DesktopLoop, DesktopWork, judgement::LocalDecision, poll_for_judgement,
+            };
+            use cyberspine_core::Availability;
+            use cyberspine_ipc::{JudgementOutcome as Outcome, LocalVerdict};
+            use cyberspine_topbrain::{Advice, BriefPlan};
+            use std::time::Instant;
+
+            for top in [
+                None,
+                Some(Ok(true)),
+                Some(Ok(false)),
+                Some(Err(Outcome::TimedOut)),
+                Some(Err(Outcome::Offline)),
+            ] {
+                let scratch = Scratch::new();
+                let entry = scratch.register_directory();
+                let path = scratch.0.join("approvals.db");
+                let opened = Arc::new(Mutex::new(Vec::new()));
+                let reviews = Arc::new(Mutex::new(
+                    WorkspaceReviews::open_with_opener(
+                        &path,
+                        std::slice::from_ref(&entry),
+                        CountingOpener(opened.clone(), Ok(())),
+                    )
+                    .unwrap(),
+                ));
+                let activity = Arc::new(Mutex::new(Activity::Unknown));
+                let start_host = || {
+                    Arc::new(Mutex::new(
+                        Host::start_with_desktop(
+                            at(0),
+                            vec![],
+                            DispatchPollSource {
+                                source: Samples(["A.exe", "B.exe", "B.exe"].into()),
+                                activity: activity.clone(),
+                            },
+                            PollSelection {
+                                foreground: true,
+                                idle: true,
+                            },
+                        )
+                        .unwrap(),
+                    ))
+                };
+                let host = start_host();
+                let control = Control::new(host.clone(), Instant::now()).unwrap();
+                let mut runtime = DesktopLoop {
+                    detector: Default::default(),
+                    dispatcher: top_brain::Dispatcher::new(None),
+                    judgement_approval: Some(Some(Availability::Observed)),
+                    activity: activity.clone(),
+                    reviews: Some(reviews.clone()),
+                    revision: control.lock().unwrap().1.revision,
+                };
+                assert_eq!(
+                    gate2_exchange_with(&host, &reviews, 0, |ui| ui.recent_judgements()),
+                    Some(vec![])
+                );
+
+                let (mut local_calls, mut top_calls) = (0, 0);
+                for ms in [0, 1_000, 2_000] {
+                    let work = runtime
+                        .prepare_tick(
+                            &control,
+                            || ms,
+                            || Some(at(ms)),
+                            |host, _, activity, now, tick, _| {
+                                let signals = CoarseSignals {
+                                    wifi: Some(WifiConnectivity::Connected),
+                                    power: Some(PowerState::Ac),
+                                };
+                                Ok((
+                                    poll_for_judgement(
+                                        host,
+                                        now,
+                                        tick,
+                                        Session::Unlocked,
+                                        signals.situation_signals(),
+                                        activity,
+                                    )?,
+                                    signals.availability(),
+                                ))
+                            },
+                            || panic!("legacy dispatcher must not consult in judgement mode"),
+                        )
+                        .unwrap();
+                    if let Some((DesktopWork::Judgement(round), flight)) = work {
+                        assert_eq!(ms, 1_000, "only the foreground transition starts the round");
+                        round
+                            .complete(
+                                &control,
+                                &flight,
+                                &reviews,
+                                |availability| {
+                                    assert_eq!(availability, Availability::Observed);
+                                    local_calls += 1;
+                                    Ok(if top.is_some() {
+                                        LocalDecision::Escalate
+                                    } else {
+                                        LocalDecision::Quiet
+                                    })
+                                },
+                                |availability| {
+                                    assert_eq!(availability, Availability::Observed);
+                                    top_calls += 1;
+                                    (
+                                        true,
+                                        top.expect("quiet must never call top brain").map(|ask| {
+                                            BriefPlan {
+                                                recommendations: ask
+                                                    .then_some(Advice::AskUser)
+                                                    .into_iter()
+                                                    .collect(),
+                                                expires_at_ms: at(10_000).unix_ms,
+                                            }
+                                        }),
+                                    )
+                                },
+                                || Some((at(ms), Session::Unlocked, ms)),
+                            )
+                            .unwrap();
+                    }
+                }
+                assert_eq!([local_calls, top_calls], [1, usize::from(top.is_some())]);
+                let rounds =
+                    gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.recent_judgements())
+                        .unwrap();
+                assert_eq!(rounds.len(), 1);
+                let round = rounds[0];
+                assert_eq!(round.at_ms, at(1_000).unix_ms);
+                assert_eq!(round.top_called, Some(top.is_some()));
+                assert_eq!(
+                    round.local,
+                    if top.is_some() {
+                        LocalVerdict::Escalate
+                    } else {
+                        LocalVerdict::Quiet
+                    }
+                );
+                assert_eq!(
+                    round.outcome,
+                    match top {
+                        None => Outcome::Quiet,
+                        Some(Err(reason)) => reason,
+                        Some(Ok(true)) => Outcome::CardPending,
+                        Some(Ok(false)) => Outcome::NoActionAdvised,
+                    }
+                );
+
+                assert!(opened.lock().unwrap().is_empty());
+                let cards =
+                    gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.pending_reviews()).unwrap();
+                let receipts = if top == Some(Ok(true)) {
+                    assert_eq!(cards.len(), 1);
+                    assert_eq!(cards[0].proposal_id, round.id);
+                    let receipt =
+                        gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.approve(round.id))
+                            .unwrap()
+                            .unwrap();
+                    assert_eq!(receipt.proposal_id, round.id);
+                    assert_eq!(receipt.result, Ok(()));
+                    assert_eq!(opened.lock().unwrap().len(), 1);
+                    vec![receipt]
+                } else {
+                    assert!(cards.is_empty());
+                    vec![]
+                };
+
+                drop((control, host, runtime, reviews));
+                let reopened =
+                    Arc::new(Mutex::new(WorkspaceReviews::open(&path, &[entry]).unwrap()));
+                let restarted = start_host();
+                assert_eq!(
+                    gate2_exchange_with(&restarted, &reopened, 3_000, |ui| ui.recent_judgements()),
+                    Some(rounds)
+                );
+                assert_eq!(
+                    gate2_exchange_with(&restarted, &reopened, 3_000, |ui| ui
+                        .recent_action_receipts()),
+                    Some(receipts)
+                );
+            }
         }
 
         #[test]
@@ -2428,6 +2699,7 @@ mod tests {
         let mut runtime = DesktopLoop {
             detector: Default::default(),
             dispatcher: top_brain::Dispatcher::new(Some(Availability::Observed)),
+            judgement_approval: None,
             activity,
             reviews: None,
             revision: control.status().unwrap().revision,

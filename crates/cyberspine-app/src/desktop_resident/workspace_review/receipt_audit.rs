@@ -1,7 +1,8 @@
 //! Execution results in the existing approval database's audit chain.
 use cyberspine_agent::Error;
 use cyberspine_ipc::{
-    ActionReceipt, ApprovalFailure, DismissalActionKind, ExecutionFailure, MAX_ACTION_RECEIPTS,
+    ActionReceipt, ApprovalFailure, DismissalActionKind, ExecutionFailure, JudgementRound,
+    MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
 };
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, hex_digest};
 use cyberspine_store::approvals::{Ledger, Record, Transition};
@@ -36,7 +37,14 @@ impl ReceiptAudit {
             .busy_timeout(Duration::from_millis(250))
             .map_err(|_| Error::Unavailable)?;
         connection
-            .execute_batch("PRAGMA synchronous = FULL")
+            .execute_batch(
+                "PRAGMA synchronous = FULL;
+                 CREATE TABLE IF NOT EXISTS judgement_rounds (
+                     seq INTEGER PRIMARY KEY,
+                     round_id TEXT NOT NULL UNIQUE,
+                     round_json TEXT NOT NULL
+                 );",
+            )
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
             approvals,
@@ -44,6 +52,41 @@ impl ReceiptAudit {
             pending: None,
             legacy_blocked_until: legacy_blocked_until(&records),
         })
+    }
+
+    pub(super) fn write_judgement(&mut self, round: JudgementRound) -> Result<(), Error> {
+        let unavailable = |_| Error::Unavailable;
+        let body = serde_json::to_string(&round).map_err(|_| Error::Unavailable)?;
+        let tx = self.connection.transaction().map_err(unavailable)?;
+        tx.execute(
+            "INSERT INTO judgement_rounds (round_id, round_json) VALUES (?1, ?2)
+             ON CONFLICT(round_id) DO UPDATE SET round_json=excluded.round_json",
+            params![round.id.to_string(), body],
+        )
+        .map_err(unavailable)?;
+        tx.execute(
+            "DELETE FROM judgement_rounds WHERE seq IN (
+                 SELECT seq FROM judgement_rounds ORDER BY seq DESC LIMIT -1 OFFSET 50
+             )",
+            [],
+        )
+        .map_err(unavailable)?;
+        tx.commit().map_err(unavailable)
+    }
+
+    pub(super) fn recent_judgements(&self) -> Result<Vec<JudgementRound>, Error> {
+        let unavailable = |_| Error::Unavailable;
+        let mut query = self
+            .connection
+            .prepare("SELECT round_json FROM judgement_rounds ORDER BY seq DESC LIMIT ?1")
+            .map_err(unavailable)?;
+        let rows = query
+            .query_map([MAX_JUDGEMENT_ROUNDS as i64], |row| row.get::<_, String>(0))
+            .map_err(unavailable)?;
+        rows.map(|row| {
+            serde_json::from_str(&row.map_err(unavailable)?).map_err(|_| Error::Unavailable)
+        })
+        .collect()
     }
 
     pub(super) fn legacy_scope_busy(&self, now: i64) -> bool {
@@ -93,13 +136,13 @@ impl ReceiptAudit {
             Ok(()) => {
                 let _ = writeln!(
                     log,
-                    "action={EXECUTED} kind={ACTION_OPEN_WORKSPACE} receipt={writeback}"
+                    "action={EXECUTED} kind={ACTION_OPEN_WORKSPACE} receipt={writeback} proposal={id}"
                 );
             }
             Err(reason) => {
                 let _ = writeln!(
                     log,
-                    "action={FAILED} kind={ACTION_OPEN_WORKSPACE} reason={} receipt={writeback}",
+                    "action={FAILED} kind={ACTION_OPEN_WORKSPACE} reason={} receipt={writeback} proposal={id}",
                     reason.tag()
                 );
             }
@@ -174,7 +217,7 @@ impl ReceiptAudit {
         receipt_head(&tx).map_err(unavailable)?;
         let mut query = tx
             .prepare(
-                "SELECT created_at_ms, action, detail_json FROM audit
+                "SELECT created_at_ms, subject, action, detail_json FROM audit
              WHERE actor=?1 AND action IN (?2, ?3) ORDER BY id DESC LIMIT ?4",
             )
             .map_err(unavailable)?;
@@ -186,13 +229,14 @@ impl ReceiptAudit {
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .map_err(unavailable)?;
         rows.map(|row| {
-            let (at_ms, event, detail) = row.map_err(unavailable)?;
-            decode_receipt(at_ms, &event, &detail).ok_or(ApprovalFailure::Unavailable)
+            let (at_ms, subject, event, detail) = row.map_err(unavailable)?;
+            decode_receipt(at_ms, &subject, &event, &detail).ok_or(ApprovalFailure::Unavailable)
         })
         .collect()
     }
@@ -262,7 +306,7 @@ fn append_receipt(
     Ok(())
 }
 
-fn decode_receipt(at_ms: i64, event: &str, detail: &str) -> Option<ActionReceipt> {
+fn decode_receipt(at_ms: i64, subject: &str, event: &str, detail: &str) -> Option<ActionReceipt> {
     let detail: serde_json::Value = serde_json::from_str(detail).ok()?;
     let fields = detail.as_object()?;
     if fields.len() != 2 || fields.get("kind")?.as_str()? != ACTION_OPEN_WORKSPACE {
@@ -275,6 +319,7 @@ fn decode_receipt(at_ms: i64, event: &str, detail: &str) -> Option<ActionReceipt
         _ => return None,
     };
     Some(ActionReceipt {
+        proposal_id: subject.parse::<std::num::NonZeroU128>().ok()?.get(),
         action_kind: DismissalActionKind::OpenWorkspace,
         at_ms,
         result,
