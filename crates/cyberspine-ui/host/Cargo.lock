@@ -1312,6 +1312,7 @@ dependencies = [
  "cyberspine-agent",
  "cyberspine-core",
  "cyberspine-mcp",
+ "cyberspine-sensing",
  "cyberspine-store",
  "cyberspine-ui",
  "getrandom 0.4.4",
@@ -1391,6 +1392,7 @@ dependencies = [
  "cyberspine-core",
  "cyberspine-journal",
  "cyberspine-policy",
+ "cyberspine-sensing",
 ]
 
 [[package]]
