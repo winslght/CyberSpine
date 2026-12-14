@@ -1,16 +1,12 @@
 use super::{Kind, Session, TimestampMs, normalize, poll_idle};
 use serde_json::Value;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME},
+    Foundation::FILETIME,
     System::{
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-        Threading::{
-            GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
+        Threading::GetSystemTimes,
     },
-    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 pub(super) fn sample(kind: Kind, session: &Session, now: TimestampMs) -> Option<Value> {
@@ -67,25 +63,11 @@ fn times() -> Option<[u64; 3]> {
 }
 
 fn foreground() -> Option<Value> {
-    let mut path = vec![0u16; 32768];
-    let mut len = path.len() as u32;
-    let mut pid = 0;
-    // SAFETY: HWND is borrowed. The process handle is closed exactly once,
-    // even on query failure. len is the buffer capacity in UTF-16 code units.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
-            return None;
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        if ok == 0 || GetForegroundWindow() != hwnd {
-            return None;
-        }
+    #[cfg(windows)]
+    {
+        let app = cyberspine_sensing::desktop::ForegroundWindow::current()?.process_basename()?;
+        normalize::foreground(&app.encode_utf16().collect::<Vec<_>>())
     }
-    normalize::foreground(path.get(..len as usize)?)
+    #[cfg(not(windows))]
+    None
 }

@@ -74,6 +74,7 @@ fn server() -> ReadServer<QueuedPairs> {
         control: None,
         review_feed: None,
         daily_focus: None,
+        screen_status: None,
         situation: None,
         escalation_draft: None,
         perception_heartbeat: None,

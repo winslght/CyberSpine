@@ -1,4 +1,6 @@
 mod control;
+#[cfg(windows)]
+mod screen;
 mod top_brain;
 mod weekly_counts;
 
@@ -51,7 +53,7 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR] [--approve-deepseek-brief AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
@@ -60,6 +62,7 @@ pub(super) struct Options {
     pub(super) idle: Option<bool>,
     sense_wifi: bool,
     sense_power: bool,
+    pub(super) sense_screen: bool,
     endpoint: String,
     pub(super) approvals: Option<PathBuf>,
     pub(super) daily_counts_dir: Option<PathBuf>,
@@ -110,6 +113,7 @@ impl Options {
             idle: None,
             sense_wifi: false,
             sense_power: false,
+            sense_screen: false,
             endpoint: String::new(),
             approvals: None,
             daily_counts_dir: None,
@@ -148,6 +152,8 @@ impl Options {
                 "--no-sense-foreground" if windows => options.foreground = Some(false),
                 "--sense-idle" if windows => options.idle = Some(true),
                 "--no-sense-idle" if windows => options.idle = Some(false),
+                "--sense-screen" if windows => options.sense_screen = true,
+                "--no-sense-screen" if windows => options.sense_screen = false,
                 "--sense-wifi" if windows && !options.sense_wifi => options.sense_wifi = true,
                 "--sense-power" if windows && !options.sense_power => options.sense_power = true,
                 _ => return None,
@@ -637,6 +643,7 @@ where
         idle,
         sense_wifi,
         sense_power,
+        sense_screen,
         approvals,
         daily_counts_dir,
         workspaces,
@@ -700,6 +707,10 @@ where
         weekly_counts.clone(),
     )
     .with_control_handler(control.clone());
+    #[cfg(windows)]
+    let mut screen = screen::ScreenRuntime::start(sense_screen);
+    #[cfg(windows)]
+    let server = server.with_screen_status_provider(screen.provider(control.clone()));
     let stop_listener = AtomicBool::new(false);
     let (poll_result, listener_result) = thread::scope(|scope| {
         let listener = scope.spawn(|| {
@@ -710,23 +721,31 @@ where
         let poll_result: Result<(), Error> = {
             let _stop = StopListener(&stop_listener);
             println!(
-                "Desktop resident running. Foreground enabled: {}. Idle enabled: {}. {}",
+                "Desktop resident running. Foreground enabled: {}. Idle enabled: {}. Screen enabled: {}. {}",
                 selected.foreground,
                 selected.idle,
+                sense_screen,
                 permission_status(&permissions)
             );
             (|| {
                 while !shutdown.requested() && !listener.is_finished() {
+                    #[cfg(windows)]
+                    let mut screen_ticked = false;
                     let tick = runtime.prepare_tick(
                         &control,
                         || elapsed_ms(start),
                         clock,
-                        |host, detector, activity, now, tick| {
-                            let session = if selected.foreground || selected.idle {
+                        |host, detector, activity, now, tick, _revision| {
+                            let session = if selected.foreground || selected.idle || sense_screen {
                                 session()
                             } else {
                                 Session::Unknown
                             };
+                            #[cfg(windows)]
+                            {
+                                screen_ticked = true;
+                                screen.tick(now.unix_ms, session, _revision);
+                            }
                             let signals = CoarseSignals::poll(&permissions);
                             let poll = poll(
                                 host,
@@ -751,6 +770,10 @@ where
                                 .is_some_and(|key| !key.is_empty())
                         },
                     )?;
+                    #[cfg(windows)]
+                    if !screen_ticked {
+                        screen.suspend();
+                    }
                     if let Some((work, flight)) = tick {
                         work.run(&control, start, flight, &mut runtime.dispatcher)?;
                     }
@@ -790,6 +813,7 @@ impl DesktopLoop {
             &Mutex<Activity>,
             Clock,
             i64,
+            ControlRevision,
         ) -> Result<(top_brain::Poll, Availability), Error>,
         configured: impl FnOnce() -> bool,
     ) -> Result<Option<(top_brain::Dispatch, Flight)>, Error> {
@@ -807,7 +831,14 @@ impl DesktopLoop {
         if !gate.running() {
             return Ok(None);
         }
-        let (poll, observed) = collect(&mut host, &mut self.detector, &self.activity, now, tick)?;
+        let (poll, observed) = collect(
+            &mut host,
+            &mut self.detector,
+            &self.activity,
+            now,
+            tick,
+            gate.revision,
+        )?;
         let Some(work) = self.dispatcher.prepare_logged(poll, observed, configured) else {
             return Ok(None);
         };
@@ -2134,7 +2165,7 @@ mod tests {
                     &control,
                     || ms,
                     || Some(at(ms)),
-                    |host, detector, activity, now, ms| {
+                    |host, detector, activity, now, ms, _| {
                         session_calls.set(session_calls.get() + 1);
                         let coarse = CoarseSignals::read(
                             &permissions,

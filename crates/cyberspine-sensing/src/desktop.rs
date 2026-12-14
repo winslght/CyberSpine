@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{WindowsPollSource, session_locked};
+pub use windows::{ForegroundWindow, WindowsPollSource, session_locked};
 
 /// The coarse lock state of the calling Windows session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

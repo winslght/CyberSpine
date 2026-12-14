@@ -3,6 +3,7 @@
 use cyberspine_agent::AgentProvider;
 use cyberspine_core::ContextSnapshot;
 use cyberspine_mcp::{Provider, SensorStatus, shareable};
+use cyberspine_sensing::screen::ScreenStatus;
 use cyberspine_store::Store;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -81,7 +82,21 @@ pub const MAX_ASK_QUERY_BYTES: usize = 1024;
 pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
 const MAX_RESPONSE: usize = 1024 * 1024;
+const SCREEN_STATUS_METHOD: &str = "screen_status";
+const MAX_SCREEN_STATUS_REPLY: usize = 4096;
 type Token = [u8; 32];
+
+/// Local status-window projection. Providers must return cached data only.
+pub trait ScreenStatusProvider: Send + Sync {
+    fn screen_status(&self) -> Option<ScreenStatus>;
+}
+
+fn bounded_screen_status(status: &ScreenStatus) -> bool {
+    match status {
+        ScreenStatus::Observed { summary, .. } => summary.is_bounded(),
+        _ => true,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +157,7 @@ enum View {
     PendingReviews(Vec<PendingReviewItem>),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
+    ScreenStatus(ScreenStatus),
     Ready,
     Unavailable,
     AskAnswered {
@@ -396,6 +412,7 @@ pub struct ReadServer<L> {
     control: Option<Arc<dyn ControlHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
+    screen_status: Option<Arc<dyn ScreenStatusProvider>>,
     situation: Option<Arc<dyn SituationProvider>>,
     escalation_draft: Option<Arc<dyn EscalationDraftProvider>>,
     perception_heartbeat: Option<Arc<dyn PerceptionHeartbeatProvider>>,
@@ -415,6 +432,7 @@ enum Method {
     SetControl(ControlRequest),
     PendingReviews,
     DailyFocus,
+    ScreenStatus,
     Ask(AskRequest),
     Dismiss(DismissalRequest),
 }
@@ -434,6 +452,11 @@ impl<L: Listener> ReadServer<L> {
     /// Cumulative unread closes at worker admission, scoped to this server.
     pub fn shed_connections(&self, role: Role) -> u64 {
         self.shed[role as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn with_screen_status_provider(mut self, provider: Arc<dyn ScreenStatusProvider>) -> Self {
+        self.screen_status = Some(provider);
+        self
     }
 
     /// Attach the Ui Ask handler. Without one, Ui `ask` is Unavailable.
@@ -570,6 +593,7 @@ impl<L: Listener> ReadServer<L> {
             }
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
+            (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
             (Role::Ui, "ask") => {
                 let query = request.query.ok_or(io::ErrorKind::InvalidData)?;
                 if query.is_empty() || query.len() > MAX_ASK_QUERY_BYTES {
@@ -682,6 +706,7 @@ impl<L: Listener> ReadServer<L> {
             Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
             Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
+            Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             _ => MAX_RESPONSE,
         };
         let result = match (method, reads) {
@@ -784,6 +809,12 @@ impl<L: Listener> ReadServer<L> {
                 .as_ref()
                 .and_then(|provider| provider.daily_focus())
                 .map(View::DailyFocus),
+            (Method::ScreenStatus, _) => self
+                .screen_status
+                .as_ref()
+                .and_then(|provider| provider.screen_status())
+                .filter(bounded_screen_status)
+                .map(View::ScreenStatus),
             (Method::Probe, _) => Some(View::Ready),
             (Method::Dismiss(request), _) => Some(match &self.dismissal {
                 Some(handler) => match handler.dismiss(request) {
@@ -1007,6 +1038,17 @@ impl<C: Connector> ReadClient<C> {
         }
         match self.request_bounded(method, limit)? {
             View::CoarseResidentStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    /// Ui-role read of the locally collected screen summary.
+    pub fn screen_status(&self) -> Option<ScreenStatus> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(SCREEN_STATUS_METHOD, MAX_SCREEN_STATUS_REPLY)? {
+            View::ScreenStatus(status) if bounded_screen_status(&status) => Some(status),
             _ => None,
         }
     }

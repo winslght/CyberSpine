@@ -299,6 +299,17 @@ impl Render for StatusWindow {
                         self.source.daily_focus(now).sentence(),
                     )),
             )
+            .child(
+                card_surface(tokens)
+                    .id("screen-summary")
+                    .child(text(tokens.typography.subtitle, "屏幕感知"))
+                    .children(
+                        self.source
+                            .screen_lines(now)
+                            .into_iter()
+                            .map(|line| text(tokens.typography.body, line)),
+                    ),
+            )
             .child(confirmation);
         if self.opaque {
             root = root.bg(color(tokens.mica_solid_fallback()));

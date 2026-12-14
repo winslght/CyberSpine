@@ -97,8 +97,12 @@ pub(crate) fn read_status() -> StatusWindowInput {
             .collect()
     });
     let daily_focus = client.daily_focus().map(daily_focus_input);
-    let probe_confirmed =
-        status.is_none() && reviews.is_none() && daily_focus.is_none() && client.probe();
+    let screen = client.screen_status();
+    let probe_confirmed = status.is_none()
+        && reviews.is_none()
+        && daily_focus.is_none()
+        && screen.is_none()
+        && client.probe();
     StatusWindowInput {
         probe_confirmed,
         status,
@@ -106,6 +110,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
         escalation_draft,
         reviews,
         daily_focus,
+        screen,
     }
 }
 

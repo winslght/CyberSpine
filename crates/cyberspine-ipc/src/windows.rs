@@ -153,6 +153,7 @@ impl Server {
             control: None,
             review_feed: None,
             daily_focus: None,
+            screen_status: None,
             situation: None,
             escalation_draft: None,
             perception_heartbeat: None,
@@ -367,10 +368,9 @@ impl Connector for PipePath {
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     // This is a client open. The existing instance can become
                     // available again within the frame deadline.
-                    if let Err(timeout) = pause(start, FRAME_TIMEOUT) {
+                    pause(start, FRAME_TIMEOUT).inspect_err(|_| {
                         diagnostic!("pipe operation=open reason=deadline win32={ERROR_PIPE_BUSY}");
-                        return Err(timeout);
-                    }
+                    })?;
                 }
                 Err(e) => return Err(report_error("open", e)),
             }
@@ -456,13 +456,12 @@ impl Read for Connection {
         loop {
             match read_pipe(&self.file, bytes) {
                 Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
-                    if let Err(timeout) = pause(start, self.remaining.get()) {
+                    pause(start, self.remaining.get()).inspect_err(|_| {
                         diagnostic!(
                             "pipe operation=ReadFile server_end={} reason=deadline win32={ERROR_NO_DATA}",
                             self.server
                         );
-                        return Err(timeout);
-                    }
+                    })?;
                 }
                 Ok(n) => return Ok(n),
                 Err(e) => {
