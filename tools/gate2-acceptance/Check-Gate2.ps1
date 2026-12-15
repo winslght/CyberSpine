@@ -42,6 +42,10 @@ if ($null -ne $log) {
     $lineNumber = 0L
     # Only product-defined reason tags may leave the log reader.
     $reasonPattern = 'directory_missing|identity_changed|directory_unavailable|authorization_failed|approval_expired|open_failed|platform_unavailable'
+    # Newer residents append a decimal proposal ID. Keep reading older log entries.
+    $entryEnd = '(?:\s+proposal=[1-9][0-9]{0,38})?\s*$'
+    $successPattern = '^(?:action=)?action_executed\s+kind=open_workspace\s+receipt=recorded' + $entryEnd
+    $failurePattern = '^(?:action=)?action_failed\s+kind=open_workspace\s+reason=(' + $reasonPattern + ')\s+receipt=(recorded|unavailable)' + $entryEnd
     try {
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
         $stream = [IO.File]::Open($log.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
@@ -51,7 +55,7 @@ if ($null -ne $log) {
             while ($null -ne ($line = $reader.ReadLine())) {
                 $lineNumber++
                 if ($line -cmatch '^(?:action=)?action_executed\s+kind=open_workspace(?:\s|$)') {
-                    if ($line -cmatch '^(?:action=)?action_executed\s+kind=open_workspace\s+receipt=recorded\s*$') {
+                    if ($line -cmatch $successPattern) {
                         $count++
                     } else {
                         $unrecorded++
@@ -61,7 +65,7 @@ if ($null -ne $log) {
                     $lastFailureLine = $lineNumber
                     $lastFailureReason = 'unrecognized_failure_reason'
                     $lastFailureReceipt = 'unknown'
-                    if ($line -cmatch "^\S+\s+kind=open_workspace\s+reason=($reasonPattern)\s+receipt=(recorded|unavailable)\s*$") {
+                    if ($line -cmatch $failurePattern) {
                         $lastFailureReason = $Matches[1]
                         $lastFailureReceipt = $Matches[2]
                     }
