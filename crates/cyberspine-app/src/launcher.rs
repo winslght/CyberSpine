@@ -145,23 +145,40 @@ pub(crate) fn prepare_default_dirs(needs_counts: bool) -> Result<PathBuf, &'stat
 
 #[cfg(windows)]
 fn app_data_root() -> Result<PathBuf, &'static str> {
-    let root = local_app_data()
-        .map_err(|_| "Cannot locate local app data for desktop resident")?
-        .join("CyberSpine");
+    let root = app_data_path().map_err(|_| "Cannot locate local app data for desktop resident")?;
     create_local_dir(&root).map_err(|_| "Cannot prepare desktop resident data directory")?;
     Ok(root)
 }
 
 #[cfg(windows)]
-fn create_local_dir(path: &std::path::Path) -> io::Result<()> {
-    use std::{fs, os::windows::fs::MetadataExt};
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+fn app_data_path() -> io::Result<PathBuf> {
+    Ok(local_app_data()?.join("CyberSpine"))
+}
 
-    match fs::create_dir(path) {
+#[cfg(windows)]
+pub(crate) fn existing_activity_dir() -> io::Result<PathBuf> {
+    let root = app_data_path()?;
+    check_local_dir(&root)?;
+    let counts = root.join(DAILY_COUNTS);
+    check_local_dir(&counts)?;
+    Ok(counts)
+}
+
+#[cfg(windows)]
+fn create_local_dir(path: &std::path::Path) -> io::Result<()> {
+    match std::fs::create_dir(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
+    check_local_dir(path)
+}
+
+#[cfg(windows)]
+fn check_local_dir(path: &std::path::Path) -> io::Result<()> {
+    use std::{fs, os::windows::fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());

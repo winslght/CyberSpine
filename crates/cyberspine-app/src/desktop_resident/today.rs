@@ -1,5 +1,7 @@
 //! Short-lived local history of existing foreground samples and observed locks.
 
+pub(super) mod wrap_up;
+
 use super::{Clock, clock, weekly_counts::beijing_day_start};
 use cyberspine_cognition::wake_gate::{Activity, situation::SituationTelemetry};
 use cyberspine_ipc::{
@@ -10,8 +12,9 @@ use cyberspine_ipc::{
         summary::{DailySummary, MAX_SEGMENTS},
     },
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
+use wrap_up::EndReason;
 
 const FILE_NAME: &str = "activity.db";
 const MIN_APP_MS: i64 = 5_000;
@@ -71,7 +74,7 @@ impl Timeline {
 
     pub(super) fn interrupt(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
-            recorder.close();
+            recorder.close(None);
             recorder.before_idle = None;
             recorder.idle_before_lock = None;
             recorder.retain(now);
@@ -153,7 +156,7 @@ struct Run {
 impl Recorder {
     fn open(path: &Path, now: Clock) -> rusqlite::Result<Self> {
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
@@ -168,7 +171,15 @@ impl Recorder {
              );
              CREATE INDEX IF NOT EXISTS segments_end ON segments(end_ms);",
         )?;
-        db.execute("DELETE FROM segments WHERE end_ms <= ?1", [day])?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !wrap_up::has_end_reason(&tx)? {
+            tx.execute_batch(
+                "ALTER TABLE segments ADD COLUMN end_reason TEXT
+                 CHECK(end_reason IN ('switch', 'lock'));",
+            )?;
+        }
+        tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [day])?;
+        tx.commit()?;
         Ok(Self {
             db,
             day,
@@ -201,7 +212,7 @@ impl Recorder {
                         .filter(|run| run.app.is_some() && run.keep() && sample.follows(run.last))
                         .map(|run| run.last.at)
                 });
-                self.close();
+                self.close(None);
                 if !self.failed {
                     self.before_idle = app_end.map(|app_end| PreLockIdle {
                         app_end,
@@ -216,21 +227,31 @@ impl Recorder {
             None => None,
         };
 
+        let mut end_reason = None;
         if let (Some(run), Some(app)) = (&mut self.active, app)
             && sample.follows(run.last)
         {
             run.last = sample;
             if app == run.app.as_deref() {
                 if at - run.saved.map_or(run.start, |(_, end)| end) >= CHECKPOINT_MS {
-                    let result = run.save(&self.db);
+                    let result = run.save(&self.db, None);
                     self.report(result);
                 }
                 self.retain(now);
                 return;
             }
+            if run.app.is_some()
+                && day_start(now).is_some_and(|day| at - run.start.max(day) >= wrap_up::MIN_MS)
+            {
+                end_reason = Some(if app.is_some() {
+                    EndReason::Switch
+                } else {
+                    EndReason::Lock
+                });
+            }
         }
 
-        self.close();
+        self.close(end_reason);
         self.retain(now);
         if app == Some(None) {
             self.idle_before_lock = before_idle.map(|app_end| PreLockActivity {
@@ -246,9 +267,9 @@ impl Recorder {
         });
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, end_reason: Option<EndReason>) {
         if let Some(mut run) = self.active.take() {
-            let result = run.save(&self.db);
+            let result = run.save(&self.db, end_reason);
             self.report(result);
         }
     }
@@ -473,23 +494,24 @@ impl Run {
         self.last.at > self.start && (self.app.is_none() || self.last.at - self.start >= MIN_APP_MS)
     }
 
-    fn save(&mut self, db: &Connection) -> rusqlite::Result<()> {
+    fn save(&mut self, db: &Connection, end_reason: Option<EndReason>) -> rusqlite::Result<()> {
         if !self.keep() {
             return Ok(());
         }
+        let end_reason = end_reason.map(EndReason::code);
         let id = match self.saved {
-            Some((_, end)) if end == self.last.at => return Ok(()),
+            Some((_, end)) if end == self.last.at && end_reason.is_none() => return Ok(()),
             Some((id, _)) => {
                 db.execute(
-                    "UPDATE segments SET end_ms = ?1 WHERE rowid = ?2",
-                    params![self.last.at, id],
+                    "UPDATE segments SET end_ms = ?1, end_reason = ?2 WHERE rowid = ?3",
+                    params![self.last.at, end_reason, id],
                 )?;
                 id
             }
             None => {
                 db.execute(
-                    "INSERT INTO segments (app, start_ms, end_ms) VALUES (?1, ?2, ?3)",
-                    params![self.app, self.start, self.last.at],
+                    "INSERT INTO segments (app, start_ms, end_ms, end_reason) VALUES (?1, ?2, ?3, ?4)",
+                    params![self.app, self.start, self.last.at, end_reason],
                 )?;
                 db.last_insert_rowid()
             }
@@ -677,7 +699,7 @@ mod tests {
             recorder
                 .db
                 .execute(
-                    "INSERT INTO segments VALUES ('Editor.exe', ?1, ?2)",
+                    "INSERT INTO segments (app, start_ms, end_ms) VALUES ('Editor.exe', ?1, ?2)",
                     params![start, start + 6_000],
                 )
                 .unwrap();
