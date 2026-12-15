@@ -1,11 +1,11 @@
-use super::{Host, clock, elapsed_ms, perception_freshness};
+use super::{Host, clock, elapsed_ms, overview::RecentActivity, perception_freshness};
 use cyberspine_agent::{
     Error,
     resident::{Clock, LifecycleState, Pause},
 };
 use cyberspine_ipc::{
     ControlHandler, ControlRejectReason, ControlReply, ControlRequest, ControlRevision,
-    ControlState, ControlStatus,
+    ControlState, ControlStatus, today::ActivityChangeKind,
 };
 use cyberspine_topbrain::Cancellation;
 use std::{
@@ -35,6 +35,7 @@ impl Control {
                 last_transition: None,
                 drained_from: None,
                 flight: None,
+                recent: RecentActivity::default(),
             }),
             start,
         })
@@ -98,6 +99,7 @@ pub(super) struct Gate {
     last_transition: Option<ControlRequest>,
     drained_from: Option<ControlRevision>,
     flight: Option<Flight>,
+    pub(super) recent: RecentActivity,
 }
 
 #[derive(Clone)]
@@ -111,6 +113,7 @@ impl Gate {
         let mode = mode(host);
         let lifecycle = host.policy().state();
         if mode != self.mode || lifecycle != self.lifecycle {
+            self.recent.reset();
             self.mode = mode;
             self.lifecycle = lifecycle;
             self.revision = self.revision.next();
@@ -122,7 +125,7 @@ impl Gate {
         }
     }
 
-    fn state(&self) -> ControlState {
+    pub(super) fn state(&self) -> ControlState {
         if self.mode == ControlState::Paused && self.flight.is_some() {
             ControlState::Pausing
         } else {
@@ -161,6 +164,7 @@ impl Gate {
             return Waiting;
         }
         let before = self.revision;
+        let was_running = self.running();
         match request.target {
             PauseFull if host.policy().state() != LifecycleState::Paused(Pause::Full) => {
                 host.pause(now, Pause::Full);
@@ -171,6 +175,13 @@ impl Gate {
         self.sync(host);
         if self.revision != before {
             self.last_transition = Some(request);
+            match (was_running, self.mode) {
+                (true, ControlState::Paused) => self.recent.record(now, ActivityChangeKind::Paused),
+                (false, ControlState::Running) => {
+                    self.recent.record(now, ActivityChangeKind::Resumed)
+                }
+                _ => {}
+            }
         }
         match (request.target, self.state(), host.policy().state()) {
             (PauseFull, ControlState::Pausing, _) => Waiting,
@@ -273,6 +284,24 @@ mod tests {
         );
         let stale = ControlReply::Rejected(ControlRejectReason::Stale);
         assert_eq!(exchange!(resident, set_control_target, pause), stale);
+        let reads = super::super::overview::Reads {
+            control: resident.clone(),
+            timeline: None,
+            start: Instant::now(),
+        };
+        use cyberspine_ipc::today::TodayActivityProvider as _;
+        let overview = reads.overview_activity().unwrap();
+        assert_eq!(overview.recording, ControlState::Running);
+        assert!(overview.foreground.is_none());
+        assert!(overview.distribution.is_none());
+        assert_eq!(
+            overview
+                .changes
+                .into_iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>(),
+            [ActivityChangeKind::Resumed, ActivityChangeKind::Paused]
+        );
 
         let restarted = fresh_control();
         assert_eq!(

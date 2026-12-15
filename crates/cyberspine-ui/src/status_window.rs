@@ -34,6 +34,7 @@ pub struct StatusWindowInput {
     pub reviews: Option<Vec<ReviewFeedItem>>,
     pub action_receipts: Option<Vec<ActionReceiptLine>>,
     pub judgements: Option<Vec<String>>,
+    pub overview: Option<crate::overview::Overview>,
     pub today: Option<Vec<String>>,
     /// `None` means the summary is unavailable or the read failed. `NoData` is a successful read.
     pub daily_focus: Option<DailyFocusInput>,
@@ -46,6 +47,7 @@ pub struct ActionReceiptLine {
     pub time: String,
     pub action: crate::confirmation::ActionKind,
     pub outcome: &'static str,
+    pub succeeded: bool,
 }
 
 impl StatusWindowInput {
@@ -57,6 +59,7 @@ impl StatusWindowInput {
             || self.reviews.is_some()
             || self.action_receipts.is_some()
             || self.judgements.is_some()
+            || self.overview.is_some()
             || self.today.is_some()
             || self.daily_focus.is_some()
             || self.screen.is_some()
@@ -139,6 +142,11 @@ impl StatusWindowSource {
                 .daily_focus
                 .map_or(DailyFocusView::Unavailable, DailyFocusView::Stale),
         }
+    }
+
+    pub fn overview(&self, now: Instant) -> Option<&crate::overview::Overview> {
+        self.fresh_until(now)?;
+        self.input.overview.as_ref()
     }
 
     pub fn today_lines(&self, now: Instant) -> &[String] {

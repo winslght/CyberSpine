@@ -1,5 +1,6 @@
 mod control;
 mod judgement;
+mod overview;
 #[cfg(windows)]
 mod screen;
 mod today;
@@ -8,7 +9,7 @@ mod weekly_counts;
 
 use crate::coarse_sensing::{CoarseSignals, POWER, TransitionDetector, WIFI, permission_status};
 use crate::mcp_stdio::{clock, session};
-use control::{Control, Flight};
+use control::{Control, Flight, Gate};
 use cyberspine_agent::{
     Error, ResidentController,
     resident::{
@@ -21,7 +22,7 @@ use cyberspine_agent::{
 };
 use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_cognition::wake_gate::situation::{
-    SituationDecision, SituationReason, SituationTelemetry, SustainedDuration,
+    SituationAssessment, SituationDecision, SituationReason, SituationTelemetry, SustainedDuration,
 };
 use cyberspine_cognition::wake_gate::{Activity, CoarseContext, SessionLock};
 use cyberspine_core::Availability;
@@ -458,6 +459,11 @@ where
             };
             Ok(vec![PendingReviewItem {
                 proposal_id: review.identity.proposal_id,
+                target_label: card
+                    .confirmation
+                    .display_name
+                    .filter(|label| label.len() <= cyberspine_ipc::MAX_REVIEW_LABEL_BYTES)
+                    .map(str::to_owned),
                 approve_enabled: card.blocked.is_none() && card.confirmation.display_name.is_some(),
                 action_kind: DismissalActionKind::OpenWorkspace,
                 expiry_bucket: if remaining <= Duration::from_secs(60) {
@@ -487,31 +493,32 @@ where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
     fn situation(&self) -> Option<SituationStatus> {
-        use SituationDecision::*;
-        use SituationReason::*;
-        use SituationStatus::*;
-
         let (host, _) = self.live_idle_host()?;
-        let assessment = host.desktop_status().situation?;
-        // Only the existing decision/reason codes cross the desktop boundary.
-        let status = match (assessment.decision, assessment.reason) {
-            (Quiet, ContextClear) => QuietContextClear,
-            (Quiet, Locked) => QuietLocked,
-            (Quiet, LongIdle) => QuietLongIdle,
-            (Quiet, ClockNotAdvanced) => QuietClockNotAdvanced,
-            (Watch, OfflineObserved) => WatchOfflineObserved,
-            (Watch, DismissalCooldown) => WatchDismissalCooldown,
-            (Watch, AlreadyEscalated) => WatchAlreadyEscalated,
-            (Watch, Recovering) => WatchRecovering,
-            (Escalate, OfflineSustained) => EscalateOfflineSustained,
-            (Unjudged, UnknownContext) => UnjudgedUnknownContext,
-            (Unjudged, EmptyTelemetry) => UnjudgedEmptyTelemetry,
-            (Unjudged, UnavailableTelemetry) => UnjudgedUnavailableTelemetry,
-            (Unjudged, StaleTelemetry) => UnjudgedStaleTelemetry,
-            _ => return None,
-        };
-        Some(status)
+        situation_status(host.desktop_status().situation?)
     }
+}
+
+fn situation_status(assessment: SituationAssessment) -> Option<SituationStatus> {
+    use SituationDecision::*;
+    use SituationReason::*;
+    use SituationStatus::*;
+
+    Some(match (assessment.decision, assessment.reason) {
+        (Quiet, ContextClear) => QuietContextClear,
+        (Quiet, Locked) => QuietLocked,
+        (Quiet, LongIdle) => QuietLongIdle,
+        (Quiet, ClockNotAdvanced) => QuietClockNotAdvanced,
+        (Watch, OfflineObserved) => WatchOfflineObserved,
+        (Watch, DismissalCooldown) => WatchDismissalCooldown,
+        (Watch, AlreadyEscalated) => WatchAlreadyEscalated,
+        (Watch, Recovering) => WatchRecovering,
+        (Escalate, OfflineSustained) => EscalateOfflineSustained,
+        (Unjudged, UnknownContext) => UnjudgedUnknownContext,
+        (Unjudged, EmptyTelemetry) => UnjudgedEmptyTelemetry,
+        (Unjudged, UnavailableTelemetry) => UnjudgedUnavailableTelemetry,
+        (Unjudged, StaleTelemetry) => UnjudgedStaleTelemetry,
+        _ => return None,
+    })
 }
 
 impl<F> EscalationDraftProvider for DesktopProviders<F>
@@ -821,11 +828,12 @@ where
         move || elapsed_ms(start),
         weekly_counts.clone(),
     )
-    .with_control_handler(control.clone());
-    let server = match &timeline {
-        Some(timeline) => server.with_today_activity_provider(timeline.clone()),
-        None => server,
-    };
+    .with_control_handler(control.clone())
+    .with_today_activity_provider(Arc::new(overview::Reads {
+        control: control.clone(),
+        timeline: timeline.clone(),
+        start,
+    }));
     #[cfg(windows)]
     let mut screen = screen::ScreenRuntime::start(sense_screen);
     #[cfg(windows)]
@@ -855,7 +863,8 @@ where
                         &control,
                         || elapsed_ms(start),
                         clock,
-                        |host, detector, activity, now, tick, revision, approved_judgement| {
+                        |host, detector, activity, now, tick, gate, approved_judgement| {
+                            let revision = gate.revision;
                             let session = if selected.foreground || selected.idle || sense_screen {
                                 session()
                             } else {
@@ -888,6 +897,13 @@ where
                                     activity,
                                 )?
                             };
+                            let foreground = (session == Session::Unlocked)
+                                .then(|| host.foreground_at(tick))
+                                .flatten();
+                            gate.recent.observe(now, tick, foreground);
+                            let situation = (session == Session::Unlocked && host.policy().may_collect(SourceId::IdleTime))
+                                .then(|| poll.assessment.and_then(situation_status)).flatten();
+                            gate.recent.observe_situation(now, situation);
                             if selected.foreground && let Some(timeline) = &timeline {
                                 activity_ticked = true;
                                 let reading = match session {
@@ -895,7 +911,7 @@ where
                                     Session::Unlocked if !selected.idle || matches!(
                                         poll.telemetry,
                                         SituationTelemetry::Sample { context, .. } if context.activity == Activity::Active
-                                    ) => host.foreground_at(tick).map(today::Reading::App),
+                                    ) => foreground.map(today::Reading::App),
                                     _ => None,
                                 };
                                 timeline.observe(now, tick, revision, reading);
@@ -977,7 +993,7 @@ impl DesktopLoop {
             &Mutex<Activity>,
             Clock,
             i64,
-            ControlRevision,
+            &mut Gate,
             bool,
         ) -> Result<(top_brain::Poll, Availability), Error>,
         configured: impl FnOnce() -> bool,
@@ -987,6 +1003,7 @@ impl DesktopLoop {
         host.refresh_policy(now);
         gate.sync(&host);
         let tick = monotonic_ms();
+        gate.recent.retain(now);
         if self.revision != gate.revision {
             self.revision = gate.revision;
             self.detector = TransitionDetector::default();
@@ -1005,7 +1022,7 @@ impl DesktopLoop {
             &self.activity,
             now,
             tick,
-            gate.revision,
+            &mut gate,
             judgement::approval_pending(self.judgement_approval.flatten(), tick),
         )?;
         if let Some(approval) = &mut self.judgement_approval {
@@ -1984,6 +2001,7 @@ mod tests {
                 items,
                 [PendingReviewItem {
                     proposal_id: desktop.request.proposal_id,
+                    target_label: None,
                     action_kind: DismissalActionKind::OpenWorkspace,
                     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
                     approve_enabled: false,
@@ -2312,9 +2330,9 @@ mod tests {
                 let explanation = round.explanation("08:00");
                 assert!(explanation.contains("前台：B.exe，Wi-Fi 已连接，已接电源"));
                 assert!(explanation.contains(if top.is_some() {
-                    "已请它看看，因为本地判断建议再核对一步"
+                    "已询问，本地判断建议再核对一次"
                 } else {
-                    "不用打扰，这次切换没有产生需要确认的建议。云端大脑：未询问"
+                    "不用打扰，这次切换没有产生需要确认的建议。云端判断：未询问"
                 }));
                 assert_eq!(
                     explanation.contains("待确认建议：打开工作区"),
@@ -2397,9 +2415,16 @@ mod tests {
                     gate2_exchange(&desktop, 2_000, |ui| ui.recent_action_receipts()),
                     Some(vec![])
                 );
-                assert!(
-                    gate2_exchange(&desktop, 2_000, |ui| ui.pending_reviews()).unwrap()[0]
-                        .approve_enabled
+                let reviews =
+                    gate2_exchange(&desktop, 2_000, |ui| ui.named_pending_reviews()).unwrap();
+                let [review] = reviews.as_slice() else {
+                    panic!("one review expected")
+                };
+                assert!(review.approve_enabled);
+                assert_eq!(review.proposal_id, id);
+                assert_eq!(
+                    review.target_label.as_deref(),
+                    Some(entry.display_name.as_str())
                 );
                 assert_eq!(
                     gate2_exchange(&desktop, 2_000, |ui| ui.approve(0)),
@@ -2558,6 +2583,7 @@ mod tests {
             let feed = || exchange(&server, || ui.pending_reviews());
             let expected = Some(vec![PendingReviewItem {
                 proposal_id: desktop.request.proposal_id,
+                target_label: None,
                 action_kind: DismissalActionKind::OpenWorkspace,
                 expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
                 approve_enabled: false,

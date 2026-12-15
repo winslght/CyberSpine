@@ -238,13 +238,13 @@ impl From<UiResidentStatus> for CoarseResidentStatus {
     }
 }
 
-mod situation {
+pub(super) mod situation {
     use super::SituationStatus;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
     #[serde(remote = "SituationStatus", rename_all = "snake_case")]
-    enum Status {
+    pub(crate) enum Status {
         QuietContextClear,
         QuietLocked,
         QuietLongIdle,

@@ -48,7 +48,7 @@ use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
 pub use daily_focus::{
     DailyFocusProvider, DailyFocusSummary, DurationBucket, InterruptionBucket, daily_focus_input,
 };
-use today::{TodayActivity, TodayActivityProvider, TodayStatus};
+use today::{OverviewActivity, TodayActivity, TodayActivityProvider, TodayStatus};
 mod dismissal;
 pub use dismissal::{
     DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRejectReason, DismissalReply,
@@ -62,7 +62,8 @@ pub use escalation_draft::{
 };
 mod review_feed;
 pub use review_feed::{
-    MAX_PENDING_REVIEW_ITEMS, PendingReviewItem, ReviewExpiryBucket, ReviewFeedProvider,
+    MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, PendingReviewItem, ReviewExpiryBucket,
+    ReviewFeedProvider,
 };
 use review_feed::{MAX_REVIEW_FEED_RESPONSE, REVIEW_FEED_METHOD};
 #[cfg(any(unix, windows))]
@@ -170,6 +171,7 @@ enum View {
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
     TodayActivity(TodayActivity),
+    OverviewActivity(OverviewActivity),
     TodayStatus(TodayStatus),
     ScreenStatus(ScreenStatus),
     Ready,
@@ -449,9 +451,10 @@ enum Method {
     CoarseResidentStatus { with_control: bool },
     ControlStatus,
     SetControl(ControlRequest),
-    PendingReviews,
+    PendingReviews { named: bool },
     DailyFocus,
     TodayActivity,
+    OverviewActivity,
     TodayStatus,
     ScreenStatus,
     Ask(AskRequest),
@@ -643,10 +646,14 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, control::UI_STATUS_METHOD) if plain => {
                 Ok(Method::CoarseResidentStatus { with_control: true })
             }
-            (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
+            (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews { named: false }),
+            (Role::Ui, review_feed::NAMED_REVIEW_FEED_METHOD) if plain => {
+                Ok(Method::PendingReviews { named: true })
+            }
             (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
             (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
             (Role::Ui, today::ACTIVITY_METHOD) if plain => Ok(Method::TodayActivity),
+            (Role::Ui, today::OVERVIEW_METHOD) if plain => Ok(Method::OverviewActivity),
             (Role::Ui, today::STATUS_METHOD) if plain => Ok(Method::TodayStatus),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
@@ -760,11 +767,13 @@ impl<L: Listener> ReadServer<L> {
                 with_control: false,
             } => coarse_status::MAX_RESPONSE,
             Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
-            Method::PendingReviews => MAX_REVIEW_FEED_RESPONSE,
+            Method::PendingReviews { named: true } => review_feed::MAX_NAMED_REVIEW_FEED_RESPONSE,
+            Method::PendingReviews { named: false } => MAX_REVIEW_FEED_RESPONSE,
             Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
+            Method::OverviewActivity => today::MAX_OVERVIEW_REPLY,
             Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             _ => MAX_RESPONSE,
@@ -858,18 +867,35 @@ impl<L: Listener> ReadServer<L> {
                 self.record(role, &peer, outcome, request.target.method())?;
                 Some(View::ControlReply(reply))
             }
-            (Method::PendingReviews, _) => self
+            (Method::PendingReviews { named }, _) => self
                 .review_feed
                 .as_ref()
                 .and_then(|provider| provider.pending_reviews())
                 .filter(|items| items.len() <= MAX_PENDING_REVIEW_ITEMS)
-                .map(View::PendingReviews),
+                .and_then(|mut items| {
+                    if named {
+                        if !review_feed::named_feed_bounded(&items) {
+                            return None;
+                        }
+                    } else {
+                        for item in &mut items {
+                            item.target_label = None;
+                        }
+                    }
+                    Some(View::PendingReviews(items))
+                }),
             (Method::DailyFocus, _) => self
                 .daily_focus
                 .as_ref()
                 .and_then(|provider| provider.daily_focus())
                 .map(View::DailyFocus),
             (Method::TodayActivity, _) => self.today_activity().map(View::TodayActivity),
+            (Method::OverviewActivity, _) => self
+                .today_activity
+                .as_ref()
+                .and_then(|provider| provider.overview_activity())
+                .filter(OverviewActivity::bounded)
+                .map(View::OverviewActivity),
             (Method::TodayStatus, _) => Some(View::TodayStatus(TodayStatus {
                 focus: self.today_activity().and_then(|activity| activity.focus),
                 latest_judgement: self

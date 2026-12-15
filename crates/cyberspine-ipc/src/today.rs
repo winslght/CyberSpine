@@ -4,6 +4,9 @@ use crate::{Connector, ReadClient, Role, View, approval::JudgementSummary};
 use serde::{Deserialize, Serialize};
 
 pub(super) const ACTIVITY_METHOD: &str = "today_activity";
+pub(super) const OVERVIEW_METHOD: &str = "overview_activity";
+pub(super) const MAX_OVERVIEW_REPLY: usize = 32 * 1024;
+pub const MAX_OVERVIEW_CHANGES: usize = 12;
 pub(super) const STATUS_METHOD: &str = "today_status";
 pub(super) const MAX_ACTIVITY_REPLY: usize = 16 * 1024;
 pub(super) const MAX_STATUS_REPLY: usize = 512;
@@ -51,8 +54,72 @@ pub struct TodayStatus {
     pub latest_judgement: Option<JudgementSummary>,
 }
 
+/// An authenticated projection of the resident's existing observations.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewActivity {
+    pub recording: crate::ControlState,
+    pub foreground_enabled: bool,
+    pub foreground: Option<ForegroundSpan>,
+    pub distribution: Option<ActivityDistribution>,
+    pub changes: Vec<ActivityChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForegroundSpan {
+    pub app: String,
+    pub started_ms: i64,
+    pub observed_ms: i64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityDistribution {
+    pub activity: TodayActivity,
+    pub unassigned_ms: u64,
+    pub recent_unassigned: Vec<ActivitySegment>,
+    pub locked_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityChange {
+    pub at_ms: i64,
+    pub kind: ActivityChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ActivityChangeKind {
+    Foreground {
+        from: String,
+        to: String,
+    },
+    Paused,
+    Resumed,
+    RuleJudgement {
+        #[serde(with = "crate::coarse_status::situation::Status")]
+        status: crate::SituationStatus,
+    },
+}
+
+impl OverviewActivity {
+    pub(super) fn bounded(&self) -> bool {
+        self.changes.len() <= MAX_OVERVIEW_CHANGES
+            && self.distribution.as_ref().is_none_or(|data| {
+                data.activity.bounded() && data.recent_unassigned.len() <= MAX_RECENT_SEGMENTS
+            })
+    }
+}
+
 pub trait TodayActivityProvider: Send + Sync {
     fn today_activity(&self) -> Option<TodayActivity>;
+
+    fn overview_activity(&self) -> Option<OverviewActivity> {
+        None
+    }
 }
 
 impl<C: Connector> ReadClient<C> {
@@ -62,6 +129,16 @@ impl<C: Connector> ReadClient<C> {
         }
         match self.request_bounded(ACTIVITY_METHOD, MAX_ACTIVITY_REPLY)? {
             View::TodayActivity(activity) if activity.bounded() => Some(activity),
+            _ => None,
+        }
+    }
+
+    pub fn overview_activity(&self) -> Option<OverviewActivity> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(OVERVIEW_METHOD, MAX_OVERVIEW_REPLY)? {
+            View::OverviewActivity(activity) if activity.bounded() => Some(activity),
             _ => None,
         }
     }
@@ -86,7 +163,7 @@ impl TodayActivity {
 const BEIJING_OFFSET_MS: i64 = 8 * 60 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
 
-fn time_of_day(unix_ms: i64) -> String {
+pub fn time_of_day(unix_ms: i64) -> String {
     let seconds = (unix_ms.rem_euclid(DAY_MS) + BEIJING_OFFSET_MS).rem_euclid(DAY_MS) / 1_000;
     format!(
         "{:02}:{:02}:{:02}",
@@ -133,6 +210,27 @@ mod tests {
     struct Activity;
 
     impl TodayActivityProvider for Activity {
+        fn overview_activity(&self) -> Option<OverviewActivity> {
+            Some(OverviewActivity {
+                recording: crate::ControlState::Running,
+                foreground_enabled: false,
+                foreground: None,
+                distribution: None,
+                changes: vec![
+                    ActivityChange {
+                        at_ms: 1,
+                        kind: ActivityChangeKind::Resumed,
+                    },
+                    ActivityChange {
+                        at_ms: 2,
+                        kind: ActivityChangeKind::RuleJudgement {
+                            status: crate::SituationStatus::QuietContextClear,
+                        },
+                    },
+                ],
+            })
+        }
+
         fn today_activity(&self) -> Option<TodayActivity> {
             Some(TodayActivity {
                 focus: Some(TodayFocus {
@@ -188,6 +286,21 @@ mod tests {
             let lines = activity_lines(client.today_activity().unwrap());
             assert_eq!(lines.last().unwrap(), "00:00:00 · Editor.exe · 6秒");
         });
+        for role in [Role::Ui, Role::Mcp] {
+            let (server, client) = pair(role).unwrap();
+            let server = server.with_today_activity_provider(Arc::new(Activity));
+            std::thread::scope(|scope| {
+                scope.spawn(|| server.serve_one(&reads).unwrap());
+                let reply = client.request(OVERVIEW_METHOD);
+                if role == Role::Ui {
+                    assert!(matches!(reply, Some(View::OverviewActivity(data))
+                        if data.changes == Activity.overview_activity().unwrap().changes
+                            && data.distribution.is_none()));
+                } else {
+                    assert!(reply.is_none());
+                }
+            });
+        }
         let (server, client) = pair(Role::Mcp).unwrap();
         let server = server.with_today_activity_provider(Arc::new(Activity));
         std::thread::scope(|scope| {

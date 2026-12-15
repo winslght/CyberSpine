@@ -4,7 +4,17 @@ use super::{
 
 impl JudgementRound {
     pub fn explanation(&self, time: &str) -> String {
-        let decision = self.decision_outcome.unwrap_or(self.outcome);
+        let assessment = self.assessment_text();
+        let suggestion = self
+            .suggestion_text()
+            .map_or_else(String::new, |text| format!("{text}。"));
+        format!(
+            "{time} · 看到：{}。{assessment}{suggestion}",
+            self.observed_text()
+        )
+    }
+
+    pub fn observed_text(&self) -> String {
         let mut seen = Vec::new();
         if let Some(observations) = &self.observations {
             if let Some(app) = &observations.app {
@@ -31,11 +41,15 @@ impl JudgementRound {
                 );
             }
         }
-        let seen = if seen.is_empty() {
+        if seen.is_empty() {
             "只记下了应用切换".into()
         } else {
             seen.join("，")
-        };
+        }
+    }
+
+    pub fn assessment_text(&self) -> String {
+        let decision = self.decision_outcome.unwrap_or(self.outcome);
         let blocked = match self.block {
             Some(JudgementBlock::QuietHours) => "当前时段设置为免打扰",
             Some(JudgementBlock::Session) => "当时无法确认桌面已解锁",
@@ -49,27 +63,16 @@ impl JudgementRound {
             LocalVerdict::NotRun => format!("未开始，{blocked}"),
             LocalVerdict::Failed => format!("未能完成，{}", reason(decision)),
             LocalVerdict::Quiet => "不用打扰，这次切换没有产生需要确认的建议".into(),
-            LocalVerdict::Escalate => "建议请云端大脑再判断一下".into(),
+            LocalVerdict::Escalate => "建议交给云端再判断一次".into(),
         };
         let cloud = match (self.local, self.top_called) {
-            (_, Some(true)) => "已请它看看，因为本地判断建议再核对一步".into(),
+            (_, Some(true)) => "已询问，本地判断建议再核对一次".into(),
             (LocalVerdict::Quiet, Some(false)) => "未询问，本地判断已足够".into(),
             (LocalVerdict::Escalate, Some(false)) => format!("未询问，{}", reason(decision)),
             (LocalVerdict::NotRun, Some(false)) => "未询问，这轮判断没有开始".into(),
             (LocalVerdict::Failed, Some(false)) => "未询问，本地判断未完成".into(),
             (_, Some(false)) => "未询问".into(),
             (_, None) => "暂无调用结果，这轮可能仍在进行或已中断".into(),
-        };
-        let suggestion = match self.outcome {
-            Outcome::CardPending => "。待确认建议：打开工作区",
-            Outcome::CardUnavailable => "。建议确认是否打开工作区，暂时无法显示确认项",
-            Outcome::Superseded if decision == Outcome::ReviewAdvised => {
-                "。曾建议确认是否打开工作区，这轮已取消"
-            }
-            Outcome::Superseded => "。这轮已取消",
-            _ if decision == Outcome::ReviewAdvised => "。曾建议确认是否打开工作区，确认项未发出",
-            _ if decision == Outcome::NoActionAdvised => "。云端大脑没有建议打开工作区",
-            _ => "",
         };
         let cloud_failure = if self.top_called == Some(true)
             && matches!(
@@ -85,9 +88,27 @@ impl JudgementRound {
         } else {
             String::new()
         };
-        format!(
-            "{time} · 看到：{seen}。本地判断：{local}。云端大脑：{cloud}{cloud_failure}{suggestion}。"
-        )
+        let final_status = match (self.outcome, decision) {
+            (Outcome::Superseded, _) => "这轮已取消。",
+            (_, Outcome::NoActionAdvised) => "云端判断未建议打开工作区。",
+            _ => "",
+        };
+        format!("本地判断：{local}。云端判断：{cloud}{cloud_failure}。{final_status}")
+    }
+
+    pub fn suggestion_text(&self) -> Option<&'static str> {
+        let decision = self.decision_outcome.unwrap_or(self.outcome);
+        match self.outcome {
+            Outcome::CardPending => Some("待确认建议：打开工作区"),
+            Outcome::CardUnavailable => Some("建议确认是否打开工作区，暂时无法显示确认项"),
+            Outcome::Superseded if decision == Outcome::ReviewAdvised => {
+                Some("曾建议确认是否打开工作区，这轮已取消")
+            }
+            _ if decision == Outcome::ReviewAdvised => {
+                Some("曾建议确认是否打开工作区，确认项未发出")
+            }
+            _ => None,
+        }
     }
 }
 
@@ -136,6 +157,6 @@ mod tests {
         let line = row.explanation("08:00");
         assert!(line.contains("只记下了应用切换"));
         assert!(line.contains("不用打扰"));
-        assert!(line.contains("云端大脑：未询问"));
+        assert!(line.contains("云端判断：未询问"));
     }
 }

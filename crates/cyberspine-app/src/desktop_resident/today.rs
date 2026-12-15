@@ -1,11 +1,11 @@
 //! Short-lived local history of existing foreground samples and observed locks.
 
-use super::{Clock, clock, weekly_counts::beijing_day_start};
+use super::{Clock, weekly_counts::beijing_day_start};
 use cyberspine_ipc::{
     ControlRevision,
     today::{
-        ActivitySegment, AppTotal, MAX_RECENT_SEGMENTS, MAX_TODAY_APPS, TodayActivity,
-        TodayActivityProvider, TodayFocus,
+        ActivityDistribution, ActivitySegment, AppTotal, MAX_RECENT_SEGMENTS, MAX_TODAY_APPS,
+        TodayFocus,
     },
 };
 use rusqlite::{Connection, OpenFlags, params};
@@ -58,11 +58,8 @@ impl Timeline {
             recorder.retain(now);
         }
     }
-}
-
-impl TodayActivityProvider for Timeline {
-    fn today_activity(&self) -> Option<TodayActivity> {
-        self.0.try_lock().ok()?.today(clock()?).ok()
+    pub(super) fn distribution(&self, now: Clock) -> Option<ActivityDistribution> {
+        self.0.try_lock().ok()?.distribution(now).ok()
     }
 }
 
@@ -189,7 +186,12 @@ impl Recorder {
         self.failed = result.is_err();
     }
 
-    fn today(&self, now: Clock) -> rusqlite::Result<TodayActivity> {
+    #[cfg(test)]
+    fn today(&self, now: Clock) -> rusqlite::Result<cyberspine_ipc::today::TodayActivity> {
+        Ok(self.distribution(now)?.activity)
+    }
+
+    fn distribution(&self, now: Clock) -> rusqlite::Result<ActivityDistribution> {
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
         // Overlay the confirmed live span on its last disk checkpoint.
         let active = self.active.as_ref().filter(|run| run.keep());
@@ -209,7 +211,9 @@ impl Recorder {
             active.map(|run| run.end),
         ])?;
         let mut totals = HashMap::<String, u64>::new();
-        let mut today = TodayActivity::default();
+        let mut distribution = ActivityDistribution::default();
+        let today = &mut distribution.activity;
+        let mut previous_end = None;
         let mut total_ms = 0;
         let mut longest_ms = 0;
         let mut stretch_ms = 0;
@@ -220,12 +224,23 @@ impl Recorder {
             let end = row.get::<_, i64>(2)?.min(now.unix_ms);
             // Clock corrections can produce overlapping wall-clock ranges.
             // Keep a millisecond in only one span, in timeline order.
-            let start = today.recent.last().map_or(start, |prior| {
-                start.max(prior.start_ms + prior.duration_ms as i64)
-            });
+            let start = previous_end.map_or(start, |prior: i64| start.max(prior));
             if end <= start {
                 continue;
             }
+            if let Some(prior) = previous_end.filter(|&prior| prior < start) {
+                let duration_ms = start.abs_diff(prior);
+                distribution.unassigned_ms += duration_ms;
+                if distribution.recent_unassigned.len() == MAX_RECENT_SEGMENTS {
+                    distribution.recent_unassigned.remove(0);
+                }
+                distribution.recent_unassigned.push(ActivitySegment {
+                    app: None,
+                    start_ms: prior,
+                    duration_ms,
+                });
+            }
+            previous_end = Some(end);
             let duration_ms = end.abs_diff(start);
             if let Some(app) = &app {
                 *totals.entry(app.clone()).or_default() += duration_ms;
@@ -237,6 +252,7 @@ impl Recorder {
                 longest_ms = longest_ms.max(stretch_ms);
                 last_app_end = Some(end);
             } else {
+                distribution.locked_ms += duration_ms;
                 last_app_end = None;
             }
             if today.recent.len() == MAX_RECENT_SEGMENTS {
@@ -249,6 +265,7 @@ impl Recorder {
             });
         }
         today.recent.reverse();
+        distribution.recent_unassigned.reverse();
         today.apps = totals
             .into_iter()
             .map(|(app, duration_ms)| AppTotal { app, duration_ms })
@@ -265,7 +282,7 @@ impl Recorder {
             total_ms,
             longest_ms,
         });
-        Ok(today)
+        Ok(distribution)
     }
 }
 
@@ -339,7 +356,18 @@ mod tests {
         // the open span. It cannot fill the restart gap.
         drop(recorder);
         let reopened = Recorder::open(&path, at(34_000)).unwrap();
-        let today = reopened.today(at(34_000)).unwrap();
+        let distribution = reopened.distribution(at(34_000)).unwrap();
+        assert_eq!(distribution.locked_ms, 4_000);
+        assert_eq!(distribution.unassigned_ms, 4_000);
+        assert_eq!(
+            distribution.recent_unassigned,
+            [ActivitySegment {
+                app: None,
+                start_ms: at(12_000).unix_ms,
+                duration_ms: 4_000,
+            }]
+        );
+        let today = distribution.activity;
         assert_eq!(
             today.focus,
             Some(TodayFocus {

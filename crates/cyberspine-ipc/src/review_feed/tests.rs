@@ -22,6 +22,7 @@ const ITEM: PendingReviewItem = PendingReviewItem {
     action_kind: DismissalActionKind::OpenWorkspace,
     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
     approve_enabled: false,
+    target_label: None,
 };
 
 fn read_feed(provider: Option<Feed>) -> Option<Vec<PendingReviewItem>> {
@@ -137,6 +138,7 @@ fn client_fails_closed_on_invalid_items_or_response_limits() {
     };
     for (field, value) in [
         ("title", json!("unexpected text")),
+        ("target_label", json!("unexpected label on legacy feed")),
         ("proposal_id", json!("01")),
         ("proposal_id", json!(1)),
         ("action_kind", json!("unknown")),
@@ -162,4 +164,32 @@ fn client_fails_closed_on_invalid_items_or_response_limits() {
         }),
         None
     );
+}
+
+#[test]
+fn named_feed_returns_registered_label_only_to_ui_and_preserves_legacy_reply() {
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let named = PendingReviewItem {
+        target_label: Some("Project Alpha".into()),
+        ..ITEM
+    };
+    for (role, method, expected) in [
+        (Role::Ui, NAMED_REVIEW_FEED_METHOD, Some(named.clone())),
+        (Role::Ui, REVIEW_FEED_METHOD, Some(ITEM)),
+        (Role::Mcp, NAMED_REVIEW_FEED_METHOD, None),
+    ] {
+        let (server, client) = pair(role).unwrap();
+        let server = server.with_review_feed_provider(Arc::new(Feed(Some(vec![named.clone()]))));
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&provider).unwrap());
+            let reply = client.request(method);
+            match expected {
+                Some(expected) => assert!(
+                    matches!(reply, Some(View::PendingReviews(items)) if items == [expected])
+                ),
+                None => assert!(reply.is_none()),
+            }
+        });
+    }
 }

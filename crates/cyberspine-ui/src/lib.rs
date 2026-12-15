@@ -7,6 +7,7 @@ pub mod daily_focus;
 pub mod escalation_draft;
 pub mod fluent_tokens;
 mod focus_counts;
+pub mod overview;
 pub mod preview;
 pub mod resident_status;
 pub mod runtime_log;

@@ -5,11 +5,13 @@ use cyberspine_ipc::{
 };
 use cyberspine_tray::windows::{self as tray, StartupClick, StartupState};
 use cyberspine_ui::runtime_log::{Filter, RuntimeLog};
+use gpui_kit::component::Selectable as _;
 
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
+    Overview,
     Today,
     Judgement,
     Log,
@@ -18,7 +20,8 @@ pub(super) enum Page {
 }
 
 impl Page {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
+        Self::Overview,
         Self::Today,
         Self::Judgement,
         Self::Log,
@@ -28,7 +31,8 @@ impl Page {
 
     pub(super) const fn label(self) -> &'static str {
         match self {
-            Self::Today => "今日",
+            Self::Overview => "概览",
+            Self::Today => "今天",
             Self::Judgement => "判断",
             Self::Log => "日志",
             Self::Settings => "设置",
@@ -106,6 +110,7 @@ impl StatusWindow {
             return;
         }
         self.settings.refresh_timer = None;
+        self.detail = None;
         self.review_interaction
             .track_approval_focus(&self.source, false, Instant::now());
         self.page = page;
@@ -178,17 +183,34 @@ impl StatusWindow {
         tokens: FluentTokens,
         cx: &mut Context<Self>,
     ) -> Div {
-        let today = self.source.today_lines(now);
+        let today = self
+            .source
+            .overview(now)
+            .and_then(|overview| overview.activity.as_ref())
+            .and_then(|activity| activity.distribution.as_ref());
+        let lines = match today {
+            Some(data) if data.recent.is_empty() => vec!["今天还没有时段记录。".into()],
+            Some(data) => std::iter::once("最近记录的时段（北京时间）".into())
+                .chain(
+                    data.recent
+                        .iter()
+                        .map(|period| overview::period_line(period, true)),
+                )
+                .collect(),
+            None => {
+                let fallback = self.source.today_lines(now);
+                if fallback.is_empty() {
+                    vec!["暂时读不到今天的记录。".into()]
+                } else {
+                    fallback.to_vec()
+                }
+            }
+        };
         card_surface(tokens)
             .children(
-                today
-                    .iter()
-                    .map(|line| text(tokens.typography.body, line.clone())),
-            )
-            .children(
-                today
-                    .is_empty()
-                    .then(|| text(tokens.typography.body, "暂时读不到今天的记录。")),
+                lines
+                    .into_iter()
+                    .map(|line| text(tokens.typography.body, line)),
             )
             .children(
                 (!self
@@ -203,25 +225,6 @@ impl StatusWindow {
                             cx.listener(|view, _, _, cx| view.select_page(Page::Judgement, cx)),
                         )
                 }),
-            )
-            .child(
-                Button::new("screen-summary")
-                    .label(if self.show_screen {
-                        "收起屏幕摘要"
-                    } else {
-                        "查看屏幕摘要"
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.show_screen = !view.show_screen;
-                        cx.notify();
-                    })),
-            )
-            .children(
-                self.show_screen
-                    .then(|| self.source.screen_lines(now))
-                    .into_iter()
-                    .flatten()
-                    .map(|line| text(tokens.typography.body, line)),
             )
     }
 

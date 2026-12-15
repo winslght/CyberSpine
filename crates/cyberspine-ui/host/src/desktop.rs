@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Instant;
 
+mod overview;
 mod pages;
+use overview::{Astra, Detail, TITLE, change_details};
 use pages::{LogPage, Page, SettingsPage};
 
 use cyberspine_ui::confirmation::card::feed::{ReviewDismissal, ReviewFeedCard, ReviewItemId};
@@ -14,7 +16,10 @@ use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
 use cyberspine_ui::shell::DismissalStatus;
 use cyberspine_ui::status_poller::StatusPoller;
 use cyberspine_ui::status_window::{ReviewInteraction, StatusWindowSource};
-use gpui_kit::component::{Disableable, Selectable, button::Button};
+use gpui_kit::component::{
+    Disableable, Theme,
+    button::{Button, ButtonVariants},
+};
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -71,27 +76,26 @@ fn render_review(
     approve: Button,
     reject: Button,
     dismiss: Button,
+    target: Option<&str>,
     disabled_reason: Option<&'static str>,
 ) -> Div {
     card_surface(tokens)
         .child(text(
             tokens.typography.body_strong,
-            card.description_zh_cn(),
+            target.map_or_else(
+                || card.description_zh_cn().to_owned(),
+                |name| format!("用资源管理器打开「{name}」"),
+            ),
         ))
         .child(
-            text(
-                tokens.typography.caption,
-                format!(
-                    "{} · 编号 {}",
-                    card.remaining().label_zh_cn(),
-                    crate::resident::reference(card.id().0)
-                ),
-            )
-            .text_color(color(tokens.colors.text_secondary)),
+            text(tokens.typography.caption, card.remaining().label_zh_cn())
+                .text_color(color(tokens.colors.text_secondary)),
         )
+        .children(target.map(|_| text(tokens.typography.body, "批准仅用于打开这一次。")))
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap(px(f32::from(tokens.spacing_px[2])))
                 .child(approve)
                 .child(reject)
@@ -179,20 +183,42 @@ struct StatusWindow {
     expiry: Option<(Instant, Task<()>)>,
     polling: Option<StatusPolling>,
     page: Page,
-    show_screen: bool,
+    detail: Option<Detail>,
+    show_all_apps: bool,
+    show_all_changes: bool,
     logs: LogPage,
     settings: SettingsPage,
     directory_notice: Option<&'static str>,
 }
 
 impl StatusWindow {
+    fn review_target(&self, id: ReviewItemId, now: Instant) -> Option<&str> {
+        let (target_id, target) = self.source.overview(now)?.review_target.as_ref()?;
+        (*target_id == id).then_some(target.as_str())
+    }
+
+    fn approval_focused(&self, window: &Window, now: Instant) -> bool {
+        if !window.is_window_active() {
+            return false;
+        }
+        match (self.page, &self.detail) {
+            (Page::Judgement, _) => true,
+            (Page::Overview, Some(Detail::Review(id))) => self.review_target(*id, now).is_some(),
+            _ => false,
+        }
+    }
+
     fn approve(&mut self, id: ReviewItemId, window: &Window, cx: &mut Context<Self>) {
-        if !self.review_interaction.can_approve(
-            id,
-            &self.source,
-            self.page == Page::Judgement && window.is_window_active(),
-            Instant::now(),
-        ) {
+        let now = Instant::now();
+        if self.review_target(id, now).is_none()
+            || (self.page == Page::Overview && self.detail != Some(Detail::Review(id)))
+            || !self.review_interaction.can_approve(
+                id,
+                &self.source,
+                self.approval_focused(window, now),
+                now,
+            )
+        {
             return;
         }
         let queued = self
@@ -223,7 +249,7 @@ impl StatusWindow {
 impl Render for StatusWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let focused = self.page == Page::Judgement && window.is_window_active();
+        let focused = self.approval_focused(window, now);
         let focus_ready = self
             .review_interaction
             .track_approval_focus(&self.source, focused, now);
@@ -252,29 +278,84 @@ impl Render for StatusWindow {
         };
         let tokens = FluentTokens::for_theme(theme);
         let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
+        let colors = Astra::for_theme(theme);
+        let compact = window.viewport_size().width < px(750.);
         let nav = div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(92.))
-            .gap(spacing[2])
-            .p(spacing[3])
+            .w(px(if compact { 124. } else { 208. }))
+            .gap_2()
+            .px(px(14.))
+            .py(px(24.))
+            .bg(rgb(colors.nav))
             .border_r_1()
-            .border_color(color(tokens.colors.stroke))
+            .border_color(rgb(colors.line))
+            .child(
+                text(tokens.typography.subtitle, "CyberSpine")
+                    .text_size(px(if compact { 16. } else { 20. }))
+                    .mb_3()
+                    .text_color(rgb(colors.ink)),
+            )
             .children(Page::ALL.map(|page| {
+                let current = page == self.page;
                 Button::new(page.label())
-                    .label(page.label())
-                    .toggled(page == self.page)
-                    .selected(page == self.page)
+                    .ghost()
+                    .toggled(current)
+                    .accessibility_label(page.label())
                     .w_full()
+                    .h(px(38.))
+                    .justify_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .rounded(px(7.))
+                            .border_l_2()
+                            .border_color(if current {
+                                rgb(colors.green).into()
+                            } else {
+                                transparent_black()
+                            })
+                            .px_2()
+                            .py_1()
+                            .bg(if current {
+                                rgb(colors.paper).into()
+                            } else {
+                                transparent_black()
+                            })
+                            .child(
+                                text(tokens.typography.body_strong, page.label()).text_color(rgb(
+                                    if current { colors.green } else { colors.sub },
+                                )),
+                            ),
+                    )
                     .on_click(cx.listener(move |view, _, _, cx| view.select_page(page, cx)))
             }));
         let content = match self.page {
+            Page::Overview => self.render_overview(now, colors, tokens, window, cx),
             Page::Today => self.render_today(now, tokens, cx),
-            Page::Judgement => self.render_judgement(now, focused, tokens, cx),
+            Page::Judgement => self.render_judgement(now, focused, colors, tokens, cx),
             Page::Log => self.render_logs(tokens, cx),
             Page::Settings => self.render_settings(tokens, cx),
             Page::About => self.render_about(tokens, cx),
+        };
+        let content = if self.page == Page::Overview {
+            content
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(text(TITLE, self.page.label()).flex_shrink_0())
+                .child(if self.page == Page::Log {
+                    content.flex_1().min_h_0().h_auto()
+                } else {
+                    content
+                })
         };
         let content_area = div().id(self.page.label()).flex_1().min_w_0().p(spacing[4]);
         let content_area = if self.page == Page::Log {
@@ -287,61 +368,81 @@ impl Render for StatusWindow {
             .flex()
             .size_full()
             .font_family(tokens.typography.font_family)
-            .text_color(color(tokens.colors.text_primary))
+            .text_color(rgb(colors.ink))
+            .text_size(px(14.))
             .child(nav)
             .child(content_area.child(content));
         if self.opaque {
-            root = root.bg(color(tokens.mica_solid_fallback()));
+            root = root.bg(rgb(colors.bg));
         }
         root
     }
 }
 
 impl StatusWindow {
-    fn render_judgement(
+    fn review_card(
         &self,
+        card: &ReviewFeedCard,
         now: Instant,
         focused: bool,
         tokens: FluentTokens,
         cx: &mut Context<Self>,
     ) -> Div {
-        let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
-        let reviews = self.review_interaction.feed(&self.source, now);
-        let cards = reviews.cards().iter().map(|card| {
-            let disabled_reason =
-                self.review_interaction
-                    .card_disabled_reason(card, &self.source, now);
-            let id = card.id();
-            let button =
-                Button::new(SharedString::from(format!("approve-review-{}", id.0))).label("批准");
-            let approve = if self
+        let mut disabled_reason =
+            self.review_interaction
+                .card_disabled_reason(card, &self.source, now);
+        let id = card.id();
+        let target = self.review_target(id, now);
+        let button =
+            Button::new(SharedString::from(format!("approve-review-{}", id.0))).label("批准打开");
+        let approve = if target.is_some()
+            && self
                 .review_interaction
                 .can_approve(id, &self.source, focused, now)
-            {
-                button
-                    .on_click(cx.listener(move |view, _, window, cx| view.approve(id, window, cx)))
-            } else {
-                button.disabled(true)
-            };
-            let decline_button = |label, action, rejection| {
-                let button = Button::new(SharedString::from(format!("{action}-review-{}", id.0)))
-                    .label(label);
-                match (disabled_reason, card.dismissal()) {
-                    (None, Some(item)) => button.on_click(
-                        cx.listener(move |view, _, _, cx| view.decline(item, rejection, cx)),
-                    ),
-                    _ => button.disabled(true),
-                }
-            };
-            render_review(
-                card,
-                tokens,
-                approve,
-                decline_button("拒绝", "reject", true),
-                decline_button("忽略", "dismiss", false),
-                disabled_reason,
-            )
-        });
+        {
+            button.on_click(cx.listener(move |view, _, window, cx| view.approve(id, window, cx)))
+        } else {
+            button.disabled(true)
+        };
+        let decline_button = |label, action, rejection| {
+            let button =
+                Button::new(SharedString::from(format!("{action}-review-{}", id.0))).label(label);
+            match (disabled_reason, card.dismissal()) {
+                (None, Some(item)) => button
+                    .on_click(cx.listener(move |view, _, _, cx| view.decline(item, rejection, cx))),
+                _ => button.disabled(true),
+            }
+        };
+        let reject = decline_button("拒绝", "reject", true);
+        let dismiss = decline_button("忽略", "dismiss", false);
+        if target.is_none() && disabled_reason.is_none() {
+            disabled_reason = Some("暂时读不到工作区名称，无法批准。");
+        }
+        render_review(
+            card,
+            tokens,
+            approve,
+            reject,
+            dismiss,
+            target,
+            disabled_reason,
+        )
+    }
+
+    fn render_judgement(
+        &self,
+        now: Instant,
+        focused: bool,
+        colors: Astra,
+        tokens: FluentTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
+        let reviews = self.review_interaction.feed(&self.source, now);
+        let cards = reviews
+            .cards()
+            .iter()
+            .map(|card| self.review_card(card, now, focused, tokens, cx));
         let confirmation = div()
             .flex()
             .flex_col()
@@ -370,25 +471,38 @@ impl StatusWindow {
                     text(
                         tokens.typography.body,
                         format!(
-                            "{} · {} · {} · 编号 {}",
+                            "{} · {} · {}",
                             receipt.time,
                             receipt.action.description_zh_cn(),
                             receipt.outcome,
-                            crate::resident::reference(receipt.proposal_id),
                         ),
                     )
+                    .text_color(rgb(if receipt.succeeded {
+                        colors.green
+                    } else {
+                        colors.red
+                    }))
                 })
                 .collect(),
             None => vec![text(tokens.typography.body, "暂时无法读取操作结果。")],
         };
-        let judgements = match self.source.judgements(now) {
-            Some([]) => vec![text(tokens.typography.body, "暂无判断记录。")],
-            Some(rounds) => rounds
-                .iter()
-                .map(|line| text(tokens.typography.body, line.clone()))
-                .collect(),
-            None => vec![text(tokens.typography.body, "暂时无法读取判断记录。")],
-        };
+        let overview = self.source.overview(now);
+        let mut judgements: Vec<_> = overview
+            .map_or_else(Vec::new, |overview| overview.recent_changes())
+            .into_iter()
+            .filter(|entry| entry.assessment.is_some())
+            .map(|entry| change_details(entry, colors, tokens))
+            .collect();
+        if judgements.is_empty() {
+            let message = if overview
+                .is_some_and(|data| data.activity.is_some() || data.judgements.is_some())
+            {
+                "暂无判断记录。"
+            } else {
+                "暂时无法读取判断记录。"
+            };
+            judgements.push(text(tokens.typography.body, message));
+        }
         div()
             .flex()
             .flex_col()
@@ -399,12 +513,6 @@ impl StatusWindow {
                     .flex_col()
                     .gap(spacing[2])
                     .child(text(tokens.typography.subtitle, "最近判断"))
-                    .children(
-                        self.source
-                            .judgements(now)
-                            .is_some_and(|rounds| !rounds.is_empty())
-                            .then(|| text(tokens.typography.body, "首轮判断由 DeepSeek 提供。")),
-                    )
                     .children(
                         judgements
                             .into_iter()
@@ -433,10 +541,10 @@ pub fn run() -> ExitCode {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(700.), px(480.)),
+                size(px(1120.), px(760.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(480.), px(340.))),
+            window_min_size: Some(size(px(560.), px(400.))),
             window_background: if opaque {
                 WindowBackgroundAppearance::Opaque
             } else {
@@ -448,13 +556,18 @@ pub fn run() -> ExitCode {
         let window = cx.open_window(options, move |window, cx| {
             window.set_window_title("CyberSpine");
             cx.new(|cx| {
-                cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-                    .detach();
+                Theme::sync_system_appearance(Some(window), cx);
+                cx.observe_window_appearance(window, |_, window, cx| {
+                    Theme::sync_system_appearance(Some(window), cx);
+                    cx.notify();
+                })
+                .detach();
                 cx.observe_window_activation(window, |view: &mut StatusWindow, window, cx| {
+                    let now = Instant::now();
                     view.review_interaction.track_approval_focus(
                         &view.source,
-                        view.page == Page::Judgement && window.is_window_active(),
-                        Instant::now(),
+                        view.approval_focused(window, now),
+                        now,
                     );
                     cx.notify();
                 })
@@ -473,8 +586,10 @@ pub fn run() -> ExitCode {
                     review_interaction: ReviewInteraction::default(),
                     expiry: None,
                     polling,
-                    page: Page::Today,
-                    show_screen: false,
+                    page: Page::Overview,
+                    detail: None,
+                    show_all_apps: false,
+                    show_all_changes: false,
                     logs: LogPage::default(),
                     settings: SettingsPage::default(),
                     directory_notice: None,

@@ -140,6 +140,7 @@ mod tests {
         reviews: None,
         action_receipts: None,
         judgements: None,
+        overview: None,
         today: None,
         daily_focus: None,
         screen: None,
