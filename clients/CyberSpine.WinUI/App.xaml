@@ -1,0 +1,35 @@
+<Application
+    x:Class="CyberSpine.WinUI.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="ActivityAccentBrush" Color="#92BAFF" />
+                    <SolidColorBrush x:Key="AppSurfaceBrush" Color="#171A20" />
+                    <SolidColorBrush x:Key="AppCardBrush" Color="#21252D" />
+                    <SolidColorBrush x:Key="AppCardStrokeBrush" Color="#373E49" />
+                    <SolidColorBrush x:Key="AppSecondaryBrush" Color="#B9C1CE" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="ActivityAccentBrush" Color="#3569AD" />
+                    <SolidColorBrush x:Key="AppSurfaceBrush" Color="#F6F7FA" />
+                    <SolidColorBrush x:Key="AppCardBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="AppCardStrokeBrush" Color="#DDE3EC" />
+                    <SolidColorBrush x:Key="AppSecondaryBrush" Color="#505C70" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="ActivityAccentBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AppSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="AppCardBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="AppCardStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="AppSecondaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

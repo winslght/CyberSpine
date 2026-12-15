@@ -27,6 +27,7 @@ members = [
   "crates/cyberspine-mcp",
   "crates/cyberspine-acp",
   "crates/cyberspine-ui",
+  "crates/cyberspine-ui-bridge",
   "crates/cyberspine-app",
 ]
 default-members = ["crates/cyberspine-app"]

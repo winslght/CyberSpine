@@ -1,0 +1,16 @@
+[package]
+name = "cyberspine-ui-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+cyberspine-ipc = { path = "../cyberspine-ipc" }
+cyberspine-ui = { path = "../cyberspine-ui" }
+serde.workspace = true
+serde_json.workspace = true

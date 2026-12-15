@@ -1,0 +1,232 @@
+//! Read-only WinUI adapter. Transport framing, discovery and authentication stay in IPC.
+#![cfg(windows)]
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use cyberspine_ipc::today::{
+    ActivityChangeKind, ActivitySegment, AppTotal, ForegroundSpan, TodayActivity,
+};
+use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
+use cyberspine_ipc::{ControlState, JudgementRound, Role};
+use cyberspine_ui::situation::SituationView;
+use serde::Serialize;
+
+const MAX_OUTPUT: u32 = 64 * 1024;
+const MAX_CONFIG: u64 = 32 * 1024;
+
+#[derive(Serialize)]
+struct Snapshot {
+    version: u32,
+    connected: bool,
+    live: Option<Live>,
+    history: Option<History>,
+    judgements: Option<Vec<Judgement>>,
+    rules: Vec<Rule>,
+}
+
+#[derive(Serialize)]
+struct Live {
+    recording: ControlState,
+    enabled: bool,
+    foreground: Option<ForegroundSpan>,
+}
+
+#[derive(Serialize)]
+struct History {
+    total_ms: Option<u64>,
+    apps: Vec<AppTotal>,
+    more_apps: bool,
+    recent: Vec<ActivitySegment>,
+    locked_ms: Option<u64>,
+    unassigned_ms: Option<u64>,
+    recent_unassigned: Vec<ActivitySegment>,
+}
+
+impl From<TodayActivity> for History {
+    fn from(today: TodayActivity) -> Self {
+        Self {
+            total_ms: today.focus.map(|focus| focus.total_ms),
+            apps: today.apps,
+            more_apps: today.more_apps,
+            recent: today.recent,
+            locked_ms: None,
+            unassigned_ms: None,
+            recent_unassigned: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Judgement {
+    at_ms: i64,
+    observed: String,
+    assessment: String,
+    suggestion: Option<&'static str>,
+}
+
+impl From<JudgementRound> for Judgement {
+    fn from(round: JudgementRound) -> Self {
+        Self {
+            at_ms: round.at_ms,
+            observed: round.observed_text(),
+            assessment: round.assessment_text(),
+            suggestion: round.suggestion_text(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Rule {
+    at_ms: i64,
+    assessment: &'static str,
+}
+
+fn parse_resident_image(text: &str) -> io::Result<PathBuf> {
+    let path = Path::new(text.trim_end_matches(['\r', '\n']));
+    // A local drive path is required. Keep its exact spelling for the pipe verifier.
+    use std::path::{Component, Prefix};
+    let local = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    if !local
+        || !path.is_absolute()
+        || path.file_name().and_then(|name| name.to_str()) != Some("cyberspine.exe")
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(path.into())
+}
+
+fn resident_image() -> io::Result<PathBuf> {
+    let config = std::env::current_exe()?.with_file_name("resident-image.txt");
+    let mut path = String::new();
+    File::open(config)?
+        .take(MAX_CONFIG + 1)
+        .read_to_string(&mut path)?;
+    if path.len() as u64 > MAX_CONFIG {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    parse_resident_image(&path)
+}
+
+fn read_snapshot(image: PathBuf) -> Snapshot {
+    let mut snapshot = Snapshot {
+        version: 1,
+        connected: false,
+        live: None,
+        history: None,
+        judgements: None,
+        rules: Vec::new(),
+    };
+    let (Ok(verify), Ok(token)) = (resident_image_verifier(image), read_ui_token()) else {
+        return snapshot;
+    };
+    // Rediscover the current UI token on each refresh, including after a restart.
+    let client =
+        Client::open_pipe(Role::Ui, token, verify).with_frame_timeout(Duration::from_secs(1));
+    if let Some(overview) = client.overview_activity() {
+        snapshot.connected = true;
+        snapshot.live = Some(Live {
+            recording: overview.recording,
+            enabled: overview.foreground_enabled,
+            foreground: overview.foreground,
+        });
+        snapshot.history = overview.distribution.map(|distribution| History {
+            locked_ms: Some(distribution.locked_ms),
+            unassigned_ms: Some(distribution.unassigned_ms),
+            recent_unassigned: distribution.recent_unassigned,
+            ..History::from(distribution.activity)
+        });
+        snapshot.rules = overview
+            .changes
+            .into_iter()
+            .filter_map(|change| {
+                let ActivityChangeKind::RuleJudgement { status } = change.kind else {
+                    return None;
+                };
+                Some(Rule {
+                    at_ms: change.at_ms,
+                    assessment: SituationView::Current(status).sentence(),
+                })
+            })
+            .collect();
+    } else {
+        // Match the GPUI fallback. An unavailable distribution is not an empty day.
+        snapshot.history = client.today_activity().map(History::from);
+    }
+    snapshot.judgements = client
+        .recent_judgements()
+        .map(|rounds| rounds.into_iter().map(Judgement::from).collect());
+    snapshot.connected = snapshot.connected
+        || snapshot.history.is_some()
+        || snapshot.judgements.is_some()
+        || client.probe();
+    snapshot
+}
+
+/// Writes one versioned UTF-8 JSON document to a caller-owned buffer.
+/// Positive return values are the exact byte count, without a NUL terminator.
+/// -1: invalid argument or insufficient space; -2: local configuration unavailable;
+/// -3: serialization failure or caught Rust panic. The buffer is untouched on failure.
+///
+/// # Safety
+/// The caller must supply a writable buffer of at least capacity bytes, with
+/// exclusive access until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_read_v1(output: *mut u8, capacity: u32) -> i32 {
+    if output.is_null() || capacity == 0 || capacity > MAX_OUTPUT {
+        return -1;
+    }
+    std::panic::catch_unwind(|| {
+        let Ok(image) = resident_image() else {
+            return -2;
+        };
+        let Ok(bytes) = serde_json::to_vec(&read_snapshot(image)) else {
+            return -3;
+        };
+        if bytes.len() > capacity as usize {
+            return -1;
+        }
+        // SAFETY: the caller guarantees capacity and exclusive access, the source is owned here.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        bytes.len() as i32
+    })
+    .unwrap_or(-3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_configuration_requires_an_absolute_drive_path_and_resident_name() {
+        assert_eq!(
+            parse_resident_image("C:\\Test App\\cyberspine.exe\r\n").unwrap(),
+            PathBuf::from("C:\\Test App\\cyberspine.exe")
+        );
+        for path in [
+            "cyberspine.exe",
+            "C:cyberspine.exe",
+            "C:\\test\\other.exe",
+            "\\\\host\\share\\cyberspine.exe",
+            "C:\\test\\cyberspine.exe\nextra",
+        ] {
+            assert!(parse_resident_image(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn invalid_ffi_arguments_leave_the_buffer_untouched() {
+        let mut byte = 42;
+        unsafe {
+            assert_eq!(cyberspine_read_v1(&mut byte, MAX_OUTPUT + 1), -1);
+            assert_eq!(cyberspine_read_v1(&mut byte, 0), -1);
+            assert_eq!(cyberspine_read_v1(std::ptr::null_mut(), 1), -1);
+        }
+        assert_eq!(byte, 42);
+    }
+}
