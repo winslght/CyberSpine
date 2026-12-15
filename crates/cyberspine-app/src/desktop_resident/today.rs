@@ -18,9 +18,13 @@ use cyberspine_ipc::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::{HashMap, VecDeque},
+    io::{self, Write},
     path::Path,
-    sync::Mutex,
-    time::Duration,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use wrap_up::EndReason;
 
@@ -29,6 +33,7 @@ const MIN_APP_MS: i64 = 5_000;
 const MAX_SAMPLE_GAP_MS: i64 = 5_000;
 const CHECKPOINT_MS: i64 = 5_000;
 const MAX_CLOSED_RETRIES: usize = 8;
+const OVERFLOW_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Reading<'a> {
@@ -55,7 +60,17 @@ fn day_start(now: Clock) -> Option<i64> {
     i64::try_from(beijing_day_start(now)?.unix_minute() * 60_000).ok()
 }
 
-pub(super) struct Timeline(Mutex<Recorder>);
+fn beijing_time(unix_ms: i64) -> String {
+    let seconds = (unix_ms.div_euclid(1_000) + 8 * 3_600).rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+pub(super) struct Timeline(Mutex<Recorder>, AtomicBool);
 
 impl Timeline {
     pub(super) fn exists(root: &Path) -> bool {
@@ -63,10 +78,28 @@ impl Timeline {
     }
 
     pub(super) fn open(root: &Path, now: Clock) -> rusqlite::Result<Self> {
-        Ok(Self(Mutex::new(Recorder::open(
-            &root.join(FILE_NAME),
-            now,
-        )?)))
+        Ok(Self(
+            Mutex::new(Recorder::open(&root.join(FILE_NAME), now)?),
+            AtomicBool::new(false),
+        ))
+    }
+
+    fn lock_for_observation(&self, now: Clock) -> Option<MutexGuard<'_, Recorder>> {
+        let Self(recorder, reported_poison) = self;
+        match recorder.lock() {
+            Ok(recorder) => Some(recorder),
+            Err(_) => {
+                // This recorder is never recovered after poisoning.
+                if !reported_poison.swap(true, Ordering::Relaxed) {
+                    let time = beijing_time(now.unix_ms);
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "活动记录出错。北京时间 {time} 发现后台故障，活动停止记录。此后时间线和今日用时会缺数据，请重启 CyberSpine。"
+                    );
+                }
+                None
+            }
+        }
     }
 
     pub(super) fn observe(
@@ -76,7 +109,7 @@ impl Timeline {
         revision: ControlRevision,
         reading: Option<Reading<'_>>,
     ) {
-        if let Ok(mut recorder) = self.0.lock() {
+        if let Some(mut recorder) = self.lock_for_observation(now) {
             recorder.observe(now, tick, revision, reading);
         }
     }
@@ -88,7 +121,7 @@ impl Timeline {
         revision: ControlRevision,
         reading: Option<Reading<'_>>,
     ) -> Option<RecordedLock> {
-        let mut recorder = self.0.lock().ok()?;
+        let mut recorder = self.lock_for_observation(now)?;
         // Only the immediately preceding live lock can trigger a suggestion.
         // Use the same continuity rule that builds the activity timeline.
         let sample = SampleTime {
@@ -171,6 +204,7 @@ struct Recorder {
     day: i64,
     active: Option<Run>,
     closed: VecDeque<(Run, Option<EndReason>)>,
+    last_overflow_log: Option<Instant>,
     before_idle: Option<PreLockIdle>,
     idle_before_lock: Option<PreLockActivity>,
     failed: bool,
@@ -252,6 +286,7 @@ impl Recorder {
             day,
             active: None,
             closed: VecDeque::new(),
+            last_overflow_log: None,
             before_idle: None,
             idle_before_lock: None,
             failed: false,
@@ -354,6 +389,17 @@ impl Recorder {
         }
         if self.closed.len() < MAX_CLOSED_RETRIES {
             self.closed.push_back((run, end_reason));
+        } else if self
+            .last_overflow_log
+            .is_none_or(|last| last.elapsed() >= OVERFLOW_LOG_INTERVAL)
+        {
+            self.last_overflow_log = Some(Instant::now());
+            let start = beijing_time(run.start);
+            let end = beijing_time(run.last.at);
+            let _ = writeln!(
+                io::stderr().lock(),
+                "活动记录出错。等待补存的记录已满，丢失了一段活动记录（北京时间 {start} 至 {end}）。时间线可能缺段，今日用时可能少算。"
+            );
         }
     }
 
@@ -654,6 +700,98 @@ mod tests {
             unix_ms: 144_000_000 + ms,
             offset_minutes_east: 0,
         }
+    }
+
+    #[test]
+    fn either_observation_path_reports_a_poisoned_recorder_once() {
+        let revision = ControlRevision::new_instance().unwrap();
+        for unlock_path_first in [false, true] {
+            let scratch = Scratch::new();
+            let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
+            let Timeline(recorder, reported_poison) = &timeline;
+            timeline.observe(at(0), 0, revision, Some(Reading::App("Editor.exe")));
+            assert!(!reported_poison.load(Ordering::Relaxed));
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = recorder.lock().unwrap();
+                    panic!("test panic while holding the recorder");
+                }))
+                .is_err()
+            );
+
+            if unlock_path_first {
+                assert!(
+                    timeline
+                        .observe_and_match_unlock(at(1_000), 1_000, revision, Some(Reading::Idle))
+                        .is_none()
+                );
+            } else {
+                timeline.observe(at(1_000), 1_000, revision, Some(Reading::Locked));
+            }
+            assert!(reported_poison.load(Ordering::Relaxed));
+            timeline.observe(at(2_000), 2_000, revision, Some(Reading::Locked));
+            assert!(
+                timeline
+                    .observe_and_match_unlock(at(3_000), 3_000, revision, Some(Reading::Idle))
+                    .is_none()
+            );
+            assert!(recorder.is_poisoned());
+        }
+    }
+
+    #[test]
+    fn full_retry_queue_reports_drops_at_most_once_per_minute() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(FILE_NAME);
+        let revision = ControlRevision::new_instance().unwrap();
+        let mut recorder = Recorder::open(&path, at(0)).unwrap();
+        recorder.db.busy_timeout(Duration::ZERO).unwrap();
+        let mut other = Connection::open(&path).unwrap();
+        let writer = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let close_run = |recorder: &mut Recorder, index: usize| {
+            let start = index as i64 * 7_000;
+            for ms in (start..=start + 5_000).step_by(1_000) {
+                recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+            }
+            recorder.observe(at(start + 6_000), start + 6_000, revision, None);
+        };
+
+        for index in 0..MAX_CLOSED_RETRIES {
+            close_run(&mut recorder, index);
+        }
+        assert_eq!(recorder.closed.len(), MAX_CLOSED_RETRIES);
+        assert!(recorder.last_overflow_log.is_none());
+
+        close_run(&mut recorder, MAX_CLOSED_RETRIES);
+        let first_log = recorder.last_overflow_log.unwrap();
+        close_run(&mut recorder, MAX_CLOSED_RETRIES + 1);
+        assert_eq!(recorder.last_overflow_log, Some(first_log));
+        let expired = first_log - OVERFLOW_LOG_INTERVAL;
+        recorder.last_overflow_log = Some(expired);
+        close_run(&mut recorder, MAX_CLOSED_RETRIES + 2);
+        assert!(recorder.last_overflow_log.unwrap() > expired);
+        assert_eq!(recorder.closed.len(), MAX_CLOSED_RETRIES);
+
+        writer.rollback().unwrap();
+        recorder.observe(at(80_000), 80_000, revision, None);
+        assert!(recorder.closed.is_empty());
+        let mut query = recorder
+            .db
+            .prepare("SELECT start_ms FROM segments ORDER BY rowid")
+            .unwrap();
+        let saved = query
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            saved,
+            (0..MAX_CLOSED_RETRIES)
+                .map(|index| at(index as i64 * 7_000).unix_ms)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

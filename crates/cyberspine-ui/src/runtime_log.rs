@@ -59,6 +59,7 @@ impl Filter {
             Self::Error => {
                 [
                     "Cannot ",
+                    "活动记录出错。",
                     "Local agent already running",
                     "Desktop resident stopped after a local error",
                     "Desktop resident did not receive the tray startup signal",
@@ -191,6 +192,8 @@ mod tests {
             "action=action_failed kind=open_workspace",
             "Desktop dispatcher source=cloud-unavailable reason=example error=Timeout",
             "Cannot open desktop activity history",
+            "活动记录出错。北京时间 08:00:01 发现后台故障，活动停止记录。",
+            "活动记录出错。等待补存的记录已满，丢失了一段活动记录。",
             "New diagnostic without a recognized key",
         ];
         let log = RuntimeLog::read(|| Ok(Cursor::new(lines.join("\r\n"))));
@@ -209,7 +212,7 @@ mod tests {
         );
         assert_eq!(
             log.lines(Filter::Error).collect::<Vec<_>>(),
-            [lines[5], lines[4], lines[3]]
+            [lines[7], lines[6], lines[5], lines[4], lines[3]]
         );
     }
 
