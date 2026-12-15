@@ -54,7 +54,8 @@ Fact -> Hypothesis -> Proposal -> Approval -> ActionResult
 
 - Keep Windows packages and build caches in `Builds` beside the repository.
 
-- `develop` is the development mainline. Feature branches start from it.
+- All human and automated contributors must follow the [Git development policy](docs/git-workflow.md). Read it before creating a branch, integrating work, or pushing.
+- `develop` is the development mainline. Keep its new history linear. Start tasks from `origin/develop`, use separate worktrees for parallel tasks, and designate one integrator for shared updates. Sync the mainline with fast-forward only and squash each feature into one commit by default.
 - Research before choosing a protocol, dependency, Windows API, or storage
   format. Prefer a small spike with evidence over a large speculative design.
 - Each change needs tests proportional to risk. Privacy, approval binding,
