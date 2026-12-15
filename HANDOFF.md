@@ -1,67 +1,61 @@
-# 晋宇现在能在 WinUI 3 客户端的「对话」页面中，直接和引用当天真实前台应用时长与最近判断的 CyberSpine 进行多轮中文对话，并在 DeepSeek 与本地 Codex 持久会话之间切换后端。
+晋宇可用这条考前待验线在 Windows 一轮核对双击启动、关窗后继续记录、暂停及托盘退出，并查看对话排版、日志摘要和版本。
 
-## 改动范围与实现说明
+## 交付与重放
 
-- **模型后端与持久会话（`crates/cyberspine-topbrain/src/dialogue.rs`、`deepseek_chat.rs`、`codex.rs`）**：
-  - `DeepSeekChat`：复用已有 `https://api.deepseek.com/chat/completions` 与系统 `curl`（`--noproxy *`、密钥走 stdin `--config -`、自动清除环境变量），支持多轮对话历史裁剪（16 KiB 请求上限）与非执行安全校验（拒绝 `tool_calls`、`function_call`、控制字符与 bidi 字符）。默认模型沿用 `deepseek-flash`，可通过 `CYBERSPINE_DEEPSEEK_MODEL` 覆盖。
-  - `CodexSession`：对接 `codex app-server --listen stdio://`（JSON-RPC 2.0 持久会话），完成 `initialize` -> `initialized` -> `thread/start` 后在同一 `threadId` 上持续 `turn/start`，固定 `approvalPolicy: "untrusted"` 与 `sandbox: "read-only"`，并对任何服务端工具/命令/文件/权限请求自动回复拒绝，进程退出或切换后端时清理并回收子进程。可通过 `CYBERSPINE_CODEX_BIN` 与 `CYBERSPINE_CODEX_MODEL` 指定路径和模型。
-- **IPC 协议（`crates/cyberspine-ipc/src/dialogue.rs`、`lib.rs`）**：
-  - 为 `Role::Ui` 新增 `dialogue_state`、`dialogue_send`（带 `request_id` 防重放与长度/敏感词校验）、`dialogue_reset` 与 `dialogue_set_backend`，拒绝 `Role::Mcp` 访问；保留现有 `ask` 与并发公平性契约（`MAX_CONCURRENT_PER_ROLE = 2`）。
-- **常驻后台对话引擎（`crates/cyberspine-app/src/desktop_resident/dialogue.rs`、`desktop_resident.rs`）**：
-  - 每轮读取真实 `overview_activity()`（记录状态、当前前台应用与持续时间、今日应用时长排行与近期时段、网络/空闲/电源感知状态、本机规则变化）与 `WorkspaceReviews`（最近应用切换判断与已确认回执），缺失或暂停时如实标明“暂无记录/暂不可用”，不编造。
-  - 接入 `ResidentController::begin_ask` / `finish_ask` 生命周期与锁屏代际检查：若思考中途锁屏或暂停记录，后台会扣留回复并给出明确提示，同时记录无载荷审计。
-  - 可通过 `CYBERSPINE_CHAT_BACKEND`（`auto` / `deepseek` / `codex`，默认 `auto` 优先 DeepSeek）或在 WinUI 页面直接切换。
-- **WinUI 桥接与前端（`crates/cyberspine-ui-bridge/src/dialogue.rs`、`clients/CyberSpine.WinUI/*`）**：
-  - 桥接 DLL 新增 `cyberspine_dialogue_v1` FFI 入口，延续 `resident-image.txt` 路径与签名校验。
-  - WinUI 3 客户端在保留已合入的「待确认」「设置」及单实例关窗能力基础上，新增「对话」导航页（支持回车发送 / Shift+回车换行、模型切换、「新对话」重置会话、无历史时的两个可点击示例问题、350ms 思考轮询与断连提示），全部使用大白话中文，无空壳控件。
+基线 `701be5b`，唯一待验分支 `feat/296-pre-exam-winui`，包 `/tmp/cyberspine-task296.bundle`。按 289 → 286 → 291 squash，作者与提交者均为 `winslght <winslght@users.noreply.github.com>`。分支和 bundle 供本地验收，未推送，未合入 `develop`。287 跳过，288、292、293、294、295 留考后。
 
-## 晋宇在 Windows 上怎么用与验收
+在已有 `701be5b` 的干净 clone 中，先把 bundle 复制到本机，再执行以下命令。Windows 用 bundle 的本机路径替换示例中的 `/tmp/...`。
 
-按 [WinUI 3 客户端构建文档](docs/winui3-client.md) 构建同一修订的 Rust 后台、桥接 DLL 与 WinUI 3 客户端（先退出已有的 CyberSpine 托盘与常驻进程）：
-
-```powershell
-# 1. 在仓库根目录构建命令行版常驻后台（输出到 ..\Builds\Cache\Cargo\release）
-cargo build --locked --release -p cyberspine-app --target-dir ..\Builds\Cache\Cargo
-$bin = (Resolve-Path ..\Builds\Cache\Cargo\release).Path
-
-# 2. 配置开发期 DeepSeek 密钥（或保证 PATH 中有已登录的 codex）后启动后台
-$env:DEEPSEEK_API_KEY = "你的DeepSeek密钥"
-& "$bin\cyberspine.exe" --launch
-
-# 3. 另开一个 PowerShell 7 终端构建并启动 WinUI 3 客户端
-./clients/CyberSpine.WinUI/build.ps1 -ResidentImage "$bin\cyberspine.exe" -Launch
+```bash
+git bundle verify /tmp/cyberspine-task296.bundle
+git fetch /tmp/cyberspine-task296.bundle refs/heads/feat/296-pre-exam-winui:refs/remotes/bundle/296
+git switch -c feat/296-pre-exam-winui 701be5b
+git cherry-pick --ff 701be5b..bundle/296
+git log --reverse --oneline 701be5b..HEAD
+git status --short
 ```
 
-建议实机核对以下 6 项：
-1. **真实活动引用**：先切几个日常应用（如记事本、浏览器、终端）各停留十几秒，回到 WinUI「对话」页点「今天用了哪些应用？」，核对回复里提到的应用名、北京时间与时长是否和「今日概览」「活动时间线」一致，无凭空编造的应用或数字。
-2. **最近判断引用**：点击「最近有什么判断？」或询问刚才为什么没有打扰，核对回复是否引用「判断」页里的真实观察与结论；若暂无记录，确认它会如实说“还没有判断记录”。
-3. **连续多轮与新对话**：继续追问上一句细节（例如“刚才排第一的应用用了多久？”），确认能承接上下文；点「新对话」后再次追问上一句，确认已清空旧会话上下文。
-4. **模型切换与诚实报错**：在顶部「对话模型」下拉框切换 `DeepSeek` 与 `本地 Codex`。未配置对应后端时应给出清晰大白话提示；若本机已安装并登录 `codex`，切换至 `本地 Codex` 后可连续两轮提问并复用同一持久会话。
-5. **未批准不自动执行**：让它“帮我打开某个文件夹”或“执行一个命令”，确认它只用文字回复说明没有权限/不会替你执行，电脑上不会弹出窗口或执行动作；若要执行工作区打开动作，仍需通过「待确认」页显式批准。
-6. **关窗保留会话与锁屏扣留**：发完问题或对话途中关闭 WinUI 窗口再重新打开，确认进程释放后重开仍能看到后台保留的对话；在「设置」中暂停记录或锁屏状态下尝试提问，确认不会绕过状态返回结果。
+| 刀 | 输入核对与接合 |
+| --- | --- |
+| 289 | 指定的 `/tmp/cyberspine-task289.bundle` 只指向基线。使用原交付目录 `/tmp/cyberspine-task289-delivery/cyberspine-task289.bundle` 中父提交为 `701be5b` 的 `2b4987b`。纳入原始对话正文、模板、Markdig 引用与锁文件。无冲突。squash 后文件树与原提交完全一致，落点为 `6637bf3`。 |
+| 286 | `git show 024385c` 对照 `/tmp/cyberspine-task286/HANDOFF.md` 的独立交接说明。bundle 内的 HANDOFF 是旧 273 文档。改动限于 WinUI 日志和关于页面、只读桥导出、托盘日志路径与文件检查复用、共享日志筛选与脱敏摘要及相关测试。共享筛选同步影响 GPUI 现有日志页。无冲突。`MainWindow.xaml` 自动合并，保留 289 的对话正文绑定并接入新导航和页面。暂存 diff 的稳定 patch ID 与原补丁一致，落点为 `7993bae`。 |
+| 291 | `d335bc8` 无文本冲突。项目文件自动保留 Markdig 引用并新增 `ResidentSha256`、`TraySha256`；`MainWindow.xaml.cs` 保留日志／关于导航并接入 291 启动和刷新；桥 `lib.rs` 保留 286 的 `diagnostics` 并接入 291 启动探测。零上下文 diff 的增删行与原补丁一致，原 291 交接文档替换为本页。设置页开机启动优先查找旧 `resident-image.txt` 的行为保留。落点是 `bundle/296`。 |
 
-## 已运行检查与未验证范围
+289 沿用锁定的 Markdig 1.6.0 做本地 Markdown 解析。原交接记录了 BSD-2-Clause 许可、持续维护状态，以及手写解析器与 WebView 排版两个备选。分发二进制时随包保留上游版权和许可通知。 [NuGet 包](https://www.nuget.org/packages/Markdig/1.6.0) · [上游发行记录](https://github.com/xoofx/markdig/releases/tag/1.6.0)
 
-以下检查均在 rebase 到 `origin/develop`（`b129546`）并完成最终代码编辑后于 Linux 主机运行并通过：
-- `cargo fmt --all -- --check`：通过。
-- `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`：零警告零错误通过。
-- `cargo test --workspace --offline --locked`：全部测试通过（包含 `cyberspine-topbrain` 对话单测与 mock `codex app-server` 持久会话及拒绝审批单测、`cyberspine-ipc` UI/MCP 权限隔离单测、`cyberspine-app` 真实活动注入与锁屏/暂停扣留单测）。
-- `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/usr/lib SQLITE3_INCLUDE_DIR=/usr/include cargo clippy --target x86_64-pc-windows-gnu -p cyberspine-ui-bridge -p cyberspine-topbrain -p cyberspine-ipc -p cyberspine-app --all-targets --offline --locked -- -D warnings`：Windows GNU 目标零警告零错误通过。
-- `/tmp/cyberspine-task272-sdk/dotnet build /tmp/cyberspine-task273-cs-check/ManagedCheck.csproj -c Release --no-restore`：用锁定的 Microsoft Windows App SDK 2.7.2 投影 DLL 编译 `App.xaml.cs`、`ResidentClient.cs`、`ResidentClient.Settings.cs`、`DisplayRows.cs`、`SettingsPage.xaml.cs`、`MainWindow.xaml.cs`，零警告零错误通过。
-- 实机本地进程协议验证：向本机 `codex app-server --listen stdio://`（`codex-cli 0.177.3`）实测 `initialize` / `initialized` / `thread/start` 握手，成功返回 `thread.id`。
+## Linux 验证
 
-未在 Linux 环境验证（留待 Windows 实机确认）：
-- Windows `XamlCompiler.exe` 对 `MainWindow.xaml` 的 XAML 编译、PRI/XBF 生成及 `CyberSpine.WinUI.exe` 完整链接（Linux 下无法执行 Windows XAML 编译器）。
-- Windows Named Pipe 跨进程端到端连通、`cyberspine_ui_bridge.dll` MSVC ABI 加载、实时 DeepSeek HTTPS 请求与 Windows 本机 `codex`（含 `.cmd` 启动）真实对话回复质量。
+Rust 1.100.1，.NET SDK 10.0.405。逐刀完成下列验证后才试合下一刀。日志与复跑脚本在 Linux 构建机的 `/tmp/Builds/Task296`，从待验 checkout 运行 `bash /tmp/Builds/Task296/check-stage.sh <阶段名>`。构建缓存和验证输出在仓库同级的 `Builds`；全新机器须先备齐锁定依赖。
 
-## 独立判断 / 异议
+- **逐刀 Rust 检查**。工作区与独立 tray manifest 均运行 `cargo fmt … -- --check`、锁定离线 Clippy 和 `cargo test … --locked --offline`。289 另验证 Markdown 的渲染与回退。286 工作区测试实际运行日志筛选、旧日志脱敏、关于 JSON 和输出缓冲边界。291 另用 Linux 上的进程／IPC 替身检查已有后台的复用分支、配套文件缺失与指纹不匹配、托盘启动参数，再实际执行 PowerShell 构建脚本并用构建工具替身核对配套文件、指纹参数与旧路径兼容。
+- **Clippy 基线差异**。严格 `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 在原样 `701be5b` 与 289 都因 `cyberspine-ui/src/shell.rs:437` 的 `focused` 未使用而失败。逐刀保留 `-D warnings`，将 `dead_code` 输出为可逐条对照的诊断（`--force-warn dead_code`）。基线也以相同参数跑完，诊断门禁按目标、文件、位置、诊断名和文本核对，另一个已知项是 `confirmed_flow` 中引用的 `confirmation/card/feed.rs:63` 的 `remove_acknowledged`。逐刀对照未出现新增诊断。独立 tray 的 Clippy 对直接目标使用 `-D warnings`，依赖仍可报告基线警告。
+- **Windows GNU**。对 app、IPC、桥及独立 tray 的 Windows 代码和测试目标运行 `cargo clippy --no-deps --target x86_64-pc-windows-gnu … --all-targets --locked --offline -- -D warnings`。用 `LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_LIB_DIR=/usr/lib SQLITE3_INCLUDE_DIR=/usr/include` 跑交叉类型检查。检查覆盖 Windows 条件编译，未链接或运行 GNU 程序。
+- **WinUI C#**。逐刀用锁定的 WinUI 2.7.2 投影、实际 Markdig 和从对应 XAML 提取的字段替身编译全部 C#，同时检查 Markdown 正文绑定、`Decide` 包装和 `DecideNative` 签名与调用、锁定包还原。289 的完整 WinUI 项目构建到原生 `XamlCompiler.exe` 时在 Linux 返回 `Exec format error`。最终组合重试得到相同结果，原生 XAML 和完整 Windows 构建留给真机。
+- **干净 clone**。先单独 clone `develop` 到 `/tmp/cyberspine-296-replay.MEy1Su`，从该 clone 验证并取 bundle，再从 `701be5b` 重放。Git 重放和同套 Linux 检查记录保存在 `/tmp/Builds/Task296/replay.log`、`replay-linux.log`、`replay-windows.log`、`replay-managed.log`。
 
-1. **非阻塞提交 + 350ms 轮询 vs 实时流式推送**：由于 `cyberspine-ipc` 目前采用“一连接一帧 + 每角色最多 2 个并发槽位（`fairness.rs` 强约束）”，直接在单个 `ask` 帧上等待模型 10~40 秒不仅容易挤压每 5 秒刷新的状态读取，也会在用户关窗重开时丢失正在生成的回复。因此本次选用“后台工作线程持久执行 + 350ms 状态轮询”，代价是回复以整段形式出现而非逐字流式滚动。若后续希望兼顾逐字打字感，建议为 UI 增加独立的流式订阅通道，而不是放宽 `fairness.rs` 的并发上限。
-2. **将「对话」置于 WinUI 首屏导航第一位**：为了让“对话框核心”一打开即用、减少点击路径，本次把「对话」放在导航首位并作为默认视图，「今日概览」顺延至第二项。如果晋宇更希望客户端默认先展示实时前台与统计卡片、需要说话时再点进「对话」，只需调换 `MainWindow.xaml` 中前两个 `NavigationViewItem` 顺序即可。
-3. **每轮附带实时观测快照与长会话开销**：为守住“不编造、随时引用最新应用与判断”的硬边界，每轮请求都会将此刻最新观测数据附在当轮用户输入之前发送给后端（DeepSeek 保留近 8 轮纯问答历史，Codex 复用同一持久 `threadId`）。在“先跑起来、不计较体积和能耗”的阶段这是最稳妥的做法，但长会话下每轮重复注入完整快照会累积 token 消耗；后续稳定后可改为仅注入“自上轮以来新增/变化的应用与判断增量”。
-4. **外部传输与本机环境耦合风险**：仓库既有的 DeepSeek HTTP 传输（`endpoint/curl.rs`）硬编码了 `--noproxy *` 并清除了子进程环境变量，若调试期在需要代理才能连通外网的环境使用 DeepSeek，会直接表现为“连不上”；而 Codex 后端则依赖用户侧预先完成登录（或环境中的 `OPENAI_API_KEY`）且 Windows npm 安装时以 `codex.cmd` 形式存在于 `PATH` 中，已对 `.cmd/.bat` 做 `cmd.exe /C` 适配但仍需在 Windows 上实机验证。
+Windows 真机待验。Linux 未验证原生 XAML、安装目录里的 MSVC DLL 实际加载、Windows 命名管道、桌面采集、窗口与托盘生命周期、焦点、DPI、主题和运行性能。此轮不执行工作区批准，门槛 2 批准执行半圈没有实机结论。
 
-## Git 与交付物
+## Windows 一轮验收（北京时间）
 
-- 分支：`feat/dialogue-core`（基于 `origin/develop` `b129546`，单笔 squash commit，身份 `winslght <winslght@users.noreply.github.com>`）。
-- Bundle：`/tmp/cyberspine-task273.bundle`（范围 `origin/develop..HEAD`，未推送远端）。
+先从各自入口退出旧 WinUI、托盘和常驻后台。手动删除旧构建目录 `..\Builds\WinUI3\resident-image.txt`，只删这一份旧路径配置，保留活动记录。设置页的「开机启动」会先读该文件，默认构建会保留已有文件。从仓库根目录用 PowerShell 7 执行 `./clients/CyberSpine.WinUI/build.ps1`，省略 `-ResidentImage` 和 `-Launch`。Rust 后台、托盘、桥和 WinUI 必须来自同一修订。脚本结束后确认 `..\Builds\WinUI3\resident-image.txt` 仍未出现。完整构建失败也按下列归因规则退回。
+
+| 步 | 怎么验与通过信号 | 不过退回 |
+| --- | --- | --- |
+| 1. 冷启动 | 确认旧进程已退出后，双击 `..\Builds\WinUI3\CyberSpine.WinUI.exe`。应出现托盘并显示后台已连接，无需手动启动 Rust。设置中前台、空闲开，屏幕、Wi-Fi、电源关。切换真实应用各停十几秒，从活动时间线核对应用和北京时间。 | 退 `701be5b`。若能确认只有 291 的启动路径有问题且 Markdown 正常，考前最多保 289。 |
+| 2. 关窗仍记 | 记下后台 PID，关 WinUI，确认前端进程退出。切换应用，再从托盘「打开状态窗口」重开，两次核对同一后台 PID，时间线应补出关窗时段。再把**托盘拉起的 WinUI** 单独关掉，确认托盘和后台仍在、继续记。 | 退 `701be5b`。若定位到 291 且 Markdown 正常，最多保 289。 |
+| 3. 暂停保持 | 设置里点「暂停记录」，等显示已暂停。关窗，切换应用，再双击打开，核对后台 PID 未变、仍暂停、暂停期无新增活动。点「恢复记录」后应重新出现真实活动。 | 退 `701be5b`。仅在证实问题来自 291 且 Markdown 正常时保 289。 |
+| 4. 托盘退出 | 保持双击打开的窗口，从托盘选「退出托盘」。确认图标和 Rust 后台干净退出，窗口显示断连。关窗再双击应能重启。再关掉双击打开的窗口，从托盘拉起一次 WinUI，选择「退出托盘」，分别记下 WinUI 和后台是否退出。托盘拉起的 WinUI 可能因进程 Job 一起关闭，这条路径必须实测并与双击路径分别记结果。后台遗留、关 WinUI 误停后台、重复再启失败或退出行为不符合验收预期，均记不过。 | 退 `701be5b`。若只坏在 291 且 Markdown 正常，最多保 289。 |
+| 5. Markdown、日志、关于 | 用现有已配置的对话后端问当天真实活动，要求用标题、列表和代码格式回复。核对回复排版和实际活动，发送前预览与已有详情能展开。去「日志」用真实启动和活动查看摘要，切换「全部／错误／判断／看到」，空分类有说明。去「关于」看客户端与实际加载的日志组件版本，后台版本无法确认时明确标示。页面和刷新过程无崩溃。顺手在当前缩放和深浅主题下检查焦点、可读性和翻页响应。 | Markdown 坏、归因不清或多处坏，退 `701be5b`。仅日志／关于归因到 286 且 289/291 通过，可剥掉 286 保 289 → 291。 |
+
+退版前先退出整套进程，切换到对应修订，整套重编。用 `git switch --detach 701be5b` 退基线，或用 `git switch --detach 6637bf3` 保 289。保 289 或退基线时恢复 [原版手动启动后台与显式 `-ResidentImage` 的构建方式](docs/winui3-client.md)，该文档要在相应修订下阅读。只有 286 单独失败时才从 `6637bf3` 套回这条待验线的最后一刀。已用临时 Git 索引验证 291 补丁能套回 289，且代码增删与原 291 一致。无需为备选提前建分支。执行后整套重编并复核受影响的真机路径。
+
+```bash
+set -o pipefail
+git switch --detach 6637bf3
+git diff --binary bundle/296^ bundle/296 -- . ':(exclude)HANDOFF.md' | git apply --index --3way
+```
+
+## 独立判断/异议
+
+- Linux 对照编译可发现合并时遗留的 C# 签名，Windows GNU 交叉检查可编译 Windows 条件下的 Rust 和测试代码。托盘 Job 的收尾、窗口再开和暂停保持，仍应以同一套 Windows 进程的真实行为判定。
+- 286 更新共享筛选，同时给 WinUI 只读日志摘要入口。考前只有一轮真机，先判断第 1–4 步是否可用。只有第 5 步能把问题明确缩到 286，才有依据保 289 → 291。

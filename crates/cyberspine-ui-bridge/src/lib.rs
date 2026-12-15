@@ -15,7 +15,9 @@ use std::time::Duration;
 use cyberspine_ipc::today::{
     ActivityChangeKind, ActivitySegment, AppTotal, ForegroundSpan, TodayActivity,
 };
-use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
+use cyberspine_ipc::windows::{
+    Client, read_ui_token, resident_image_verifier, ui_publication_in_use,
+};
 use cyberspine_ipc::{ControlState, JudgementRound, PendingReviewItem, Role};
 use cyberspine_ui::situation::SituationView;
 use overview::OverviewCards;
@@ -113,22 +115,62 @@ fn parse_resident_image(text: &str) -> io::Result<PathBuf> {
 }
 
 fn resident_image() -> io::Result<PathBuf> {
-    let config = std::env::current_exe()?.with_file_name("resident-image.txt");
+    let window = std::env::current_exe()?;
+    let file = match File::open(window.with_file_name("resident-image.txt")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return sibling_resident(window),
+        Err(error) => return Err(error),
+    };
     let mut path = String::new();
-    File::open(config)?
-        .take(MAX_CONFIG + 1)
-        .read_to_string(&mut path)?;
+    file.take(MAX_CONFIG + 1).read_to_string(&mut path)?;
     if path.len() as u64 > MAX_CONFIG {
         return Err(io::ErrorKind::InvalidData.into());
     }
     parse_resident_image(&path)
 }
 
+fn sibling_resident(window: PathBuf) -> io::Result<PathBuf> {
+    let image = window.with_file_name("cyberspine.exe");
+    parse_resident_image(image.to_str().ok_or(io::ErrorKind::InvalidInput)?)
+}
+
 fn ui_client(image: PathBuf) -> Option<Client> {
+    let sibling = sibling_resident(std::env::current_exe().ok()?)
+        .ok()
+        .filter(|sibling| sibling != &image)
+        .and_then(|sibling| resident_image_verifier(sibling).ok());
     let verify = resident_image_verifier(image).ok()?;
     // Rediscover the current UI token on each request, including after a restart.
     let token = read_ui_token().ok()?;
-    Some(Client::open_pipe(Role::Ui, token, verify))
+    Some(Client::open_pipe(Role::Ui, token, move |pipe: &File| {
+        verify(pipe).or_else(|error| sibling.as_ref().map_or(Err(error), |verify| verify(pipe)))
+    }))
+}
+
+/// Startup status: 0 = no ready reply/owner, 1 = ready, 2 = owner seen,
+/// -1 = discovery error, -2 = invalid install path or image configuration.
+/// Pass check_owner=0 to wait for readiness without opening the ownership lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn cyberspine_startup_status_v1(check_owner: u32) -> i32 {
+    std::panic::catch_unwind(|| {
+        let Ok(image) = resident_image() else {
+            return -2;
+        };
+        if ui_client(image)
+            .is_some_and(|client| client.with_frame_timeout(Duration::from_secs(1)).probe())
+        {
+            return 1;
+        }
+        if check_owner == 0 {
+            return 0;
+        }
+        match ui_publication_in_use() {
+            Ok(false) => 0,
+            Ok(true) => 2,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
 }
 
 fn read_snapshot(image: PathBuf) -> Snapshot {
@@ -237,6 +279,15 @@ unsafe fn write_json<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_resident_uses_the_windows_executable_directory() {
+        assert_eq!(
+            sibling_resident(PathBuf::from(r"C:\Test App\CyberSpine.WinUI.exe")).unwrap(),
+            PathBuf::from(r"C:\Test App\cyberspine.exe")
+        );
+        assert!(sibling_resident(PathBuf::from(r"\\host\share\CyberSpine.WinUI.exe")).is_err());
+    }
 
     #[test]
     fn local_configuration_requires_an_absolute_drive_path_and_resident_name() {

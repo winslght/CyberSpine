@@ -7,7 +7,8 @@ namespace CyberSpine.WinUI;
 internal sealed record ControlRevision(int[] Instance, ulong Generation);
 internal sealed record ControlReading(ControlRevision? Revision, string State);
 internal sealed record RecordingCommand(string Target, ControlRevision Revision);
-internal sealed record RecordingReply(uint Version, ControlReading? Control, string? Notice);
+internal sealed record SensorSettings(bool? Foreground, bool? Idle, bool? Wifi, bool? Power, bool? Screen);
+internal sealed record RecordingReply(uint Version, ControlReading? Control, string? Notice, SensorSettings? Sensors);
 internal sealed record AutostartReply(uint Version, string State, string? Notice,
     StartupOperation? Retry, string? RetryNotice);
 internal sealed record SettingsResult<T>(T? Data, string? Error) where T : class;

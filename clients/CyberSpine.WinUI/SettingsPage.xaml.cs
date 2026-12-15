@@ -8,6 +8,7 @@ public sealed partial class SettingsPage : UserControl
 {
     private readonly DispatcherQueueTimer timer;
     private bool active;
+    private string? startupError;
     private bool writing;
     private Task<SettingsSnapshot>? reading;
     private RecordingCommand? recordingAction;
@@ -44,10 +45,22 @@ public sealed partial class SettingsPage : UserControl
         RenderRecording(null);
         RenderAutostart(null);
         SetText(RecordingStatus, "正在读取");
+        SetText(SensorStatus, "正在读取采集设置");
         SetText(AutostartStatus, "正在读取");
         SetText(TrayWindowStatus, "正在读取");
         timer.Start();
         await RefreshAsync();
+    }
+
+    internal void SetStartupError(string? error)
+    {
+        startupError = error;
+        if (active && error is not null && SettingsConnection.IsOpen)
+        {
+            SettingsConnection.Title = "后台未连接";
+            SettingsConnection.Message = error;
+            SettingsConnection.Severity = InfoBarSeverity.Warning;
+        }
     }
 
     private async Task RefreshAsync()
@@ -139,11 +152,14 @@ public sealed partial class SettingsPage : UserControl
         if (disconnected)
         {
             SettingsConnection.Title = "后台未连接";
-            SettingsConnection.Message = snapshot.Recording.Error ?? "请确认后台正在运行。";
+            SettingsConnection.Message = startupError ?? snapshot.Recording.Error ?? "请确认后台正在运行。";
             SettingsConnection.Severity = InfoBarSeverity.Warning;
         }
 
         RenderRecording(control);
+        var sensors = snapshot.Recording.Data?.Sensors;
+        SetText(SensorStatus, $"采集设置 · 前台应用{SensorSetting(sensors?.Foreground)} · 空闲{SensorSetting(sensors?.Idle)} · " +
+            $"Wi-Fi {SensorSetting(sensors?.Wifi)} · 电源{SensorSetting(sensors?.Power)} · 屏幕{SensorSetting(sensors?.Screen)}");
         RenderAutostart(snapshot.Autostart);
         SetText(TrayWindowStatus, snapshot.TrayWindow switch
         {
@@ -156,6 +172,13 @@ public sealed partial class SettingsPage : UserControl
             _ => "读不到托盘的选择。请确认新版托盘正在运行。",
         });
     }
+
+    private static string SensorSetting(bool? enabled) => enabled switch
+    {
+        true => "已开启",
+        false => "已关闭",
+        null => "状态待确认",
+    };
 
     private void RenderRecording(ControlReading? control)
     {

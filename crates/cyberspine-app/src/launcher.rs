@@ -434,6 +434,11 @@ mod tests {
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
         assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
         assert!(!parsed.sense_screen);
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--sense-wifi" | "--sense-power"))
+        );
     }
 
     #[test]

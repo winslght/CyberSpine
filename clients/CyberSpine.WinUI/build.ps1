@@ -1,6 +1,5 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)]
     [string] $ResidentImage,
     [string] $DotNet = 'dotnet',
     [switch] $Launch
@@ -11,25 +10,39 @@ $repo = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $project = Join-Path $PSScriptRoot 'CyberSpine.WinUI.csproj'
 $builds = Join-Path (Split-Path -Parent $repo) 'Builds'
 $output = Join-Path $builds 'WinUI3'
-$bridgeBuild = Join-Path $builds 'Cache/WinUI3Bridge'
+$rustBuild = Join-Path $builds 'Cache/WinUI3Rust'
 $dotnetArtifacts = Join-Path $builds 'Cache/DotNet'
-$resident = Get-Item -LiteralPath $ResidentImage
-if ($resident.PSIsContainer -or $resident.Name -cne 'cyberspine.exe' -or
-    $resident.FullName -notmatch '^[A-Za-z]:\\') {
-    throw 'Specify the full executable path of the trusted local Rust resident.'
+
+$legacyResident = $null
+if ($PSBoundParameters.ContainsKey('ResidentImage')) {
+    $legacyResident = Get-Item -LiteralPath $ResidentImage
+    if ($legacyResident.PSIsContainer -or $legacyResident.Name -cne 'cyberspine.exe' -or
+        $legacyResident.FullName -notmatch '^[A-Za-z]:\\') {
+        throw 'Specify the full executable path of the trusted local Rust resident.'
+    }
 }
 
 Push-Location -LiteralPath $repo
 try {
-    cargo build --locked --release -p cyberspine-ui-bridge --target x86_64-pc-windows-msvc --target-dir $bridgeBuild
-    if ($LASTEXITCODE) { throw 'Rust bridge build failed.' }
+    cargo build --locked --release -p cyberspine-app -p cyberspine-ui-bridge --target x86_64-pc-windows-msvc --target-dir $rustBuild
+    if ($LASTEXITCODE) { throw 'Rust resident or bridge build failed.' }
+    cargo build --locked --release --manifest-path crates/cyberspine-tray/Cargo.toml --target x86_64-pc-windows-msvc --target-dir $rustBuild
+    if ($LASTEXITCODE) { throw 'Rust tray build failed.' }
 
-    & $DotNet build $project -c Release -p:Platform=x64 -p:RestoreLockedMode=true --artifacts-path $dotnetArtifacts -o $output
+    $rustOutput = Join-Path $rustBuild 'x86_64-pc-windows-msvc/release'
+    $resident = Join-Path $rustOutput 'cyberspine.exe'
+    $tray = Join-Path $rustOutput 'cyberspine-tray.exe'
+    $residentHash = (Get-FileHash -LiteralPath $resident -Algorithm SHA256).Hash
+    $trayHash = (Get-FileHash -LiteralPath $tray -Algorithm SHA256).Hash
+
+    & $DotNet build $project -c Release -p:Platform=x64 -p:RestoreLockedMode=true "-p:ResidentSha256=$residentHash" "-p:TraySha256=$trayHash" --artifacts-path $dotnetArtifacts -o $output
     if ($LASTEXITCODE) { throw 'WinUI build failed.' }
 
-    $bridgeDll = Join-Path $bridgeBuild 'x86_64-pc-windows-msvc/release/cyberspine_ui_bridge.dll'
-    Copy-Item -LiteralPath $bridgeDll -Destination $output
-    Set-Content -LiteralPath (Join-Path $output 'resident-image.txt') -Value $resident.FullName -Encoding utf8NoBOM
+    $bridgeDll = Join-Path $rustOutput 'cyberspine_ui_bridge.dll'
+    Copy-Item -LiteralPath $bridgeDll, $resident, $tray -Destination $output
+    if ($null -ne $legacyResident) {
+        Set-Content -LiteralPath (Join-Path $output 'resident-image.txt') -Value $legacyResident.FullName -Encoding utf8NoBOM
+    }
     $exe = Join-Path $output 'CyberSpine.WinUI.exe'
     Write-Output $exe
     if ($Launch) { Start-Process -FilePath $exe }

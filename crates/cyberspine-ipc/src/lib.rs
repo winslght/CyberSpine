@@ -1313,6 +1313,12 @@ impl<C: Connector> ReadClient<C> {
         }
     }
 
+    /// UI settings only need the configuration, so discard any observation.
+    pub fn screen_enabled(&self) -> Option<bool> {
+        self.screen_status()
+            .map(|status| !matches!(status, ScreenStatus::Disabled))
+    }
+
     /// Ui-role read of the locally collected screen summary.
     pub fn screen_status(&self) -> Option<ScreenStatus> {
         if self.role != Role::Ui {

@@ -5,7 +5,9 @@ pub use crate::pipe::BindPipeError;
 mod approval_context;
 mod discovery;
 mod verifier;
-pub use discovery::{PublishedUiToken, current_user_sid, publish_ui_token, read_ui_token};
+pub use discovery::{
+    PublishedUiToken, current_user_sid, publish_ui_token, read_ui_token, ui_publication_in_use,
+};
 use std::{
     cell::Cell,
     fs::{File, OpenOptions},

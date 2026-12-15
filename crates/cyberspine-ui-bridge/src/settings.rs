@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use cyberspine_ipc::today::LiveSensors;
 use cyberspine_ipc::{
     ControlRejectReason, ControlReply, ControlRequest, ControlRevision, ControlStatus,
     ControlTarget,
@@ -32,9 +33,34 @@ struct RecordingCommand {
 }
 
 #[derive(Serialize)]
+struct SensorSettings {
+    foreground: Option<bool>,
+    idle: Option<bool>,
+    wifi: Option<bool>,
+    power: Option<bool>,
+    screen: Option<bool>,
+}
+
+impl SensorSettings {
+    fn read(client: &cyberspine_ipc::windows::Client) -> Self {
+        let overview = client.overview_activity();
+        let live = overview.as_ref().and_then(|overview| overview.sensors);
+        let setting = |select: fn(LiveSensors) -> bool| live.map(select);
+        Self {
+            foreground: overview.map(|overview| overview.foreground_enabled),
+            idle: setting(|sensors| sensors.idle_enabled),
+            wifi: setting(|sensors| sensors.wifi_enabled),
+            power: setting(|sensors| sensors.power_enabled),
+            screen: client.screen_enabled(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct RecordingReply {
     version: u32,
     control: Option<ControlStatus>,
+    sensors: Option<SensorSettings>,
     reply: Option<ControlReply>,
     notice: Option<&'static str>,
 }
@@ -55,6 +81,7 @@ fn recording_reply(
     RecordingReply {
         version: 1,
         control,
+        sensors: None,
         reply,
         notice: match reply {
             Some(ControlReply::Rejected(ControlRejectReason::Stale)) => {
@@ -101,11 +128,15 @@ pub unsafe extern "C" fn cyberspine_control_v1(
             let image = resident_image().map_err(|_| -2)?;
             let client =
                 ui_client(image).map(|client| client.with_frame_timeout(Duration::from_secs(1)));
-            Ok(recording_reply(
+            let mut reply = recording_reply(
                 request,
                 |request| client.as_ref()?.set_control_target(request),
                 || client.as_ref()?.control_status(),
-            ))
+            );
+            if reply.control.is_some() {
+                reply.sensors = client.as_ref().map(SensorSettings::read);
+            }
+            Ok(reply)
         })
     }
 }

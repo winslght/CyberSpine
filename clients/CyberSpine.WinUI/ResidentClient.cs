@@ -72,6 +72,22 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadNative(byte* output, uint capacity);
 
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_startup_status_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int StartupStatusNative(uint checkOwner);
+
+    internal static ResidentStartupStatus StartupStatus(bool checkOwner)
+    {
+        try
+        {
+            return (ResidentStartupStatus)StartupStatusNative(checkOwner ? 1u : 0u);
+        }
+        catch (Exception error) when (BridgeError(error))
+        {
+            return ResidentStartupStatus.BridgeUnavailable;
+        }
+    }
+
     [LibraryImport(Bridge, EntryPoint = "cyberspine_decide_v2")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int DecideNative(ulong idLow, ulong idHigh, ReviewDecision decision, ulong window,
@@ -114,7 +130,7 @@ internal static partial class ResidentClient
                 length = ReadNative(address, (uint)payload.Length);
 
             if (length == -2)
-                return new(null, "缺少后台路径。请用启动脚本指定正在运行的后台。");
+                return new(null, "找不到配套后台的位置。请把整套程序放在本机磁盘后重开。");
             if (length <= 0 || length > payload.Length)
                 return new(null, "暂时无法读取后台数据。");
 

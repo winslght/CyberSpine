@@ -20,6 +20,8 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherQueueTimer timer;
     private readonly DispatcherQueueTimer dialogueTimer;
     private readonly CancellationTokenSource lifetime = new();
+    private bool startingResident = true;
+    private string? startupError;
     private readonly CancellationToken closing;
     private int failures;
     private bool refreshing;
@@ -72,6 +74,23 @@ public sealed partial class MainWindow : Window
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
         Root.Loaded -= OnLoaded;
+        if (closing.IsCancellationRequested)
+            return;
+
+        Connection.Title = "正在连接或启动后台";
+        RefreshButton.IsEnabled = false;
+        startupError = await Task.Run(() => ResidentStartup.EnsureAvailableAsync(closing));
+        if (closing.IsCancellationRequested)
+            return;
+
+        startingResident = false;
+        if (startupError is not null)
+        {
+            Connection.Title = "后台未连接";
+            Connection.Message = startupError;
+            Connection.Severity = InfoBarSeverity.Warning;
+            Settings.SetStartupError(startupError);
+        }
         await RefreshAsync();
     }
 
@@ -99,7 +118,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RefreshAsync(PendingReview? review = null, ReviewDecision decision = default)
     {
-        if (refreshing || closing.IsCancellationRequested)
+        if (startingResident || refreshing || closing.IsCancellationRequested)
             return;
 
         // One worker at a time. A closed window discards its last response.
@@ -128,7 +147,12 @@ public sealed partial class MainWindow : Window
                 return;
 
             var result = await snapshotTask;
-            Render(result);
+            if (result.Data is { Connected: true } && startupError is not null)
+            {
+                startupError = null;
+                Settings.SetStartupError(null);
+            }
+            Render(startupError is null ? result : result with { Error = startupError });
             if (revision == dialogueRevision && !dialogueCommandInFlight)
                 RenderDialogue(await dialogueTask);
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);

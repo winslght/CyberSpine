@@ -17,6 +17,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
+  <ItemGroup Condition="'$(ResidentSha256)' != ''">
+    <AssemblyMetadata Include="ResidentSha256" Value="$(ResidentSha256)" />
+    <AssemblyMetadata Include="TraySha256" Value="$(TraySha256)" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Markdig" Version="[1.6.0]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="[2.7.2]" />

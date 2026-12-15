@@ -13,7 +13,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
         Authorization::{
@@ -321,6 +321,30 @@ pub fn read_ui_token() -> io::Result<Token> {
         OPEN_EXISTING,
     )?;
     provisioning::read_token(file)
+}
+
+/// Check for an owner of the per-user publication lock without creating files.
+/// An occupied lock means a launcher should wait. Only a pipe reply means ready.
+pub fn ui_publication_in_use() -> io::Result<bool> {
+    let discovery = match Discovery::open(false) {
+        Ok(discovery) => discovery,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // This is only an occupancy hint. Release the read handle immediately so
+    // the publisher can take its exclusive lock and validate the file itself.
+    match open_object(
+        &discovery.path.join(LOCK_FILE),
+        FILE_GENERIC_READ,
+        READ_SNAPSHOT | FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+        None,
+    ) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
