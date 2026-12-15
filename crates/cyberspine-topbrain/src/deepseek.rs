@@ -18,6 +18,24 @@ pub const PATH: &str = "/chat/completions";
 pub const MODEL: &str = "deepseek-flash";
 pub const API_KEY_ENV: &str = "DEEPSEEK_API_KEY";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiKeyStatus {
+    Missing,
+    InvalidFormat,
+    FormatAccepted,
+}
+
+/// Check the process environment with the same format rules as a DeepSeek request.
+/// Returns only the status and does not contact DeepSeek.
+pub fn api_key_status() -> ApiKeyStatus {
+    match env::var(API_KEY_ENV) {
+        Err(env::VarError::NotPresent) => ApiKeyStatus::Missing,
+        Ok(key) if key.is_empty() => ApiKeyStatus::Missing,
+        Ok(key) if valid_bearer(&key) => ApiKeyStatus::FormatAccepted,
+        _ => ApiKeyStatus::InvalidFormat,
+    }
+}
+
 /// The fixed route the resident must bind to its DeepSeek provider ID.
 pub fn origin() -> Origin {
     let host = BASE_URL.strip_prefix("https://").expect("HTTPS profile");

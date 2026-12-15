@@ -48,8 +48,9 @@ use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
     sensor_permissions::{SensorOptIn, SensorPermissionRegistry},
 };
+use cyberspine_topbrain::deepseek::{self, ApiKeyStatus};
 use std::{
-    io::{Write, stderr},
+    io::{Write, stderr, stdout},
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -1098,6 +1099,18 @@ where
                 selected.idle,
                 sense_screen,
                 permission_status(&permissions)
+            );
+            let key_status = match deepseek::api_key_status() {
+                ApiKeyStatus::Missing => "未配置（未设置或为空）",
+                ApiKeyStatus::InvalidFormat => "格式无效，不能用于请求",
+                ApiKeyStatus::FormatAccepted => "已配置，格式通过（启动时只查格式）",
+            };
+            let _ = writeln!(
+                stdout().lock(),
+                "DeepSeek 密钥（环境变量 {}）：{key_status}。后台读取和发送密钥时不会把值写进日志或文件。\
+                 发请求时通过输入管道交给 curl，由它通过 HTTPS 发给 DeepSeek 验证身份。\
+                 curl 和 Codex 都不继承这个变量。打开工作目录时，Windows 是否会把变量传给其他进程尚未验证。",
+                deepseek::API_KEY_ENV
             );
             (|| {
                 while !stopping() && !listener.is_finished() {
