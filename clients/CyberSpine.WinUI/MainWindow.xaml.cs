@@ -12,9 +12,9 @@ public sealed partial class MainWindow : Window
 {
     private static readonly DialogueBackendOption[] BackendOptions =
     [
-        new("自动（优先 DeepSeek）", "auto"),
+        new("自动（使用 DeepSeek）", "auto"),
         new("DeepSeek", "deepseek"),
-        new("Codex（本机转交）", "codex"),
+        new("按需要查记录（试用）", "codex"),
     ];
 
     private readonly DispatcherQueueTimer timer;
@@ -322,7 +322,7 @@ public sealed partial class MainWindow : Window
     private static string Destination(string? backend) => backend switch
     {
         "deepseek" => "发往 DeepSeek 云端（api.deepseek.com）",
-        "codex" => "交给本机 Codex，再由它联网请求回答",
+        "codex" => "发往查记录模式配置的模型服务（由本机转交）",
         _ => "当前没有可用的对话服务",
     };
 
@@ -346,6 +346,8 @@ public sealed partial class MainWindow : Window
     {
         var status = details.Delivery switch
         {
+            "preview" when details.Backend == "codex" =>
+                "先发送本句。模型需要查记录时，后台才按请求读取、检查并发送相应内容。",
             "preview" => "发送时会重新读取记录并检查内容。",
             "pending" => "这轮还在处理，稍后重新展开查看。",
             "not_configured" => "所选服务还没配置，消息和记录都不会发出。",
@@ -356,25 +358,31 @@ public sealed partial class MainWindow : Window
             "not_sent" => "这轮的消息和记录没有交给对话服务。",
             "unconfirmed" => "已尝试交给对话服务，未确认对方收到。",
             "answered" => "对话服务已回复。",
-            "withheld" => "对话服务已回复，记录详情和回复已扣留。",
+            "withheld" => "这轮的记录详情和回复已扣留。",
             _ => "暂时无法确认发送状态。",
         };
         var lines = new List<string>();
         if (details.Backend is not null)
             lines.Add(Destination(details.Backend));
         lines.Add(status);
+        if (details.Backend == "codex" && (details.Delivery is "preview" or "answered" or "unconfirmed"))
+            lines.Add("同一段对话可能会沿用之前已发送的内容。");
         if (details.Activity is null)
+        {
+            if (details.Backend == "codex" && details.Delivery == "answered")
+                lines.Add("本轮没有交给模型的本机记录。");
             return string.Join("\n", lines);
+        }
 
         lines.Add(details.Backend == "codex"
-            ? "本轮附带本句。Codex 可能沿用它自己的对话记录。"
+            ? "下面是这轮按需要查询并交给本机对话服务的内容。"
             : preview
                 ? $"发送时会附带本句和最多 {details.HistoryMessages} 条最近的对话消息。太长时会从最早的消息开始省略。"
                 : $"这轮请求附带本句和最近 {details.HistoryMessages} 条对话消息。");
         if (details.OmittedHistoryMessages > 0)
             lines.Add($"有 {details.OmittedHistoryMessages} 条更早的对话消息因长度限制没附带。");
         if (details.FilteredLines > 0)
-            lines.Add($"有 {details.FilteredLines} 行内容因隐私检查没附带。");
+            lines.Add($"因隐私检查省略了 {details.FilteredLines} 行。");
         if (details.Limited)
             lines.Add("有些记录超出这轮的附带范围。");
         lines.Add("记录里不附带窗口标题、键盘记录、剪贴板内容或截图。");

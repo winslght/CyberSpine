@@ -98,17 +98,34 @@ impl SessionContext {
     }
 }
 
+#[derive(Clone)]
+pub struct AskScope {
+    controller: Arc<()>,
+    epoch: Arc<()>,
+    session_epoch: u64,
+}
+
+impl PartialEq for AskScope {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.controller, &other.controller)
+            && Arc::ptr_eq(&self.epoch, &other.epoch)
+            && self.session_epoch == other.session_epoch
+    }
+}
+
 pub struct AskTicket {
     stamp: generation::Stamp,
     taint: TaintSet,
     id: u64,
-    controller: Arc<()>,
-    epoch: Arc<()>,
-    session_epoch: u64,
+    scope: AskScope,
     issued_at_ms: i64,
 }
 
 impl AskTicket {
+    pub fn scope(&self) -> AskScope {
+        self.scope.clone()
+    }
+
     pub fn allows_text(&self, text: &str) -> bool {
         self.taint
             .with_gate(|gate| gate.check_text(text) == Verdict::Allow)
@@ -555,11 +572,27 @@ impl<A: AuditSink> ResidentController<A> {
             stamp: self.generations.capture(),
             taint,
             id,
+            scope: self.ask_scope(context),
+            issued_at_ms: clock.unix_ms,
+        })
+    }
+
+    fn ask_scope(&self, context: SessionContext) -> AskScope {
+        AskScope {
             controller: Arc::clone(&self.ask_controller),
             epoch: Arc::clone(&self.ask_epoch),
             session_epoch: context.epoch,
-            issued_at_ms: clock.unix_ms,
-        })
+        }
+    }
+
+    /// Revalidate an active Ask before handing another local record to its backend.
+    pub fn recheck_ask(&self, clock: Clock, context: SessionContext, ticket: &AskTicket) -> bool {
+        self.policy.state() == State::Running
+            && context.session == Session::Unlocked
+            && ticket.scope == self.ask_scope(context)
+            && self.ask_active.is_some_and(|(id, _)| id == ticket.id)
+            && clock.unix_ms.saturating_sub(ticket.issued_at_ms) <= ASK_TICKET_TTL_MS
+            && self.generations.current(&ticket.stamp)
     }
 
     fn audit_ask_denial(&mut self, clock: Clock) {
@@ -597,18 +630,10 @@ impl<A: AuditSink> ResidentController<A> {
         outcome: &'static str,
     ) -> Result<(), Error> {
         self.apply(clock, Command::Tick);
-        let slot_matches = self.ask_active.is_some_and(|(id, _)| id == ticket.id);
-        if slot_matches {
+        let admitted = self.recheck_ask(clock, context, &ticket);
+        if self.ask_active.is_some_and(|(id, _)| id == ticket.id) {
             self.ask_active = None;
         }
-        let admitted = self.policy.state() == State::Running
-            && context.session == Session::Unlocked
-            && context.epoch == ticket.session_epoch
-            && Arc::ptr_eq(&self.ask_controller, &ticket.controller)
-            && Arc::ptr_eq(&self.ask_epoch, &ticket.epoch)
-            && slot_matches
-            && clock.unix_ms.saturating_sub(ticket.issued_at_ms) <= ASK_TICKET_TTL_MS
-            && self.generations.current(&ticket.stamp);
         let action = match (admitted, outcome) {
             (false, _) => "ask_stale",
             (true, "answered") => "ask_answered",

@@ -48,7 +48,7 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
     private static string BackendLabel(string? backend) => backend switch
     {
         "deepseek" => "CyberSpine（DeepSeek）",
-        "codex" => "CyberSpine（Codex）",
+        "codex" => "CyberSpine",
         _ => "CyberSpine",
     };
 }
