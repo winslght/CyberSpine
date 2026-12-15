@@ -52,6 +52,8 @@ Fact -> Hypothesis -> Proposal -> Approval -> ActionResult
 
 ## Development workflow
 
+- Keep Windows packages and build caches in `Builds` beside the repository.
+
 - `develop` is the development mainline. Feature branches start from it.
 - Research before choosing a protocol, dependency, Windows API, or storage
   format. Prefer a small spike with evidence over a large speculative design.

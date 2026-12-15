@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$builds = Join-Path (Split-Path -Parent $root) 'Builds'
 $target = 'x86_64-pc-windows-msvc'
 $artifacts = @(
     @{ Manifest = 'Cargo.toml'; Package = 'cyberspine-app'; Binary = 'cyberspine'; Features = @('--features', 'desktop-entry') }
@@ -101,7 +102,7 @@ $revision = git -C $root rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the build revision.' }
 $commit = git -C $root rev-parse --short=12 $revision
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the short build revision.' }
-$build = Join-Path $root "target/gate1/$commit"
+$build = Join-Path $builds "Cache/Gate1/$commit"
 $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     # Link the C runtime into the package. The PC that opens it needs no build environment.
@@ -130,7 +131,7 @@ if ($LASTEXITCODE -ne 0 -or $status) { throw 'Tracked files changed during the b
 Write-Host "[4/4] Staging and verifying binaries for $commit"
 $now = [DateTime]::UtcNow
 $stamp = $now.ToString('yyyyMMddTHHmmssfffffffZ', [Globalization.CultureInfo]::InvariantCulture)
-$distRoot = Join-Path $root 'dist'
+$distRoot = $builds
 $dist = Join-Path $distRoot "CyberSpine-$commit-$stamp"
 $stage = Join-Path $distRoot ".staging-$([Guid]::NewGuid().ToString('N'))"
 [void][IO.Directory]::CreateDirectory($stage)

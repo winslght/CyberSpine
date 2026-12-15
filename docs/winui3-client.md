@@ -20,7 +20,7 @@ $resident = (Resolve-Path -LiteralPath '.\target\release\cyberspine.exe').Path
 ./clients/CyberSpine.WinUI/build.ps1 -ResidentImage $resident -Launch
 ```
 
-SDK 若在工作树中便携安装，将其完整路径传给 `-DotNet`。构建输出在 `target/winui3`，其中的 `CyberSpine.WinUI.exe` 可以直接启动。保留同目录的 DLL、PRI、XBF 和 `resident-image.txt`。构建脚本使用 `dotnet build` 的完整输出，普通 `dotnet publish` 在本机验证中漏掉了本项目的 PRI/XBF。
+SDK 若在工作树中便携安装，将其完整路径传给 `-DotNet`。构建输出在仓库同级的 `Builds/WinUI3`，其中的 `CyberSpine.WinUI.exe` 可以直接启动。保留同目录的 DLL、PRI、XBF 和 `resident-image.txt`。构建中间文件放在 `Builds/Cache`。构建脚本使用 `dotnet build` 的完整输出，普通 `dotnet publish` 在本机验证中漏掉了本项目的 PRI/XBF。
 
 ## 数据与边界
 
