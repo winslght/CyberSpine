@@ -81,7 +81,7 @@ pub(super) struct Options {
     resume_workspace_app: Option<String>,
     resume_workspaces: Vec<WorkspaceBinding>,
     deepseek_approval: Option<Availability>,
-    judgement_approval: Option<Availability>,
+    judgement_approval: Option<judgement::LaunchApproval>,
 }
 
 enum BindError {
@@ -191,21 +191,33 @@ impl Options {
                         },
                     });
                 }
-                "--approve-deepseek-brief" | "--approve-deepseek-judgement"
+                "--approve-deepseek-brief"
+                | "--approve-deepseek-judgement"
+                | "--approve-deepseek-judgement-for"
                     if windows
                         && options.deepseek_approval.is_none()
                         && options.judgement_approval.is_none() =>
                 {
+                    let app = if arg == "--approve-deepseek-judgement-for" {
+                        let app = args.next()?;
+                        if !resume::valid_app(app) {
+                            return None;
+                        }
+                        Some(app.clone())
+                    } else {
+                        None
+                    };
                     let availability = match args.next()?.as_str() {
                         "observed" => Availability::Observed,
                         "temporarily_unavailable" => Availability::TemporarilyUnavailable,
                         "unavailable" => Availability::Unavailable,
                         _ => return None,
                     };
-                    if arg == "--approve-deepseek-judgement" {
-                        options.judgement_approval = Some(availability);
-                    } else {
+                    if arg == "--approve-deepseek-brief" {
                         options.deepseek_approval = Some(availability);
+                    } else {
+                        options.judgement_approval =
+                            Some(judgement::LaunchApproval { availability, app });
                     }
                 }
                 "--sense-foreground" if windows => options.foreground = Some(true),
@@ -221,6 +233,17 @@ impl Options {
                 }
                 _ => return None,
             }
+        }
+        let scoped_judgement = options
+            .judgement_approval
+            .as_ref()
+            .is_some_and(|approval| approval.app.is_some());
+        if scoped_judgement
+            && (options.workspaces.len() != 1
+                || options.foreground == Some(false)
+                || options.idle == Some(false))
+        {
+            return None;
         }
         let legacy_resume = options.resume_workspace_app.is_some();
         let mapped_resume = !options.resume_workspaces.is_empty();
@@ -910,6 +933,7 @@ where
     let observe = || Some((clock()?, session()));
     let provider =
         ResidentController::read_running_provider_with_approvals(&host, approvals, observe)?;
+    let judgement_mode = judgement_approval.is_some();
     let mut runtime = DesktopLoop {
         detector: TransitionDetector::default(),
         dispatcher: top_brain::Dispatcher::new(deepseek_approval),
@@ -1006,7 +1030,7 @@ where
                                     power_enabled: signals.power.is_some(),
                                 },
                             );
-                            let poll = if judgement_approval.is_some() {
+                            let poll = if judgement_mode {
                                 poll_for_judgement(
                                     host,
                                     now,
@@ -1128,7 +1152,7 @@ enum DesktopWork {
 struct DesktopLoop {
     detector: TransitionDetector,
     dispatcher: top_brain::Dispatcher,
-    judgement_approval: Option<Option<Availability>>,
+    judgement_approval: Option<Option<judgement::LaunchApproval>>,
     activity: Arc<Mutex<Activity>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     revision: ControlRevision,
@@ -1176,7 +1200,10 @@ impl DesktopLoop {
             now,
             tick,
             &mut gate,
-            judgement::approval_pending(self.judgement_approval.flatten(), tick),
+            judgement::approval_pending(
+                self.judgement_approval.as_ref().and_then(Option::as_ref),
+                tick,
+            ),
         )?;
         if let Some(approval) = &mut self.judgement_approval {
             let Some(reviews) = &self.reviews else {
@@ -2594,21 +2621,29 @@ mod tests {
         #[test]
         fn gate2_foreground_judgement_correlates_card_and_receipt_across_restart() {
             use crate::desktop_resident::{
-                Control, DesktopLoop, DesktopWork, judgement::LocalDecision, poll_for_judgement,
+                Control, DesktopLoop, DesktopWork,
+                judgement::{LaunchApproval, LocalDecision},
+                poll_for_judgement,
             };
             use cyberspine_core::Availability;
             use cyberspine_ipc::{JudgementOutcome as Outcome, LocalVerdict};
             use cyberspine_topbrain::{Advice, BriefPlan};
             use std::time::Instant;
 
-            for (quiet, session, top) in [
-                (false, Session::Unlocked, None),
-                (false, Session::Unlocked, Some(Ok(true))),
-                (false, Session::Unlocked, Some(Ok(false))),
-                (false, Session::Unlocked, Some(Err(Outcome::TimedOut))),
-                (false, Session::Unlocked, Some(Err(Outcome::Offline))),
-                (true, Session::Unlocked, Some(Ok(true))),
-                (true, Session::Locked, None),
+            for (quiet, session, top, scoped) in [
+                (false, Session::Unlocked, None, false),
+                (false, Session::Unlocked, Some(Ok(true)), false),
+                (false, Session::Unlocked, Some(Ok(false)), false),
+                (
+                    false,
+                    Session::Unlocked,
+                    Some(Err(Outcome::TimedOut)),
+                    false,
+                ),
+                (false, Session::Unlocked, Some(Err(Outcome::Offline)), false),
+                (true, Session::Unlocked, Some(Ok(true)), false),
+                (true, Session::Locked, None, false),
+                (false, Session::Unlocked, Some(Ok(true)), true),
             ] {
                 let at = |ms| Clock {
                     offset_minutes_east: if quiet { 720 } else { 0 },
@@ -2627,13 +2662,19 @@ mod tests {
                     .unwrap(),
                 ));
                 let activity = Arc::new(Mutex::new(Activity::Unknown));
+                let middle = if scoped { "Unrelated.exe" } else { "B.exe" };
+                let judgement_at = if scoped { 4_000 } else { 1_000 };
+                let launch_approval = || LaunchApproval {
+                    availability: Availability::Observed,
+                    app: scoped.then(|| "b.EXE".to_owned()),
+                };
                 let start_host = || {
                     Arc::new(Mutex::new(
                         Host::start_with_desktop(
                             at(0),
                             vec![],
                             DispatchPollSource {
-                                source: Samples(["A.exe", "B.exe", "B.exe"].into()),
+                                source: Samples(["A.exe", middle, middle, "B.exe", "B.exe"].into()),
                                 activity: activity.clone(),
                             },
                             PollSelection {
@@ -2650,7 +2691,7 @@ mod tests {
                 let mut runtime = DesktopLoop {
                     detector: Default::default(),
                     dispatcher: top_brain::Dispatcher::new(None),
-                    judgement_approval: Some(Some(Availability::Observed)),
+                    judgement_approval: Some(Some(launch_approval())),
                     activity: activity.clone(),
                     reviews: Some(reviews.clone()),
                     revision: control.lock().unwrap().1.revision,
@@ -2661,7 +2702,8 @@ mod tests {
                 );
 
                 let (mut local_calls, mut top_calls) = (0, 0);
-                for ms in [0, 1_000, 2_000] {
+                // Keep polling through the existing foreground coalescer and wake rearm.
+                for ms in [0, 1_000, 2_000, 3_000, 4_000] {
                     let work = runtime
                         .prepare_tick(
                             &control,
@@ -2688,15 +2730,21 @@ mod tests {
                             || panic!("legacy dispatcher must not consult in judgement mode"),
                         )
                         .unwrap();
-                    if ms == 0 {
-                        assert!(work.is_none());
+                    if ms < judgement_at {
+                        assert!(
+                            work.is_none(),
+                            "an unrelated foreground app must leave approval pending"
+                        );
                         assert_eq!(
                             runtime.judgement_approval,
-                            Some((session == Session::Unlocked).then_some(Availability::Observed))
+                            Some((session == Session::Unlocked).then(launch_approval))
                         );
                     }
                     if let Some((DesktopWork::Judgement(round), flight)) = work {
-                        assert_eq!(ms, 1_000, "only the foreground transition starts the round");
+                        assert_eq!(
+                            ms, judgement_at,
+                            "only the foreground transition starts the round"
+                        );
                         round
                             .complete(
                                 &control,
@@ -2734,7 +2782,7 @@ mod tests {
                 }
                 assert_eq!(runtime.judgement_approval, Some(None));
                 let rounds =
-                    gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.recent_judgements())
+                    gate2_exchange_with(&host, &reviews, 4_000, |ui| ui.recent_judgements())
                         .unwrap();
                 if session == Session::Locked {
                     assert_eq!([local_calls, top_calls], [0, 0]);
@@ -2744,7 +2792,7 @@ mod tests {
                 assert_eq!([local_calls, top_calls], [1, usize::from(top.is_some())]);
                 assert_eq!(rounds.len(), 1);
                 let round = &rounds[0];
-                assert_eq!(round.at_ms, at(1_000).unix_ms);
+                assert_eq!(round.at_ms, at(judgement_at).unix_ms);
                 let context = round.observations.as_ref().unwrap();
                 assert_eq!(context.app.as_deref(), Some("B.exe"));
                 assert_eq!(context.wifi_connected, Some(true));
@@ -2781,17 +2829,20 @@ mod tests {
 
                 assert!(opened.lock().unwrap().is_empty());
                 let cards =
-                    gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.pending_reviews()).unwrap();
+                    gate2_exchange_with(&host, &reviews, 4_000, |ui| ui.pending_reviews()).unwrap();
                 let receipts = if top == Some(Ok(true)) {
                     assert_eq!(cards.len(), 1);
                     assert_eq!(cards[0].proposal_id, round.id);
                     let receipt =
-                        gate2_exchange_with(&host, &reviews, 2_000, |ui| ui.approve(round.id))
+                        gate2_exchange_with(&host, &reviews, 4_000, |ui| ui.approve(round.id))
                             .unwrap()
                             .unwrap();
                     assert_eq!(receipt.proposal_id, round.id);
                     assert_eq!(receipt.result, Ok(()));
-                    assert_eq!(opened.lock().unwrap().len(), 1);
+                    assert_eq!(
+                        *opened.lock().unwrap(),
+                        [entry.path.canonicalize().unwrap()]
+                    );
                     vec![receipt]
                 } else {
                     assert!(cards.is_empty());
@@ -2803,11 +2854,11 @@ mod tests {
                     Arc::new(Mutex::new(WorkspaceReviews::open(&path, &[entry]).unwrap()));
                 let restarted = start_host();
                 assert_eq!(
-                    gate2_exchange_with(&restarted, &reopened, 3_000, |ui| ui.recent_judgements()),
+                    gate2_exchange_with(&restarted, &reopened, 5_000, |ui| ui.recent_judgements()),
                     Some(rounds)
                 );
                 assert_eq!(
-                    gate2_exchange_with(&restarted, &reopened, 3_000, |ui| ui
+                    gate2_exchange_with(&restarted, &reopened, 5_000, |ui| ui
                         .recent_action_receipts()),
                     Some(receipts)
                 );

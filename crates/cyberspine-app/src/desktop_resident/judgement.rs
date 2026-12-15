@@ -39,21 +39,34 @@ pub(super) struct Round {
     recovering: bool,
 }
 
-pub(super) fn approval_pending(approval: Option<Availability>, tick: i64) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LaunchApproval {
+    pub(super) availability: Availability,
+    pub(super) app: Option<String>,
+}
+
+pub(super) fn approval_pending(approval: Option<&LaunchApproval>, tick: i64) -> bool {
     approval.is_some() && tick < EscalationBrief::MAX_LIFETIME_MS
 }
 
 impl Round {
     pub(super) fn prepare(
-        approval: &mut Option<Availability>,
+        approval: &mut Option<LaunchApproval>,
         poll: Poll,
         app: Option<&str>,
         observed: Availability,
         reviews: &mut WorkspaceReviews,
         gate: &mut Gate,
     ) -> Option<(Self, Flight)> {
-        let round_requested = poll.wake_allowed && approval.is_some();
-        let pending = approval_pending(*approval, poll.tick);
+        // Match the same admitted foreground sample that will explain the round.
+        // Other wakes leave the one-shot approval available for its intended app.
+        let round_requested = poll.wake_allowed
+            && approval.as_ref().is_some_and(|approval| {
+                approval.app.as_deref().is_none_or(|expected| {
+                    app.is_some_and(|seen| expected.eq_ignore_ascii_case(seen))
+                })
+            });
+        let pending = approval_pending(approval.as_ref(), poll.tick);
         let blocked = poll
             .blocked
             .filter(|&reason| reason != BlockReason::QuietHours || !pending);
@@ -114,7 +127,7 @@ impl Round {
             record.block = Some(JudgementBlock::Context);
         } else if reviews.dismissal_cooldown_active(poll.tick) {
             record.block = Some(JudgementBlock::Cooldown);
-        } else if approval.take() != Some(observed) {
+        } else if approval.take().map(|approval| approval.availability) != Some(observed) {
             record.block = Some(JudgementBlock::Approval);
         } else {
             record.outcome = Outcome::Interrupted;

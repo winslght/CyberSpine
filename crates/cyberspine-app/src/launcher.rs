@@ -401,7 +401,8 @@ mod tests {
         let args = [
             "--sense-wifi",
             "--sense-power",
-            "--approve-deepseek-judgement",
+            "--approve-deepseek-judgement-for",
+            "Editor.exe",
             "observed",
             "--workspace",
             "Test Workspace",
@@ -420,6 +421,12 @@ mod tests {
         assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
         assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
+
+        let without_workspace = &argv[2..9];
+        assert!(Options::parse(without_workspace, WINDOWS_ENDPOINT_FLAG).is_none());
+        let mut invalid_app = argv;
+        invalid_app[7] = r"C:\Editor.exe".into();
+        assert!(Options::parse(&invalid_app[2..], WINDOWS_ENDPOINT_FLAG).is_none());
     }
 
     #[test]
