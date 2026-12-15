@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Instant;
 
+mod daily_summary;
 mod pages;
+use daily_summary::SummaryPage;
 use pages::{LogPage, Page, SettingsPage};
 
 use cyberspine_ui::confirmation::card::feed::{ReviewDismissal, ReviewFeedCard, ReviewItemId};
@@ -180,6 +182,7 @@ struct StatusWindow {
     polling: Option<StatusPolling>,
     page: Page,
     show_screen: bool,
+    summary: SummaryPage,
     logs: LogPage,
     settings: SettingsPage,
     directory_notice: Option<&'static str>,
@@ -269,14 +272,24 @@ impl Render for StatusWindow {
                     .w_full()
                     .on_click(cx.listener(move |view, _, _, cx| view.select_page(page, cx)))
             }));
+        let details = self.page == Page::Today && self.show_summary_details();
         let content = match self.page {
+            Page::Today if details => self.render_summary_details(tokens, cx),
             Page::Today => self.render_today(now, tokens, cx),
             Page::Judgement => self.render_judgement(now, focused, tokens, cx),
             Page::Log => self.render_logs(tokens, cx),
             Page::Settings => self.render_settings(tokens, cx),
             Page::About => self.render_about(tokens, cx),
         };
-        let content_area = div().id(self.page.label()).flex_1().min_w_0().p(spacing[4]);
+        let content_area = div()
+            .id(if details {
+                "today-summary-periods"
+            } else {
+                self.page.label()
+            })
+            .flex_1()
+            .min_w_0()
+            .p(spacing[4]);
         let content_area = if self.page == Page::Log {
             content_area.overflow_hidden()
         } else {
@@ -475,6 +488,7 @@ pub fn run() -> ExitCode {
                     polling,
                     page: Page::Today,
                     show_screen: false,
+                    summary: SummaryPage::default(),
                     logs: LogPage::default(),
                     settings: SettingsPage::default(),
                     directory_notice: None,

@@ -179,7 +179,7 @@ impl StatusWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let today = self.source.today_lines(now);
-        card_surface(tokens)
+        let activity = card_surface(tokens)
             .children(
                 today
                     .iter()
@@ -222,7 +222,13 @@ impl StatusWindow {
                     .into_iter()
                     .flatten()
                     .map(|line| text(tokens.typography.body, line)),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(f32::from(tokens.spacing_px[3])))
+            .child(self.render_summary(tokens, cx))
+            .child(activity)
     }
 
     pub(super) fn render_logs(&self, tokens: FluentTokens, cx: &mut Context<Self>) -> Div {
