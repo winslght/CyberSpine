@@ -15,8 +15,10 @@ pub use autostart::{
 mod host;
 #[cfg(any(all(windows, feature = "native-tray"), test))]
 mod resident_launch;
-#[cfg(any(all(windows, feature = "native-tray"), test))]
+#[cfg(any(windows, test))]
 mod status_window;
+#[cfg(windows)]
+pub use status_window::{StatusWindowReading, read_status_window};
 #[cfg(all(windows, feature = "native-tray"))]
 pub mod windows;
 

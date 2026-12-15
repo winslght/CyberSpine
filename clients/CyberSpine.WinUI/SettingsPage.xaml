@@ -17,6 +17,15 @@
         </Style>
     </UserControl.Resources>
     <StackPanel Spacing="12">
+        <Border Style="{StaticResource SettingsCard}">
+            <StackPanel Spacing="8">
+                <TextBlock Text="托盘打开哪套界面" FontSize="17" FontWeight="SemiBold"
+                           AutomationProperties.HeadingLevel="Level2" />
+                <TextBlock x:Name="TrayWindowStatus" Style="{StaticResource SettingsStatus}" Text="正在读取" />
+                <TextBlock Style="{StaticResource SettingsStatus}"
+                           Text="以托盘启动时读到的设置为准。要切到 WinUI，在 Windows 环境变量里把 CYBERSPINE_TRAY_STATUS_WINDOW 设为 winui。要切回 GPUI，移除这个变量。改完退出托盘，再从资源管理器打开托盘程序。" />
+            </StackPanel>
+        </Border>
         <InfoBar x:Name="SettingsConnection" IsOpen="True" IsClosable="False" Title="正在连接后台" />
         <Border Style="{StaticResource SettingsCard}">
             <StackPanel Spacing="8">

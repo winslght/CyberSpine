@@ -37,7 +37,7 @@ use crate::{
     host::{HostIcon, LaunchAvailability, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
-    status_window::{STATUS_WINDOW_SETTING, StatusWindow},
+    status_window::{PublishedStatus, STATUS_WINDOW_SETTING, StatusWindow, StatusWindowReading},
 };
 
 use super::{
@@ -63,7 +63,8 @@ pub(super) fn run(
         .map_err(|error| format!("Cannot create desktop process job ({})", error.kind()))?;
     let image = resident_launch::sibling_launcher(tray_image);
     let setting = std::env::var_os(STATUS_WINDOW_SETTING);
-    let status_window = StatusWindow::from_setting(setting.as_deref()).unwrap_or_else(|_| {
+    let selection = StatusWindow::from_setting(setting.as_deref());
+    let status_window = selection.as_ref().copied().unwrap_or_else(|_| {
         diagnostics::record(
             &log,
             format_args!("Invalid {STATUS_WINDOW_SETTING}; using the GPUI status window"),
@@ -165,6 +166,23 @@ pub(super) fn run(
         session_tooltip(false),
         menu.clone(),
     )?;
+    let publish_window = |available, report_error| {
+        let reading = StatusWindowReading::from_check(&selection, available);
+        PublishedStatus::new(reading)
+            .inspect_err(|error| {
+                if report_error {
+                    diagnostics::record(
+                        &log,
+                        format_args!(
+                            "Cannot publish tray status window choice ({})",
+                            error.kind()
+                        ),
+                    );
+                }
+            })
+            .ok()
+    };
+    let mut published_window = publish_window(window_available, true);
 
     let refreshed = Arc::new(event()?);
     let quit = Arc::new(event()?);
@@ -473,6 +491,7 @@ pub(super) fn run(
             }
             if status_refreshed || opening || ui_index == Some(wake) {
                 let available = window_image.is_file();
+                let availability_changed = window_available != available;
                 if window_available && !available {
                     log_missing_window();
                 }
@@ -500,6 +519,12 @@ pub(super) fn run(
                     open_item.set_text(entry.label);
                     open_item.set_enabled(entry.enabled());
                     shown_open = entry;
+                }
+                if availability_changed {
+                    drop(published_window.take());
+                }
+                if published_window.is_none() {
+                    published_window = publish_window(available, availability_changed);
                 }
             }
             if wake == WAIT_OBJECT_0 + handle_count {

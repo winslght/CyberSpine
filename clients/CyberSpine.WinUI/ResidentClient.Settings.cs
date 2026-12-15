@@ -20,8 +20,36 @@ internal enum StartupOperation : uint
     Repair = 3,
 }
 
+internal enum TrayWindowReading
+{
+    Unknown = 0,
+    DefaultGpui = 1,
+    ExplicitWinUi = 2,
+    InvalidSettingGpui = 3,
+    DefaultGpuiMissing = 4,
+    ExplicitWinUiMissing = 5,
+    InvalidSettingGpuiMissing = 6,
+}
+
 internal static partial class ResidentClient
 {
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_tray_status_window_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial TrayWindowReading TrayWindowNative();
+
+    internal static TrayWindowReading TrayWindow()
+    {
+        try
+        {
+            return TrayWindowNative();
+        }
+        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException
+            or EntryPointNotFoundException or FileNotFoundException or FileLoadException)
+        {
+            return TrayWindowReading.Unknown;
+        }
+    }
+
     [LibraryImport(Bridge, EntryPoint = "cyberspine_control_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ControlNative(byte* input, uint length, byte* output, uint capacity);

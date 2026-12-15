@@ -45,6 +45,7 @@ public sealed partial class SettingsPage : UserControl
         RenderAutostart(null);
         SetText(RecordingStatus, "正在读取");
         SetText(AutostartStatus, "正在读取");
+        SetText(TrayWindowStatus, "正在读取");
         timer.Start();
         await RefreshAsync();
     }
@@ -126,7 +127,8 @@ public sealed partial class SettingsPage : UserControl
         // A startup registration is local to Windows. Confirm the resident is reachable
         // before offering or applying a change from this page.
         var recording = ResidentClient.Recording(command);
-        return new(recording, recording.Data?.Control is null ? null : ResidentClient.Autostart(operation));
+        return new(recording, recording.Data?.Control is null ? null : ResidentClient.Autostart(operation),
+            ResidentClient.TrayWindow());
     }
 
     private void Render(SettingsSnapshot snapshot)
@@ -143,6 +145,16 @@ public sealed partial class SettingsPage : UserControl
 
         RenderRecording(control);
         RenderAutostart(snapshot.Autostart);
+        SetText(TrayWindowStatus, snapshot.TrayWindow switch
+        {
+            TrayWindowReading.DefaultGpui => "GPUI（旧界面）。托盘启动时没有收到切换设置，沿用默认。",
+            TrayWindowReading.ExplicitWinUi => "WinUI（新版界面）。托盘启动时收到了切换设置。",
+            TrayWindowReading.InvalidSettingGpui => "GPUI（旧界面）。托盘收到的切换值无效，沿用默认。",
+            TrayWindowReading.DefaultGpuiMissing => "托盘默认选 GPUI。同目录的程序缺失或无法访问，无法打开。",
+            TrayWindowReading.ExplicitWinUiMissing => "托盘按设置选了 WinUI。同目录的程序缺失或无法访问，无法打开。",
+            TrayWindowReading.InvalidSettingGpuiMissing => "切换值无效，托盘沿用 GPUI。同目录的程序缺失或无法访问，无法打开。",
+            _ => "读不到托盘的选择。请确认新版托盘正在运行。",
+        });
     }
 
     private void RenderRecording(ControlReading? control)
@@ -215,5 +227,5 @@ public sealed partial class SettingsPage : UserControl
     }
 
     private sealed record SettingsSnapshot(SettingsResult<RecordingReply> Recording,
-        SettingsResult<AutostartReply>? Autostart);
+        SettingsResult<AutostartReply>? Autostart, TrayWindowReading TrayWindow);
 }

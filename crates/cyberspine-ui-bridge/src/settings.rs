@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{MAX_OUTPUT, resident_image, ui_client};
 
+/// Return the running tray's display state, or zero when it could not be read.
+#[unsafe(no_mangle)]
+pub extern "C" fn cyberspine_tray_status_window_v1() -> i32 {
+    cyberspine_tray::read_status_window().map_or(0, |reading| reading as i32)
+}
+
 const MAX_REQUEST: u32 = 512;
 // The bounded settings replies fit within this capacity. Require it up front so
 // an undersized buffer is rejected before a write can reach the resident or registry.

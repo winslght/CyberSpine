@@ -1,3 +1,4 @@
+#[cfg(any(feature = "native-tray", test))]
 use std::{
     ffi::OsStr,
     io,
@@ -6,8 +7,42 @@ use std::{
 };
 
 #[cfg(windows)]
+mod reading;
+#[cfg(all(windows, feature = "native-tray"))]
+pub(crate) use reading::PublishedStatus;
+#[cfg(windows)]
+pub use reading::read_status_window;
+
+#[cfg(all(windows, feature = "native-tray"))]
 pub(crate) const STATUS_WINDOW_SETTING: &str = "CYBERSPINE_TRAY_STATUS_WINDOW";
 
+/// Values returned by the WinUI settings bridge. Zero means no tray reading.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusWindowReading {
+    DefaultGpui = 1,
+    ExplicitWinUi = 2,
+    InvalidSettingGpui = 3,
+    DefaultGpuiMissing = 4,
+    ExplicitWinUiMissing = 5,
+    InvalidSettingGpuiMissing = 6,
+}
+
+#[cfg(any(feature = "native-tray", test))]
+impl StatusWindowReading {
+    pub(crate) fn from_check(selection: &io::Result<StatusWindow>, available: bool) -> Self {
+        match (selection, available) {
+            (Ok(StatusWindow::Gpui), true) => Self::DefaultGpui,
+            (Ok(StatusWindow::WinUi), true) => Self::ExplicitWinUi,
+            (Err(_), true) => Self::InvalidSettingGpui,
+            (Ok(StatusWindow::Gpui), false) => Self::DefaultGpuiMissing,
+            (Ok(StatusWindow::WinUi), false) => Self::ExplicitWinUiMissing,
+            (Err(_), false) => Self::InvalidSettingGpuiMissing,
+        }
+    }
+}
+
+#[cfg(any(feature = "native-tray", test))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum StatusWindow {
     #[default]
@@ -15,6 +50,7 @@ pub(crate) enum StatusWindow {
     WinUi,
 }
 
+#[cfg(any(feature = "native-tray", test))]
 impl StatusWindow {
     pub(crate) fn from_setting(setting: Option<&OsStr>) -> io::Result<Self> {
         match setting {
@@ -36,6 +72,7 @@ impl StatusWindow {
     }
 }
 
+#[cfg(any(feature = "native-tray", test))]
 pub(crate) fn launch_command(image: &Path) -> Command {
     let mut command = Command::new(image);
     if let Some(directory) = image.parent() {
@@ -68,6 +105,21 @@ mod tests {
         for value in ["", "WinUI", "winui ", "other.exe"] {
             let error = StatusWindow::from_setting(Some(OsStr::new(value))).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn reading_reports_the_selected_window_and_its_availability() {
+        use StatusWindowReading::*;
+
+        for (setting, present, missing) in [
+            (None, DefaultGpui, DefaultGpuiMissing),
+            (Some("winui"), ExplicitWinUi, ExplicitWinUiMissing),
+            (Some("WinUI"), InvalidSettingGpui, InvalidSettingGpuiMissing),
+        ] {
+            let selection = StatusWindow::from_setting(setting.map(OsStr::new));
+            assert_eq!(StatusWindowReading::from_check(&selection, true), present);
+            assert_eq!(StatusWindowReading::from_check(&selection, false), missing);
         }
     }
 
