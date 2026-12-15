@@ -18,6 +18,7 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Markdig" Version="[1.6.0]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="[2.7.2]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="[2.7.2]" />
   </ItemGroup>

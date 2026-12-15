@@ -27,6 +27,8 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
         _ => $"提示 · {MainWindow.Time(AtMs)}",
     };
 
+    public FrameworkElement Body => DialogueMessageBody.Create(Text, Role == "assistant");
+
     public Visibility DetailsVisibility => Role == "user" ? Visibility.Visible : Visibility.Collapsed;
 
     public HorizontalAlignment BubbleAlignment => Role switch
