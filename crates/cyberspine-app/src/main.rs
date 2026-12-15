@@ -38,6 +38,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("--focus-wrap-up") => desktop_resident::focus_wrap_up(&args[1..]),
         #[cfg(windows)]
+        Some("--foreground-judgements") => desktop_resident::foreground_judgements(&args[1..]),
+        #[cfg(windows)]
         Some("--resume-workspace") => desktop_resident::resume::run(&args[1..]),
         Some("--launch") => launcher::run(&args[1..]),
         #[cfg(windows)]
@@ -291,6 +293,8 @@ fn print_help() {
              --workspace LABEL ABS_DIR --resume-workspace-after-lock APP.exe   为应用登记一个工作区，解锁后可手动请求打开\n  \
          cyberspine --resume-workspace   核对锁屏前的活动，符合条件时提出打开建议（Windows）\n  \
          cyberspine --focus-wrap-up   读取今天已结束的长段前台活动和结束依据（Windows）\n  \
+         cyberspine --launch --record-foreground-judgement   试记前台变化是否值得再看一眼（Windows）\n  \
+         cyberspine --foreground-judgements   查看今天的判断试记（Windows）\n  \
          cyberspine --autostart enable|disable|status   Manage current-user Windows sign-in startup\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
          cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \

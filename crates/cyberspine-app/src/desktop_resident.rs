@@ -7,6 +7,8 @@ pub(crate) mod resume;
 mod screen;
 mod today;
 #[cfg(windows)]
+pub(crate) use today::foreground_review::run as foreground_judgements;
+#[cfg(windows)]
 pub(crate) use today::wrap_up::run as focus_wrap_up;
 mod top_brain;
 mod weekly_counts;
@@ -61,7 +63,7 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
@@ -71,6 +73,7 @@ pub(super) struct Options {
     sense_wifi: bool,
     sense_power: bool,
     pub(super) sense_screen: bool,
+    record_foreground_judgement: bool,
     endpoint: String,
     pub(super) approvals: Option<PathBuf>,
     pub(super) daily_counts_dir: Option<PathBuf>,
@@ -125,6 +128,7 @@ impl Options {
             sense_wifi: false,
             sense_power: false,
             sense_screen: false,
+            record_foreground_judgement: false,
             endpoint: String::new(),
             approvals: None,
             daily_counts_dir: None,
@@ -212,12 +216,17 @@ impl Options {
                 "--no-sense-screen" if windows => options.sense_screen = false,
                 "--sense-wifi" if windows && !options.sense_wifi => options.sense_wifi = true,
                 "--sense-power" if windows && !options.sense_power => options.sense_power = true,
+                "--record-foreground-judgement" if windows => {
+                    options.record_foreground_judgement = true;
+                }
                 _ => return None,
             }
         }
         let legacy_resume = options.resume_workspace_app.is_some();
         let mapped_resume = !options.resume_workspaces.is_empty();
-        if (legacy_resume && (mapped_resume || options.workspaces.len() != 1))
+        if (options.record_foreground_judgement
+            && (options.foreground == Some(false) || options.idle == Some(false)))
+            || (legacy_resume && (mapped_resume || options.workspaces.len() != 1))
             || (mapped_resume && !options.workspaces.is_empty())
             || ((legacy_resume || mapped_resume)
                 && (options.foreground == Some(false)
@@ -808,6 +817,7 @@ where
         sense_wifi,
         sense_power,
         sense_screen,
+        record_foreground_judgement,
         approvals,
         daily_counts_dir,
         mut workspaces,
@@ -878,6 +888,23 @@ where
     if selected.foreground && timeline.is_none() {
         eprintln!("Cannot open desktop activity history");
     }
+    let mut foreground_review = if record_foreground_judgement {
+        match timeline.as_deref() {
+            Some(timeline)
+                if selected.foreground
+                    && selected.idle
+                    && timeline.enable_foreground_review().is_ok() =>
+            {
+                Some(today::foreground_review::Review::default())
+            }
+            _ => {
+                eprintln!("无法开启前台变化的判断试记。");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let start = Instant::now();
     let control = Arc::new(Control::new(host.clone(), start)?);
     let observe = || Some((clock()?, session()));
@@ -1023,7 +1050,21 @@ where
                                     }
                                     _ => None,
                                 };
+                                let active_app = matches!(reading, Some(today::Reading::App(_)));
                                 timeline.observe(now, tick, revision, reading);
+                                if let Some(review) = &mut foreground_review {
+                                    if host.policy().enabled(SourceId::ForegroundApp)
+                                        && host.policy().enabled(SourceId::IdleTime)
+                                    {
+                                        let wake = active_app
+                                            .then(|| host.desktop_status().wake_decision)
+                                            .flatten();
+                                        timeline
+                                            .review_foreground(review, now, tick, revision, wake);
+                                    } else {
+                                        review.cancel();
+                                    }
+                                }
                             }
                             if let Some(root) = &daily_counts_dir {
                                 weekly_counts.refresh(root, now);
@@ -1045,6 +1086,9 @@ where
                     }
                     if !activity_ticked && let (Some(timeline), Some(now)) = (&timeline, clock()) {
                         timeline.interrupt(now);
+                    }
+                    if !activity_ticked && let Some(review) = &mut foreground_review {
+                        review.cancel();
                     }
                     if let Some((work, flight)) = tick {
                         match work {

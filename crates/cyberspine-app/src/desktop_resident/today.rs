@@ -1,8 +1,10 @@
 //! Short-lived local history of existing foreground samples and observed locks.
 
+pub(crate) mod foreground_review;
 pub(super) mod wrap_up;
 
 use super::{Clock, clock, weekly_counts::beijing_day_start};
+use cyberspine_agent::resident::desktop::WakeReason;
 use cyberspine_cognition::wake_gate::{Activity, situation::SituationTelemetry};
 use cyberspine_ipc::{
     ControlRevision,
@@ -79,6 +81,28 @@ impl Timeline {
             recorder.idle_before_lock = None;
             recorder.retain(now);
         }
+    }
+
+    pub(super) fn review_foreground(
+        &self,
+        review: &mut foreground_review::Review,
+        now: Clock,
+        tick: i64,
+        revision: ControlRevision,
+        wake: Option<WakeReason>,
+    ) {
+        if let Ok(recorder) = self.0.lock()
+            && review
+                .observe(&recorder.db, now, tick, revision, wake)
+                .is_err()
+        {
+            eprintln!("无法保存前台变化的判断试记。");
+        }
+    }
+
+    pub(super) fn enable_foreground_review(&self) -> rusqlite::Result<()> {
+        let recorder = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        foreground_review::prepare(&recorder.db)
     }
 
     pub(super) fn latest_lock(&self, now: Clock) -> rusqlite::Result<Option<RecordedLock>> {
@@ -180,6 +204,9 @@ impl Recorder {
         }
         tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [day])?;
         tx.commit()?;
+        if foreground_review::prune(&db, day).is_err() {
+            eprintln!("无法清理前台变化的判断试记。");
+        }
         Ok(Self {
             db,
             day,
@@ -283,6 +310,9 @@ impl Recorder {
                 .execute("DELETE FROM segments WHERE end_ms <= ?1", [day]);
             if result.is_ok() {
                 self.day = day;
+                if foreground_review::prune(&self.db, day).is_err() {
+                    eprintln!("无法清理前台变化的判断试记。");
+                }
                 if let Some(run) = &mut self.active
                     && run.saved.is_some_and(|(_, end)| end <= day)
                 {
