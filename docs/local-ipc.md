@@ -209,15 +209,18 @@ drops a failed response frame and emits a payload-free
 The resident cannot observe a client-side timeout. Protect and monitor disk
 usage of the transport ledger, which has no automatic rotation.
 
-## Windows named pipes (unverified)
+## Windows named pipes
 
-**Windows compile and runtime UNVERIFIED** in this Linux environment.
-The resident IPC CLI remains disabled on Windows, including Ask. The trusted
-launcher must supply the interactive user's SID from a trusted process token,
-a private transport Store and two independent, persistent 32-byte OS-random tokens. Provision
-them once per installation. Protect token files and the ledger against
-reparse points and verify owner and DACL on reopen. These provisioning
-and identity checks are outside the adapter.
+The Windows launcher starts the interactive resident with the user's SID and
+two fresh 32-byte role tokens provisioned over its inherited stdin pipe.
+The UI discovers its current token locally. The resident owns per-user
+discovery and the transport ledger. Use `cyberspine.exe --launch` or the
+current tray to start it. See the [Windows handoff](../HANDOFF.md).
+
+The [WinUI bridge](winui3-client.md) uses the UI role for read-only activity and
+judgment data. GPUI also uses the resident's IPC for the current workspace review
+workflow. The `--status --ipc DIR` and MCP socket commands are Unix modes.
+The checks below exercise Windows session isolation and failure handling.
 
 Use `windows::Server::bind_pipe(sid, mcp, ui, audit)` and
 `windows::Client::open_pipe(role, token, verify_server)`. The server

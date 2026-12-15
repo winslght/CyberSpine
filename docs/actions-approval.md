@@ -1,5 +1,7 @@
 # Workspace action approval
 
+> This is the portable approval ledger contract. The Windows resident also wires a workspace opener and durable execution receipts. Verify the desktop behavior with the [Windows acceptance kit](../tools/gate2-acceptance/README.md).
+
 `cyberspine-actions` models one low-risk action, opening a registered workspace
 with a registered opener. Consumption ends this portable simulation. It makes
 no OS calls and produces no ActionResult.
@@ -15,7 +17,7 @@ decision field. A compile-fail test checks the method boundary. Keep the
 book, challenge and approval private to trusted agent code. Arbitrary code
 with access to the book can simulate a user decision.
 
-MCP elicitation never authorizes execution. A future trusted native
+MCP elicitation never authorizes execution. A trusted native
 confirmation must display the snapshot from pending and return a decision
 for that exact challenge. Authenticate the channel and fail closed on
 dismissal, timeout, loss of focus where required by UI policy, or UI failure.
@@ -177,8 +179,8 @@ bounded retention without losing replay protection or rate limits, trusted
 clock and nonce provisioning, registry revision management and backup rollback
 before deployment. Windows validation remains outstanding for native review,
 target resolution across reparse points, Explorer identity and substitution
-checks, and Explorer-only CreateProcessW confinement. No launcher, executor
-or ActionResult write-back is connected.
+checks, and Explorer-only CreateProcessW confinement. These checks belong to
+the Windows host. This portable crate ends at grant consumption.
 
 ## Dependency review (offline)
 

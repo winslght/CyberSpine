@@ -1,7 +1,8 @@
 # ADR 0001: Clean Rust reboot on `develop`
 
 Date: 2026-12-12
-Status: accepted
+Status: accepted. The UI direction was superseded on 2026-12-15 by the
+[WinUI 3 decision](../../AGENTS.md#architecture-decision-user-2026-12-15).
 
 ## Decision
 
@@ -14,7 +15,7 @@ The product is a local fact/gating/context/permission/audit layer for top-level
 AI agents. It exposes MCP to top-level agents and uses ACP to drive external
 agents. It does not embed a general agent harness.
 
-The UI direction is GPUI Kit with an owned Fluent-style theme and windows-rs
+The initial UI direction was GPUI Kit with an owned Fluent-style theme and windows-rs
 system integration, referencing Argus's design language without copying its
 AGPL code or assets.
 

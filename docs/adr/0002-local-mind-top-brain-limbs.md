@@ -1,11 +1,12 @@
 # ADR 0002: Local mind, top-level brain, specialist limbs
 
 Date: 2026-12-12
-Status: accepted
+Status: accepted as the target architecture. The current delivery order is in
+the [roadmap](../roadmap.md).
 
 ## Decision
 
-CyberSpine has three cognition layers:
+The target design has three cognition layers:
 
 1. A small local model continuously or event-driven perceives gated local
    facts, maintains situation awareness, forms evidence-linked hypotheses,
@@ -29,6 +30,13 @@ judgment is worth the cost and context exposure.
 The runtime may borrow operating patterns from Meta Muse—persistent main
 agent, delegation, schedules, proactive work, memory, compaction, handoffs,
 and approvals—while remaining local-first rather than cloud-resident.
+
+## Current rollout
+
+The Rust resident runs deterministic local rules and owns the ledger. Optional
+DeepSeek cloud judgment enables the first model-assisted Windows trial. The
+small on-device model and live specialist-agent delegation follow after the
+first usable activity, explanation and confirmed-action loop.
 
 ## Consequences
 

@@ -1,41 +1,74 @@
-# Task 253 · Resume a registered workspace after unlock
+# Windows handoff
 
-After unlocking Windows, you can ask CyberSpine to suggest the folder you registered for the app you were using before lock, review the suggestion, and approve it in the app. The confirmation-card trial is still available from About when the resident has one registered workspace.
+On `develop`, WinUI 3 shows the Rust resident's activity and judgments.
+The first help scenario is reopening a registered workspace after an observed
+unlock. Review the offer and its receipt in GPUI.
 
-## Try it on Windows
+## Try the core loop
 
-Use the Windows package from this revision. Exit the running tray and resident before switching between launch configurations. Replace the example executable names and directories with apps you use and existing absolute paths.
-
-### Resume after unlock
-
-Start the resident from the package directory in PowerShell and leave it running.
+Exit the running CyberSpine tray and resident before changing launch options.
+Use a single revision for both clients and the resident. In a Windows
+PowerShell terminal at the repo root, build the console resident and the
+GPUI review client into the same directory. The GPUI client verifies the
+resident against its sibling `cyberspine.exe`.
 
 ```powershell
-.\cyberspine.exe --launch `
+cargo build --locked --release -p cyberspine-app
+cargo build --locked --release --manifest-path crates/cyberspine-ui/host/Cargo.toml --target-dir target
+```
+
+Replace the examples with existing local folders and applications. Leave
+this terminal running. The launch flag enables the automatic suggestion
+after a recorded unlock.
+
+```powershell
+.\target\release\cyberspine.exe --launch `
+  --suggest-workspace-on-unlock `
   --resume-workspace-for notepad.exe Notes 'C:\Work\Notes' `
   --resume-workspace-for WindowsTerminal.exe Terminal 'C:\Work\Terminal'
 ```
 
-1. Keep one registered app in the foreground for at least a minute, then lock Windows. Leave it locked briefly so the resident records the lock. After unlocking, run `.\cyberspine.exe --resume-workspace` from a second terminal within five minutes of the recorded lock ending.
-2. Open `.\cyberspine-ui-preview.exe` and check the workspace name under pending confirmations. Explorer should open the matching folder only after you approve. Repeat with the other app and check that the suggested folder changes. A lock preceded by an unregistered app should produce no suggestion.
-3. The single-app launch configuration still uses `--workspace LABEL ABS_DIR --resume-workspace-after-lock APP.exe`.
+1. In a second PowerShell 7 terminal, build and open the
+   [WinUI client](docs/winui3-client.md#构建与启动) using the full path to
+   `target/release/cyberspine.exe`. Switch between your real apps and check
+   that the overview and timeline reflect the observed activity.
+2. Keep one mapped app in the foreground continuously for at least one minute.
+   Lock the session briefly so the resident records it, then unlock it.
+   Check the reason in the resident terminal and the pending folder in
+   `target/release/cyberspine-ui-preview.exe`.
+3. Approve once. Check that Explorer opens the mapped folder and that GPUI
+   displays a new receipt. Restart with the same arguments and confirm that
+   the same receipt is visible without another request to Explorer.
+4. Repeat and ignore the suggestion or let it expire. Check that the folder
+   stays closed and no new execution receipt appears. Also try a lock
+   preceded by an unmapped app and check that the resident stays quiet.
+5. Close WinUI and check that its process exits while the resident keeps
+   recording. Reopen WinUI and check that activity recorded while it was
+   closed is visible.
 
-### Confirmation-card trial
+For a manual offer, leave off `--suggest-workspace-on-unlock` and run
+`cyberspine.exe --resume-workspace` within five minutes of the recorded
+unlock. A single-app mapping can instead be configured with
+`--workspace LABEL ABS_DIR --resume-workspace-after-lock APP.exe`.
 
-Use the original trial launch command with one registered directory.
+## Other trials
 
-```powershell
-.\cyberspine-tray.exe --workspace 'Trial workspace' 'C:\Work\Notes'
-```
+- **Packaged launch, confirmation and cloud judgment.** On a clean revision,
+  run [Package-Gate1.ps1](tools/Package-Gate1.ps1). The package includes the
+  Rust tray, resident, GPUI and receipt-check kit. Build WinUI separately.
+  Follow the [acceptance kit](tools/gate2-acceptance/README.md) to exercise the
+  confirmation card locally or test one authorized DeepSeek judgment in a
+  separate launch. The resume mapping and DeepSeek trial options are mutually
+  exclusive.
+- **Foreground and planning experiments.** The console build exposes
+  `--focus-wrap-up`, `--activity-goal`, and `--agent --makeup-calendar`
+  for review of recorded activity and explicit saving of a proposed local
+  calendar file. The opt-in `--record-foreground-judgement` launch switch
+  records shadow judgments, readable with `--foreground-judgements`. See
+  [CLI help](crates/cyberspine-app/src/main.rs) for arguments. These are
+  separate from the WinUI pages and the workspace acceptance path.
 
-Open CyberSpine, select About, then click 「【试用】试用确认卡」. Check the displayed folder and approve to open it. On a fresh trial, choose Ignore or wait 60 seconds and check the result without opening the folder. Restart with the same command to check that the results are still visible.
-
-The trial button sends no workspace selection. With several app mappings configured, it reports that the trial workspace is unavailable. With one mapping, the trial and resume suggestion share the same pending confirmation. An open card stays in place until it is resolved or expires.
-
-## Local delivery
-
-The merge starts from `b9e569e` and integrates `6f0cbe2` as a merge commit. The local bundle exports `refs/heads/develop` at `/tmp/cyberspine-task253-merged.bundle`.
-
-On Linux, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` passed. The test run used shell pipefail while saving its output. The approval checks exercised both mapped folders and confirmed that the trial and a resume suggestion cannot replace each other's open card.
-
-Windows desktop interaction, lock and unlock, and Explorer behavior still need a real Windows check.
+Record the commit, the observed activity and reason, the user decision, and
+the result from one interactive run. The merged implementation is available
+for trial. The full Windows workflow and the WinUI/GPUI performance comparison
+remain acceptance work in the [roadmap](docs/roadmap.md).

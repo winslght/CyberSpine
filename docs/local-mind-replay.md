@@ -1,5 +1,7 @@
 # Offline local-mind replay
 
+> Offline model evaluation supports the later on-device runtime decision. The current Windows judgment trial uses the optional authorized cloud route described in [model provider contracts](top-brain-provider.md).
+
 Run from the workspace root with the locked dependencies cached.
 
 ```sh

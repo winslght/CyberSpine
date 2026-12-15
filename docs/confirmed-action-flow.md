@@ -1,5 +1,7 @@
 # Confirmed workspace action (offline test)
 
+> This page documents the offline fixture. The current Windows resident and GPUI client can exercise the [interactive approval and receipt path](../tools/gate2-acceptance/README.md).
+
 Run `cargo test --offline -p cyberspine-actions --test confirmed_flow`.
 The integration target includes the portable UI and executor sources by
 path to keep Cargo dependencies unchanged. Their unit tests also run here.

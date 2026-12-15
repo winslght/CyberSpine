@@ -8,7 +8,7 @@ architecture do not bind this branch.
 
 CyberSpine is a local-first AI nervous system for Windows: hardcoded code is
 the nerve endings and reflex layer; sensors, tools, executors, and specialist
-agents are cells/limbs; a small local model is the local brain; a stronger
+agents are cells/limbs; a small on-device model is a later goal; a stronger
 pluggable top-level brain provides planning and judgment. It is not a plugin
 marketplace, remote-control tool, or unrestricted desktop automation platform.
 
@@ -107,6 +107,10 @@ tests are not progress; real business running is.
   helper scenario end to end; plain-language UI (no internal jargon such
   as local seat / cloud top layer / draft in user-facing text), tray menu
   showing useful info (today's focus, latest judgement, running state).
+
+Use the optional authorized DeepSeek path to validate model-assisted
+judgment in this phase. The [roadmap](docs/roadmap.md) and
+[current handoff](HANDOFF.md) track user outcomes and Windows evidence.
 
 ## Architecture decision (user, 2026-12-15)
 

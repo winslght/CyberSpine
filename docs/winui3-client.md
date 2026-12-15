@@ -1,6 +1,7 @@
 # WinUI 3 客户端
 
-这个 Windows x64 客户端用三个页面查看同一个 Rust 后台的真实记录。
+WinUI 3 是新界面功能的开发入口。当前 Windows x64 客户端提供三个只读页面，
+数据均来自同一个 Rust 常驻进程。托盘入口和动作审批仍沿用 GPUI。
 
 - **今日概览**显示当前前台、最近判断和今天用时最长的六个应用。条形分母是后台统计的全部前台应用用时。点击应用可以查看它的近期时段。
 - **活动时间线**显示北京时间下的最近时段，支持按应用筛选。后台最多返回 12 个最近已归类片段，以及最多 12 个最近未归类片段。全天累计来自后台，未独立统计的闲置不计为零。
@@ -10,10 +11,12 @@
 
 需要 Windows x64、PowerShell 7、现有项目的 Rust MSVC 工具链，以及 .NET 10 SDK x64。用 .NET SDK 10.0.405 和 Windows SDK 10.0.26100 验证。运行需要 .NET 10 x64 运行时和 Windows App Runtime 2.7.2 x64。项目锁定微软的 WinUI 和 Runtime 组件，不依赖 Visual Studio IDE。
 
-在工作树根目录执行下面的命令。请将路径对准受信任且正在运行的后台，保留 Windows 报告的映像路径拼写。
+先启动同一提交构建的可信 Rust 后台，再从仓库根目录执行下面的命令。
+示例沿用[试用步骤](../HANDOFF.md)构建的命令行版后台。若使用试用包，
+请把路径换成该包中正在运行的 `cyberspine.exe` 的完整映像路径。
 
 ```powershell
-$resident = (Get-Process -Name cyberspine -ErrorAction Stop).Path
+$resident = (Resolve-Path -LiteralPath '.\target\release\cyberspine.exe').Path
 ./clients/CyberSpine.WinUI/build.ps1 -ResidentImage $resident -Launch
 ```
 
@@ -27,7 +30,18 @@ Rust 桥接 DLL 复用现有 `cyberspine-ipc` 的 UI 令牌发现、管道角色
 
 原生 XAML 控件使用微软 Windows App SDK。NuGet 依赖由微软维护，二进制许可见各包的 `license.txt`。用共享的 Windows App Runtime 代替随客户端复制整个运行时，以减小工作目录。WinUI NuGet 包会传递提供 WebView2 组件，客户端的页面全部使用 XAML，运行验证中没有加载 WebView2Loader。
 
-首轮开放只读页面。待确认动作仍在现有 GPUI 客户端处理，WinUI 的判断页可显示后台已产生的建议。
+## Windows 验收
+
+用同一版本的后台依次运行 WinUI 和 GPUI。记录 Windows 版本、缩放、主题和电源模式。
+
+1. 切换应用并锁屏、解锁。核对当前前台、今日用时、近期时段，以及空白和未知状态。
+2. 停止后台，确认 WinUI 清除旧数据。用原路径重启后，核对新一轮刷新是否恢复。
+3. 记录从启动到首屏的时间、滚动和切换页面时的响应、前端内存和后台空闲资源用量。
+   检查混合 DPI、浅色和深色模式、键盘及屏幕阅读器。
+4. 关闭 WinUI，确认前端进程退出，Rust 后台继续记录。重新打开后核对期间新增的活动。
+
+判断页能显示后台提供的建议。批准、忽略和回执读回使用 GPUI。等 WinUI 补齐这条路径并
+完成实测，再决定何时从托盘和试用包默认启动 WinUI。
 
 - [WinUI 3 官方文档](https://learn.microsoft.com/en-us/windows/apps/winui/winui3/)
 - [Windows App SDK 项目属性和自动初始化](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/project-properties)

@@ -1,73 +1,45 @@
 # Product definition
 
-## One sentence
+CyberSpine records what you do on your Windows PC, explains when it can help,
+and carries out a specific action after you approve it.
 
-CyberSpine is a local-first AI nervous system for a Windows PC: a small local
-model continuously perceives and thinks over user-authorized machine facts, a
-stronger top-level brain provides high-level judgment through an account login
-or API, and specialist agents such as Codex and Antigravity act as bounded
-hands and feet.
+## First experience
 
-## Why it exists
+- Open the desktop window to see your current app, today's foreground time,
+  and your recent activity. Gaps in observation appear as unknown.
+- See what CyberSpine observed, why it stayed quiet or suggested something,
+  and what it proposes to do.
+- Review the exact action before approving it. Check the result after it runs,
+  including after restarting CyberSpine.
+- Close the window when you are done. The Rust resident continues in the
+  background, with the tray as the entry point for status and controls.
 
-Modern agents can reason and call tools, but they are usually blind to the
-machine they are helping with. Giving them raw desktop telemetry would be noisy,
-privacy-invasive, and hard to audit. CyberSpine is the missing spinal layer:
+Use plain language for activity, reasons and decisions. Show evidence from the
+resident and distinguish observations, inferences and proposed actions.
 
-- peripheral sensing for foreground app, session state, system load, and later
-  workspace/media/clipboard metadata;
-- sensory gating that deduplicates, aggregates, suppresses, cools down, and
-  explains why something was or was not surfaced;
-- context projection that separates facts from hypotheses;
-- a continuously running local mind that notices change, maintains situation
-  awareness, and decides what deserves escalation;
-- a pluggable top-level brain for planning, conversation, and judgment;
-- specialist external agents as limbs for coding, research, browsing, and
-  other bounded work;
-- a permission boundary for local actions;
-- an audit ledger for context reads, proposals, approvals, rejections, and
-  execution results.
+## First end-to-end scenario
 
-## First user experience
+After a recorded Windows lock and unlock, CyberSpine can use the foreground
+record to suggest reopening the folder registered for the app you were using.
+Check the reason and folder, approve the suggestion, and verify that Explorer
+opens the folder once and that the receipt survives restart. Ignore a second
+suggestion and verify that no folder opens. An unlock with no matching
+recorded activity should stay quiet.
 
-The app should feel quiet and native. It lives in the tray, opens to a compact
-status view, and answers four questions without drama:
+The first WinUI 3 client shows activity and judgments read-only. Use GPUI for
+the approval portion of the Windows trial while the same resident serves
+both. See the [current handoff](../HANDOFF.md) for the commands and
+[acceptance checks](../tools/gate2-acceptance/README.md) for receipt evidence.
 
-1. What is CyberSpine sensing right now?
-2. What context was recently shared, with whom, and why?
-3. What action is waiting for my decision?
-4. What happened historically, and how do I export or delete it?
+## Current scope and later work
 
-It should not behave like a cockpit of gauges or a notification machine. The
-local mind is mostly quiet: it thinks continuously so the user and the
-top-level brain do not have to.
+Deterministic local rules handle sensing, admission, policy and known scenarios
+such as workspace resume. Use the optional, explicitly authorized DeepSeek
+cloud path to validate model-assisted judgment and its disclosure boundary.
+The local runtime and ledger stay on the PC. A small on-device model is a later
+goal guided by measured accuracy and resource use.
 
-## First vertical slice
-
-```text
-foreground app + idle/lock/power + system load
-  -> SQLite state/event/audit ledger
-  -> deterministic gating and context snapshot
-  -> local model situation awareness and escalation judgment
-  -> top-level brain planning when needed
-  -> Codex / Antigravity / other specialist limb task
-  -> native confirmation for consequential local action
-  -> bounded execution
-  -> audit write-back
-```
-
-ACP client support follows in the same first phase so CyberSpine can drive one
-external agent with permission, cancellation, streaming updates, and audit.
-
-## Non-goals for phase one
-
-- replacing mature coding agents instead of orchestrating them as limbs;
-- autonomous desktop control or GUI click automation;
-- plugin marketplace or third-party plugin runtime;
-- training or hosting large foundation models locally;
-- avatar or voice companion as the primary product surface;
-- screen recording, OCR, audio monitoring, notification-body reading, or
-  keystroke-content recording;
-- privileged Windows service, deep hardware telemetry, or ETW firehose;
-- cloud account, multi-device sync, or hosted memory;
-- Electron or a self-maintained WinUI 3 Rust projection.
+Stronger model planning, bounded specialist agents and a third-party plugin
+runtime come after the core experience. Phase one excludes unrestricted
+desktop control, raw content collection, privileged services and cloud sync.
+The [architecture](architecture.md) specifies the data and permission limits.

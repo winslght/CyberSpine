@@ -1,83 +1,42 @@
 # Roadmap
 
-> 架构定版（2026-12-15）：后端 Rust 核心常驻；前端 C# + WinUI 3 原生客户端，关窗退出释放内存；GPUI 仅保留对照，实测后退役。详见 AGENTS.md。
+The development priority is a Windows PC loop the user can verify directly:
+record real activity, read the reason for a decision, receive timely help,
+and check the result. Each increment starts with one sentence describing
+what the user can newly do. See the [development guide](../AGENTS.md).
 
+| Priority | User outcome | State on `develop` | Windows acceptance |
+| --- | --- | --- | --- |
+| 1. Activity | See the apps just used and the time spent in each. | Rust records foreground activity. WinUI 3 reads today's totals and recent intervals. | Switch between real apps, then lock and unlock. Compare known activity with the live view and timeline. Check gaps and unknown time. |
+| 2. Reasons | Understand why CyberSpine offered help or stayed quiet. | WinUI 3 renders resident judgments and rules. A foreground judgment recording mode and an authorized DeepSeek evaluation are available for trials. | Exercise both a suggestion and a quiet outcome. Compare displayed reasons with the observed activity. |
+| 3. Help | Reopen a registered folder after unlock and see what happened. | The resident can generate the suggestion from the observed lock and activity. GPUI handles confirmation and receipt display. | Approve once, observe Explorer, restart, and read back the receipt. Ignore or let another offer expire and observe no launch. |
+| 4. Desktop experience | Read useful status from the tray and handle the whole loop in a native window. | WinUI 3 is a separate read-only client. The current tray and trial package open GPUI. | Wire confirmation, receipts and tray entry into WinUI 3. Verify plain-language labels, keyboard use, DPI, theme and low idle cost. |
 
-## M0 — Spikes and foundations
+Use the [current handoff](../HANDOFF.md) and
+[Windows acceptance kit](../tools/gate2-acceptance/README.md) on one identified
+build. A successful build or synthetic check is engineering evidence. Product
+acceptance records the observed activity, decision, action and receipt from
+the interactive Windows session.
 
-- Fresh Rust workspace, CI, product/architecture records.
-- GPUI Kit spike: Mica, IME, accessibility, tray/hotkey coexistence, DPI.
-- rmcp spike: MCP 2025-11-25 and 2026-07-28 stdio compatibility and
-  elicitation fallback.
-- ACP Client v1 spike: one external agent session, prompt, permission, cancel.
-- Codex spike: app-server versus codex-acp on the same task.
-- rusqlite spike: WAL, FTS5 Chinese text, single writer, backup/restore.
-- Named-pipe IPC spike: ACL, authentication, single instance, lifecycle.
-- Local-mind spike: measure a small model through an existing local runtime
-  (for example Ollama or llama.cpp) on gated facts; record latency, memory,
-  power, false escalation, and offline behavior. Do not embed a model runtime
-  before this evidence exists.
-- Top-brain spike: compare legitimate OpenAI account-backed access, vendor
-  APIs, and OpenAI-compatible endpoints behind one provider boundary.
+## WinUI 3 transition
 
-Exit: every spike has runnable evidence or a recorded failure that triggers the
-fallback decision.
+The Rust resident stays in the user session. C# and WinUI 3 provide the
+on-demand client. New UI features target WinUI 3. Keep GPUI available for
+maintenance, comparison and approvals until the native path is ready. Compare
+startup, responsiveness and memory on the same PC, and verify that closing
+WinUI releases the frontend process while activity recording continues. Use
+those results to decide the default switch and GPUI retirement. See the
+[client build and checks](winui3-client.md).
 
-## M1 — Sensing ledger
+## After the core loop
 
-- Core types, policy, store, sensing traits.
-- Foreground application, idle/lock/power, and system-load sensors.
-- State/event/audit ledger, retention, redacted diagnostics.
-
-Exit: no periodic full enumeration while idle; lock pauses sensing; disabling a
-sensor stops collection; privacy regression tests pass.
-
-## M2 — Gating, context, MCP read-only
-
-- Time-window integration, deduplication, cooldown, scoped suppression.
-- Context projection and rule hypotheses with evidence and uncertainty.
-- MCP stdio bridge and read-only tools.
-
-Exit: MCP works without UI; restricted data never enters a snapshot; gating
-decisions are auditable; the local mind can consume the same projection and
-produce evidence-linked hypotheses without execution authority.
-
-## M3 — Native app and confirmed action
-
-- GPUI status/permissions/audit/settings, tray, hotkey, theme/Mica.
-- Pending-approval state machine and confirmation window.
-- Open-approved-workspace action with result write-back.
-- Per-user install/uninstall and signed-update prototype.
-
-Exit: no confirmation means no system change; confirmation executes exactly
-the bound action; rejection cools down; UI failure is fail-closed.
-
-## M4 — Top brain and specialist limbs
-
-- ACP Client v1 lifecycle, streaming, permission, elicitation, cancellation,
-  timeout, subprocess cleanup, and audit.
-- At least one external agent works end to end as a limb.
-- Top-level brain can receive a local-mind escalation, return a bounded plan,
-  and delegate one task to a limb with progress and result write-back.
-- Codex main path selected from M0 evidence.
-
-Exit: denied permission really stops CyberSpine-controlled execution or the
-external process is terminated and audited.
-
-## M5 — Second sensor batch and real-use hardening
-
-- Sensor batch 2 candidates are window state, Wi-Fi and power state, Explorer
-  state, and aggregate I/O activity. Plan an independent, default-off opt-in
-  for each sensor and declare its privacy tier and permitted fact fields.
-  Keep window titles, network identifiers, file names and paths, and I/O
-  contents outside these declarations. Extend existing declarations where
-  applicable and keep one collector per fact.
-- Approved-workspace file changes, clipboard format classes, media/do-not-
-  disturb state.
-- Search, export/delete, backup/restore drills.
-- Performance, power, leak, and 24-hour stability measurements.
-- Tune local-mind prompts, model choice, and escalation thresholds from
-  measured false positives/negatives and resource use.
-
-Exit: one week of real use with measured interruption quality, resource use,
-and audit completeness.
+- Use the existing optional DeepSeek API path for real model-assisted
+  validation. Evaluate on-device inference using fixed inputs and measured
+  decision quality, latency, memory and power before integrating a runtime.
+- Expand only the sensors and data controls needed by proven scenarios.
+  Keep independent permission switches, retention and audit.
+- Extend provider selection, MCP interoperability and ACP specialist-agent
+  work after the core loop. Validate bounded permissions, cancellation,
+  cleanup and result write-back before live delegation.
+- Evaluate distribution and signed updates for the chosen client. A third-party
+  plugin runtime and community store remain longer-term goals.

@@ -1,4 +1,6 @@
-# Top-brain provider spike
+# Model provider contracts and experiments
+
+> For the current Windows model-assisted workflow, use the [DeepSeek trial](../tools/gate2-acceptance/README.md#云端判断验收). The generic adapter and experiments below document provider contracts. The two judgment roles in the desktop trial use the authorized cloud route.
 
 Run `cargo test -p cyberspine-topbrain`. The cited projection experiment runs
 in memory. Task 091 adds a separate brief-only, loopback HTTP path. Both use
@@ -165,7 +167,7 @@ just before use. Never put keys or tokens in the repository, config, command
 line, prompts, logs, audit or fixtures. Minimize plaintext lifetime, support
 rotation and delete on disconnect. Test same-user exposure and recovery.
 
-## Next real integration
+## Gates for adding providers and specialist delegation
 
 1. Verify current provider documentation, terms, account rights and model
    support. Record HTTP dependency purpose, license, maintenance and alternative.

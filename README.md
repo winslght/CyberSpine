@@ -66,11 +66,11 @@ We're testing these boundaries in the core framework first. The third-party plug
 
 ## Development status
 
-- **Implemented** · A resident Rust process, Windows foreground activity tracking, SQLite event and audit storage, context reads over MCP, and a workflow for proposing, approving, and recording the outcome of opening a workspace.
-- **Under validation** · Does the timeline reflect actual activity? Can the system explain why it spoke up or stayed quiet? Does an approved action run exactly once, and can we retrieve its receipt after a restart?
-- **Ahead** · We're using the optional DeepSeek cloud API to test the decision process. Longer-term goals include a small resident model, on-demand reasoning by a stronger model, and coordination across specialist agents.
+- **Activity and reasons** · The Rust resident records Windows foreground activity. The read-only [WinUI 3 client](docs/winui3-client.md) shows today's overview, recent activity, and the reasons the resident reports for a judgment.
+- **First help scenario** · Enable workspace resume to get a suggestion after unlocking Windows. Review it in the GPUI client, approve opening the registered folder, and look for the receipt after a restart. The [Windows walkthrough](HANDOFF.md) covers quiet and ignored cases too.
+- **Model-assisted judgment** · An optional [DeepSeek trial](tools/gate2-acceptance/README.md#云端判断验收) exercises explicitly authorized cloud judgment. A small on-device model and live specialist-agent delegation are later goals.
 
-The desktop client is moving from GPUI to **C# and WinUI 3**. The goal is for the UI process to exit when the window closes while the Rust core stays active. The GPUI client on `develop` serves as a baseline for comparison and validation.
+New UI work targets **C# and WinUI 3**. Its process exits when you close the window while the Rust resident keeps recording. The existing tray and trial package still use GPUI for approvals and receipts. The [roadmap](docs/roadmap.md) tracks the Windows checks that determine when WinUI becomes the default.
 
 ## Contributing
 
@@ -97,4 +97,4 @@ cargo test --workspace
 
 Changes to desktop interactions also need validation on a Windows PC. When submitting a change, describe what triggered the behavior, what you observed, and what still needs testing.
 
-[Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md) · [Approval and receipt checks](tools/gate2-acceptance/README.md) · [MIT](LICENSE)
+[Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Early design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md) · [Approval and receipt checks](tools/gate2-acceptance/README.md) · [MIT](LICENSE)

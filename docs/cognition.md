@@ -1,5 +1,7 @@
 # Cognition contracts
 
+> The contracts below describe portable cognition and the target roles. For the current Windows trial, local rules run in the resident and both model judgment stages use the optional DeepSeek path. See [architecture](architecture.md#target-cognition-and-delegation) and [Windows acceptance](../tools/gate2-acceptance/README.md).
+
 [ADR 0002](adr/0002-local-mind-top-brain-limbs.md) defines the roles.
 `cyberspine-cognition` depends only on core. The caller supplies time, a
 gated snapshot and two providers. The [local model harness](local-mind-replay.md) supplies experimental
@@ -159,4 +161,4 @@ without prompts or payloads.
   and zero accepted execution attempts before considering an adapter.
   Keep credentials, protocol types and transport timeouts in adapters.
 
-No provider measurements or runtime selections have been made.
+This document records the comparison method. See the [local runtime evaluation](local-model-runtime-eval.md) for the follow-up experiment plan.

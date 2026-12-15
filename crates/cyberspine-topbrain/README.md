@@ -1,8 +1,9 @@
 # Configuring the top-brain endpoint
 
-The resident can load an OpenAI-compatible Chat Completions route with
-`EnvHttp::from_env(provider_id)`. Set all three variables in the resident's
-process environment.
+This adapter loads an OpenAI-compatible Chat Completions route with
+`EnvHttp::from_env(provider_id)`. Set the three variables in the calling
+process environment when using this adapter. The current desktop judgment
+trial uses the separately authorized [DeepSeek path](../../tools/gate2-acceptance/README.md#云端判断验收).
 
 | Variable | Value |
 | --- | --- |

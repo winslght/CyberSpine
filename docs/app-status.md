@@ -2,8 +2,9 @@
 
 Run `cyberspine --status` for one line with the app version, platform,
 resident connection, wake explanation, and pending escalations. With no
-endpoint selected, the resident is shown as “not connected.” The Windows
-desktop resident currently has no status endpoint for the CLI.
+endpoint selected, the resident is shown as “not connected.” On Windows,
+check the live resident connection and observed activity in the
+[WinUI client](winui3-client.md) or GPUI. The CLI probe below uses Unix sockets.
 
 On Unix, run `cyberspine --status --ipc DIR` with the directory used by
 `cyberspine --agent --ipc DIR`. The command uses the existing UI probe.

@@ -1,5 +1,7 @@
 # Portable UI shell
 
+> Portable Rust view-model and GPUI design notes. For the current Windows activity and judgment pages, see the [WinUI client](winui3-client.md). The existing GPUI review client still serves the [Windows approval trial](../HANDOFF.md).
+
 `cyberspine_ui::shell::Shell` is an in-memory reducer for one resident
 session. It has no transport, storage, background tasks or clock source.
 Create a new instance on disconnect, read failure or sequence reset. Before

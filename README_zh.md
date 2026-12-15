@@ -66,11 +66,11 @@ flowchart TD
 
 ## 现在开发到哪了
 
-- **已有实现**　Rust 常驻进程、Windows 前台活动记录、SQLite 事件与审计存储、MCP 上下文读取，以及工作区提议、确认和执行回执。
-- **正在验证**　活动时间线能否还原真实使用过程，判断理由能否解释一次提醒或沉默，以及用户批准后动作是否只执行一次、重启后回执是否仍可查。
-- **后续目标**　现阶段用可选的 DeepSeek 云端 API 验证判断流程。常驻本地小模型、按需调用更强模型、协调专业 Agent 是后续研发方向。
+- **活动和判断理由**　Rust 后台记录 Windows 前台活动。[WinUI 3 客户端](docs/winui3-client.md)已支持只读查看今日概览、近期活动和后台提供的判断理由。
+- **第一个帮忙场景**　启用解锁后建议，在 GPUI 中核对并批准打开已登记的目录，重启后查看回执。[Windows 试用步骤](HANDOFF.md)也覆盖安静和忽略场景。
+- **模型辅助判断**　当前用可选的 [DeepSeek 试验](tools/gate2-acceptance/README.md#云端判断验收)验证显式授权的云端判断。本机小模型和实机调度专业 Agent 属于后续目标。
 
-桌面端正从 GPUI 向 **C# / WinUI 3** 迁移。目标是让窗口关闭时前端进程退出，Rust 核心继续常驻。当前主线中的 GPUI 客户端用于对照和验证。
+新界面功能使用 **C# 和 WinUI 3**。关窗后前端退出，Rust 后台继续记录。当前托盘与试用包仍通过 GPUI 处理批准和回执。[开发路线](docs/roadmap.md)记录 WinUI 切换为默认前要完成的真机验证。
 
 ## 参与开发
 
@@ -97,4 +97,4 @@ cargo test --workspace
 
 涉及桌面交互的改动还需要在 Windows 真机上验证。提交时请说明触发条件、实际观察到的行为，以及还有哪些环节待验证。
 
-[系统架构](docs/architecture.md) · [开发路线](docs/roadmap.md) · [技术选型](docs/research-2026-12-12.md) · [开发约定](AGENTS.md) · [Windows 真机验证](tools/windows-validation/README.md) · [确认与回执验收](tools/gate2-acceptance/README.md) · [MIT](LICENSE)
+[产品定义](docs/product.md) · [系统架构](docs/architecture.md) · [开发路线](docs/roadmap.md) · [早期技术选型](docs/research-2026-12-12.md) · [开发约定](AGENTS.md) · [Windows 真机验证](tools/windows-validation/README.md) · [确认与回执验收](tools/gate2-acceptance/README.md) · [MIT](LICENSE)

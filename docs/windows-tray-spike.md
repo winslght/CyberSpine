@@ -1,5 +1,7 @@
 # Windows 通知区托盘评估
 
+> 这是托盘选型及早期验证记录。当前托盘仍打开 GPUI 窗口，WinUI 构建及切换条件见 [WinUI 客户端](winui3-client.md) 和[开发路线](roadmap.md)。
+
 评估日期 2026-12-13，基线 `develop` `a7f52e3`。
 
 ## 选型

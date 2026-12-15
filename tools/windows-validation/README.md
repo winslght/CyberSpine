@@ -1,5 +1,7 @@
 # One Windows validation session
 
+> These component checks include GPUI comparison evidence. For current WinUI lifecycle and performance checks use the [WinUI client guide](../../docs/winui3-client.md). For an interactive activity and approved-action run use the [Windows handoff](../../HANDOFF.md).
+
 Use a short, trusted checkout on a disposable standard-user interactive desktop
 with permission for the two sensors. Close private applications. Use an offline,
 credential-free test environment with trusted tools and Cargo configuration,

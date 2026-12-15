@@ -1,5 +1,7 @@
 # Confirmed workspace executor
 
+> This page covers the executor contracts and original adapter evaluation. The live desktop path is wired in the [resident workspace review](../crates/cyberspine-app/src/desktop_resident/workspace_review.rs). Use the [Windows acceptance kit](../tools/gate2-acceptance/README.md) for end-to-end checks.
+
 ## Offline dependency review
 
 Both dependencies are MIT crates maintained in this workspace. The v1

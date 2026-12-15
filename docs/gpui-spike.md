@@ -1,5 +1,7 @@
 # Windows UI spike
 
+> GPUI comparison baseline and original spike record. GPUI still provides the current approval and receipt UI. New desktop features target [WinUI 3](winui3-client.md).
+
 ## Dependency decision
 
 Use a separate Windows preview host for M0. Cargo resolves even target-specific

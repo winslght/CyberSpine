@@ -1,5 +1,9 @@
 # 门槛 2 PC 验收
 
+试用包内的 `cyberspine-ui-preview.exe`（GPUI）负责批准、忽略和回读回执。
+当前另行构建的 WinUI 3 客户端可以查看活动和判断，属于只读预览。
+请选择同一提交构建的试用包，记录 `VERSION.txt` 中的提交号。
+
 ## 试用确认卡
 
 不需要配置云端模型。在打包目录打开 PowerShell，运行以下命令，把最后一个参数换成你授权打开的现有文件夹。若托盘已运行，先从托盘菜单退出。
@@ -14,7 +18,7 @@
 
 ## 云端判断验收
 
-使用已包含任务 243 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
+用当前试用包，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
 
 先正常退出已有托盘及常驻。使用已配置 `DEEPSEEK_API_KEY` 的命令提示符，进入安装目录后运行下列命令，将示例目录换成已存在的本地绝对目录。`--workspace` 为本次常驻登记一个测试工作区。保持 Wi-Fi 已连接，在每次启动常驻后的 5 分钟内切换前台应用。
 
@@ -24,13 +28,13 @@ cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement obse
 
 显式授权的这一轮在本地默认静默时段（22:00–07:00）内也可运行。未经显式授权的判断轮次和简报路径仍遵守静默时段。
 
-两个感知开关均需显式传入。若 Wi-Fi 或电源状态无法观测而使上下文未知，触发的轮次会在 `resident.log` 中记录 `ContextBlocked`，且不调用 DeepSeek。若已明确判定离线，则记录 `Offline`。
+这项试验使用启动时明确授权的 DeepSeek 云端判断，最多发送两次请求。解锁后恢复工作区属于独立的本机规则试验。两个感知开关均需显式传入。若 Wi-Fi 或电源状态无法观测而使上下文未知，触发的轮次会在 `resident.log` 中记录 `ContextBlocked`，且不调用 DeepSeek。若已明确判定离线，则记录 `Offline`。
 
 等托盘托管的常驻连通后，通过托盘打开状态窗口，也可直接运行同目录的 `cyberspine-ui-preview.exe`。请真人操作托盘，批准须由真人在状态窗口内点击，或在窗口内用键盘激活「批准」。
 
 ## 六步验收
 
-1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认本地席位是否升级、顶层席位是否建议确认。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
+1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认初步判断有没有触发进一步判断、后者有没有建议打开工作区。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
 
    ```powershell
    .\tools\gate2-acceptance\Check-Gate2.ps1

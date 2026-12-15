@@ -1,5 +1,7 @@
 # Portable confirmation model
 
+> This document describes the portable fixture model. The current GPUI approval and receipt workflow has its own [Windows acceptance steps](../tools/gate2-acceptance/README.md).
+
 `cyberspine_ui::confirmation::ConfirmationModel` describes one presentation of
 one pending action. The GPUI fixture preview uses it through the shell
 and review projection. An `Approved` outcome records local UI intent only.
@@ -78,8 +80,7 @@ outcome once and retire the instance.
 
 Portable tests exercise injected times and semantic events. A caller can
 construct a gesture in code. The type cannot prove human input or prevent
-same-user spoofing. A real GPUI/native confirmation surface, Windows focus
-and activation behavior, accessibility, DPI, themes, performance and resistance
-to spoofing remain unverified. Before enabling any live decision, validate
-the trusted agent binding and test focus changes, queued input, overlays,
+same-user spoofing. Validate the live surface independently for focus,
+activation, accessibility, DPI, theme, performance and spoofing resistance.
+Check the trusted agent binding and test focus changes, queued input, overlays,
 disconnects and deadline races on an interactive Windows desktop.

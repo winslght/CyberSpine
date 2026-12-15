@@ -1,25 +1,30 @@
 # Architecture
 
-> 架构定版（2026-12-15）：后端 Rust 核心常驻；前端 C# + WinUI 3 原生客户端，关窗退出释放内存；GPUI 仅保留对照，实测后退役。详见 AGENTS.md。
-
-
 ## Runtime shape
 
-CyberSpine is one Windows binary with multiple roles:
+Windows uses a Rust resident and an on-demand C# / WinUI 3 frontend.
+The resident owns sensing, recording, judgment, policy, execution and audit.
+It runs in the interactive Windows user session, with the Rust tray as a
+separate entry point. The WinUI process exits when its window closes.
 
-```text
-cyberspine --agent       in-memory smoke check, then exit
-cyberspine --agent --ipc DIR --store DB --sensors JSON   resident reads (Unix)
-cyberspine --mcp-stdio --ipc DIR   bridge to resident (Unix)
-cyberspine --ui          GPUI native interface
-cyberspine --mcp-stdio   disconnected MCP transport check
-cyberspine --mcp-stdio --store DB --sensors JSON   in-process agent reads
-cyberspine --diagnose    redacted local diagnostics
-```
+| Entry point | Purpose |
+| --- | --- |
+| `cyberspine.exe --launch` | Launches the Windows resident (`--agent --serve`) with local persistence and IPC. |
+| `cyberspine-tray.exe` | Current tray launcher and lifecycle controls, with access to the GPUI status window. |
+| `CyberSpine.WinUI.exe` | Reads the resident through the Rust bridge and authenticated local pipe. See the [WinUI build](winui3-client.md). |
+| `cyberspine-ui-preview.exe` | GPUI comparison client and current approval and receipt surface. |
+| `cyberspine --diagnose` | Redacted local diagnostics. |
 
-The agent runs in the user session. A Windows service is not part of phase one:
-foreground windows, lock state, clipboard metadata, media, and confirmation UI
-all belong to the interactive session.
+See [local IPC](local-ipc.md) for Unix resident reads and
+[MCP stdio](mcp-stdio.md) for the supported bridge and diagnostic modes.
+
+The first Windows help path uses recorded foreground and lock state to suggest
+a registered workspace. The resident binds approval to that proposal,
+dispatches the bounded Explorer request and records its result. Model-assisted
+trials use the optional DeepSeek API. They share the resident's approval
+boundary. [Try the current flow](../HANDOFF.md).
+
+The longer-term design routes authorized context through these stages.
 
 ```text
 sensing adapters
@@ -34,7 +39,7 @@ sensing adapters
   -> audit result
 ```
 
-## Three cognition layers
+## Target cognition and delegation
 
 1. **Local mind.** A small local model runs continuously or event-driven on the
    PC. It consumes only gated, privacy-labeled facts; maintains a compact
@@ -50,6 +55,11 @@ sensing adapters
    scopes permissions, observes progress, cancels runaway work, and records
    results. A limb's own permission prompt is never the enforcement boundary.
 
+For the current desktop judgment trial, the local assessment and optional
+second-stage judgment are logical roles and both use the authorized DeepSeek
+route. Deterministic rules and the resident's ledger run on the PC. The
+on-device model and live specialist delegation remain later work.
+
 ## Runtime patterns borrowed from Muse
 
 CyberSpine's runtime design may learn from Meta Muse's operating shape without
@@ -58,10 +68,9 @@ scheduled and proactive work, durable memory, context compaction, handoffs,
 approval gates, skills/tools, and milestone reporting. The decisive difference
 is locality. Muse is primarily cloud-resident and reaches the user's world
 through connectors and paired devices; CyberSpine is resident on the PC,
-perceives authorized local state directly, keeps its ledger and local mind on
-the machine, and continues basic awareness when the network or top-level brain
-is unavailable. Local presence is a core advantage, not an implementation
-detail.
+perceives authorized local state directly, and keeps its ledger and
+deterministic rules on the machine. Basic awareness continues when the
+network or provider is unavailable.
 
 ## Crate boundaries
 
@@ -71,34 +80,38 @@ detail.
 | `cyberspine-policy` | permission policy, approval binding, expiry, scoped suppression and cooldown |
 | `cyberspine-store` | rusqlite migrations, state/event/audit ledger, hash chain, retention/export/delete |
 | `cyberspine-sensing` | sensor traits, registry, health, time-window integration |
-| `cyberspine-sensing-win` | [Win32 polling spike](windows-sensing.md) |
+| `cyberspine-sensing-win` | [Windows sensing adapters](windows-sensing.md) |
 | `cyberspine-context` | deduplication, gating, context projection, rule hypotheses with evidence |
-| `cyberspine-actions` | [Typed workspace proposals and in-memory approval](actions-approval.md). Execution planned |
+| `cyberspine-actions` | [Typed proposals and approval ledger](actions-approval.md) |
 | `cyberspine-mcp` | [Read-only rmcp stdio bridge](mcp-stdio.md) over a local or IPC provider |
 | `cyberspine-cognition` | [In-memory local-mind loop, top-brain boundary and limb proposals](cognition.md) |
 | `cyberspine-localmodel` | [Synthetic replay, fake and opt-in loopback adapter](local-mind-replay.md) |
-| `cyberspine-topbrain` | [Offline provider projection, wire formats and plan validation](top-brain-provider.md) |
-| `cyberspine-acp` | ACP Client v1 adapter for external agents (planned) |
-| `cyberspine-ipc` | [Authenticated local reads](local-ipc.md) over Unix sockets, Windows pipes unverified |
+| `cyberspine-topbrain` | [Provider projections, wire validation and DeepSeek adapter](top-brain-provider.md) |
+| `cyberspine-acp` | [ACP single-turn adapter](acp-limb-session.md), outside the desktop help path |
+| `cyberspine-ipc` | [Authenticated Unix sockets and Windows named pipes](local-ipc.md) |
 | `cyberspine-resident` | [Portable lifecycle, work budgets and source admission](resident-lifecycle.md) |
-| `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider. Tray and scheduling planned |
-| `cyberspine-ui` | [Portable view models and standalone Windows GPUI preview](gpui-spike.md) |
-| `cyberspine-app` | single-binary entry point and role dispatch |
+| `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider |
+| `cyberspine-ui` | [Portable view models and GPUI comparison client](gpui-spike.md) |
+| `cyberspine-ui-bridge` | Read-only bridge DLL for [C# / WinUI 3](winui3-client.md) |
+| `cyberspine-tray` | Windows notification area and resident launching |
+| `cyberspine-executor` / `cyberspine-executor-win` | Portable execution contracts and Windows workspace opening |
+| `cyberspine-app` | Rust role dispatch, Windows resident and action receipt wiring |
 
 Dependency direction:
 
 ```text
 app -> agent/ui/mcp/acp/cognition -> context/actions/sensing/store/policy -> core
 sensing-win -> sensing -> core
-ui -> ipc/core view models
+WinUI 3 -> ui-bridge -> authenticated IPC -> Rust resident
+GPUI -> ipc/core view models
 ```
 
 ## External boundaries
 
-- **MCP Server over stdio** exposes context and action proposals to top-level
-  agents. Read tools are permission-scoped; proposal tools never execute.
-- **ACP Client v1** drives external agents such as Antigravity, DeepSeek
-  Harness, Goose, or Codex through an ACP adapter.
+- **MCP Server over stdio** exposes permission-scoped, read-only context.
+  See [supported methods and transports](mcp-stdio.md).
+- **ACP Client v1** is the direction for driving specialist agents through a
+  bounded adapter. The desktop workspace action has no agent dependency.
 - **Codex** gets a spike comparing `codex app-server` with `codex-acp`; only
   one becomes the maintained main path.
 - Protocol permission prompts are not enforcement. CyberSpine policy checks
@@ -135,9 +148,8 @@ Every sensor declares:
 
 ## UI direction
 
-The interface references Argus's Windows-native design language: GPUI Kit,
-Mica, system accent/theme, compact Fluent controls, keyboard operation, and
-low idle cost. Argus code and assets are not copied.
-
-Phase-one pages: Status, Sensing & Permissions, Context & Audit, Settings.
-Plus tray menu and a focused confirmation window.
+New desktop UI work uses Microsoft XAML controls in C# and WinUI 3.
+The first pages show today's overview, the recent activity timeline, and
+judgment reasons. Confirmation, receipts and useful tray status complete the
+initial desktop loop. GPUI remains available until the native client covers
+the workflow and passes the [Windows comparison](winui3-client.md).
