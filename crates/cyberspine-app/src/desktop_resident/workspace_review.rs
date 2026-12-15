@@ -10,7 +10,7 @@ use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
-    JudgementRound, TrialReply, TrialTarget, valid_trial_path,
+    JudgementRound, MAX_REVIEW_LABEL_BYTES, TrialReply, TrialTarget, valid_trial_path,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -33,6 +33,11 @@ const OPEN_WORKSPACE_DISMISSAL_COOLDOWN_MS: i64 = 60_000;
 pub struct WorkspaceRegistration {
     pub display_name: String,
     pub path: PathBuf,
+}
+
+pub struct WorkspaceBinding {
+    pub app: String,
+    pub registration: WorkspaceRegistration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +73,7 @@ pub struct WorkspaceReviewView<'a> {
 
 struct Pending {
     proposal_id: u128,
+    target: usize,
     expires: i64,
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
@@ -76,17 +82,29 @@ struct Pending {
 
 struct WorkspaceDismissal {
     proposal_id: u128,
+    target: usize,
     until_tick: i64,
     rejection: bool,
+}
+
+pub enum Offer {
+    Pending,
+    Skipped,
+    WorkspaceUnavailable,
+}
+
+struct Target {
+    app: Option<String>,
+    action: OpenWorkspace,
+    workspace: Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
+    executor: Option<Executor<Box<dyn Opener + Send>>>,
 }
 
 /// Owned by the desktop resident. The challenge and resolved path stay local.
 pub struct WorkspaceReviews {
     book: ApprovalBook,
-    action: OpenWorkspace,
+    targets: Vec<Target>,
     review_policy: Policy,
-    workspace: Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
-    executor: Option<Executor<Box<dyn Opener + Send>>>,
     receipt_audit: ReceiptAudit,
     pending: Option<Pending>,
     last_expired_proposal_id: Option<u128>,
@@ -106,56 +124,118 @@ impl WorkspaceReviews {
         registrations: &[WorkspaceRegistration],
         opener: impl Opener + Send + 'static,
     ) -> Result<Self, Error> {
-        let action = OpenWorkspace::new("registered-workspace", "windows-explorer")
-            .map_err(|_| Error::Unavailable)?;
-        let mut registry = Registry::new(1);
-        let mut executor = None;
-        let workspace = match registrations {
+        let registration = match registrations {
             [] => Err(WorkspaceBlocked::Unregistered),
-            [entry] => WorkspaceIdentity::read(&entry.path)
-                .map_err(WorkspaceBlocked::Directory)
-                .and_then(|identity| {
-                    let target = identity.canonical_path();
-                    let opener: Box<dyn Opener + Send> = Box::new(opener);
-                    let registered =
-                        Executor::register(action.clone(), target, &[target.to_owned()], opener)
-                            .map_err(|_| WorkspaceBlocked::Directory(IdentityError::Unavailable))?;
-                    registry
-                        .register_named(
-                            action.clone(),
-                            IdentityDigests {
-                                target: identity.digest(),
-                                opener: EXPLORER_OPENER_IDENTITY,
-                            },
-                            &entry.display_name,
-                        )
-                        .map_err(|_| WorkspaceBlocked::InvalidDisplayName)?;
-                    executor = Some(registered);
-                    Ok((entry.path.clone(), identity))
-                }),
+            [entry] => Ok(entry),
             _ => Err(WorkspaceBlocked::Ambiguous),
         };
-        if workspace.is_err() {
-            registry
-                .register(
-                    action.clone(),
-                    IdentityDigests {
-                        target: [0; 32],
-                        opener: [0; 32],
-                    },
-                )
-                .map_err(|_| Error::Unavailable)?;
+        Self::open_targets(path, [(None, registration, opener)], true)
+    }
+
+    pub fn open_for_resume(
+        path: &Path,
+        bindings: &[WorkspaceBinding],
+        legacy_scope: bool,
+    ) -> Result<Self, Error> {
+        Self::open_for_resume_with_opener(path, bindings, legacy_scope, || WindowsOpener)
+    }
+
+    pub fn open_for_resume_with_opener<O: Opener + Send + 'static>(
+        path: &Path,
+        bindings: &[WorkspaceBinding],
+        legacy_scope: bool,
+        mut opener: impl FnMut() -> O,
+    ) -> Result<Self, Error> {
+        if bindings.is_empty() || (legacy_scope && bindings.len() != 1) {
+            return Err(Error::Unavailable);
         }
-        let review_policy = Policy {
-            approved_workspaces: [action.workspace_id.as_str().to_owned()].into(),
-            ..Policy::default()
-        };
+        Self::open_targets(
+            path,
+            bindings.iter().map(|binding| {
+                (
+                    Some(binding.app.as_str()),
+                    Ok(&binding.registration),
+                    opener(),
+                )
+            }),
+            legacy_scope,
+        )
+    }
+
+    fn open_targets<'a, O: Opener + Send + 'static>(
+        path: &Path,
+        entries: impl IntoIterator<
+            Item = (
+                Option<&'a str>,
+                Result<&'a WorkspaceRegistration, WorkspaceBlocked>,
+                O,
+            ),
+        >,
+        legacy_scope: bool,
+    ) -> Result<Self, Error> {
+        let mut registry = Registry::new(1);
+        let mut targets = Vec::new();
+        let mut review_policy = Policy::default();
+        for (app, registration, opener) in entries {
+            // The previous single-workspace mode retains its existing ledger scope.
+            // App-based scopes stay stable across configuration reordering and restarts.
+            let key = match app {
+                Some(app) if !legacy_scope => {
+                    let digest = cyberspine_policy::hex_digest(app.to_ascii_lowercase().as_bytes());
+                    format!("w{}", &digest[..63])
+                }
+                _ => "registered-workspace".to_owned(),
+            };
+            let action =
+                OpenWorkspace::new(&key, "windows-explorer").map_err(|_| Error::Unavailable)?;
+            let mut executor = None;
+            let workspace = registration.and_then(|entry| {
+                if app.is_some() && entry.display_name.trim().len() > MAX_REVIEW_LABEL_BYTES {
+                    return Err(WorkspaceBlocked::InvalidDisplayName);
+                }
+                let identity =
+                    WorkspaceIdentity::read(&entry.path).map_err(WorkspaceBlocked::Directory)?;
+                let target = identity.canonical_path();
+                let opener: Box<dyn Opener + Send> = Box::new(opener);
+                let registered =
+                    Executor::register(action.clone(), target, &[target.to_owned()], opener)
+                        .map_err(|_| WorkspaceBlocked::Directory(IdentityError::Unavailable))?;
+                registry
+                    .register_named(
+                        action.clone(),
+                        IdentityDigests {
+                            target: identity.digest(),
+                            opener: EXPLORER_OPENER_IDENTITY,
+                        },
+                        &entry.display_name,
+                    )
+                    .map_err(|_| WorkspaceBlocked::InvalidDisplayName)?;
+                executor = Some(registered);
+                Ok((entry.path.clone(), identity))
+            });
+            if workspace.is_err() {
+                registry
+                    .register(
+                        action.clone(),
+                        IdentityDigests {
+                            target: [0; 32],
+                            opener: [0; 32],
+                        },
+                    )
+                    .map_err(|_| Error::Unavailable)?;
+            }
+            review_policy.approved_workspaces.insert(key);
+            targets.push(Target {
+                app: app.map(str::to_owned),
+                action,
+                workspace,
+                executor,
+            });
+        }
         Ok(Self {
             book: ApprovalBook::open(path, registry, REVIEW_MS).map_err(|_| Error::Unavailable)?,
-            action,
+            targets,
             review_policy,
-            workspace,
-            executor,
             receipt_audit: ReceiptAudit::open(path)?,
             pending: None,
             last_expired_proposal_id: None,
@@ -165,15 +245,20 @@ impl WorkspaceReviews {
     }
 
     pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
-        self.offer(now, tick, edge, None, None).map(|_| ())
+        self.offer(now, tick, edge, None, 0, None).map(|_| ())
     }
 
     pub fn offer_judgement(&mut self, now: i64, tick: i64, id: u128) -> Result<bool, Error> {
-        self.offer(now, tick, true, Some(id), None)
+        self.offer(now, tick, true, Some(id), 0, None)
+            .map(|offer| matches!(offer, Offer::Pending))
     }
 
     pub fn start_trial(&mut self, now: i64) -> TrialReply {
-        let Ok((_, identity)) = &self.workspace else {
+        // The trial request carries no workspace selector.
+        let [target] = self.targets.as_slice() else {
+            return TrialReply::WorkspaceUnavailable;
+        };
+        let Ok((_, identity)) = &target.workspace else {
             return TrialReply::WorkspaceUnavailable;
         };
         let Some(path) = identity.canonical_path().to_str() else {
@@ -187,12 +272,13 @@ impl WorkspaceReviews {
                 .unwrap_or(path)
                 .to_owned()
         };
-        if !valid_trial_path(&path) || check_workspace(&self.workspace).is_err() {
+        if !valid_trial_path(&path) || check_workspace(&target.workspace).is_err() {
             return TrialReply::WorkspaceUnavailable;
         }
-        match self.offer(now, 0, true, None, Some(path)) {
-            Ok(true) => TrialReply::Started,
-            Ok(false) => TrialReply::Busy,
+        match self.offer(now, 0, true, None, 0, Some(path)) {
+            Ok(Offer::Pending) => TrialReply::Started,
+            Ok(Offer::Skipped) => TrialReply::Busy,
+            Ok(Offer::WorkspaceUnavailable) => TrialReply::WorkspaceUnavailable,
             Err(_) => TrialReply::Unavailable,
         }
     }
@@ -251,23 +337,41 @@ impl WorkspaceReviews {
         random_id().map(NonZeroU128::get)
     }
 
+    pub fn resume_target(&self, app: &str) -> Option<usize> {
+        self.targets.iter().position(|target| {
+            target
+                .app
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(app))
+        })
+    }
+
+    pub fn offer_resume(&mut self, now: i64, tick: i64, target: usize) -> Result<Offer, Error> {
+        self.offer(now, tick, true, None, target, None)
+    }
+
     fn offer(
         &mut self,
         now: i64,
         tick: i64,
         edge: bool,
         judgement_id: Option<u128>,
+        target: usize,
         trial_path: Option<String>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Offer, Error> {
         // A transient audit failure may be recovered without another window request.
         let _ = self.receipt_audit.flush();
         self.expire(now)?;
         if !edge
-            || (trial_path.is_none() && self.dismissal_cooldown_active(tick))
+            || (trial_path.is_none()
+                && self
+                    .dismissal
+                    .as_ref()
+                    .is_some_and(|record| record.target == target && tick < record.until_tick))
             || self.receipt_audit.legacy_scope_busy(now)
             || self.pending.is_some()
         {
-            return Ok(false);
+            return Ok(Offer::Skipped);
         }
         let expires = now.checked_add(REVIEW_MS).ok_or(Error::Unavailable)?;
         let (id, source) = match judgement_id {
@@ -276,18 +380,23 @@ impl WorkspaceReviews {
         };
         let id = ProposalId(id);
         let nonce = random_id()?;
-        let blocked = check_workspace(&self.workspace).err();
+        let entry = self.targets.get(target).ok_or(Error::Unavailable)?;
+        let blocked = check_workspace(&entry.workspace).err();
+        if (entry.app.is_some() || trial_path.is_some()) && blocked.is_some() {
+            return Ok(Offer::WorkspaceUnavailable);
+        }
         let result = self
             .book
             // The existing LocalMind source also covers deterministic local proposals.
             .port(&self.review_policy, source, id, now, expires)
-            .propose(self.action.clone())
+            .propose(entry.action.clone())
             .and_then(|()| self.book.request_confirmation(id, nonce, now));
         self.book.drain_events();
         match result {
             Ok(challenge) => {
                 self.pending = Some(Pending {
                     proposal_id: id.0,
+                    target,
                     expires,
                     challenge,
                     blocked,
@@ -296,10 +405,10 @@ impl WorkspaceReviews {
                         expires_at_ms: expires,
                     }),
                 });
-                Ok(true)
+                Ok(Offer::Pending)
             }
             Err(ActionError::ScopeBusy | ActionError::CoolingDown | ActionError::RateLimited) => {
-                Ok(false)
+                Ok(Offer::Skipped)
             }
             Err(_) => Err(Error::Unavailable),
         }
@@ -324,7 +433,7 @@ impl WorkspaceReviews {
             .map_err(|_| Error::Unavailable)?;
         if matches!(confirmation.review.status, Status::Pending { .. }) && pending.blocked.is_none()
         {
-            pending.blocked = check_workspace(&self.workspace).err();
+            pending.blocked = check_workspace(&self.targets[pending.target].workspace).err();
         }
         if pending.blocked.is_some() {
             confirmation.display_name = None;
@@ -369,9 +478,10 @@ impl WorkspaceReviews {
         }
         // Recover a delayed write before allowing any further external action.
         self.receipt_audit.prepare()?;
-        let executor = self.executor.as_mut().ok_or(Blocked)?;
         let pending = self.pending.as_ref().ok_or(Unavailable)?;
         let trial = pending.trial.is_some();
+        let target = &mut self.targets[pending.target];
+        let executor = target.executor.as_mut().ok_or(Blocked)?;
         let candidate = self
             .book
             .pending(&pending.challenge)
@@ -391,7 +501,7 @@ impl WorkspaceReviews {
             &self.review_policy,
             now,
             || {
-                check_workspace(&self.workspace).map_err(identity_open_error)?;
+                check_workspace(&target.workspace).map_err(identity_open_error)?;
                 if start.elapsed() >= remaining {
                     return Err(OpenError::ApprovalExpired);
                 }
@@ -408,7 +518,7 @@ impl WorkspaceReviews {
             at_ms: now,
             result: execution
                 .result()
-                .map_err(|reason| execution_failure(reason, &self.workspace)),
+                .map_err(|reason| execution_failure(reason, &target.workspace)),
         };
         if trial {
             self.pending = None;
@@ -530,6 +640,7 @@ impl WorkspaceReviews {
         self.book.drain_events();
         self.dismissal = Some(WorkspaceDismissal {
             proposal_id,
+            target: pending.target,
             until_tick,
             rejection,
         });

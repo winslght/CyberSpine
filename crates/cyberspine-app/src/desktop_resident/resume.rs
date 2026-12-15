@@ -1,6 +1,7 @@
 //! A manual request to get back to a registered workspace after a recorded lock.
 
 use super::{Clock, DesktopProviders, DismissalFailure, Session, today::Timeline};
+use cyberspine_app::workspace_review::Offer;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{MAX_REVIEW_LABEL_BYTES, WorkspaceResumeHandler, WorkspaceResumeReply};
 use std::{sync::Arc, time::Instant};
@@ -11,7 +12,6 @@ const MIN_FOREGROUND_MS: u64 = 60_000;
 pub(super) struct Request<F> {
     pub desktop: DesktopProviders<F>,
     pub timeline: Option<Arc<Timeline>>,
-    pub app: String,
     pub start: Instant,
 }
 
@@ -41,11 +41,16 @@ where
                     Ok(_) => return Ok(NoRecentLock),
                     Err(_) => return Ok(RecordingUnavailable),
                 };
-                let Some((app, foreground_ms)) = lock.before.and_then(|before| {
-                    let app = before.app?;
-                    (before.duration_ms >= MIN_FOREGROUND_MS && app.eq_ignore_ascii_case(&self.app))
-                        .then_some((app, before.duration_ms))
-                }) else {
+                let Some(before) = lock
+                    .before
+                    .filter(|before| before.duration_ms >= MIN_FOREGROUND_MS)
+                else {
+                    return Ok(NoMatchingActivity);
+                };
+                let Some(app) = before.app else {
+                    return Ok(NoMatchingActivity);
+                };
+                let Some(target) = reviews.resume_target(&app) else {
                     return Ok(NoMatchingActivity);
                 };
 
@@ -56,9 +61,14 @@ where
                 {
                     return Ok(AlreadyPending);
                 }
-                reviews
-                    .observe(now, super::elapsed_ms(self.start), true)
-                    .map_err(|_| DismissalFailure::Unavailable)?;
+                match reviews
+                    .offer_resume(now, super::elapsed_ms(self.start), target)
+                    .map_err(|_| DismissalFailure::Unavailable)?
+                {
+                    Offer::Pending => {}
+                    Offer::Skipped => return Ok(NoReview),
+                    Offer::WorkspaceUnavailable => return Ok(WorkspaceUnavailable),
+                }
                 let Some(view) = reviews
                     .confirmation(now)
                     .map_err(|_| DismissalFailure::Unavailable)?
@@ -77,7 +87,7 @@ where
                 };
                 Ok(Ready {
                     app,
-                    foreground_ms,
+                    foreground_ms: before.duration_ms,
                     workspace: workspace.to_owned(),
                 })
             })
@@ -128,7 +138,7 @@ pub(crate) fn run(args: &[String]) -> std::process::ExitCode {
         Some(AlreadyPending) => println!("已有一条待确认的打开建议，请在 CyberSpine 中查看。"),
         Some(NoRecentLock) => println!("今天没有近五分钟内的锁屏记录，没有生成建议。"),
         Some(NoMatchingActivity) => {
-            println!("没有找到登记应用在锁屏前连续位于前台至少一分钟的记录。");
+            println!("没有找到已登记应用在锁屏前连续位于前台至少一分钟的记录。");
         }
         Some(NoReview) => println!("现在无法再次提出打开建议，请稍后再试。"),
         Some(WorkspaceUnavailable) => println!("无法核对登记的工作区，暂时无法批准打开。"),
