@@ -4,8 +4,8 @@ use super::{Clock, clock, weekly_counts::beijing_day_start};
 use cyberspine_ipc::{
     ControlRevision,
     today::{
-        ActivitySegment, AppTotal, MAX_RECENT_SEGMENTS, MAX_TODAY_APPS, TodayActivity,
-        TodayActivityProvider, TodayFocus,
+        ActivityDistribution, ActivitySegment, AppTotal, MAX_RECENT_SEGMENTS, MAX_TODAY_APPS,
+        TodayFocus,
         summary::{DailySummary, MAX_SEGMENTS},
     },
 };
@@ -59,14 +59,12 @@ impl Timeline {
             recorder.retain(now);
         }
     }
-}
 
-impl TodayActivityProvider for Timeline {
-    fn today_activity(&self) -> Option<TodayActivity> {
-        self.0.try_lock().ok()?.today(clock()?).ok()
+    pub(super) fn distribution(&self, now: Clock) -> Option<ActivityDistribution> {
+        self.0.try_lock().ok()?.distribution(now).ok()
     }
 
-    fn daily_activity_summary(&self) -> Option<DailySummary> {
+    pub(super) fn daily_activity_summary(&self) -> Option<DailySummary> {
         let (now, segments) = {
             let recorder = self.0.try_lock().ok()?;
             let now = clock()?;
@@ -199,6 +197,11 @@ impl Recorder {
         self.failed = result.is_err();
     }
 
+    #[cfg(test)]
+    fn today(&self, now: Clock) -> rusqlite::Result<cyberspine_ipc::today::TodayActivity> {
+        Ok(self.distribution(now)?.activity)
+    }
+
     fn visit_today(
         &self,
         now: Clock,
@@ -255,15 +258,31 @@ impl Recorder {
         Ok(segments)
     }
 
-    fn today(&self, now: Clock) -> rusqlite::Result<TodayActivity> {
+    fn distribution(&self, now: Clock) -> rusqlite::Result<ActivityDistribution> {
         let mut totals = HashMap::<String, u64>::new();
-        let mut today = TodayActivity::default();
+        let mut distribution = ActivityDistribution::default();
+        let today = &mut distribution.activity;
+        let mut previous_end = None;
         let mut total_ms = 0;
         let mut longest_ms = 0;
         let mut stretch_ms = 0;
         let mut last_app_end = None;
         self.visit_today(now, |segment| {
             let start = segment.start_ms;
+            let end = segment.end_ms();
+            if let Some(prior) = previous_end.filter(|&prior| prior < start) {
+                let duration_ms = start.abs_diff(prior);
+                distribution.unassigned_ms += duration_ms;
+                if distribution.recent_unassigned.len() == MAX_RECENT_SEGMENTS {
+                    distribution.recent_unassigned.remove(0);
+                }
+                distribution.recent_unassigned.push(ActivitySegment {
+                    app: None,
+                    start_ms: prior,
+                    duration_ms,
+                });
+            }
+            previous_end = Some(end);
             let duration_ms = segment.duration_ms;
             if let Some(app) = &segment.app {
                 *totals.entry(app.clone()).or_default() += duration_ms;
@@ -273,8 +292,9 @@ impl Recorder {
                 }
                 stretch_ms += duration_ms;
                 longest_ms = longest_ms.max(stretch_ms);
-                last_app_end = Some(segment.end_ms());
+                last_app_end = Some(end);
             } else {
+                distribution.locked_ms += duration_ms;
                 last_app_end = None;
             }
             if today.recent.len() == MAX_RECENT_SEGMENTS {
@@ -284,6 +304,7 @@ impl Recorder {
             Ok(())
         })?;
         today.recent.reverse();
+        distribution.recent_unassigned.reverse();
         today.apps = totals
             .into_iter()
             .map(|(app, duration_ms)| AppTotal { app, duration_ms })
@@ -300,7 +321,7 @@ impl Recorder {
             total_ms,
             longest_ms,
         });
-        Ok(today)
+        Ok(distribution)
     }
 }
 
@@ -374,7 +395,23 @@ mod tests {
         // the open span. It cannot fill the restart gap.
         drop(recorder);
         let reopened = Recorder::open(&path, at(34_000)).unwrap();
-        let today = reopened.today(at(34_000)).unwrap();
+        let distribution = reopened.distribution(at(34_000)).unwrap();
+        assert_eq!(distribution.locked_ms, 4_000);
+        assert_eq!(distribution.unassigned_ms, 4_000);
+        assert_eq!(
+            distribution.recent_unassigned,
+            [ActivitySegment {
+                app: None,
+                start_ms: at(12_000).unix_ms,
+                duration_ms: 4_000,
+            }]
+        );
+        let now = at(34_000);
+        let summary =
+            DailySummary::from_segments(now.unix_ms, reopened.summary_segments(now).unwrap());
+        assert_eq!(summary.away_ms(), distribution.locked_ms);
+        let today = distribution.activity;
+        assert_eq!(summary.active_ms(), today.focus.as_ref().unwrap().total_ms);
         assert_eq!(
             today.focus,
             Some(TodayFocus {

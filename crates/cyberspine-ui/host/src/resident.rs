@@ -1,21 +1,29 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cyberspine_ipc::today::{
+    ActivityChangeKind, ActivityDistribution, ActivitySegment, OverviewActivity,
+};
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{
-    ActionReceipt, ApprovalFailure, DailyCount, DailyCountsBucket, DismissalActionKind,
-    DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind, ExecutionFailure,
-    JudgementRound, PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role,
-    WeeklyCountsBucket,
+    ActionReceipt, ApprovalFailure, ControlState, DailyCount, DailyCountsBucket,
+    DismissalActionKind, DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind,
+    ExecutionFailure, JudgementOutcome, JudgementRound, LocalVerdict, PendingProposalCountBucket,
+    ResidentState, ReviewExpiryBucket, Role, WeeklyCountsBucket,
 };
 use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::feed::{
     ReviewDismissal, ReviewFeedItem, ReviewItemId, ReviewRemainingBucket,
 };
 use cyberspine_ui::daily_focus::DailyFocusCountsInput;
+use cyberspine_ui::overview::{
+    Activity, Change, ChangeTone, Distribution, Foreground, Overview, Period, Recording, TimeKind,
+    TimeRow,
+};
 use cyberspine_ui::resident_status::{
     LastEpisodeKind, PendingProposalBucket, ResidentState as UiResidentState, ResidentStatusInput,
 };
 use cyberspine_ui::shell::DismissalStatus;
+use cyberspine_ui::situation::{SituationStatus, SituationView};
 use cyberspine_ui::status_window::{ActionReceiptLine, StatusWindowInput};
 use cyberspine_ui::weekly_focus::{FocusCountBucket, RecordedDays, WeeklyFocusCountsInput};
 use windows::Win32::{
@@ -87,22 +95,198 @@ fn receipt_outcome(receipt: ActionReceipt) -> &'static str {
     }
 }
 
-pub(crate) fn reference(id: u128) -> String {
-    format!("{:08}", id % 100_000_000)
+fn judgement_change(round: JudgementRound) -> Change {
+    let failure = round.local == LocalVerdict::Failed
+        || matches!(
+            round.outcome,
+            JudgementOutcome::Offline
+                | JudgementOutcome::TimedOut
+                | JudgementOutcome::ProviderUnavailable
+                | JudgementOutcome::InvalidAdvice
+                | JudgementOutcome::CardUnavailable
+        );
+    let inference = matches!(round.local, LocalVerdict::Quiet | LocalVerdict::Escalate);
+    let (label, tone) = if failure {
+        ("判断未完成", ChangeTone::Failure)
+    } else if round.outcome == JudgementOutcome::Superseded {
+        ("判断已取消", ChangeTone::Fact)
+    } else if round.outcome == JudgementOutcome::CardPending {
+        ("AI 推断 · 建议待确认", ChangeTone::Inference)
+    } else if round.local == LocalVerdict::Quiet {
+        ("AI 推断 · 不用打扰", ChangeTone::Inference)
+    } else if inference {
+        ("AI 推断 · 建议复核", ChangeTone::Inference)
+    } else if round.local == LocalVerdict::Pending {
+        ("本轮判断暂无结果", ChangeTone::Fact)
+    } else {
+        ("本轮未开始判断", ChangeTone::Fact)
+    };
+    Change {
+        id: format!("judgement-{}", round.id),
+        at_ms: round.at_ms,
+        label: label.into(),
+        observed: Some(round.observed_text()),
+        assessment: Some(round.assessment_text()),
+        suggestion: round.suggestion_text(),
+        tone,
+        inferred: inference,
+    }
 }
 
-fn judgement_line(round: JudgementRound) -> String {
+fn period(segment: ActivitySegment) -> Period {
+    Period {
+        app: segment.app,
+        started_ms: segment.start_ms,
+        duration_ms: segment.duration_ms,
+    }
+}
+
+fn project_distribution(data: ActivityDistribution) -> Distribution {
+    let recent: Vec<_> = data.activity.recent.into_iter().map(period).collect();
+    let mut rows = Vec::new();
+    let mut listed_ms = 0;
+    for entry in data.activity.apps {
+        listed_ms += entry.duration_ms;
+        let periods = recent
+            .iter()
+            .filter(|item| item.app.as_deref() == Some(entry.app.as_str()))
+            .cloned()
+            .collect();
+        rows.push(TimeRow {
+            kind: TimeKind::App(entry.app),
+            duration_ms: entry.duration_ms,
+            periods,
+        });
+    }
+    let other_ms = data
+        .activity
+        .focus
+        .map_or(0, |focus| focus.total_ms.saturating_sub(listed_ms));
+    if other_ms > 0 {
+        let periods = recent
+            .iter()
+            .filter(|item| {
+                item.app.as_deref().is_some_and(|app| {
+                    !rows
+                        .iter()
+                        .any(|row| matches!(&row.kind, TimeKind::App(name) if name == app))
+                })
+            })
+            .cloned()
+            .collect();
+        rows.push(TimeRow {
+            kind: TimeKind::OtherApps,
+            duration_ms: other_ms,
+            periods,
+        });
+    }
+    if data.unassigned_ms > 0 {
+        rows.push(TimeRow {
+            kind: TimeKind::Unassigned,
+            duration_ms: data.unassigned_ms,
+            periods: data.recent_unassigned.into_iter().map(period).collect(),
+        });
+    }
+    if data.locked_ms > 0 {
+        rows.push(TimeRow {
+            kind: TimeKind::Locked,
+            duration_ms: data.locked_ms,
+            periods: recent
+                .iter()
+                .filter(|item| item.app.is_none())
+                .cloned()
+                .collect(),
+        });
+    }
+    Distribution { rows, recent }
+}
+
+fn project_activity(data: OverviewActivity) -> Activity {
+    Activity {
+        recording: match data.recording {
+            ControlState::Running => Recording::Running,
+            ControlState::Pausing => Recording::Pausing,
+            ControlState::Paused => Recording::Paused,
+            ControlState::Unavailable => Recording::Unavailable,
+        },
+        foreground_enabled: data.foreground_enabled,
+        foreground: data.foreground.map(|span| Foreground {
+            app: span.app,
+            started_ms: span.started_ms,
+            observed_ms: span.observed_ms,
+            duration_ms: span.duration_ms,
+        }),
+        distribution: data.distribution.map(project_distribution),
+        changes: data
+            .changes
+            .into_iter()
+            .map(|change| {
+                let (id, label, observed, assessment, tone) = match change.kind {
+                    ActivityChangeKind::Foreground { from, to } => (
+                        format!("foreground-{}-{from}-{to}", change.at_ms),
+                        format!("切换到 {to}"),
+                        Some(format!("前台从 {from} 切换到 {to}。")),
+                        None,
+                        ChangeTone::Fact,
+                    ),
+                    ActivityChangeKind::Paused => (
+                        format!("paused-{}", change.at_ms),
+                        "暂停记录".into(),
+                        Some("后台开始暂停记录。".into()),
+                        None,
+                        ChangeTone::Fact,
+                    ),
+                    ActivityChangeKind::Resumed => (
+                        format!("resumed-{}", change.at_ms),
+                        "恢复记录".into(),
+                        Some("后台已恢复记录。".into()),
+                        None,
+                        ChangeTone::Normal,
+                    ),
+                    ActivityChangeKind::RuleJudgement { status } => {
+                        use SituationStatus::*;
+                        let label = match status {
+                            QuietContextClear
+                            | QuietClockNotAdvanced
+                            | QuietLocked
+                            | QuietLongIdle => "本机判断 · 暂不提醒",
+                            WatchOfflineObserved
+                            | WatchDismissalCooldown
+                            | WatchAlreadyEscalated
+                            | WatchRecovering => "本机判断 · 继续观察",
+                            EscalateOfflineSustained => "本机判断 · 需要留意",
+                            _ => "本机判断 · 暂无结论",
+                        };
+                        (
+                            format!("local-{}-{status:?}", change.at_ms),
+                            label.into(),
+                            None,
+                            Some(SituationView::Current(status).sentence().into()),
+                            ChangeTone::Fact,
+                        )
+                    }
+                };
+                Change {
+                    id,
+                    at_ms: change.at_ms,
+                    label,
+                    observed,
+                    assessment,
+                    suggestion: None,
+                    tone,
+                    inferred: false,
+                }
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn beijing_time(unix_ms: i64) -> String {
     const BEIJING_OFFSET_MS: i64 = 8 * 60 * 60 * 1000;
-    let time = round
-        .at_ms
+    unix_ms
         .checked_add(BEIJING_OFFSET_MS)
         .and_then(|time| timestamp(time, "北京时间"))
-        .unwrap_or_else(|| "时间不可用".into());
-    format!("{} 编号 {}", round.explanation(&time), reference(round.id))
-}
-
-fn receipt_time(unix_ms: i64) -> Option<String> {
-    timestamp(unix_ms, "UTC")
+        .unwrap_or_else(|| "时间不可用".into())
 }
 
 fn timestamp(unix_ms: i64, zone: &str) -> Option<String> {
@@ -153,22 +337,34 @@ pub(crate) fn read_status() -> StatusWindowInput {
             None => LastEpisodeKind::None,
         },
     });
-    let reviews = client.pending_reviews().map(|items| {
-        items
-            .into_iter()
-            .map(|item| ReviewFeedItem {
-                id: ReviewItemId(item.proposal_id),
-                approve_enabled: item.approve_enabled,
-                kind: Some(match item.action_kind {
-                    DismissalActionKind::OpenWorkspace => ActionKind::OpenWorkspace,
-                }),
-                remaining: match item.expiry_bucket {
-                    ReviewExpiryBucket::OneMinuteOrLess => ReviewRemainingBucket::OneMinuteOrLess,
-                    ReviewExpiryBucket::OverOneMinute => ReviewRemainingBucket::OverOneMinute,
-                },
-            })
-            .collect()
-    });
+    let named_reviews = client.named_pending_reviews();
+    let review_target = match named_reviews.as_deref() {
+        Some([item]) => item
+            .target_label
+            .as_ref()
+            .map(|label| (ReviewItemId(item.proposal_id), label.clone())),
+        _ => None,
+    };
+    let reviews = named_reviews
+        .or_else(|| client.pending_reviews())
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|item| ReviewFeedItem {
+                    id: ReviewItemId(item.proposal_id),
+                    approve_enabled: item.approve_enabled,
+                    kind: Some(match item.action_kind {
+                        DismissalActionKind::OpenWorkspace => ActionKind::OpenWorkspace,
+                    }),
+                    remaining: match item.expiry_bucket {
+                        ReviewExpiryBucket::OneMinuteOrLess => {
+                            ReviewRemainingBucket::OneMinuteOrLess
+                        }
+                        ReviewExpiryBucket::OverOneMinute => ReviewRemainingBucket::OverOneMinute,
+                    },
+                })
+                .collect()
+        });
     let action_receipts = client.recent_action_receipts().map(|receipts| {
         receipts
             .into_iter()
@@ -177,24 +373,34 @@ pub(crate) fn read_status() -> StatusWindowInput {
                 action: match receipt.action_kind {
                     DismissalActionKind::OpenWorkspace => ActionKind::OpenWorkspace,
                 },
-                time: receipt_time(receipt.at_ms).unwrap_or_else(|| "时间不可用".into()),
+                time: beijing_time(receipt.at_ms),
+                succeeded: receipt.result.is_ok(),
                 outcome: receipt_outcome(receipt),
             })
             .collect()
     });
+    let activity = client.overview_activity().map(project_activity);
+    let today = if activity.is_none() {
+        client
+            .today_activity()
+            .map(cyberspine_ipc::today::activity_lines)
+    } else {
+        None
+    };
     let judgements = client
         .recent_judgements()
-        .map(|rounds| rounds.into_iter().map(judgement_line).collect());
-    let today = client
-        .today_activity()
-        .map(cyberspine_ipc::today::activity_lines);
-    let screen = client.screen_status();
+        .map(|rounds| rounds.into_iter().map(judgement_change).collect());
+    let overview = (activity.is_some() || judgements.is_some() || review_target.is_some())
+        .then_some(Overview {
+            activity,
+            judgements,
+            review_target,
+        });
     let probe_confirmed = status.is_none()
         && reviews.is_none()
         && action_receipts.is_none()
-        && judgements.is_none()
+        && overview.is_none()
         && today.is_none()
-        && screen.is_none()
         && client.probe();
     StatusWindowInput {
         probe_confirmed,
@@ -203,10 +409,11 @@ pub(crate) fn read_status() -> StatusWindowInput {
         escalation_draft,
         reviews,
         action_receipts,
-        judgements,
+        judgements: None,
+        overview,
         today,
         daily_focus: None,
-        screen,
+        screen: None,
     }
 }
 
