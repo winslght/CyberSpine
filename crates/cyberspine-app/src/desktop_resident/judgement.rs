@@ -6,12 +6,15 @@ use super::{
     top_brain::{self, Admission, BlockReason, BriefClock, Poll},
 };
 use cyberspine_cognition::wake_gate::{
-    Connectivity,
+    Connectivity, Power,
     situation::{SituationReason, SituationTelemetry},
 };
 use cyberspine_core::Availability;
 use cyberspine_disclosure::TaintSet;
-use cyberspine_ipc::{JudgementOutcome as Outcome, JudgementRound, LocalVerdict};
+use cyberspine_ipc::{
+    JudgementBlock, JudgementObservations, JudgementOutcome as Outcome, JudgementRound,
+    LocalVerdict,
+};
 use cyberspine_topbrain::{
     Adapter, Advice, Api, BriefPlan, Cancellation, ChangeKind, Error as ProviderError,
     EscalationBrief, GatedProvider, Judgment, TimeoutMs, TransportError,
@@ -44,6 +47,7 @@ impl Round {
     pub(super) fn prepare(
         approval: &mut Option<Availability>,
         poll: Poll,
+        app: Option<&str>,
         observed: Availability,
         reviews: &mut WorkspaceReviews,
         gate: &mut Gate,
@@ -66,26 +70,53 @@ impl Round {
             );
             return None;
         };
+        let mut observations = JudgementObservations {
+            app: app.map(str::to_owned),
+            ..Default::default()
+        };
+        if let SituationTelemetry::Sample { context, .. } = poll.telemetry {
+            observations.wifi_connected = match context.connectivity {
+                Connectivity::Online => Some(true),
+                Connectivity::Offline => Some(false),
+                Connectivity::Unknown => None,
+            };
+            observations.on_battery = match context.power {
+                Power::Ac => Some(false),
+                Power::Battery => Some(true),
+                Power::Unknown => None,
+            };
+        }
         let mut record = JudgementRound {
             id,
             at_ms: poll.now.unix_ms,
             local: LocalVerdict::NotRun,
             top_called: Some(false),
             outcome: Outcome::ContextBlocked,
+            observations: Some(observations),
+            block: None,
+            decision_outcome: None,
         };
         if matches!(poll.telemetry, SituationTelemetry::Sample { context, .. } if context.connectivity == Connectivity::Offline)
         {
             record.outcome = Outcome::Offline;
-        } else if blocked.is_none()
-            && poll.assessment.is_some_and(|assessment| {
-                matches!(
-                    assessment.reason,
-                    SituationReason::ContextClear | SituationReason::Recovering
-                )
-            })
-            && !reviews.dismissal_cooldown_active(poll.tick)
-            && approval.take() == Some(observed)
-        {
+        } else if let Some(blocked) = blocked {
+            record.block = Some(match blocked {
+                BlockReason::QuietHours => JudgementBlock::QuietHours,
+                BlockReason::SessionLocked | BlockReason::SessionUnknown => JudgementBlock::Session,
+                _ => JudgementBlock::Context,
+            });
+        } else if !poll.assessment.is_some_and(|assessment| {
+            matches!(
+                assessment.reason,
+                SituationReason::ContextClear | SituationReason::Recovering
+            )
+        }) {
+            record.block = Some(JudgementBlock::Context);
+        } else if reviews.dismissal_cooldown_active(poll.tick) {
+            record.block = Some(JudgementBlock::Cooldown);
+        } else if approval.take() != Some(observed) {
+            record.block = Some(JudgementBlock::Approval);
+        } else {
             record.outcome = Outcome::Interrupted;
         }
         if record.outcome != Outcome::Interrupted {
@@ -95,7 +126,7 @@ impl Round {
 
         record.local = LocalVerdict::Pending;
         record.top_called = None;
-        if reviews.write_judgement(record).is_err() {
+        if reviews.write_judgement(&record).is_err() {
             let _ = writeln!(
                 stderr().lock(),
                 "Desktop judgement round={id}: history unavailable"
@@ -200,10 +231,11 @@ impl Round {
         gate.sync(&host);
         let mut reviews = reviews.lock().map_err(|_| Error::Unavailable)?;
         if !gate.finish(flight) {
+            self.record.decision_outcome = Some(self.record.outcome);
             self.record.outcome = Outcome::Superseded;
         } else if self.record.outcome == Outcome::ReviewAdvised {
             // Commit the advice before making the correlated card visible to IPC.
-            if reviews.write_judgement(self.record).is_err() {
+            if reviews.write_judgement(&self.record).is_err() {
                 self.record.outcome = Outcome::CardUnavailable;
             } else if let Some((now, _, tick)) = current
                 && advice_expires_at.is_some_and(|expires| now.unix_ms < expires)
@@ -214,6 +246,7 @@ impl Round {
                         _ => Outcome::CardUnavailable,
                     };
             } else {
+                self.record.decision_outcome = Some(Outcome::ReviewAdvised);
                 self.record.outcome = Outcome::ContextBlocked;
             }
         }
@@ -228,7 +261,7 @@ fn admit(host: &mut Host, now: Clock, session: Session) -> bool {
 }
 
 fn write(reviews: &mut WorkspaceReviews, record: JudgementRound) {
-    let history = if reviews.write_judgement(record).is_ok() {
+    let history = if reviews.write_judgement(&record).is_ok() {
         "recorded"
     } else {
         "unavailable"

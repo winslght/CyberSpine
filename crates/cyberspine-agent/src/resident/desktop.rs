@@ -453,6 +453,15 @@ impl<A: AuditSink> ResidentController<A> {
         })
     }
 
+    /// Read the basename from this exact admitted desktop poll.
+    pub fn foreground_at(&self, tick: i64) -> Option<&str> {
+        let desktop = self.desktop.as_ref()?;
+        if !self.policy.may_collect(SourceId::ForegroundApp) || desktop.last_poll?.0 != tick {
+            return None;
+        }
+        desktop.adapter.foreground_sample()
+    }
+
     /// Local status for the trusted desktop host.
     pub fn desktop_status(&self) -> DesktopStatus {
         let Some(desktop) = &self.desktop else {

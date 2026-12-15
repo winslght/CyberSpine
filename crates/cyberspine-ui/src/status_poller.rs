@@ -140,6 +140,7 @@ mod tests {
         reviews: None,
         action_receipts: None,
         judgements: None,
+        today: None,
         daily_focus: None,
         screen: None,
     };
@@ -201,15 +202,15 @@ mod tests {
             (
                 &initial,
                 CardStatus::Unavailable,
-                "常驻不可用，无法忽略待确认动作。",
+                "后台暂不可用，无法忽略待确认动作。",
             ),
             (
                 &lost,
                 CardStatus::Stale,
-                "常驻不可用，待确认列表已过期，暂时无法忽略。",
+                "后台暂不可用，待确认列表已过期，暂时无法忽略。",
             ),
         ] {
-            assert!(source.resident(now, FluentTheme::Light).lines[0].starts_with("常驻不可用"));
+            assert!(source.resident(now, FluentTheme::Light).lines[0].starts_with("后台暂不可用"));
             let feed = interaction.feed(source, now);
             assert_eq!(feed.status(), status);
             assert!(feed.cards().is_empty());

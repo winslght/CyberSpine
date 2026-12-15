@@ -20,8 +20,9 @@ mod admission;
 pub use admission::PeerIdentity;
 mod approval;
 pub use approval::{
-    ActionReceipt, ApprovalFailure, ApprovalHandler, ExecutionFailure, JudgementOutcome,
-    JudgementRound, LocalVerdict, MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
+    ActionReceipt, ApprovalFailure, ApprovalHandler, ExecutionFailure, JudgementBlock,
+    JudgementObservations, JudgementOutcome, JudgementRound, JudgementSummary, LocalVerdict,
+    MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
 };
 use approval::{
     ApprovalFrame, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY, MAX_JUDGEMENT_REPLY, RECEIPTS_METHOD,
@@ -42,10 +43,12 @@ pub use control::{
     ControlState, ControlStatus, ControlTarget,
 };
 mod daily_focus;
+pub mod today;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
 pub use daily_focus::{
     DailyFocusProvider, DailyFocusSummary, DurationBucket, InterruptionBucket, daily_focus_input,
 };
+use today::{TodayActivity, TodayActivityProvider, TodayStatus};
 mod dismissal;
 pub use dismissal::{
     DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRejectReason, DismissalReply,
@@ -166,6 +169,8 @@ enum View {
     PendingReviews(Vec<PendingReviewItem>),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
+    TodayActivity(TodayActivity),
+    TodayStatus(TodayStatus),
     ScreenStatus(ScreenStatus),
     Ready,
     Unavailable,
@@ -425,6 +430,7 @@ pub struct ReadServer<L> {
     control: Option<Arc<dyn ControlHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
+    today_activity: Option<Arc<dyn TodayActivityProvider>>,
     screen_status: Option<Arc<dyn ScreenStatusProvider>>,
     situation: Option<Arc<dyn SituationProvider>>,
     escalation_draft: Option<Arc<dyn EscalationDraftProvider>>,
@@ -445,6 +451,8 @@ enum Method {
     SetControl(ControlRequest),
     PendingReviews,
     DailyFocus,
+    TodayActivity,
+    TodayStatus,
     ScreenStatus,
     Ask(AskRequest),
     Decline(DismissalMethod, DismissalRequest),
@@ -509,6 +517,22 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident's provider for the authenticated Ui focus read.
     pub fn with_daily_focus_provider(mut self, provider: Arc<dyn DailyFocusProvider>) -> Self {
         self.daily_focus = Some(provider);
+        self
+    }
+
+    fn today_activity(&self) -> Option<TodayActivity> {
+        self.today_activity
+            .as_ref()?
+            .today_activity()
+            .filter(TodayActivity::bounded)
+    }
+
+    /// Attach the resident's history provider for authenticated Ui reads.
+    pub fn with_today_activity_provider(
+        mut self,
+        provider: Arc<dyn TodayActivityProvider>,
+    ) -> Self {
+        self.today_activity = Some(provider);
         self
     }
 
@@ -622,6 +646,8 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews),
             (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
             (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
+            (Role::Ui, today::ACTIVITY_METHOD) if plain => Ok(Method::TodayActivity),
+            (Role::Ui, today::STATUS_METHOD) if plain => Ok(Method::TodayStatus),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
             (Role::Ui, "ask") => {
@@ -738,6 +764,8 @@ impl<L: Listener> ReadServer<L> {
             Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
+            Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
+            Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             _ => MAX_RESPONSE,
         };
@@ -841,6 +869,14 @@ impl<L: Listener> ReadServer<L> {
                 .as_ref()
                 .and_then(|provider| provider.daily_focus())
                 .map(View::DailyFocus),
+            (Method::TodayActivity, _) => self.today_activity().map(View::TodayActivity),
+            (Method::TodayStatus, _) => Some(View::TodayStatus(TodayStatus {
+                focus: self.today_activity().and_then(|activity| activity.focus),
+                latest_judgement: self
+                    .approval
+                    .as_ref()
+                    .and_then(|handler| handler.latest_judgement()),
+            })),
             (Method::ScreenStatus, _) => self
                 .screen_status
                 .as_ref()

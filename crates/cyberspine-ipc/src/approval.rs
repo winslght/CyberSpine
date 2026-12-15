@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 pub(super) const RECEIPTS_METHOD: &str = "recent_action_receipts";
 pub(super) const JUDGEMENTS_METHOD: &str = "recent_judgements";
 pub(super) const MAX_APPROVAL_REPLY: usize = 1024;
-pub(super) const MAX_JUDGEMENT_REPLY: usize = 2048;
+pub(super) const MAX_JUDGEMENT_REPLY: usize = 4096;
+
+mod judgement_text;
 pub const MAX_JUDGEMENT_ROUNDS: usize = 5;
 pub const MAX_ACTION_RECEIPTS: usize = 5;
 
@@ -58,7 +60,7 @@ pub struct ActionReceipt {
 }
 
 /// A bounded account of one admitted active foreground change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JudgementRound {
     #[serde(with = "crate::review_feed::proposal_id")]
@@ -68,6 +70,52 @@ pub struct JudgementRound {
     /// Unknown while the round is in progress or was interrupted by a restart.
     pub top_called: Option<bool>,
     pub outcome: JudgementOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observations: Option<JudgementObservations>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<JudgementBlock>,
+    /// The decision before cancellation or a failed confirmation step hid it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_outcome: Option<JudgementOutcome>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgementObservations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_connected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_battery: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgementBlock {
+    QuietHours,
+    Session,
+    Approval,
+    Cooldown,
+    Context,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgementSummary {
+    local: LocalVerdict,
+    top_called: Option<bool>,
+    outcome: JudgementOutcome,
+}
+
+impl From<&JudgementRound> for JudgementSummary {
+    fn from(round: &JudgementRound) -> Self {
+        Self {
+            local: round.local,
+            top_called: round.top_called,
+            outcome: round.outcome,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +149,12 @@ pub enum JudgementOutcome {
 pub trait ApprovalHandler: Send + Sync {
     fn approve(&self, proposal_id: u128) -> Result<ActionReceipt, ApprovalFailure>;
     fn recent_receipts(&self) -> Option<Vec<ActionReceipt>>;
+    fn latest_judgement(&self) -> Option<JudgementSummary> {
+        self.recent_judgements()?
+            .first()
+            .map(JudgementSummary::from)
+    }
+
     fn recent_judgements(&self) -> Option<Vec<JudgementRound>> {
         None
     }

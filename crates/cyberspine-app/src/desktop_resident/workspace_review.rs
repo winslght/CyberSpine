@@ -170,7 +170,7 @@ impl WorkspaceReviews {
         self.offer(now, tick, true, Some(id))
     }
 
-    pub fn write_judgement(&mut self, round: JudgementRound) -> Result<(), Error> {
+    pub fn write_judgement(&mut self, round: &JudgementRound) -> Result<(), Error> {
         self.receipt_audit.write_judgement(round)
     }
 

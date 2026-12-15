@@ -1,0 +1,209 @@
+//! Authenticated desktop reads of locally recorded activity.
+
+use crate::{Connector, ReadClient, Role, View, approval::JudgementSummary};
+use serde::{Deserialize, Serialize};
+
+pub(super) const ACTIVITY_METHOD: &str = "today_activity";
+pub(super) const STATUS_METHOD: &str = "today_status";
+pub(super) const MAX_ACTIVITY_REPLY: usize = 16 * 1024;
+pub(super) const MAX_STATUS_REPLY: usize = 512;
+pub const MAX_TODAY_APPS: usize = 64;
+pub const MAX_RECENT_SEGMENTS: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TodayFocus {
+    pub total_ms: u64,
+    pub longest_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppTotal {
+    pub app: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivitySegment {
+    /// A recorded lock span has no app.
+    pub app: Option<String>,
+    pub start_ms: i64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TodayActivity {
+    pub focus: Option<TodayFocus>,
+    pub apps: Vec<AppTotal>,
+    pub more_apps: bool,
+    pub recent: Vec<ActivitySegment>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TodayStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<TodayFocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_judgement: Option<JudgementSummary>,
+}
+
+pub trait TodayActivityProvider: Send + Sync {
+    fn today_activity(&self) -> Option<TodayActivity>;
+}
+
+impl<C: Connector> ReadClient<C> {
+    pub fn today_activity(&self) -> Option<TodayActivity> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(ACTIVITY_METHOD, MAX_ACTIVITY_REPLY)? {
+            View::TodayActivity(activity) if activity.bounded() => Some(activity),
+            _ => None,
+        }
+    }
+
+    pub fn today_status(&self) -> Option<TodayStatus> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(STATUS_METHOD, MAX_STATUS_REPLY)? {
+            View::TodayStatus(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl TodayActivity {
+    pub(super) fn bounded(&self) -> bool {
+        self.apps.len() <= MAX_TODAY_APPS && self.recent.len() <= MAX_RECENT_SEGMENTS
+    }
+}
+
+const BEIJING_OFFSET_MS: i64 = 8 * 60 * 60 * 1000;
+const DAY_MS: i64 = 86_400_000;
+
+fn time_of_day(unix_ms: i64) -> String {
+    let seconds = (unix_ms.rem_euclid(DAY_MS) + BEIJING_OFFSET_MS).rem_euclid(DAY_MS) / 1_000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+pub fn duration_text(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let minutes = seconds / 60;
+    match minutes {
+        0 => format!("{seconds}秒"),
+        1..60 => format!("{minutes}分"),
+        _ => format!("{}小时{}分", minutes / 60, minutes % 60),
+    }
+}
+
+pub fn activity_lines(activity: TodayActivity) -> Vec<String> {
+    if activity.recent.is_empty() {
+        return vec!["今天还没有记录，切换几个应用再回来看看。".into()];
+    }
+    let mut lines = Vec::new();
+    if let Some(focus) = activity.focus {
+        lines.push(format!(
+            "今日专注 {} · 最长一段 {}",
+            duration_text(focus.total_ms),
+            duration_text(focus.longest_ms)
+        ));
+        lines.extend(
+            activity
+                .apps
+                .into_iter()
+                .map(|app| format!("{} · {}", app.app, duration_text(app.duration_ms))),
+        );
+        if activity.more_apps {
+            lines.push("这里只显示使用时间最长的 64 个应用。".into());
+        }
+    } else {
+        lines.push("今天还没有应用使用记录。".into());
+    }
+    lines.push("最近时段（北京时间）".into());
+    lines.extend(activity.recent.into_iter().map(|segment| {
+        format!(
+            "{} · {} · {}",
+            time_of_day(segment.start_ms),
+            segment.app.as_deref().unwrap_or("离开/锁屏"),
+            duration_text(segment.duration_ms),
+        )
+    }));
+    lines
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::unix::test_support::pair;
+    use cyberspine_agent::Agent;
+    use cyberspine_store::Store;
+    use std::{sync::Arc, time::Duration};
+
+    struct Activity;
+
+    impl TodayActivityProvider for Activity {
+        fn today_activity(&self) -> Option<TodayActivity> {
+            Some(TodayActivity {
+                focus: Some(TodayFocus {
+                    total_ms: 6000,
+                    longest_ms: 6000,
+                }),
+                recent: vec![ActivitySegment {
+                    app: Some("Editor.exe".into()),
+                    start_ms: 57_600_000,
+                    duration_ms: 6000,
+                }],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn authenticated_status_and_timeline_share_evidence_and_keep_gaps() {
+        let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+        let reads = agent.provider();
+        let (server, client) = pair(Role::Ui).unwrap();
+        let server = server.with_today_activity_provider(Arc::new(Activity));
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&reads).unwrap());
+            assert_eq!(
+                client.today_status().unwrap(),
+                TodayStatus {
+                    focus: Activity.today_activity().unwrap().focus,
+                    latest_judgement: None
+                }
+            );
+        });
+        let (server, client) = pair(Role::Ui).unwrap();
+        let server = server.with_today_activity_provider(Arc::new(Activity));
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&reads).unwrap());
+            let lines = activity_lines(client.today_activity().unwrap());
+            assert_eq!(lines.last().unwrap(), "00:00:00 · Editor.exe · 6秒");
+        });
+        let (server, client) = pair(Role::Mcp).unwrap();
+        let server = server.with_today_activity_provider(Arc::new(Activity));
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&reads).unwrap());
+            assert!(client.request(ACTIVITY_METHOD).is_none());
+        });
+        assert_eq!(
+            serde_json::from_str::<TodayStatus>("{}").unwrap(),
+            TodayStatus::default()
+        );
+        assert_eq!(
+            activity_lines(TodayActivity::default()),
+            ["今天还没有记录，切换几个应用再回来看看。"]
+        );
+    }
+}

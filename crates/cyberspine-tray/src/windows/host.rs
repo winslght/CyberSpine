@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cyberspine_ipc::today::TodayStatus;
 use cyberspine_ipc::{
     ControlRejectReason, ControlReply, ControlRequest, ControlState, ControlStatus,
     DraftAbsenceReason, PendingProposalCountBucket, ResidentState, Role,
@@ -83,7 +84,7 @@ pub(super) fn run(
                 &log,
                 format_args!("Cannot open resident.log ({})", error.kind()),
             );
-            "重试启动常驻（无法打开 resident.log）"
+            "重试启动后台（无法打开 resident.log）"
         })?;
         job.resident(&image, &resident_log, resident_args)
             .map_err(|error| {
@@ -92,9 +93,9 @@ pub(super) fn run(
                     format_args!("Cannot start sibling cyberspine.exe ({})", error.kind()),
                 );
                 match error.kind() {
-                    io::ErrorKind::NotFound => "重试启动常驻（缺少同目录 cyberspine.exe）",
-                    io::ErrorKind::PermissionDenied => "重试启动常驻（启动或进程管理被拒绝）",
-                    _ => "重试启动常驻（无法启动程序，请查看日志）",
+                    io::ErrorKind::NotFound => "重试启动后台（缺少同目录 cyberspine.exe）",
+                    io::ErrorKind::PermissionDenied => "重试启动后台（启动或进程管理被拒绝）",
+                    _ => "重试启动后台（无法启动程序，请查看日志）",
                 }
             })
     };
@@ -105,14 +106,18 @@ pub(super) fn run(
             control: None,
         },
         None,
+        TodayStatus::default(),
     )));
     let now = Instant::now();
     let initial_read = latest.lock().unwrap().0;
     let initial = initial_read.view_at(now);
     let (control_label, request) = initial_read.control_entry(now);
     let displayed_request = Arc::new(Mutex::new(request));
-    let [status, open, quit] = initial.entries(window_image.is_file());
-    let status_item = MenuItem::new(status.label, status.enabled(), None);
+    let [_, open, quit] = initial.entries(window_image.is_file());
+    let initial_info = initial_read.info_lines(now, TodayStatus::default());
+    let info_items = initial_info
+        .each_ref()
+        .map(|line| MenuItem::new(line, false, None));
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
     let control_item = MenuItem::new(control_label, false, None);
@@ -129,7 +134,9 @@ pub(super) fn run(
     let displayed_autostart_click = Arc::new(Mutex::new(click));
     let provider_item = MenuItem::new(deepseek, false, None);
     let menu = Menu::with_items(&[
-        &status_item,
+        &info_items[0],
+        &info_items[1],
+        &info_items[2],
         &provider_item,
         &control_item,
         &launch_item,
@@ -167,7 +174,7 @@ pub(super) fn run(
                     notice = command_notice(request, reply);
                 }
                 let started_at = Instant::now();
-                let (evidence, control) = read_status(&image);
+                let (evidence, control, today) = read_status(&image);
                 let control_state = control.map(|status| status.state);
                 if last_control != control_state {
                     diagnostics::record(
@@ -190,6 +197,7 @@ pub(super) fn run(
                         control,
                     },
                     notice,
+                    today,
                 );
                 signal(&refreshed);
                 let interval =
@@ -279,7 +287,7 @@ pub(super) fn run(
     launch.start(start);
     let mut startup_at = Instant::now();
     let mut timeout_reported = false;
-    let mut run_loop = || -> Result<()> {
+    let run_loop = || -> Result<()> {
         let mut shown = Some(initial);
         let mut attempted = initial;
         let mut status_refreshed = false;
@@ -287,11 +295,11 @@ pub(super) fn run(
         let mut shown_open = open;
         let mut shown_control = (control_label, request);
         let mut shown_launch = initial_launch;
-        let mut shown_label = String::from(initial.label);
+        let mut shown_info = initial_info;
         let mut duplicate_notice = false;
         let mut ui_child: Option<Child> = None;
         loop {
-            let (read, notice) = *latest.lock().unwrap();
+            let (read, notice, today) = *latest.lock().unwrap();
             let now = Instant::now();
             let desired = read.view_at(now);
             let availability = read.launch_availability(now);
@@ -306,7 +314,7 @@ pub(super) fn run(
                     );
                     timeout_reported = true;
                 }
-                ("常驻连接超时（请查看日志）", false)
+                ("后台程序连接超时（请查看日志）", false)
             } else {
                 launch.entry(availability)
             };
@@ -322,18 +330,18 @@ pub(super) fn run(
                 *displayed_request.lock().unwrap() = entry.1;
                 shown_control = entry;
             }
-            let mut label = notice
-                .filter(|_| desired.icon != HostIcon::Unavailable)
-                .map_or_else(
-                    || desired.label.to_owned(),
-                    |notice| format!("{} · {notice}", desired.label),
-                );
-            if duplicate_notice {
-                label.push_str(" · CyberSpine 已运行");
+            let mut info = read.info_lines(now, today);
+            if let Some(notice) = notice.filter(|_| desired.icon != HostIcon::Unavailable) {
+                info[2].push_str(&format!(" · {notice}"));
             }
-            if shown_label != label {
-                status_item.set_text(&label);
-                shown_label = label;
+            if duplicate_notice {
+                info[2].push_str(" · CyberSpine 已运行");
+            }
+            for ((item, previous), next) in info_items.iter().zip(&mut shown_info).zip(info) {
+                if *previous != next {
+                    item.set_text(&next);
+                    *previous = next;
+                }
             }
             if Some(desired) != shown && (status_refreshed || desired != attempted) {
                 attempted = desired;
@@ -527,9 +535,13 @@ fn command_notice(request: ControlRequest, reply: Option<ControlReply>) -> Optio
         Some(ControlReply::Completed) => None,
         Some(ControlReply::Waiting) if request.target == ControlTarget::PauseFull => Some(WAITING),
         Some(ControlReply::Waiting) => Some("恢复需等待暂停完成，请稍后重试"),
-        Some(ControlReply::Rejected(ControlRejectReason::Stale)) => Some("常驻状态已变化，请重试"),
-        Some(ControlReply::Rejected(ControlRejectReason::Policy)) => Some("常驻策略拒绝请求"),
-        Some(ControlReply::Rejected(ControlRejectReason::Unavailable)) => Some("常驻控制不可用"),
+        Some(ControlReply::Rejected(ControlRejectReason::Stale)) => {
+            Some("后台程序状态已变化，请重试")
+        }
+        Some(ControlReply::Rejected(ControlRejectReason::Policy)) => {
+            Some("后台程序没有允许这项操作")
+        }
+        Some(ControlReply::Rejected(ControlRejectReason::Unavailable)) => Some("后台控制不可用"),
         None => Some("未收到控制结果"),
     }
 }
@@ -541,13 +553,30 @@ fn connect(image: &Path) -> io::Result<Client> {
     Ok(Client::open_pipe(Role::Ui, token, verify).with_frame_timeout(Duration::from_secs(1)))
 }
 
-fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>) {
+fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>, TodayStatus) {
     use ResidentStatusSnapshot as Snapshot;
     use StatusEvidence as Evidence;
 
     let Ok(client) = connect(image) else {
-        return (Evidence::Snapshot(Snapshot::Disconnected), None);
+        return (
+            Evidence::Snapshot(Snapshot::Disconnected),
+            None,
+            TodayStatus::default(),
+        );
     };
+    let (evidence, control) = read_resident_status(&client);
+    let today = if matches!(evidence, Evidence::Snapshot(Snapshot::Disconnected)) {
+        TodayStatus::default()
+    } else {
+        client.today_status().unwrap_or_default()
+    };
+    (evidence, control, today)
+}
+
+fn read_resident_status(client: &Client) -> (StatusEvidence, Option<ControlStatus>) {
+    use ResidentStatusSnapshot as Snapshot;
+    use StatusEvidence as Evidence;
+
     if let Some(status) = client.ui_resident_status_with_control() {
         return status_evidence(status);
     }

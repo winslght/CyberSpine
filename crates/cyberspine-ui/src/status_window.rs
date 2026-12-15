@@ -34,6 +34,7 @@ pub struct StatusWindowInput {
     pub reviews: Option<Vec<ReviewFeedItem>>,
     pub action_receipts: Option<Vec<ActionReceiptLine>>,
     pub judgements: Option<Vec<String>>,
+    pub today: Option<Vec<String>>,
     /// `None` means the summary is unavailable or the read failed. `NoData` is a successful read.
     pub daily_focus: Option<DailyFocusInput>,
     pub screen: Option<ScreenStatus>,
@@ -56,6 +57,7 @@ impl StatusWindowInput {
             || self.reviews.is_some()
             || self.action_receipts.is_some()
             || self.judgements.is_some()
+            || self.today.is_some()
             || self.daily_focus.is_some()
             || self.screen.is_some()
     }
@@ -139,11 +141,17 @@ impl StatusWindowSource {
         }
     }
 
+    pub fn today_lines(&self, now: Instant) -> &[String] {
+        self.fresh_until(now)
+            .and(self.input.today.as_deref())
+            .unwrap_or_default()
+    }
+
     pub fn screen_lines(&self, now: Instant) -> Vec<String> {
         let status = self.fresh_until(now).and(self.input.screen.as_ref());
         let message = match status {
-            None => "暂时无法读取驻留端的屏幕摘要。",
-            Some(ScreenStatus::Disabled) => "屏幕感知未启用。",
+            None => "暂时无法读取屏幕摘要。",
+            Some(ScreenStatus::Disabled) => "屏幕摘要未启用。",
             Some(ScreenStatus::Waiting) => "暂无屏幕摘要，等待前台窗口或内容变化。",
             Some(ScreenStatus::Unavailable { reason }) => screen_reason(*reason),
             Some(ScreenStatus::Observed { summary, .. }) => {
@@ -280,14 +288,14 @@ fn screen_reason(reason: ScreenReason) -> &'static str {
     match reason {
         ScreenReason::SessionLocked => "Windows 会话已锁定。",
         ScreenReason::SessionUnknown => "无法确认 Windows 会话已解锁。",
-        ScreenReason::ResidentPaused => "驻留感知已暂停。",
-        ScreenReason::ResidentUnavailable => "驻留感知暂不可用。",
+        ScreenReason::ResidentPaused => "后台记录已暂停。",
+        ScreenReason::ResidentUnavailable => "后台记录暂不可用。",
         ScreenReason::NoForeground => "暂无可读取的前台窗口。",
         ScreenReason::UiaUnavailable => "Windows UI Automation 不可用。",
         ScreenReason::WindowUnreadable => "当前窗口的 UI Automation 提供程序暂不可读。",
         ScreenReason::EventHookUnavailable => "无法订阅 Windows 窗口事件。",
-        ScreenReason::WorkerUnavailable => "屏幕感知线程不可用。",
-        ScreenReason::LedgerUnavailable => "屏幕感知本地账本不可用。",
+        ScreenReason::WorkerUnavailable => "暂时无法生成屏幕摘要。",
+        ScreenReason::LedgerUnavailable => "暂时无法保存屏幕记录。",
     }
 }
 
@@ -332,7 +340,7 @@ mod tests {
         };
         assert_eq!(
             input(ScreenStatus::Disabled).screen_lines(now),
-            ["屏幕感知未启用。"]
+            ["屏幕摘要未启用。"]
         );
         assert!(input(ScreenStatus::Waiting).screen_lines(now)[0].contains("暂无"));
         assert!(
@@ -349,7 +357,7 @@ mod tests {
         );
         assert_eq!(
             observed.screen_lines(now + STATUS_FRESHNESS_WINDOW),
-            ["暂时无法读取驻留端的屏幕摘要。"]
+            ["暂时无法读取屏幕摘要。"]
         );
     }
 
@@ -383,7 +391,7 @@ mod tests {
                     escalated: FocusCountBucket::from_capped_count(3).unwrap(),
                 },
                 FocusCountsKind::Recorded,
-                "近七日记录到感知99+轮、安静0次、升级3次（有记录 2 天）。",
+                "近七天判断99+轮、不用打扰0次、需要再判断3次（有记录 2 天）。",
             ),
             (
                 WeeklyFocusCountsInput::Recorded {
@@ -393,7 +401,7 @@ mod tests {
                     escalated: zero,
                 },
                 FocusCountsKind::Recorded,
-                "近七日记录到感知0轮、安静0次、升级0次（有记录 1 天）。",
+                "近七天判断0轮、不用打扰0次、需要再判断0次（有记录 1 天）。",
             ),
         ] {
             let source = StatusWindowSource::received(
@@ -446,26 +454,26 @@ mod tests {
         let deadline = now + STATUS_FRESHNESS_WINDOW;
         assert_eq!(
             source.resident(now, FluentTheme::Light).lines[3],
-            "感知 · 心跳已过期，已有一段时间未更新"
+            "记录 · 已有一段时间未更新"
         );
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[3],
-            "感知 · 上次心跳状态已过期"
+            "记录 · 上次状态已过期"
         );
         assert_eq!(
             source.resident(now, FluentTheme::Light).lines[4],
-            "草案 · 常驻服务报告草案已过期"
+            "情况说明 · 已过期"
         );
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[4],
-            "草案 · 上次状态已过期"
+            "情况说明 · 上次状态已过期"
         );
         assert_eq!(
             source
                 .resident(now, FluentTheme::Light)
                 .daily_counts_line
                 .text,
-            "今天记录到感知99+轮、安静98次、升级0次。"
+            "今天判断99+轮、不用打扰98次、需要再判断0次。"
         );
         let old_counts = source
             .resident(deadline, FluentTheme::Light)
@@ -512,7 +520,7 @@ mod tests {
         );
         assert_eq!(
             unavailable.resident(deadline, FluentTheme::Light).lines[0],
-            "常驻不可用 · 未收到新回复，上次状态已过期"
+            "后台暂不可用 · 未收到新回复，上次状态已过期"
         );
         for (source, now, status) in [
             (&empty, received_at, CardStatus::NoPending),
@@ -550,17 +558,17 @@ mod tests {
             source.resident(now, FluentTheme::Light).lines,
             [
                 "连接状态 · 已连接（运行状态暂不可用）",
-                "待审核请求 · 暂不可用",
+                "待确认建议 · 暂不可用",
                 "最近活动 · 暂不可用",
-                "感知 · 心跳状态暂不可用",
-                "草案 · 状态暂不可用",
+                "记录 · 暂时读不到状态",
+                "情况说明 · 状态暂不可用",
             ]
         );
         let expired = now + STATUS_FRESHNESS_WINDOW;
         assert_eq!(source.daily_focus(expired), DailyFocusView::Stale(focus));
         assert_eq!(
             source.resident(expired, FluentTheme::Light).lines[0],
-            "常驻不可用 · 未收到新回复，上次状态已过期"
+            "后台暂不可用 · 未收到新回复，上次状态已过期"
         );
     }
 
@@ -666,8 +674,8 @@ mod tests {
         let now = Instant::now();
         let deadline = now + STATUS_FRESHNESS_WINDOW;
         for (duration, expected) in [
-            (UnderOneMinute, "网络已持续断开，本地已备好情况说明草案。"),
-            (OneMinuteOrMore, "已离线较久，本地已备好情况说明草案。"),
+            (UnderOneMinute, "网络已断开一段时间，已准备一份情况说明。"),
+            (OneMinuteOrMore, "已离线较久，已准备一份情况说明。"),
         ] {
             let source = StatusWindowSource::received(
                 StatusWindowInput {
@@ -684,12 +692,12 @@ mod tests {
             assert_eq!(source.escalation_draft_line(now), Some(expected));
             assert_eq!(
                 source.resident(now, FluentTheme::Light).lines[4],
-                "草案 · 有草案"
+                "情况说明 · 已准备好"
             );
             assert_eq!(source.escalation_draft_line(deadline), None);
             assert_eq!(
                 source.resident(deadline, FluentTheme::Light).lines[4],
-                "草案 · 上次状态已过期"
+                "情况说明 · 上次状态已过期"
             );
 
             let expired = StatusWindowSource::received(
@@ -705,7 +713,7 @@ mod tests {
             assert_eq!(expired.escalation_draft_line(now), None);
             assert_eq!(
                 expired.resident(now, FluentTheme::Light).lines[4],
-                "草案 · 常驻服务报告草案已过期"
+                "情况说明 · 已过期"
             );
         }
 
@@ -788,8 +796,8 @@ mod tests {
         )
         .with_history(&mut history);
         let card = live.resident(now, FluentTheme::Light);
-        assert_eq!(card.lines[3], "感知 · 最近有更新");
-        assert_eq!(card.lines[4], "草案 · 暂无草案");
+        assert_eq!(card.lines[3], "记录 · 最近有更新");
+        assert_eq!(card.lines[4], "情况说明 · 暂无");
         assert_eq!(card.daily_counts_line.kind, FocusCountsKind::NoData);
 
         let partial = StatusWindowSource::received(
@@ -811,8 +819,8 @@ mod tests {
             FocusCountsKind::Unknown
         );
         let expired = partial.resident(now + STATUS_FRESHNESS_WINDOW, FluentTheme::Light);
-        assert_eq!(expired.lines[3], "感知 · 上次心跳状态已过期");
-        assert_eq!(expired.lines[4], "草案 · 上次状态已过期");
+        assert_eq!(expired.lines[3], "记录 · 上次状态已过期");
+        assert_eq!(expired.lines[4], "情况说明 · 上次状态已过期");
 
         let lost = StatusWindowSource::received(StatusWindowInput::default(), now)
             .with_history(&mut history);
@@ -877,13 +885,13 @@ mod tests {
             now,
         );
         for (source, observed_at, reason) in [
-            (&source, now, "暂无待确认动作。常驻服务报告提醒仍在冷却中。"),
+            (&source, now, "暂无待确认动作。短时间内不会再提醒。"),
             (
                 &source,
                 now + STATUS_FRESHNESS_WINDOW,
-                "常驻不可用，待确认列表已过期，暂时无法忽略。",
+                "后台暂不可用，待确认列表已过期，暂时无法忽略。",
             ),
-            (&unavailable, now, "常驻不可用，无法忽略待确认动作。"),
+            (&unavailable, now, "后台暂不可用，无法忽略待确认动作。"),
             (&live_without_feed, now, "已连接，暂时无法读取待确认列表。"),
         ] {
             let feed = interaction.feed(source, observed_at);
@@ -914,7 +922,7 @@ mod tests {
         let card = &feed.cards()[0];
         assert_eq!(
             interaction.card_disabled_reason(card, &paused, now),
-            Some("常驻服务已暂停，暂时无法忽略。")
+            Some("后台程序已暂停，暂时无法忽略。")
         );
         assert!(!interaction.can_submit(card.dismissal().unwrap(), &paused, now));
     }
@@ -963,7 +971,7 @@ mod tests {
                 assert!(!interaction.can_submit(dismissal, &source, now));
                 assert_eq!(
                     interaction.card_disabled_reason(first, &source, now),
-                    Some("常驻服务暂无法处理忽略，请等待刷新。")
+                    Some("后台程序暂无法处理忽略，请等待刷新。")
                 );
                 interaction.refreshed(None);
             }
@@ -974,7 +982,7 @@ mod tests {
                 assert!(!interaction.can_submit(dismissal, &source, now));
                 assert_eq!(
                     interaction.feedback(),
-                    Some("上次忽略已确认，常驻服务已记录冷却。")
+                    Some("上次忽略已确认，短时间内不会再提醒。")
                 );
             } else {
                 assert_eq!(current.cards().len(), 2);

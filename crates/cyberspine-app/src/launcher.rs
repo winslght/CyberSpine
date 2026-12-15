@@ -11,7 +11,7 @@ use std::{
 #[cfg(any(windows, test))]
 const APPROVALS_DB: &str = "approvals.db";
 #[cfg(any(windows, test))]
-const DAILY_COUNTS: &str = "daily-counts";
+pub(crate) const DAILY_COUNTS: &str = "daily-counts";
 
 #[cfg(not(windows))]
 pub fn run(_args: &[String]) -> ExitCode {

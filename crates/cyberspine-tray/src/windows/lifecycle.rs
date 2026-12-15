@@ -99,12 +99,12 @@ pub(super) fn stop_resident(mut child: Child) -> io::Result<bool> {
 // Exit codes from the sibling's private --tray-resident entry point.
 pub(super) fn failure_label(code: Option<i32>) -> &'static str {
     match code {
-        Some(3) => "已有常驻进程（请先退出旧版本）",
-        Some(10) => "常驻启动管道不可用",
-        Some(11) => "常驻初始化失败",
-        Some(12) => "常驻 IPC 绑定失败",
-        Some(13) => "常驻 IPC 发现文件发布失败",
-        Some(14) => "常驻运行错误",
-        _ => "常驻进程意外退出",
+        Some(3) => "已有后台程序进程（请先退出旧版本）",
+        Some(10) => "后台程序启动管道不可用",
+        Some(11) => "后台程序初始化失败",
+        Some(12) => "后台程序 IPC 绑定失败",
+        Some(13) => "后台程序 IPC 发现文件发布失败",
+        Some(14) => "后台程序运行错误",
+        _ => "后台程序进程意外退出",
     }
 }

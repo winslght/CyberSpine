@@ -4,8 +4,8 @@ use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DailyCount, DailyCountsBucket, DismissalActionKind,
     DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind, ExecutionFailure,
-    JudgementOutcome, JudgementRound, LocalVerdict, PendingProposalCountBucket, ResidentState,
-    ReviewExpiryBucket, Role, WeeklyCountsBucket, daily_focus_input,
+    JudgementRound, PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role,
+    WeeklyCountsBucket, daily_focus_input,
 };
 use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::feed::{
@@ -64,13 +64,13 @@ pub(crate) fn decline(item: ReviewDismissal, rejection: bool) -> DismissalStatus
 pub(crate) fn approve(id: ReviewItemId) -> &'static str {
     match ui_client().and_then(|client| client.approve(id.0)) {
         Some(Ok(receipt)) => receipt_outcome(receipt),
-        Some(Err(ApprovalFailure::UnknownProposal)) => "批准失败，常驻服务找不到此提案。",
-        Some(Err(ApprovalFailure::ExpiredProposal)) => "批准失败，此提案已过期。",
-        Some(Err(ApprovalFailure::ClosedProposal)) => "批准失败，此提案已关闭。",
-        Some(Err(ApprovalFailure::Blocked)) => "批准受阻，请检查工作区登记和常驻状态。",
-        Some(Err(ApprovalFailure::Unavailable)) => "常驻服务暂时无法处理批准。",
-        Some(Err(ApprovalFailure::ReceiptUnavailable)) => "当前无法写入执行回执，请刷新查看。",
-        None => "未收到批准回复，请刷新查看执行回执。",
+        Some(Err(ApprovalFailure::UnknownProposal)) => "批准失败，后台程序找不到这条建议。",
+        Some(Err(ApprovalFailure::ExpiredProposal)) => "批准失败，这条建议已过期。",
+        Some(Err(ApprovalFailure::ClosedProposal)) => "批准失败，这条建议已关闭。",
+        Some(Err(ApprovalFailure::Blocked)) => "批准受阻，请检查工作区登记和后台程序状态。",
+        Some(Err(ApprovalFailure::Unavailable)) => "后台程序暂时无法处理批准。",
+        Some(Err(ApprovalFailure::ReceiptUnavailable)) => "当前无法写入操作结果，请刷新查看。",
+        None => "未收到批准回复，请刷新查看操作结果。",
     }
 }
 
@@ -92,45 +92,20 @@ pub(crate) fn reference(id: u128) -> String {
 }
 
 fn judgement_line(round: JudgementRound) -> String {
-    use JudgementOutcome::*;
-    let local = match round.local {
-        LocalVerdict::Pending => "未完成",
-        LocalVerdict::NotRun => "未调用",
-        LocalVerdict::Failed => "判断失败",
-        LocalVerdict::Quiet => "保持安静",
-        LocalVerdict::Escalate => "升级",
-    };
-    let top = match round.top_called {
-        Some(true) => "已调用",
-        Some(false) => "未调用",
-        None => "未知",
-    };
-    let outcome = match round.outcome {
-        Interrupted => "本轮尚未完成或已中断",
-        ContextBlocked => "当前条件不允许继续",
-        NotConfigured => "DeepSeek 尚未配置",
-        TimedOut => "DeepSeek 响应超时",
-        Offline => "网络不可用",
-        ProviderUnavailable => "DeepSeek 暂不可用",
-        InvalidAdvice => "DeepSeek 返回了无效建议",
-        Quiet => "无需打扰用户",
-        NoActionAdvised => "顶层未建议打开工作区",
-        ReviewAdvised => "顶层建议确认是否打开工作区",
-        CardPending => "已发出打开工作区的确认请求",
-        CardUnavailable => "无法创建工作区确认请求",
-        Superseded => "本轮已取消",
-    };
-    format!(
-        "{} · 前台切换 · 本地席位{} · 云端顶层{} · {} · 编号 {}",
-        receipt_time(round.at_ms).unwrap_or_else(|| "时间不可用".into()),
-        local,
-        top,
-        outcome,
-        reference(round.id),
-    )
+    const BEIJING_OFFSET_MS: i64 = 8 * 60 * 60 * 1000;
+    let time = round
+        .at_ms
+        .checked_add(BEIJING_OFFSET_MS)
+        .and_then(|time| timestamp(time, "北京时间"))
+        .unwrap_or_else(|| "时间不可用".into());
+    format!("{} 编号 {}", round.explanation(&time), reference(round.id))
 }
 
 fn receipt_time(unix_ms: i64) -> Option<String> {
+    timestamp(unix_ms, "UTC")
+}
+
+fn timestamp(unix_ms: i64, zone: &str) -> Option<String> {
     const UNIX_EPOCH_IN_FILETIME_MS: i64 = 11_644_473_600_000;
     let ticks = u64::try_from(unix_ms.checked_add(UNIX_EPOCH_IN_FILETIME_MS)?)
         .ok()?
@@ -143,7 +118,7 @@ fn receipt_time(unix_ms: i64) -> Option<String> {
     // SAFETY: Both pointers refer to initialized structures with valid lifetimes.
     unsafe { FileTimeToSystemTime(&file_time, &mut utc) }.ok()?;
     Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {zone}",
         utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond,
     ))
 }
@@ -210,12 +185,20 @@ pub(crate) fn read_status() -> StatusWindowInput {
     let judgements = client
         .recent_judgements()
         .map(|rounds| rounds.into_iter().map(judgement_line).collect());
-    let daily_focus = client.daily_focus().map(daily_focus_input);
+    let today = client
+        .today_activity()
+        .map(cyberspine_ipc::today::activity_lines);
+    let daily_focus = if today.is_none() {
+        client.daily_focus().map(daily_focus_input)
+    } else {
+        None
+    };
     let screen = client.screen_status();
     let probe_confirmed = status.is_none()
         && reviews.is_none()
         && action_receipts.is_none()
         && judgements.is_none()
+        && today.is_none()
         && daily_focus.is_none()
         && screen.is_none()
         && client.probe();
@@ -227,6 +210,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
         reviews,
         action_receipts,
         judgements,
+        today,
         daily_focus,
         screen,
     }
@@ -318,7 +302,7 @@ mod tests {
         let input = weekly_counts_input(WeeklyCountsBucket::from_days(days));
         assert_eq!(
             weekly_focus_counts_line(input).text,
-            "近七日记录到感知99+轮、安静0次、升级3次（有记录 2 天）。"
+            "近七天判断99+轮、不用打扰0次、需要再判断3次（有记录 2 天）。"
         );
     }
 
@@ -337,9 +321,9 @@ mod tests {
     #[test]
     fn maps_all_three_counts_and_their_caps_independently() {
         for (counts, expected) in [
-            ([99, 98, 0], "今天记录到感知99+轮、安静98次、升级0次。"),
-            ([0, 99, 98], "今天记录到感知0轮、安静99+次、升级98次。"),
-            ([98, 0, 99], "今天记录到感知98轮、安静0次、升级99+次。"),
+            ([99, 98, 0], "今天判断99+轮、不用打扰98次、需要再判断0次。"),
+            ([0, 99, 98], "今天判断0轮、不用打扰99+次、需要再判断98次。"),
+            ([98, 0, 99], "今天判断98轮、不用打扰0次、需要再判断99+次。"),
         ] {
             let [rounds, quiet, escalated] =
                 counts.map(|count| DailyCount::from_capped_count(count).unwrap());

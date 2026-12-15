@@ -137,6 +137,7 @@ pub struct DesktopAdapter<S> {
     source: S,
     foreground: Coalescer,
     last_foreground_availability: Option<Availability>,
+    foreground_sample: Option<String>,
     last_idle: Option<Result<IdleState, PollUnavailable>>,
     idle_after_seconds: u32,
     away_after_seconds: u32,
@@ -176,6 +177,7 @@ impl<S: PollSource> DesktopAdapter<S> {
             source,
             foreground: Coalescer::new(foreground_window_ms, 1, 1)?,
             last_foreground_availability: None,
+            foreground_sample: None,
             last_idle: None,
             idle_after_seconds,
             away_after_seconds,
@@ -220,10 +222,17 @@ impl<S: PollSource> DesktopAdapter<S> {
         if !retained.foreground {
             self.foreground.clear_samples();
             self.last_foreground_availability = None;
+            self.foreground_sample = None;
         }
         if !retained.idle {
             self.last_idle = None;
         }
+    }
+
+    /// The sanitized basename from the latest selected sample, including
+    /// unchanged samples that did not emit a transition.
+    pub fn foreground_sample(&self) -> Option<&str> {
+        self.foreground_sample.as_deref()
     }
 
     fn poll_foreground(
@@ -235,6 +244,7 @@ impl<S: PollSource> DesktopAdapter<S> {
             .source
             .foreground_app()
             .and_then(|app| sanitize_app(&app).ok_or(PollUnavailable::TemporarilyUnavailable));
+        self.foreground_sample = app.as_ref().ok().cloned();
         let app = match app {
             Ok(app) => app,
             Err(error) => {

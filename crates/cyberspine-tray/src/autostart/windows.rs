@@ -54,7 +54,7 @@ impl Registration for RunEntry<'_> {
         for path in [tray.as_path(), self.launcher] {
             match fs::metadata(path) {
                 Ok(metadata) if metadata.is_file() => {}
-                Ok(_) => return Err("托盘或常驻启动器路径不是文件"),
+                Ok(_) => return Err("找不到托盘程序或后台启动器"),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Err("托盘或同目录 cyberspine.exe 缺失");
                 }

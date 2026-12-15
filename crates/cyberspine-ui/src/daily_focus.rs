@@ -34,7 +34,7 @@ pub fn daily_focus_counts_line(input: DailyFocusCountsInput) -> DailyFocusCounts
             escalated,
         } => (
             DailyFocusCountsKind::Recorded,
-            format!("今天记录到感知{sensed}轮、安静{quiet}次、升级{escalated}次。"),
+            format!("今天判断{sensed}轮、不用打扰{quiet}次、需要再判断{escalated}次。"),
         ),
     };
     DailyFocusCountsLine { kind, text }
@@ -165,7 +165,7 @@ mod tests {
             escalated: zero,
         });
         assert_eq!(line.kind, DailyFocusCountsKind::Recorded);
-        assert_eq!(line.text, "今天记录到感知0轮、安静0次、升级0次。");
+        assert_eq!(line.text, "今天判断0轮、不用打扰0次、需要再判断0次。");
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
             escalated: small,
         });
         assert_eq!(line.kind, DailyFocusCountsKind::Recorded);
-        assert_eq!(line.text, "今天记录到感知99+轮、安静98次、升级2次。");
+        assert_eq!(line.text, "今天判断99+轮、不用打扰98次、需要再判断2次。");
     }
 
     #[test]

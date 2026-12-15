@@ -43,7 +43,7 @@ pub fn weekly_focus_counts_line(input: WeeklyFocusCountsInput) -> FocusCountsLin
         } => (
             FocusCountsKind::Recorded,
             format!(
-                "近七日记录到感知{sensed}轮、安静{quiet}次、升级{escalated}次（有记录 {days} 天）。"
+                "近七天判断{sensed}轮、不用打扰{quiet}次、需要再判断{escalated}次（有记录 {days} 天）。"
             ),
         ),
     };
@@ -80,7 +80,7 @@ mod tests {
         assert_eq!(line.kind, FocusCountsKind::Recorded);
         assert_eq!(
             line.text,
-            "近七日记录到感知0轮、安静0次、升级0次（有记录 1 天）。"
+            "近七天判断0轮、不用打扰0次、需要再判断0次（有记录 1 天）。"
         );
     }
 
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(line.kind, FocusCountsKind::Recorded);
         assert_eq!(
             line.text,
-            "近七日记录到感知99+轮、安静98次、升级2次（有记录 7 天）。"
+            "近七天判断99+轮、不用打扰98次、需要再判断2次（有记录 7 天）。"
         );
     }
 
