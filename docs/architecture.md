@@ -1,5 +1,8 @@
 # Architecture
 
+> 架构定版（2026-12-15）：后端 Rust 核心常驻；前端 C# + WinUI 3 原生客户端，关窗退出释放内存；GPUI 仅保留对照，实测后退役。详见 AGENTS.md。
+
+
 ## Runtime shape
 
 CyberSpine is one Windows binary with multiple roles:

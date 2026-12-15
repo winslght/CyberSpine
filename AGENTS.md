@@ -107,3 +107,7 @@ tests are not progress; real business running is.
   helper scenario end to end; plain-language UI (no internal jargon such
   as local seat / cloud top layer / draft in user-facing text), tray menu
   showing useful info (today's focus, latest judgement, running state).
+
+## Architecture decision (user, 2026-12-15)
+
+Backend: Rust core resident (sensing, recording, judgement, execution; tray resident, low resource). Frontend: C# + WinUI 3 native client (Microsoft framework controls, PowerToys-class; no GPUI imitation of Microsoft controls, no WebView shell). The WinUI 3 client runs only while its window is open; closing the window exits the frontend process and releases memory, leaving only the Rust core. GPUI client is kept for comparison only; after WinUI 3 wins on measured fluency/memory/startup, it becomes default and GPUI retires. New UI features go to WinUI 3, GPUI gets maintenance only.

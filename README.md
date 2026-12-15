@@ -1,5 +1,8 @@
 # CyberSpine
 
+> 架构定版（2026-12-15）：后端 Rust 核心常驻；前端 C# + WinUI 3 原生客户端，关窗退出释放内存；GPUI 仅保留对照，实测后退役。详见 AGENTS.md。
+
+
 CyberSpine is a local fact and permission layer for AI agents on Windows.
 
 Top-level agents such as Codex, Antigravity, and DeepSeek Harness already provide reasoning and tool use. CyberSpine supplies what they usually lack: a privacy-bounded view of the local machine, deterministic sensory gating, traceable context, explicit user confirmation for local actions, and an audit ledger.
