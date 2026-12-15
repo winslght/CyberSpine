@@ -513,6 +513,18 @@ impl<A: AuditSink> ResidentController<A> {
         state.store = store;
     }
 
+    /// Read the current disclosure scope for a local preview without opening an Ask.
+    pub fn preview_ask(&self, session: Session) -> Result<TaintSet, Error> {
+        let taint = self.agent.state()?.sensitive.clone();
+        if session != Session::Unlocked
+            || self.policy.state() != State::Running
+            || taint.is_lockdown()
+        {
+            return Err(Error::Rejected);
+        }
+        Ok(taint)
+    }
+
     /// Begin an explicit Ask: only while Running with an unlocked session.
     /// `context.epoch` is supplied by the trusted OS adapter and must bump
     /// on every lock/unlock transition; the ticket binds it, the live taint

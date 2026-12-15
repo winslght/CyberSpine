@@ -63,6 +63,10 @@
                         <StackPanel Spacing="6">
                             <TextBlock Text="{x:Bind Header}" FontSize="12" Style="{StaticResource Muted}" />
                             <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            <Expander Header="查看这轮发了什么" Visibility="{x:Bind DetailsVisibility}"
+                                      Tag="{x:Bind Id}" Expanding="DialogueDetailsExpanding">
+                                <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            </Expander>
                         </StackPanel>
                     </Border>
                 </DataTemplate>
@@ -118,7 +122,7 @@
                                       AutomationProperties.Name="选择对话模型"/>
                             <TextBlock Grid.Column="1" x:Name="DialogueBackendInfo"
                                        Style="{StaticResource Muted}"
-                                       VerticalAlignment="Bottom" Margin="0,0,0,6"/>
+                                       TextWrapping="Wrap" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
                             <Button Grid.Column="2" x:Name="NewDialogueButton"
                                     Click="NewDialogueClicked" VerticalAlignment="Bottom">
                                 <StackPanel Orientation="Horizontal" Spacing="6">
@@ -127,6 +131,12 @@
                                 </StackPanel>
                             </Button>
                         </Grid>
+                        <Expander x:Name="DialoguePreview" Header="发送前看看会带哪些记录"
+                                  Expanding="DialogueDetailsExpanding">
+                            <ScrollViewer MaxHeight="180" HorizontalScrollMode="Disabled">
+                                <TextBlock x:Name="DialoguePreviewText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            </ScrollViewer>
+                        </Expander>
                         <InfoBar x:Name="DialogueNotice" IsOpen="False" IsClosable="False" Severity="Informational"/>
                     </StackPanel>
 

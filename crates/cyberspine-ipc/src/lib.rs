@@ -204,6 +204,7 @@ enum View {
     ActionReceipts(Vec<ActionReceipt>),
     JudgementRounds(Vec<JudgementRound>),
     DialogueState(DialogueState),
+    DialogueDetails(dialogue::DialogueDetails),
     DialogueSendReply(DialogueSendReply),
 }
 
@@ -1100,6 +1101,10 @@ impl<L: Listener> ReadServer<L> {
                         .state()
                         .filter(DialogueState::bounded)
                         .map_or(View::Unavailable, View::DialogueState),
+                    DialogueCommand::Details { message_id } => handler
+                        .details(message_id)
+                        .filter(dialogue::DialogueDetails::bounded)
+                        .map_or(View::Unavailable, View::DialogueDetails),
                     DialogueCommand::Send { query, .. } => {
                         View::DialogueSendReply(handler.send(query))
                     }

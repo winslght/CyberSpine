@@ -14,7 +14,7 @@ public sealed partial class MainWindow : Window
     [
         new("自动（优先 DeepSeek）", "auto"),
         new("DeepSeek", "deepseek"),
-        new("本地 Codex", "codex"),
+        new("Codex（本机转交）", "codex"),
     ];
 
     private readonly DispatcherQueueTimer timer;
@@ -28,6 +28,10 @@ public sealed partial class MainWindow : Window
     private bool updatingBackend;
     private bool backendConnected;
     private bool dialogueBusy;
+    private bool dialogueCommandInFlight;
+    private bool dialogueConnected;
+    private int dialogueRevision;
+    private int previewRevision;
     private string? localDialogueError;
     private AppRow[] appRows = [];
     private PeriodRow[] periodRows = [];
@@ -114,6 +118,7 @@ public sealed partial class MainWindow : Window
                 ShowReviewFeedback(reply.Message, reply.Basis);
             }
             var snapshotTask = Task.Run(ResidentClient.Read);
+            var revision = dialogueRevision;
             var dialogueTask = Task.Run(ResidentClient.ReadDialogue);
             await Task.WhenAll(snapshotTask, dialogueTask);
             if (closing.IsCancellationRequested)
@@ -121,7 +126,8 @@ public sealed partial class MainWindow : Window
 
             var result = await snapshotTask;
             Render(result);
-            RenderDialogue(await dialogueTask);
+            if (revision == dialogueRevision && !dialogueCommandInFlight)
+                RenderDialogue(await dialogueTask);
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
         }
         finally
@@ -146,8 +152,9 @@ public sealed partial class MainWindow : Window
         dialogueRefreshing = true;
         try
         {
+            var revision = dialogueRevision;
             var result = await Task.Run(ResidentClient.ReadDialogue);
-            if (!closing.IsCancellationRequested)
+            if (!closing.IsCancellationRequested && revision == dialogueRevision && !dialogueCommandInFlight)
                 RenderDialogue(result);
         }
         finally
@@ -195,11 +202,15 @@ public sealed partial class MainWindow : Window
     {
         var reply = result.Data;
         var state = reply?.State;
+        dialogueConnected = reply is { Connected: true } && state is not null;
+        if (reply?.SendReply is not null || (state is null && reply?.Notice is not null))
+            localDialogueError = reply?.Notice;
         if (reply is not { Connected: true } || state is null)
         {
             dialogueBusy = false;
             dialogueTimer.Stop();
-            DialogueBackendInfo.Text = "后台未连接";
+            DialogueBackendInfo.Text = "发往哪里：暂时无法确认";
+            DialoguePreview.IsExpanded = false;
             var offlineNotice = result.Error ?? reply?.Notice ?? "暂时无法连接后台对话服务。";
             DialogueNotice.Title = offlineNotice;
             DialogueNotice.Severity = InfoBarSeverity.Warning;
@@ -216,16 +227,14 @@ public sealed partial class MainWindow : Window
             updatingBackend = false;
         }
 
-        DialogueBackendInfo.Text = state.ActiveBackend switch
-        {
-            "deepseek" => "当前使用：DeepSeek",
-            "codex" => "当前使用：本地 Codex",
-            _ => "当前没有可用的对话模型",
-        };
+        var destination = Destination(state.ActiveBackend);
+        if (DialogueBackendInfo.Text != destination)
+            DialoguePreview.IsExpanded = false;
+        DialogueBackendInfo.Text = destination;
 
         var previousLastId = dialogueRows.LastOrDefault()?.Id ?? 0;
         var rows = state.Messages
-            .Select(m => new DialogueMessageRow(m.Id, m.AtMs, m.Role, m.Text, m.Backend, m.ContextUsed))
+            .Select(m => new DialogueMessageRow(m.Id, m.AtMs, m.Role, m.Text, m.Backend))
             .ToArray();
         if (!dialogueRows.SequenceEqual(rows))
         {
@@ -253,7 +262,6 @@ public sealed partial class MainWindow : Window
         dialogueBusy = state.Busy;
         if (dialogueBusy)
         {
-            localDialogueError = null;
             if (!dialogueTimer.IsRunning)
                 dialogueTimer.Start();
         }
@@ -265,7 +273,7 @@ public sealed partial class MainWindow : Window
         var notice = localDialogueError ?? reply.Notice ?? state.StatusNotice;
         if (dialogueBusy)
         {
-            DialogueNotice.Title = "CyberSpine 正在结合你的今天记录思考…";
+            DialogueNotice.Title = notice ?? "正在处理这次对话…";
             DialogueNotice.Severity = InfoBarSeverity.Informational;
             DialogueNotice.IsOpen = true;
         }
@@ -283,12 +291,93 @@ public sealed partial class MainWindow : Window
         UpdateDialogueControls();
     }
 
+    private static string Destination(string? backend) => backend switch
+    {
+        "deepseek" => "发往 DeepSeek 云端（api.deepseek.com）",
+        "codex" => "交给本机 Codex，再由它联网请求回答",
+        _ => "当前没有可用的对话服务",
+    };
+
+    private async void DialogueDetailsExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        var messageId = sender.Tag is ulong id ? id : (ulong?)null;
+        var preview = messageId is null;
+        var text = preview ? DialoguePreviewText : (TextBlock)sender.Content;
+        var revision = preview ? ++previewRevision : 0;
+        text.Text = "正在读取…";
+        var result = await Task.Run(() => ResidentClient.ReadDialogueDetails(messageId));
+        if (closing.IsCancellationRequested || !sender.IsExpanded || (preview && revision != previewRevision))
+            return;
+
+        text.Text = result.Data?.Details is { } details
+            ? DescribeDialogueDetails(details, preview)
+            : result.Error ?? result.Data?.Notice ?? "暂时看不到发送详情。";
+    }
+
+    private static string DescribeDialogueDetails(DialogueDetails details, bool preview)
+    {
+        var status = details.Delivery switch
+        {
+            "preview" => "发送时会重新读取记录并检查内容。",
+            "pending" => "这轮还在处理，稍后重新展开查看。",
+            "not_configured" => "所选服务还没配置，消息和记录都不会发出。",
+            "unavailable" => preview
+                ? "当前无法读取发送预览，请确认桌面已解锁且记录正在运行。"
+                : "当前无法查看这轮的发送详情，请确认桌面已解锁且记录正在运行。",
+            "denied" => "这些记录未通过隐私检查，详情已扣留。",
+            "not_sent" => "这轮的消息和记录没有交给对话服务。",
+            "unconfirmed" => "已尝试交给对话服务，未确认对方收到。",
+            "answered" => "对话服务已回复。",
+            "withheld" => "对话服务已回复，记录详情和回复已扣留。",
+            _ => "暂时无法确认发送状态。",
+        };
+        var lines = new List<string>();
+        if (details.Backend is not null)
+            lines.Add(Destination(details.Backend));
+        lines.Add(status);
+        if (details.Activity is null)
+            return string.Join("\n", lines);
+
+        lines.Add(details.Backend == "codex"
+            ? "本轮附带本句。Codex 可能沿用它自己的对话记录。"
+            : preview
+                ? $"发送时会附带本句和最多 {details.HistoryMessages} 条最近的对话消息。太长时会从最早的消息开始省略。"
+                : $"这轮请求附带本句和最近 {details.HistoryMessages} 条对话消息。");
+        if (details.OmittedHistoryMessages > 0)
+            lines.Add($"有 {details.OmittedHistoryMessages} 条更早的对话消息因长度限制没附带。");
+        if (details.FilteredLines > 0)
+            lines.Add($"有 {details.FilteredLines} 行内容因隐私检查没附带。");
+        if (details.Limited)
+            lines.Add("有些记录超出这轮的附带范围。");
+        lines.Add("记录里不附带窗口标题、键盘记录、剪贴板内容或截图。");
+        lines.Add(details.Activity);
+        return string.Join("\n", lines);
+    }
+
     private void UpdateDialogueControls()
     {
         var hasText = !string.IsNullOrWhiteSpace(DialogueInput.Text);
-        SendDialogueButton.IsEnabled = backendConnected && !dialogueBusy && hasText;
-        NewDialogueButton.IsEnabled = backendConnected;
-        BackendSelector.IsEnabled = backendConnected;
+        SendDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight && !dialogueBusy && hasText;
+        NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        BackendSelector.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        DialoguePreview.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+    }
+
+    private void BeginDialogueCommand()
+    {
+        dialogueCommandInFlight = true;
+        dialogueRevision++;
+        previewRevision++;
+        DialoguePreview.IsExpanded = false;
+        localDialogueError = null;
+        UpdateDialogueControls();
+    }
+
+    private void EndDialogueCommand(DialogueReadResult result)
+    {
+        dialogueRevision++;
+        dialogueCommandInFlight = false;
+        RenderDialogue(result);
     }
 
     private async void SendDialogueClicked(object sender, RoutedEventArgs args) =>
@@ -303,12 +392,11 @@ public sealed partial class MainWindow : Window
     private async Task SendQueryAsync(string rawQuery, bool clearInput)
     {
         var query = rawQuery.Trim();
-        if (string.IsNullOrEmpty(query) || dialogueBusy || closing.IsCancellationRequested)
+        if (string.IsNullOrEmpty(query) || dialogueBusy || dialogueCommandInFlight ||
+            !dialogueConnected || closing.IsCancellationRequested)
             return;
 
-        localDialogueError = null;
-        dialogueBusy = true;
-        UpdateDialogueControls();
+        BeginDialogueCommand();
         if (clearInput)
             DialogueInput.Text = "";
 
@@ -316,53 +404,34 @@ public sealed partial class MainWindow : Window
         if (closing.IsCancellationRequested)
             return;
 
-        if (result.Error is not null)
-        {
-            localDialogueError = result.Error;
-            dialogueBusy = false;
-            if (clearInput && string.IsNullOrEmpty(DialogueInput.Text))
-                DialogueInput.Text = query;
-            DialogueNotice.Title = result.Error;
-            DialogueNotice.Severity = InfoBarSeverity.Warning;
-            DialogueNotice.IsOpen = true;
-            UpdateDialogueControls();
-            return;
-        }
-
-        RenderDialogue(result);
+        if (result.Error is not null && clearInput && string.IsNullOrEmpty(DialogueInput.Text))
+            DialogueInput.Text = query;
+        EndDialogueCommand(result);
     }
 
     private async void NewDialogueClicked(object sender, RoutedEventArgs args)
     {
-        if (closing.IsCancellationRequested)
+        if (dialogueCommandInFlight || closing.IsCancellationRequested)
             return;
 
-        localDialogueError = null;
-        NewDialogueButton.IsEnabled = false;
-        try
-        {
-            var result = await Task.Run(ResidentClient.ResetDialogue);
-            if (!closing.IsCancellationRequested)
-                RenderDialogue(result);
-        }
-        finally
-        {
-            if (!closing.IsCancellationRequested)
-                UpdateDialogueControls();
-        }
+        BeginDialogueCommand();
+        var result = await Task.Run(ResidentClient.ResetDialogue);
+        if (!closing.IsCancellationRequested)
+            EndDialogueCommand(result);
     }
 
     private async void BackendChanged(object sender, SelectionChangedEventArgs args)
     {
-        if (updatingBackend || closing.IsCancellationRequested)
+        if (updatingBackend || dialogueCommandInFlight || closing.IsCancellationRequested)
             return;
         if (BackendSelector.SelectedItem is not DialogueBackendOption option)
             return;
 
-        localDialogueError = null;
+        BeginDialogueCommand();
+        DialogueBackendInfo.Text = "正在切换对话服务…";
         var result = await Task.Run(() => ResidentClient.SetDialogueBackend(option.Value));
         if (!closing.IsCancellationRequested)
-            RenderDialogue(result);
+            EndDialogueCommand(result);
     }
 
     private async void DialogueInputPreviewKeyDown(object sender, KeyRoutedEventArgs args)

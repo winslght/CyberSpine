@@ -18,15 +18,16 @@ internal sealed record DecisionRow(long AtMs, string Source, string Observed, st
 internal sealed record DialogueBackendOption(string Label, string Value);
 
 internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, string Text,
-    string? Backend, bool ContextUsed)
+    string? Backend)
 {
     public string Header => Role switch
     {
         "user" => $"你 · {MainWindow.Time(AtMs)}",
-        "assistant" =>
-            $"{BackendLabel(Backend)} · {MainWindow.Time(AtMs)}{(ContextUsed ? " · 已参考今日记录" : " · 未附带今日记录")}",
+        "assistant" => $"{BackendLabel(Backend)} · {MainWindow.Time(AtMs)}",
         _ => $"提示 · {MainWindow.Time(AtMs)}",
     };
+
+    public Visibility DetailsVisibility => Role == "user" ? Visibility.Visible : Visibility.Collapsed;
 
     public HorizontalAlignment BubbleAlignment => Role switch
     {

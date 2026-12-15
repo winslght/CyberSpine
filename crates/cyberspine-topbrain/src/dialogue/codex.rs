@@ -273,6 +273,7 @@ impl CodexSession {
         user_message: &str,
         timeout: Duration,
         cancel: &Cancellation,
+        on_attempt: impl FnOnce(),
     ) -> Result<String, ChatError> {
         if !self.healthy {
             return Err(ChatError::Unavailable);
@@ -285,6 +286,7 @@ impl CodexSession {
         }
         let deadline = Instant::now() + timeout;
         let turn_rpc_id = self.alloc_id();
+        on_attempt();
         if let Err(err) = self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": turn_rpc_id,
@@ -652,11 +654,11 @@ for line in sys.stdin:
         assert_eq!(session.thread_id(), "thread-fixture-1");
 
         let r1 = session
-            .ask_turn("第一句", Duration::from_secs(5), &cancel)
+            .ask_turn("第一句", Duration::from_secs(5), &cancel, || {})
             .unwrap();
         assert_eq!(r1, "第1轮回应：第一句");
         let r2 = session
-            .ask_turn("第二句", Duration::from_secs(5), &cancel)
+            .ask_turn("第二句", Duration::from_secs(5), &cancel, || {})
             .unwrap();
         assert_eq!(r2, "第2轮回应：第二句");
         assert!(session.is_healthy());

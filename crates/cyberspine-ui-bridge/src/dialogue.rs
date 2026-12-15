@@ -1,18 +1,21 @@
 use std::time::Duration;
 
 use cyberspine_ipc::{
-    DialogueBackendPreference, DialogueSendReply, DialogueState, dialogue::MAX_DIALOGUE_QUERY_BYTES,
+    DialogueBackendPreference, DialogueSendReply, DialogueState,
+    dialogue::{DialogueDetails, MAX_DIALOGUE_QUERY_BYTES},
 };
 use serde::{Deserialize, Serialize};
 
 use super::{resident_image, settings::settings_output, ui_client};
 
-const MAX_REQUEST: u32 = (MAX_DIALOGUE_QUERY_BYTES as u32) + 256;
+// A JSON encoder can escape a single ASCII byte as six characters.
+const MAX_REQUEST: u32 = (MAX_DIALOGUE_QUERY_BYTES as u32) * 6 + 256;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum DialogueAction {
     Send { query: String },
+    Details { message_id: Option<u64> },
     Reset,
     SetBackend { backend: DialogueBackendPreference },
 }
@@ -23,12 +26,14 @@ struct DialogueBridgeReply {
     connected: bool,
     send_reply: Option<DialogueSendReply>,
     state: Option<DialogueState>,
+    details: Option<DialogueDetails>,
     notice: Option<&'static str>,
 }
 
 fn dialogue_reply(
     action: Option<DialogueAction>,
     read_state: impl FnOnce() -> Option<DialogueState>,
+    read_details: impl FnOnce(Option<u64>) -> Option<DialogueDetails>,
     send_query: impl FnOnce(String) -> Option<DialogueSendReply>,
     reset_state: impl FnOnce() -> Option<DialogueState>,
     set_backend: impl FnOnce(DialogueBackendPreference) -> Option<DialogueState>,
@@ -40,29 +45,44 @@ fn dialogue_reply(
                 version: 1,
                 connected: state.is_some(),
                 send_reply: None,
+                details: None,
                 state,
                 notice: None,
+            }
+        }
+        Some(DialogueAction::Details { message_id }) => {
+            let details = read_details(message_id);
+            DialogueBridgeReply {
+                version: 1,
+                connected: details.is_some(),
+                send_reply: None,
+                state: None,
+                notice: details.is_none().then_some("暂时看不到这次的发送详情。"),
+                details,
             }
         }
         Some(DialogueAction::Send { query }) => {
             let send_reply = send_query(query);
             let state = read_state();
             let notice = match send_reply {
-                Some(DialogueSendReply::Busy) => Some("CyberSpine 正在回答上一句，请稍候。"),
-                Some(DialogueSendReply::Denied) => Some("这条消息为空或包含不能发送的内容。"),
+                Some(DialogueSendReply::Busy) => Some("这一句没发出。上一句还在处理。"),
+                Some(DialogueSendReply::Denied) => {
+                    Some("这一句和附带的记录都没发出。内容未通过隐私检查。")
+                }
                 Some(DialogueSendReply::NotConfigured) => {
-                    Some("当前没有可用的对话模型，请先配置 DEEPSEEK_API_KEY 或安装本地 Codex。")
+                    Some("这一句和附带的记录都没发出。所选对话服务还没配置。")
                 }
                 Some(DialogueSendReply::Unavailable) => {
-                    Some("暂时无法发送消息，请确认后台正在运行且桌面已解锁。")
+                    Some("这一句和附带的记录都没发出。请确认桌面已解锁、记录正在运行，再试一次。")
                 }
-                None => Some("暂时无法连接后台程序。"),
+                None => Some("暂时无法确认这一句有没有发出。"),
                 Some(DialogueSendReply::Accepted { .. }) => None,
             };
             DialogueBridgeReply {
                 version: 1,
                 connected: send_reply.is_some() || state.is_some(),
                 send_reply,
+                details: None,
                 state,
                 notice,
             }
@@ -73,6 +93,7 @@ fn dialogue_reply(
                 version: 1,
                 connected: state.is_some(),
                 send_reply: None,
+                details: None,
                 notice: state
                     .is_none()
                     .then_some("暂时无法重置对话，请确认后台正在运行。"),
@@ -85,6 +106,7 @@ fn dialogue_reply(
                 version: 1,
                 connected: state.is_some(),
                 send_reply: None,
+                details: None,
                 notice: state
                     .is_none()
                     .then_some("暂时无法切换模型，请确认后台正在运行。"),
@@ -95,7 +117,7 @@ fn dialogue_reply(
 }
 
 /// Read dialogue state with `(null, 0)`, or send a UTF-8 JSON command:
-/// `{"action":"send","query":"..."}`, `{"action":"reset"}`, or
+/// `{"action":"send","query":"..."}`, `{"action":"details","message_id":1}`, `{"action":"reset"}`, or
 /// `{"action":"set_backend","backend":"auto"|"deepseek"|"codex"}`.
 ///
 /// # Safety
@@ -133,6 +155,7 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
             Ok(dialogue_reply(
                 action,
                 || client.as_ref()?.dialogue_state(),
+                |message_id| client.as_ref()?.dialogue_details(message_id),
                 |query| client.as_ref()?.dialogue_send(&query),
                 || client.as_ref()?.dialogue_reset(),
                 |backend| client.as_ref()?.dialogue_set_backend(backend),
@@ -153,23 +176,30 @@ mod tests {
             }),
             || None,
             |_| None,
+            |_| None,
             || None,
             |_| None,
         );
         assert!(!disconnected.connected);
-        assert_eq!(disconnected.notice, Some("暂时无法连接后台程序。"));
+        assert_eq!(disconnected.notice, Some("暂时无法确认这一句有没有发出。"));
 
         let not_configured = dialogue_reply(
             Some(DialogueAction::Send {
                 query: "你好".into(),
             }),
             || Some(DialogueState::default()),
+            |_| None,
             |_| Some(DialogueSendReply::NotConfigured),
             || None,
             |_| None,
         );
         assert!(not_configured.connected);
-        assert!(not_configured.notice.unwrap().contains("DEEPSEEK_API_KEY"));
+        assert!(
+            not_configured
+                .notice
+                .unwrap()
+                .contains("所选对话服务还没配置")
+        );
     }
 
     #[test]

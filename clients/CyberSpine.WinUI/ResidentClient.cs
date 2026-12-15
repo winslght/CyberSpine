@@ -30,14 +30,17 @@ internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string 
     string? Backend, bool ContextUsed);
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages);
+internal sealed record DialogueDetails(string? Backend, string Delivery, string? Activity,
+    int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages);
 internal sealed record DialogueReply(uint Version, bool Connected, JsonElement? SendReply,
-    DialogueState? State, string? Notice);
+    DialogueState? State, string? Notice, DialogueDetails? Details = null);
 internal sealed record DialogueReadResult(DialogueReply? Data, string? Error);
 
 internal sealed record DialogueCommand(
     string Action,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Query = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Backend = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Backend = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? MessageId = null);
 
 internal static partial class ResidentClient
 {
@@ -136,6 +139,9 @@ internal static partial class ResidentClient
             return new(null, "这条消息太长了，请精简后再发送。");
         return CallDialogue(new DialogueCommand("send", Query: query));
     }
+
+    internal static DialogueReadResult ReadDialogueDetails(ulong? messageId) =>
+        CallDialogue(new DialogueCommand("details", MessageId: messageId));
 
     internal static DialogueReadResult ResetDialogue() => CallDialogue(new DialogueCommand("reset"));
 

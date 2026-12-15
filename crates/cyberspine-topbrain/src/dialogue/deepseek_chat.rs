@@ -28,6 +28,7 @@ pub fn send(
     user_message: &str,
     timeout: Duration,
     cancel: &Cancellation,
+    on_attempt: &mut dyn FnMut(usize),
 ) -> Result<String, ChatError> {
     send_with(
         system_prompt,
@@ -36,7 +37,8 @@ pub fn send(
         timeout,
         cancel,
         |name| env::var_os(name),
-        |body, auth, timeout, cancel| {
+        |body, auth, included_history, timeout, cancel| {
+            on_attempt(included_history);
             let endpoint = format!("{BASE_URL}{PATH}");
             curl::post(
                 curl::Post {
@@ -62,7 +64,7 @@ fn send_with(
     timeout: Duration,
     cancel: &Cancellation,
     lookup: impl Fn(&str) -> Option<OsString>,
-    post: impl FnOnce(&[u8], &str, Duration, &Cancellation) -> Result<Vec<u8>, TransportError>,
+    post: impl FnOnce(&[u8], &str, usize, Duration, &Cancellation) -> Result<Vec<u8>, TransportError>,
 ) -> Result<String, ChatError> {
     if cancel.is_cancelled() {
         return Err(ChatError::Cancelled);
@@ -91,9 +93,10 @@ fn send_with(
         }
         None => MODEL.to_owned(),
     };
-    let body = shape_chat_body(&model, system_prompt, history, user_message)?;
+    let (body, included_history) = shape_chat_body(&model, system_prompt, history, user_message)?;
     let authorization = format!("Bearer {key}");
-    let reply_bytes = post(&body, &authorization, timeout, cancel).map_err(map_transport_error)?;
+    let reply_bytes = post(&body, &authorization, included_history, timeout, cancel)
+        .map_err(map_transport_error)?;
     let content = draft_reply_text(&reply_bytes)
         .map_err(map_wire_error)?
         .ok_or(ChatError::InvalidReply)?;
@@ -105,7 +108,7 @@ fn shape_chat_body(
     system_prompt: &str,
     history: &[ChatTurn],
     user_message: &str,
-) -> Result<Vec<u8>, ChatError> {
+) -> Result<(Vec<u8>, usize), ChatError> {
     // Keep the system prompt and current grounded user message intact; trim oldest history if needed.
     for start in 0..=history.len() {
         let mut messages = Vec::with_capacity(2 + history.len() - start);
@@ -123,7 +126,7 @@ fn shape_chat_body(
         });
         let bytes = body.to_string().into_bytes();
         if bytes.len() <= MAX_CHAT_REQUEST_BYTES {
-            return Ok(bytes);
+            return Ok((bytes, history.len() - start));
         }
     }
     Err(ChatError::TooLarge)
@@ -178,7 +181,9 @@ mod tests {
                 content: "recent-answer".into(),
             },
         ];
-        let body = shape_chat_body("deepseek-flash", "system", &history, "latest").unwrap();
+        let (body, included) =
+            shape_chat_body("deepseek-flash", "system", &history, "latest").unwrap();
+        assert_eq!(included, 3);
         assert!(body.len() <= MAX_CHAT_REQUEST_BYTES);
         let text = String::from_utf8(body).unwrap();
         assert!(!text.contains("old-turn-"));
@@ -197,7 +202,7 @@ mod tests {
                 Duration::from_secs(5),
                 &cancel,
                 |_| None,
-                |_, _, _, _| unreachable!()
+                |_, _, _, _, _| unreachable!()
             ),
             Err(ChatError::NotConfigured)
         );
@@ -222,7 +227,8 @@ mod tests {
                 Duration::from_secs(5),
                 &cancel,
                 |k| (k == API_KEY_ENV).then(|| OsString::from("test-key")),
-                |_, auth, _, _| {
+                |_, auth, included, _, _| {
+                    assert_eq!(included, 0);
                     assert_eq!(auth, "Bearer test-key");
                     Ok(tool_reply)
                 }
@@ -253,7 +259,8 @@ mod tests {
                 Duration::from_secs(5),
                 &cancel,
                 |k| (k == API_KEY_ENV).then(|| OsString::from("test-key")),
-                |body, _, _, _| {
+                |body, _, included, _, _| {
+                    assert_eq!(included, 1);
                     let v: Value = serde_json::from_slice(body).unwrap();
                     assert_eq!(v["model"], "deepseek-flash");
                     assert_eq!(v["thinking"], json!({"type": "disabled"}));

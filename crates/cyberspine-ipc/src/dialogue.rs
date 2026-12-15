@@ -80,8 +80,45 @@ pub enum DialogueSendReply {
     Unavailable,
 }
 
+pub const MAX_DIALOGUE_CONTEXT_BYTES: usize = 6 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueDelivery {
+    Preview,
+    Pending,
+    NotConfigured,
+    Unavailable,
+    Denied,
+    NotSent,
+    Unconfirmed,
+    Answered,
+    Withheld,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogueDetails {
+    pub backend: Option<DialogueBackendKind>,
+    pub delivery: DialogueDelivery,
+    pub activity: Option<String>,
+    pub filtered_lines: usize,
+    pub limited: bool,
+    pub history_messages: usize,
+    pub omitted_history_messages: usize,
+}
+
+impl DialogueDetails {
+    pub(super) fn bounded(&self) -> bool {
+        self.activity
+            .as_ref()
+            .is_none_or(|text| text.len() <= MAX_DIALOGUE_CONTEXT_BYTES)
+    }
+}
+
 pub trait DialogueHandler: Send + Sync {
     fn state(&self) -> Option<DialogueState>;
+    fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails>;
     fn send(&self, query: String) -> DialogueSendReply;
     fn reset(&self) -> Option<DialogueState>;
     fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState>;
@@ -91,6 +128,8 @@ pub trait DialogueHandler: Send + Sync {
 pub(super) enum DialogueMethod {
     #[serde(rename = "dialogue_state")]
     State,
+    #[serde(rename = "dialogue_details")]
+    Details,
     #[serde(rename = "dialogue_send")]
     Send,
     #[serde(rename = "dialogue_reset")]
@@ -111,10 +150,13 @@ pub(super) struct DialogueFrame {
     pub(super) request_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) backend: Option<DialogueBackendPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) message_id: Option<u64>,
 }
 
 pub(super) enum DialogueCommand {
     State,
+    Details { message_id: Option<u64> },
     Send { query: String, request_id: u64 },
     Reset,
     SetBackend { backend: DialogueBackendPreference },
@@ -122,10 +164,19 @@ pub(super) enum DialogueCommand {
 
 impl DialogueFrame {
     pub(super) fn into_command(self) -> Option<DialogueCommand> {
+        if self.method != DialogueMethod::Details && self.message_id.is_some() {
+            return None;
+        }
         match self.method {
             DialogueMethod::State => {
                 (self.query.is_none() && self.request_id.is_none() && self.backend.is_none())
                     .then_some(DialogueCommand::State)
+            }
+            DialogueMethod::Details => {
+                (self.query.is_none() && self.request_id.is_none() && self.backend.is_none())
+                    .then_some(DialogueCommand::Details {
+                        message_id: self.message_id,
+                    })
             }
             DialogueMethod::Send => {
                 let query = self.query?;
@@ -159,12 +210,35 @@ impl<C: Connector> ReadClient<C> {
             query: None,
             request_id: None,
             backend: None,
+            message_id: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
             .ok()?
         {
             View::DialogueState(state) if state.bounded() => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn dialogue_details(&self, message_id: Option<u64>) -> Option<DialogueDetails> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        let frame = DialogueFrame {
+            version: VERSION,
+            token: self.token,
+            method: DialogueMethod::Details,
+            query: None,
+            request_id: None,
+            backend: None,
+            message_id,
+        };
+        match self
+            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
+            .ok()?
+        {
+            View::DialogueDetails(details) if details.bounded() => Some(details),
             _ => None,
         }
     }
@@ -183,6 +257,7 @@ impl<C: Connector> ReadClient<C> {
             query: Some(query.to_owned()),
             request_id: Some(next_request_id()),
             backend: None,
+            message_id: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -204,6 +279,7 @@ impl<C: Connector> ReadClient<C> {
             query: None,
             request_id: None,
             backend: None,
+            message_id: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -228,6 +304,7 @@ impl<C: Connector> ReadClient<C> {
             query: None,
             request_id: None,
             backend: Some(backend),
+            message_id: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -256,6 +333,18 @@ mod tests {
     impl DialogueHandler for MockDialogue {
         fn state(&self) -> Option<DialogueState> {
             Some(self.0.lock().unwrap().clone())
+        }
+
+        fn details(&self, _message_id: Option<u64>) -> Option<DialogueDetails> {
+            Some(DialogueDetails {
+                backend: Some(DialogueBackendKind::DeepSeek),
+                delivery: DialogueDelivery::Preview,
+                activity: Some("今天还没有记录".into()),
+                filtered_lines: 0,
+                limited: false,
+                history_messages: 0,
+                omitted_history_messages: 0,
+            })
         }
 
         fn send(&self, query: String) -> DialogueSendReply {
@@ -310,6 +399,10 @@ mod tests {
             exchange!(dialogue_send, "今天用了什么？"),
             Some(DialogueSendReply::Accepted { message_id: 1 })
         );
+        assert_eq!(
+            exchange!(dialogue_details, None).unwrap().delivery,
+            DialogueDelivery::Preview
+        );
         let st = exchange!(dialogue_state).unwrap();
         assert_eq!(st.messages.len(), 1);
         assert_eq!(st.messages[0].text, "今天用了什么？");
@@ -318,17 +411,23 @@ mod tests {
         let st = exchange!(dialogue_reset).unwrap();
         assert!(st.messages.is_empty());
 
-        let (server, mcp_client) = pair(Role::Mcp).unwrap();
-        let server = server.with_dialogue_handler(handler);
-        thread::scope(|scope| {
-            scope.spawn(|| server.serve_one(&provider).unwrap());
-            let bad = ReadClient {
-                endpoint: mcp_client.endpoint,
-                role: Role::Ui,
-                timeout: Duration::from_secs(1),
-                token: mcp_client.token,
-            };
-            assert!(bad.dialogue_state().is_none());
-        });
+        for details in [false, true] {
+            let (server, mcp_client) = pair(Role::Mcp).unwrap();
+            let server = server.with_dialogue_handler(handler.clone());
+            thread::scope(|scope| {
+                scope.spawn(|| server.serve_one(&provider).unwrap());
+                let bad = ReadClient {
+                    endpoint: mcp_client.endpoint,
+                    role: Role::Ui,
+                    timeout: Duration::from_secs(1),
+                    token: mcp_client.token,
+                };
+                if details {
+                    assert!(bad.dialogue_details(Some(1)).is_none());
+                } else {
+                    assert!(bad.dialogue_state().is_none());
+                }
+            });
+        }
     }
 }

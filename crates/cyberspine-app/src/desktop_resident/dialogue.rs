@@ -5,7 +5,10 @@ use cyberspine_disclosure::{DisclosureGate, Verdict};
 use cyberspine_ipc::{
     ActionReceipt, ControlState, DialogueBackendKind, DialogueBackendPreference, DialogueHandler,
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
-    dialogue::{MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_QUERY_BYTES, MAX_DIALOGUE_TEXT_BYTES},
+    dialogue::{
+        DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES,
+        MAX_DIALOGUE_QUERY_BYTES, MAX_DIALOGUE_TEXT_BYTES,
+    },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider, summary_duration, time_of_day,
     },
@@ -19,7 +22,7 @@ use cyberspine_topbrain::{
     },
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
         mpsc::{self, Sender},
@@ -37,7 +40,7 @@ const MAX_GROUNDED_SEGMENTS: usize = 8;
 const MAX_GROUNDED_JUDGEMENTS: usize = 5;
 const MAX_GROUNDED_RULES: usize = 5;
 const MAX_GROUNDED_RECEIPTS: usize = 3;
-const MAX_CONTEXT_BYTES: usize = 6 * 1024;
+const NO_ACTIVITY: &str = "【此刻真实观测数据暂不可用】";
 const BACKEND_ENV: &str = "CYBERSPINE_CHAT_BACKEND";
 
 const SYSTEM_PROMPT: &str = "\
@@ -66,6 +69,7 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
         timeout: Duration,
         cancel: &Cancellation,
         codex_session: &mut Option<CodexSession>,
+        on_attempt: &mut dyn FnMut(usize),
     ) -> Result<String, ChatError>;
 }
 
@@ -88,11 +92,17 @@ impl TurnExecutor for RealTurnExecutor {
         timeout: Duration,
         cancel: &Cancellation,
         codex_session: &mut Option<CodexSession>,
+        on_attempt: &mut dyn FnMut(usize),
     ) -> Result<String, ChatError> {
         match backend {
-            DialogueBackendKind::DeepSeek => {
-                deepseek_chat::send(system_prompt, history, grounded_prompt, timeout, cancel)
-            }
+            DialogueBackendKind::DeepSeek => deepseek_chat::send(
+                system_prompt,
+                history,
+                grounded_prompt,
+                timeout,
+                cancel,
+                on_attempt,
+            ),
             DialogueBackendKind::Codex => {
                 let needs_start = codex_session
                     .as_ref()
@@ -103,7 +113,7 @@ impl TurnExecutor for RealTurnExecutor {
                     *codex_session = Some(CodexSession::start(system_prompt, init_budget, cancel)?);
                 }
                 let session = codex_session.as_mut().expect("codex session initialized");
-                let result = session.ask_turn(grounded_prompt, timeout, cancel);
+                let result = session.ask_turn(grounded_prompt, timeout, cancel, || on_attempt(0));
                 if result.is_err() && !session.is_healthy() {
                     *codex_session = None;
                 }
@@ -139,6 +149,7 @@ struct DialogueInner {
     next_id: u64,
     status_notice: Option<String>,
     messages: VecDeque<DialogueMessage>,
+    details: BTreeMap<u64, DialogueDetails>,
     history: VecDeque<ChatTurn>,
     active_cancel: Option<Cancellation>,
 }
@@ -152,6 +163,7 @@ impl DialogueInner {
             next_id: 1,
             status_notice: None,
             messages: VecDeque::new(),
+            details: BTreeMap::new(),
             history: VecDeque::new(),
             active_cancel: None,
         }
@@ -172,7 +184,9 @@ impl DialogueInner {
             message.text.truncate(end);
         }
         while self.messages.len() >= MAX_DIALOGUE_MESSAGES {
-            self.messages.pop_front();
+            if let Some(removed) = self.messages.pop_front() {
+                self.details.remove(&removed.id);
+            }
         }
         self.messages.push_back(message);
     }
@@ -199,12 +213,13 @@ enum WorkerCmd {
 }
 
 struct TurnJob {
+    message_id: u64,
     generation: u64,
     backend: DialogueBackendKind,
     history: Vec<ChatTurn>,
     user_query: String,
     grounded_prompt: String,
-    context_used: bool,
+    activity: GroundedActivity,
     cancel: Cancellation,
     ticket: AskTicket,
 }
@@ -359,7 +374,7 @@ impl Service {
         sample_session_context(&*self.observe, &self.session_tracker)
     }
 
-    fn gather_context(&self, now: Clock, ticket: &AskTicket) -> (String, bool) {
+    fn gather_context(&self, now: Clock, allows_text: impl Fn(&str) -> bool) -> GroundedActivity {
         let overview = self.overview.overview_activity();
         let judgements = self.reviews.as_ref().and_then(|r| {
             r.lock()
@@ -376,7 +391,7 @@ impl Service {
             overview.as_ref(),
             judgements.as_deref(),
             receipts.as_deref(),
-            ticket,
+            allows_text,
         )
     }
 }
@@ -407,6 +422,60 @@ impl DialogueHandler for Service {
         Some(self.build_state(&inner))
     }
 
+    fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails> {
+        let (preference, history_messages, stored) = {
+            let inner = self.inner.lock().ok()?;
+            (
+                inner.preference,
+                inner.history.len(),
+                message_id.and_then(|id| inner.details.get(&id).cloned()),
+            )
+        };
+        let mut details = match message_id {
+            Some(_) => stored?,
+            None => {
+                let Some(backend) = self.resolve_backend(preference) else {
+                    return Some(empty_details(None, DialogueDelivery::NotConfigured));
+                };
+                empty_details(Some(backend), DialogueDelivery::Preview)
+            }
+        };
+        if message_id.is_some() && details.activity.is_none() {
+            return Some(details);
+        }
+        let scope = (self.observe)().and_then(|(now, session)| {
+            let taint = self.host.lock().ok()?.preview_ask(session).ok()?;
+            Some((now, taint))
+        });
+        let Some((now, taint)) = scope else {
+            return Some(empty_details(
+                details.backend,
+                DialogueDelivery::Unavailable,
+            ));
+        };
+        if message_id.is_none() {
+            let activity = taint.with_gate(|gate| {
+                self.gather_context(now, |text| gate.check_text(text) == Verdict::Allow)
+            });
+            details.history_messages = if details.backend == Some(DialogueBackendKind::DeepSeek) {
+                history_messages
+            } else {
+                0
+            };
+            details.filtered_lines = activity.filtered_lines;
+            details.limited = activity.limited;
+            details.activity = Some(activity.text);
+        }
+        if details
+            .activity
+            .as_ref()
+            .is_some_and(|text| taint.contains_taint(text))
+        {
+            return Some(empty_details(details.backend, DialogueDelivery::Denied));
+        }
+        Some(details)
+    }
+
     fn send(&self, query: String) -> DialogueSendReply {
         let trimmed = query.trim();
         if trimmed.is_empty() || query.len() > MAX_DIALOGUE_QUERY_BYTES {
@@ -423,11 +492,11 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Unavailable;
         };
 
-        let (preference, busy) = {
+        let (preference, busy, generation) = {
             let Ok(inner) = self.inner.lock() else {
                 return DialogueSendReply::Unavailable;
             };
-            (inner.preference, inner.busy)
+            (inner.preference, inner.busy, inner.generation)
         };
         if busy {
             return DialogueSendReply::Busy;
@@ -464,12 +533,8 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Denied;
         }
 
-        let (context_text, context_used) = self.gather_context(now, &ticket);
-        let grounded_prompt = if context_used {
-            format!("{context_text}\n\n用户说：{trimmed}")
-        } else {
-            format!("【此刻真实观测数据暂不可用】\n\n用户说：{trimmed}")
-        };
+        let activity = self.gather_context(now, |text| ticket.allows_text(text));
+        let grounded_prompt = format!("{}\n\n用户说：{trimmed}", activity.text);
 
         if ticket.answer_tainted(&grounded_prompt) {
             if let Ok(mut host) = self.host.lock() {
@@ -485,6 +550,13 @@ impl DialogueHandler for Service {
                 }
                 return DialogueSendReply::Unavailable;
             };
+            if inner.generation != generation {
+                drop(inner);
+                if let Ok(mut host) = self.host.lock() {
+                    let _ = host.finish_ask(now, session_ctx, ticket, "unavailable");
+                }
+                return DialogueSendReply::Unavailable;
+            }
             if inner.busy {
                 if let Ok(mut host) = self.host.lock() {
                     let _ = host.finish_ask(now, session_ctx, ticket, "busy");
@@ -500,18 +572,23 @@ impl DialogueHandler for Service {
                 role: DialogueRole::User,
                 text: trimmed.to_owned(),
                 backend: None,
-                context_used,
+                context_used: activity.context_used,
             });
+            inner.details.insert(
+                message_id,
+                empty_details(Some(backend), DialogueDelivery::Pending),
+            );
             let cancel = Cancellation::default();
             inner.active_cancel = Some(cancel.clone());
             let history = inner.history.iter().cloned().collect();
             let job = TurnJob {
-                generation: inner.generation,
+                message_id,
+                generation,
                 backend,
                 history,
                 user_query: trimmed.to_owned(),
                 grounded_prompt,
-                context_used,
+                activity,
                 cancel,
                 ticket,
             };
@@ -534,6 +611,9 @@ impl DialogueHandler for Service {
                 inner.busy = false;
                 inner.active_cancel = None;
                 inner.status_notice = Some("对话后台工作线程不可用。".into());
+                if let Some(details) = inner.details.get_mut(&message_id) {
+                    details.delivery = DialogueDelivery::NotSent;
+                }
             }
             return DialogueSendReply::Unavailable;
         }
@@ -548,6 +628,7 @@ impl DialogueHandler for Service {
             inner.busy = false;
             inner.status_notice = None;
             inner.messages.clear();
+            inner.details.clear();
             inner.history.clear();
             if let Some(cancel) = inner.active_cancel.take() {
                 cancel.cancel();
@@ -611,6 +692,7 @@ fn run_worker_turn(
         // Codex app-server maintains persistent thread state across turns on its thread.
         &[]
     };
+    let mut included_history = None;
     let reply = executor.execute(
         job.backend,
         SYSTEM_PROMPT,
@@ -619,6 +701,7 @@ fn run_worker_turn(
         TURN_TIMEOUT,
         &job.cancel,
         codex_session,
+        &mut |included| included_history = Some(included),
     );
 
     let sanitized = reply.and_then(|text| validate_reply_text(&text));
@@ -654,6 +737,27 @@ fn run_worker_turn(
     let Ok(mut state) = inner.lock() else {
         return;
     };
+    if let Some(details) = state.details.get_mut(&job.message_id) {
+        details.delivery = match (included_history, sanitized.is_ok()) {
+            (None, _) => DialogueDelivery::NotSent,
+            (Some(_), false) => DialogueDelivery::Unconfirmed,
+            (Some(_), true) if !finish_ok || tainted || job.cancel.is_cancelled() => {
+                DialogueDelivery::Withheld
+            }
+            (Some(_), true) => DialogueDelivery::Answered,
+        };
+        if let Some(included) = included_history
+            && finish_ok
+            && !tainted
+            && !job.cancel.is_cancelled()
+        {
+            details.activity = Some(job.activity.text);
+            details.filtered_lines = job.activity.filtered_lines;
+            details.limited = job.activity.limited;
+            details.history_messages = included;
+            details.omitted_history_messages = history.len().saturating_sub(included);
+        }
+    }
     if state.generation != job.generation {
         return;
     }
@@ -689,7 +793,7 @@ fn run_worker_turn(
                 role: DialogueRole::Assistant,
                 text: text.clone(),
                 backend: Some(job.backend),
-                context_used: job.context_used,
+                context_used: job.activity.context_used,
             });
             state.push_history(job.user_query, text);
         }
@@ -763,13 +867,35 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
     })
 }
 
+fn empty_details(
+    backend: Option<DialogueBackendKind>,
+    delivery: DialogueDelivery,
+) -> DialogueDetails {
+    DialogueDetails {
+        backend,
+        delivery,
+        activity: None,
+        filtered_lines: 0,
+        limited: false,
+        history_messages: 0,
+        omitted_history_messages: 0,
+    }
+}
+
+struct GroundedActivity {
+    text: String,
+    context_used: bool,
+    filtered_lines: usize,
+    limited: bool,
+}
+
 fn format_grounded_context(
     now: Clock,
     overview: Option<&OverviewActivity>,
     judgements: Option<&[JudgementRound]>,
     receipts: Option<&[ActionReceipt]>,
-    ticket: &AskTicket,
-) -> (String, bool) {
+    allows_text: impl Fn(&str) -> bool,
+) -> GroundedActivity {
     let gate = DisclosureGate::new(&[]);
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
@@ -778,6 +904,7 @@ fn format_grounded_context(
     ));
 
     let mut has_real_source = false;
+    let mut limited = false;
     if let Some(overview) = overview {
         has_real_source = true;
         let rec = match overview.recording {
@@ -860,9 +987,11 @@ fn format_grounded_context(
                     ));
                 }
                 if dist.activity.more_apps || dist.activity.apps.len() > MAX_GROUNDED_APPS {
+                    limited = true;
                     lines.push("- 其余应用时长较短，未全部列出。".into());
                 }
             }
+            limited |= dist.activity.recent.len() > MAX_GROUNDED_SEGMENTS;
             if !dist.activity.recent.is_empty() {
                 lines.push("最近活动时段（北京时间）：".into());
                 for seg in dist.activity.recent.iter().take(MAX_GROUNDED_SEGMENTS) {
@@ -880,24 +1009,21 @@ fn format_grounded_context(
             lines.push("今日前台应用与时长：今日统计暂不可用。".into());
         }
 
-        let rule_lines: Vec<String> = overview
-            .changes
-            .iter()
-            .filter_map(|change| {
-                let ActivityChangeKind::RuleJudgement { status } = change.kind else {
-                    return None;
-                };
-                Some(format!(
-                    "- {} · 本机规则：{}",
-                    time_of_day(change.at_ms),
-                    SituationView::Current(status).sentence()
-                ))
-            })
-            .take(MAX_GROUNDED_RULES)
-            .collect();
-        if !rule_lines.is_empty() {
+        let mut rule_lines = overview.changes.iter().filter_map(|change| {
+            let ActivityChangeKind::RuleJudgement { status } = change.kind else {
+                return None;
+            };
+            Some(format!(
+                "- {} · 本机规则：{}",
+                time_of_day(change.at_ms),
+                SituationView::Current(status).sentence()
+            ))
+        });
+        let kept_rules: Vec<_> = rule_lines.by_ref().take(MAX_GROUNDED_RULES).collect();
+        limited |= rule_lines.next().is_some();
+        if !kept_rules.is_empty() {
             lines.push("最近规则判断：".into());
-            lines.extend(rule_lines);
+            lines.extend(kept_rules);
         }
     } else {
         lines.push("实时活动与今日统计：暂不可用。".into());
@@ -905,6 +1031,7 @@ fn format_grounded_context(
 
     if let Some(rounds) = judgements {
         has_real_source = true;
+        limited |= rounds.len() > MAX_GROUNDED_JUDGEMENTS;
         if rounds.is_empty() {
             lines.push("最近应用切换判断：暂无记录。".into());
         } else {
@@ -923,6 +1050,7 @@ fn format_grounded_context(
     if let Some(receipts) = receipts
         && !receipts.is_empty()
     {
+        limited |= receipts.len() > MAX_GROUNDED_RECEIPTS;
         lines.push("最近已确认动作回执：".into());
         for receipt in receipts.iter().take(MAX_GROUNDED_RECEIPTS) {
             let outcome = match receipt.result {
@@ -938,13 +1066,16 @@ fn format_grounded_context(
 
     let mut out = String::new();
     let mut kept_data_lines = 0usize;
+    let mut filtered_lines = 0;
     for (idx, line) in lines.into_iter().enumerate() {
-        let allowed = gate.check_text(&line) == Verdict::Allow && ticket.allows_text(&line);
+        let allowed = gate.check_text(&line) == Verdict::Allow && allows_text(&line);
         if !allowed {
+            filtered_lines += 1;
             continue;
         }
         let extra = line.len() + usize::from(!out.is_empty());
-        if out.len() + extra > MAX_CONTEXT_BYTES {
+        if out.len() + extra > MAX_DIALOGUE_CONTEXT_BYTES {
+            limited = true;
             break;
         }
         if !out.is_empty() {
@@ -956,7 +1087,17 @@ fn format_grounded_context(
         }
     }
 
-    (out, has_real_source && kept_data_lines > 0)
+    let context_used = has_real_source && kept_data_lines > 0;
+    GroundedActivity {
+        text: if context_used {
+            out
+        } else {
+            NO_ACTIVITY.to_owned()
+        },
+        context_used,
+        filtered_lines,
+        limited,
+    }
 }
 
 #[cfg(test)]
@@ -1068,7 +1209,9 @@ mod tests {
             _timeout: Duration,
             _cancel: &Cancellation,
             _codex_session: &mut Option<CodexSession>,
+            on_attempt: &mut dyn FnMut(usize),
         ) -> Result<String, ChatError> {
+            on_attempt(history.len());
             self.calls
                 .lock()
                 .unwrap()
@@ -1118,10 +1261,16 @@ mod tests {
                         total_ms: 900_000,
                         longest_ms: 600_000,
                     }),
-                    apps: vec![AppTotal {
-                        app: "Code.exe".into(),
-                        duration_ms: 600_000,
-                    }],
+                    apps: vec![
+                        AppTotal {
+                            app: "Code.exe".into(),
+                            duration_ms: 600_000,
+                        },
+                        AppTotal {
+                            app: "sk-test-fixture.exe".into(),
+                            duration_ms: 300_000,
+                        },
+                    ],
                     more_apps: false,
                     recent: vec![ActivitySegment {
                         app: Some("Code.exe".into()),
@@ -1144,13 +1293,37 @@ mod tests {
         });
         let service = Service::with_executor(
             Arc::clone(&host),
-            overview,
+            overview.clone(),
             None,
             Arc::new(move || Some((now, Session::Unlocked))),
             Arc::new(move || Some(now)),
             DialogueBackendPreference::Auto,
             exec.clone(),
         );
+
+        let preview = service.details(None).unwrap();
+        assert_eq!(preview.delivery, DialogueDelivery::Preview);
+        assert_eq!(preview.backend, Some(DialogueBackendKind::DeepSeek));
+        assert_eq!(preview.filtered_lines, 1);
+        assert!(
+            !preview
+                .activity
+                .as_ref()
+                .unwrap()
+                .contains("sk-test-fixture")
+        );
+        assert!(service.state().unwrap().messages.is_empty());
+        assert_eq!(
+            host.lock().unwrap().verify_empty_audit_details().unwrap(),
+            0
+        );
+        assert!(exec.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            service.send("这是凭据 Bearer rejected-test-fixture".into()),
+            DialogueSendReply::Denied
+        );
+        assert!(service.state().unwrap().messages.is_empty());
+        assert!(exec.calls.lock().unwrap().is_empty());
 
         assert_eq!(
             service.send("我今天用了什么应用？".into()),
@@ -1174,12 +1347,27 @@ mod tests {
         assert_eq!(calls[0].0, DialogueBackendKind::DeepSeek);
         assert!(calls[0].2.contains("Code.exe"));
         assert!(calls[0].2.contains("10分"));
+        let detail = service.details(Some(1)).unwrap();
+        assert_eq!(detail.delivery, DialogueDelivery::Answered);
+        assert_eq!(detail.activity, preview.activity);
+        assert_eq!(detail.filtered_lines, preview.filtered_lines);
+        assert_eq!(
+            calls[0].2,
+            format!(
+                "{}\n\n用户说：我今天用了什么应用？",
+                detail.activity.unwrap()
+            )
+        );
         drop(calls);
 
         let st = service
             .set_backend(DialogueBackendPreference::Codex)
             .unwrap();
         assert_eq!(st.active_backend, Some(DialogueBackendKind::Codex));
+        let codex_preview = service.details(None).unwrap();
+        assert_eq!(codex_preview.backend, Some(DialogueBackendKind::Codex));
+        assert_eq!(codex_preview.history_messages, 0);
+        *overview.0.lock().unwrap() = None;
         assert_eq!(
             service.send("再问一次".into()),
             DialogueSendReply::Accepted { message_id: 3 }
@@ -1193,6 +1381,44 @@ mod tests {
         let calls = exec.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].0, DialogueBackendKind::Codex);
+        assert_eq!(calls[1].1, 0);
+        let detail = service.details(Some(3)).unwrap();
+        assert_eq!(detail.activity.as_deref(), Some(NO_ACTIVITY));
+        assert_eq!(calls[1].2, format!("{NO_ACTIVITY}\n\n用户说：再问一次"));
+        assert_eq!(
+            service.details(Some(1)).unwrap().backend,
+            Some(DialogueBackendKind::DeepSeek)
+        );
+        service.reset().unwrap();
+        assert!(service.details(Some(1)).is_none());
+    }
+
+    #[test]
+    fn dialogue_distinguishes_empty_today_from_unavailable_stats() {
+        let mut overview = OverviewActivity {
+            recording: ControlState::Running,
+            foreground_enabled: true,
+            foreground: None,
+            sensors: None,
+            distribution: Some(ActivityDistribution {
+                activity: TodayActivity {
+                    focus: None,
+                    apps: vec![],
+                    more_apps: false,
+                    recent: vec![],
+                },
+                unassigned_ms: 0,
+                recent_unassigned: vec![],
+                locked_ms: 0,
+            }),
+            changes: vec![],
+        };
+        let empty = format_grounded_context(test_clock(), Some(&overview), None, None, |_| true);
+        assert!(empty.text.contains("今天还没有可统计的前台应用时段"));
+        overview.distribution = None;
+        let unavailable =
+            format_grounded_context(test_clock(), Some(&overview), None, None, |_| true);
+        assert!(unavailable.text.contains("今日统计暂不可用"));
     }
 
     #[test]
@@ -1237,6 +1463,10 @@ mod tests {
             DialogueSendReply::Accepted { message_id: 1 }
         );
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            service.details(Some(1)).unwrap().delivery,
+            DialogueDelivery::Pending
+        );
         host.lock().unwrap().pause(now, Pause::Full);
         locked.store(true, Ordering::Relaxed);
         release_tx.send(()).unwrap();
@@ -1259,9 +1489,23 @@ mod tests {
                 .iter()
                 .any(|m| m.role == DialogueRole::Assistant)
         );
+        let detail = service.details(Some(1)).unwrap();
+        assert_eq!(detail.delivery, DialogueDelivery::Withheld);
+        assert!(detail.activity.is_none());
         assert_eq!(
             host.lock().unwrap().verify_empty_audit_details().unwrap(),
             1
+        );
+        service
+            .set_backend(DialogueBackendPreference::Codex)
+            .unwrap();
+        assert_eq!(
+            service.details(None).unwrap().delivery,
+            DialogueDelivery::NotConfigured
+        );
+        assert_eq!(
+            service.send("你好".into()),
+            DialogueSendReply::NotConfigured
         );
     }
 }
