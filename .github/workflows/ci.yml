@@ -1,10 +1,9 @@
 name: CI
 
+# Manual only (user direction 2026-12-15): local + real-device tests are
+# authoritative; CI noise/emails not worth it during exam sprint.
 on:
-  push:
-    branches: [develop]
-  pull_request:
-    branches: [develop]
+  workflow_dispatch:
 
 permissions:
   contents: read
