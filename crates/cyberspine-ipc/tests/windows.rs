@@ -6,15 +6,13 @@ use cyberspine_ipc::{
     windows::{Client, Server},
 };
 use cyberspine_store::Store;
-use cyberspine_ui::ask::{AskPhase, AskState};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    num::NonZeroU128,
     os::windows::io::AsRawHandle,
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows_sys::Win32::System::{
     Pipes::GetNamedPipeServerProcessId, RemoteDesktop::ProcessIdToSessionId,
@@ -60,19 +58,14 @@ fn child_pipe_identity() {
         io::stdin().read_exact(&mut ui).unwrap();
         let client = Client::open_pipe(Role::Ui, ui, verify_parent);
         assert!(client.probe());
-        let mut state = AskState::new(NonZeroU128::MIN);
-        state.connect().unwrap();
-        state.compose("test question".into()).unwrap();
-        state.set_include_context(true).unwrap();
-        let start = Instant::now();
-        let now_ms = || start.elapsed().as_millis() as u64;
-        let submission = state.submit(8_000, now_ms()).unwrap();
-        client
-            .dispatch_ask(submission, now_ms())
-            .deliver(&mut state, now_ms())
-            .unwrap();
-        assert!(matches!(state.phase(), AskPhase::Answered(answer)
-            if answer.text == "test answer" && answer.context_used));
+        assert_eq!(
+            client.ask("test question", true, Duration::from_secs(8)),
+            Some(AskReply::Answered {
+                text: "test answer".into(),
+                context_used: true,
+                fields_dropped: 0,
+            })
+        );
         return;
     }
 

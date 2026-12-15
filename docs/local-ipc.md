@@ -47,10 +47,9 @@ cyberspine --mcp-stdio --ipc "$HOME/.cyberspine-ipc"
 ```
 
 The agent owns the existing ledger and uses the [same allowlist](mcp-stdio.md)
-as direct mode for MCP stored reads. It also hosts a collector-free Ask
-resident with an in-memory audit ledger. No collector or periodic retention
-runs. Terminate the foreground process to stop it. SQLite recovery and stale
-socket recovery run on restart. Bridges never fall back to opening a database.
+as direct mode for MCP stored reads. No collector or periodic retention runs.
+Terminate the foreground process to stop it. SQLite recovery and stale socket
+recovery run on restart. Bridges never fall back to opening a database.
 A missing or unsafe token fails bridge startup. Connection and protocol failures
 return unavailable for that call.
 
@@ -59,29 +58,13 @@ return unavailable for that call.
 | Channel | Endpoint | Credential | Rust client | Allowed methods |
 |---|---|---|---|---|
 | MCP | agent.sock | mcp.token | Client::open | context_snapshot, sensor_status |
-| UI | ui.sock | ui.token | Client::open_ui | probe, ask |
+| UI | ui.sock | ui.token | Client::open_ui | probe |
 | Legacy MCP, explicit dev mode | agent.sock | agent.token | Client::open_legacy | context_snapshot, sensor_status |
 
 The accepted socket determines the role. A client cannot submit a role field
 or use one credential on the other endpoint. The UI probe returns `"ready"`
 and exercises authentication only. No confirmation, proposal, or execution
 is wired. A probe grants no authority for a subsequent connection.
-
-### Fake UI Ask
-
-Use `Client::open_ui` and `Client::ask(query, include_context, deadline)`.
-The built-in fake provider returns the fixed text `synthetic answer`. Ask
-uses the resident's query gate before an optional audited snapshot and
-checks the answer before release. The Ask resident has no registered
-sources, so `include_context` yields an empty snapshot and
-`context_used: false`. Stored MCP facts stay in `--store`. Ask outcome
-rows contain only fixed audit fields with null detail, and the in-memory
-Ask ledger ends with the process. The transport audit persists separately.
-
-The Unix fake uses a synthetic unlocked session. The handler rechecks
-the session epoch, pause and taint at completion. Linux pipe tests
-inject those changes during provider work. The CLI has no OS session
-adapter, pause control or taint configuration endpoint.
 
 **Legacy warning** — Replace `--ipc DIR` with `--ipc-legacy DIR` on both
 commands only for old single-token development deployments. The Rust server
@@ -122,6 +105,11 @@ big-endian JSON byte count. Requests allow 1–2048 bytes and responses
 | version | 1 |
 | token | Array of 32 byte integers in file order |
 | method | `context_snapshot`, `sensor_status`, UI-only `probe` or UI-only `ask` |
+
+The transport retains UI-only Ask framing for injected handlers and protocol
+tests. Neither resident entry point registers an Ask handler, so a valid UI
+`ask` frame gets `unavailable`. The WinUI conversation uses its separate
+`dialogue_*` methods.
 
 Ask also carries a required `query` (1–1024 UTF-8 bytes within the JSON
 frame limit), optional `include_context` (default `false`), optional
@@ -203,9 +191,8 @@ The last two fields are reserved for a numeric ID and a 32-byte digest.
 Neither adapter collects paths, command lines or integrity levels.
 No tokens, request bytes, untrusted methods or error strings are recorded.
 MCP authorization is required to reach the stored application ledger's
-`context_read` path. UI Ask uses its separate resident ledger. The client
-drops a failed response frame and emits a payload-free
-`ipc_response_rejected` event to local stderr.
+`context_read` path. The client drops a failed response frame and emits a
+payload-free `ipc_response_rejected` event to local stderr.
 The resident cannot observe a client-side timeout. Protect and monitor disk
 usage of the transport ledger, which has no automatic rotation.
 

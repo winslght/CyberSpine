@@ -31,7 +31,7 @@ members = [
   "crates/cyberspine-app",
 ]
 default-members = ["crates/cyberspine-app"]
-exclude = ["crates/cyberspine-ui-win", "crates/cyberspine-tray"]
+exclude = ["crates/cyberspine-tray"]
 
 [workspace.package]
 version = "0.1.0"

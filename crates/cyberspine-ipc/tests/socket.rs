@@ -429,8 +429,7 @@ fn byte_trickle_cannot_block_next_socket() {
 #[test]
 fn ui_ask_round_trips_over_socket_and_mcp_cannot_ask() {
     use cyberspine_ipc::{AskHandler, AskReply, AskRequest};
-    use cyberspine_ui::ask::{AskAnswer, AskPhase, AskState};
-    use std::{num::NonZeroU128, sync::Arc, time::Instant};
+    use std::sync::Arc;
     struct Slow;
     impl AskHandler for Slow {
         fn ask(&self, request: AskRequest) -> AskReply {
@@ -458,19 +457,9 @@ fn ui_ask_round_trips_over_socket_and_mcp_cannot_ask() {
     let ui = Client::open_ui(&dir.0)
         .unwrap()
         .with_frame_timeout(Duration::from_millis(50));
-    let mut state = AskState::new(NonZeroU128::MIN);
-    state.connect().unwrap();
-    state.compose("how is power".into()).unwrap();
-    state.set_include_context(true).unwrap();
-    let start = Instant::now();
-    let now_ms = || start.elapsed().as_millis() as u64;
-    let submission = state.submit(2_000, now_ms()).unwrap();
-    ui.dispatch_ask(submission, now_ms())
-        .deliver(&mut state, now_ms())
-        .unwrap();
     assert_eq!(
-        state.phase(),
-        &AskPhase::Answered(AskAnswer {
+        ui.ask("how is power", true, Duration::from_secs(2)),
+        Some(AskReply::Answered {
             text: "ok".into(),
             context_used: true,
             fields_dropped: 0,

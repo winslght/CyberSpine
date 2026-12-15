@@ -423,7 +423,7 @@ fn status_probes_the_resident_and_reports_disconnection_after_exit() {
 
 #[cfg(unix)]
 #[test]
-fn resident_cli_serves_ask_only_on_ui_endpoint() {
+fn resident_cli_has_no_ui_ask_provider() {
     use cyberspine_ipc::{AskReply, Client};
 
     let fixture = Fixture::seeded();
@@ -433,14 +433,9 @@ fn resident_cli_serves_ask_only_on_ui_endpoint() {
     let deadline = Duration::from_secs(3);
 
     assert_eq!(mcp.ask("test query", false, deadline), None);
-    assert_eq!(ui.ask("   ", true, deadline), Some(AskReply::Denied));
     assert_eq!(
         ui.ask("test query", true, deadline),
-        Some(AskReply::Answered {
-            text: "synthetic answer".into(),
-            context_used: false,
-            fields_dropped: 0,
-        })
+        Some(AskReply::Unavailable)
     );
     drop(resident);
 
@@ -452,7 +447,7 @@ fn resident_cli_serves_ask_only_on_ui_endpoint() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(events, "mcp/ipc_rejected,ui/ipc_accepted,ui/ipc_accepted");
+    assert_eq!(events, "mcp/ipc_rejected,ui/ipc_accepted");
 }
 
 #[cfg(unix)]

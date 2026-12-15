@@ -1,6 +1,5 @@
 #![cfg_attr(all(windows, feature = "desktop-entry"), windows_subsystem = "windows")]
 
-mod ask;
 mod autostart;
 mod coarse_sensing;
 mod composition;
@@ -9,8 +8,6 @@ mod desktop_resident;
 mod launcher;
 mod loop_once;
 mod mcp_stdio;
-#[cfg(unix)]
-mod resident_ipc;
 mod synthetic;
 mod synthetic_stdio;
 
@@ -61,16 +58,6 @@ fn main() -> ExitCode {
             }
             Err(_) => {
                 eprintln!("Offline composition check failed");
-                ExitCode::FAILURE
-            }
-        },
-        Some("--ask-demo") => match ask_demo() {
-            Ok(status) => {
-                println!("{status}");
-                ExitCode::SUCCESS
-            }
-            Err(_) => {
-                eprintln!("Offline ask check failed");
                 ExitCode::FAILURE
             }
         },
@@ -216,65 +203,11 @@ fn resident(args: &[String]) -> ExitCode {
         eprintln!("Cannot open agent ledger or sensor allowlist");
         return ExitCode::FAILURE;
     };
-    let server = if ipc == "--ipc-legacy" {
-        server
-    } else {
-        match resident_ipc::with_fake_ask(server) {
-            Ok(server) => server,
-            Err(_) => {
-                eprintln!("Cannot initialize resident Ask");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
     if server.serve(&agent.provider()).is_err() {
         eprintln!("Agent IPC listener failed");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-fn ask_demo() -> Result<serde_json::Value, cyberspine_agent::Error> {
-    let mut host = crate::synthetic::start()?;
-    host.poll(crate::synthetic::CLOCK)?;
-    host.set_sensitive(vec![crate::synthetic::CANARY.to_owned()])?;
-    // Exercise the UI IPC handler with the synthetic demo resident.
-    let host = std::sync::Arc::new(std::sync::Mutex::new(host));
-    let handler = ask::ResidentAskHandler::new(
-        ask::AskService::new(ask::FakeAskProvider, vec![]),
-        std::sync::Arc::clone(&host),
-        std::sync::Arc::new(|| crate::synthetic::CLOCK),
-        // Synthetic demo: no OS session adapter yet; a real adapter must
-        // bump the epoch on every lock/unlock transition.
-        std::sync::Arc::new(|| cyberspine_agent::resident::SessionContext::unlocked(0)),
-    );
-    let reply = cyberspine_ipc::AskHandler::ask(
-        &handler,
-        cyberspine_ipc::AskRequest {
-            query: "how is the synthetic power level".into(),
-            include_context: true,
-            deadline_ms: 5_000,
-            request_id: 1,
-        },
-    );
-    let verified = host
-        .lock()
-        .map_err(|_| cyberspine_agent::Error::Rejected)?
-        .verify_audit()?;
-    match reply {
-        cyberspine_ipc::AskReply::Answered {
-            text,
-            context_used,
-            fields_dropped,
-        } => Ok(json!({
-            "mode": "ask_synthetic",
-            "answer": text,
-            "context_used": context_used,
-            "fields_dropped": fields_dropped,
-            "verified_audit_entries": verified,
-        })),
-        _ => Err(cyberspine_agent::Error::Rejected),
-    }
 }
 
 fn print_help() {
@@ -288,7 +221,6 @@ fn print_help() {
          cyberspine --agent --makeup-calendar 开始 结束 目标分钟 补时开始 应用名...   核对今天的目标后，确认保存补时日历文件（Windows 命令行版本，北京时间）\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
-         cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
          cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
          cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
          cyberspine --launch [RESIDENT OPTIONS]   Launch the Windows resident with local approvals, daily counts, foreground and idle sensing\n  \
@@ -308,7 +240,7 @@ fn print_help() {
          --approve-deepseek-brief AVAILABILITY (Windows)   Approve one DeepSeek assessment on an eligible resident wake within five minutes of launch. The brief has unknown changes and the specified Wi-Fi/power availability.\n  \
          --approve-deepseek-judgement AVAILABILITY (Windows)   Approve one active foreground judgement within five minutes, with up to two DeepSeek requests using a coarse foreground change count, a recovery count if applicable, and the specified Wi-Fi/power availability.\n  \
          --approve-deepseek-judgement-for APP.exe AVAILABILITY (Windows)   配合一个 --workspace 使用，五分钟内只为指定应用的前台变化进行一次判断，打开目录前仍需确认。\n  \
-         cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve local reads and fake UI Ask (Unix)\n  \
+         cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve stored reads and a UI connection probe (Unix)\n  \
          cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
          cyberspine --ui             Native GPUI interface (planned, M3)\n  \

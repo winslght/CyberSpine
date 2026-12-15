@@ -30,8 +30,6 @@ use approval::{
 };
 mod workspace_resume;
 pub use workspace_resume::{WorkspaceResumeHandler, WorkspaceResumeReply};
-mod ask_ui;
-pub use ask_ui::AskCompletion;
 mod coarse_status;
 pub use coarse_status::{
     CoarseResidentStatus, DailyCount, DailyCountsBucket, DailyCountsProvider, DraftAbsenceReason,

@@ -108,44 +108,6 @@ available. Newest timestamps come first with input order breaking ties.
 Render elapsed whole minutes or Future for clock skew. No exact timestamp
 is included in a row.
 
-## Portable Ask
-
-Bind the Ask surface to `cyberspine_ui::ask::AskState`. The host supplies
-a public, never-reissued client process incarnation and calls `connect`
-when a connection is ready or an authoritative resident epoch change
-is detected. Connection generations are unique within the client process.
-A request ID includes that connection and its per-connection sequence.
-Keep the full local ID with each dispatch and completion. The transport
-owns any mapping to backend request IDs.
-
-Use `compose` to start or edit a draft. Context starts off for each new
-draft. `submit` returns a send intent with the exact query, context
-choice and deadline budget. Report connection loss or send failure
-with the connection ID from the dispatch. A loss retires pending work
-as Unavailable, and a new epoch retires it as Stale. Old connection loss
-events and replies cannot affect the current request.
-
-Use one monotonic millisecond source. Read the countdown with
-`remaining_ms` and call `expire` when the local deadline is reached.
-Cancellation, local expiry, connection loss and epoch replacement retire
-pending work immediately and return at most one cancel intent for the
-original dispatch. Apply that intent to its original connection before
-sending more work. The transport should abort a queued send or retire
-the in-flight dispatch, and may discard the intent if the dispatch has
-already closed. Backend work may continue until its own deadline.
-A matching terminal reply received at or after the local deadline closes
-the request as a local timeout and never reaches the display. Discarded
-replies increment a counter.
-
-Render answer text and context counters only from `AskPhase::Answered`.
-The model refuses blank answers, answers over 8192 UTF-8 bytes, and answers
-with control (other than newline/tab formatting) or directional-formatting
-characters. A refused matching reply completes its dispatch. The
-`AskPhase::InvalidAnswer` phase carries the original draft and context
-choice so the user can edit or retry with a fresh request ID. Other
-outcomes use fixed local labels. The send and cancel intents are a
-portable host boundary. Live IPC and GPUI wiring are still pending.
-
 ## Unverified Windows host work
 
 Build and run GPUI on an interactive Windows desktop. Verify IME composition,

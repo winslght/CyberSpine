@@ -7,8 +7,6 @@ use std::{
     sync::mpsc,
 };
 
-#[path = "ask_ui/tests.rs"]
-mod ask_ui;
 #[cfg(unix)]
 mod fairness;
 
