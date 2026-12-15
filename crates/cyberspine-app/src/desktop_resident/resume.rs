@@ -1,10 +1,17 @@
-//! A manual request to get back to a registered workspace after a recorded lock.
+//! Suggest a registered workspace after a recorded lock.
 
-use super::{Clock, DesktopProviders, DismissalFailure, Session, today::Timeline};
-use cyberspine_app::workspace_review::Offer;
+use super::{
+    Clock, DesktopProviders, DismissalFailure, Session,
+    today::{RecordedLock, Timeline},
+};
+use cyberspine_app::workspace_review::{Offer, WorkspaceReviews};
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{MAX_REVIEW_LABEL_BYTES, WorkspaceResumeHandler, WorkspaceResumeReply};
-use std::{sync::Arc, time::Instant};
+use std::{
+    io::{Write, stderr},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 const MAX_SINCE_LOCK_MS: i64 = 5 * 60_000;
 const MIN_FOREGROUND_MS: u64 = 60_000;
@@ -41,58 +48,110 @@ where
                     Ok(_) => return Ok(NoRecentLock),
                     Err(_) => return Ok(RecordingUnavailable),
                 };
-                let Some(before) = lock
-                    .before
-                    .filter(|before| before.duration_ms >= MIN_FOREGROUND_MS)
-                else {
-                    return Ok(NoMatchingActivity);
-                };
-                let Some(app) = before.app else {
-                    return Ok(NoMatchingActivity);
-                };
-                let Some(target) = reviews.resume_target(&app) else {
-                    return Ok(NoMatchingActivity);
-                };
-
-                if reviews
-                    .current_review(now)
-                    .map_err(|_| DismissalFailure::Unavailable)?
-                    .is_some_and(|review| matches!(review.status, Status::Pending { .. }))
-                {
-                    return Ok(AlreadyPending);
-                }
-                match reviews
-                    .offer_resume(now, super::elapsed_ms(self.start), target)
-                    .map_err(|_| DismissalFailure::Unavailable)?
-                {
-                    Offer::Pending => {}
-                    Offer::Skipped => return Ok(NoReview),
-                    Offer::WorkspaceUnavailable => return Ok(WorkspaceUnavailable),
-                }
-                let Some(view) = reviews
-                    .confirmation(now)
-                    .map_err(|_| DismissalFailure::Unavailable)?
-                    .filter(|view| {
-                        matches!(view.confirmation.review.status, Status::Pending { .. })
-                    })
-                else {
-                    return Ok(NoReview);
-                };
-                let Some(workspace) = view
-                    .confirmation
-                    .display_name
-                    .filter(|name| name.len() <= MAX_REVIEW_LABEL_BYTES)
-                else {
-                    return Ok(WorkspaceUnavailable);
-                };
-                Ok(Ready {
-                    app,
-                    foreground_ms: before.duration_ms,
-                    workspace: workspace.to_owned(),
-                })
+                propose(reviews, now, super::elapsed_ms(self.start), lock)
             })
             .unwrap_or(Unavailable)
     }
+}
+
+pub(super) fn on_unlock(
+    reviews: &Mutex<WorkspaceReviews>,
+    now: Clock,
+    tick: i64,
+    lock: RecordedLock,
+) -> WorkspaceResumeReply {
+    reviews
+        .lock()
+        .ok()
+        .and_then(|mut reviews| propose(&mut reviews, now.unix_ms, tick, lock).ok())
+        .unwrap_or(WorkspaceResumeReply::Unavailable)
+}
+
+pub(super) fn explain_unlock(reply: WorkspaceResumeReply) {
+    use WorkspaceResumeReply::*;
+    let mut output = stderr().lock();
+    match reply {
+        Ready { foreground_ms, .. } => {
+            let _ = writeln!(
+                output,
+                "解锁后建议打开此前的工作目录，因为为该目录登记的应用在锁屏前连续位于前台至少 {} 分钟。请在 CyberSpine 的待确认事项中查看。",
+                foreground_ms / 60_000
+            );
+        }
+        NoMatchingActivity => {
+            let _ = writeln!(
+                output,
+                "这次解锁没有生成建议，因为没有找到已登记应用在锁屏前连续位于前台至少一分钟的记录。"
+            );
+        }
+        AlreadyPending => {
+            let _ = writeln!(output, "已有一条待确认的打开建议，这次解锁没有再生成建议。");
+        }
+        WorkspaceUnavailable => {
+            let _ = writeln!(output, "解锁后无法核对登记的工作目录。");
+        }
+        Unavailable => {
+            let _ = writeln!(output, "解锁后暂时无法准备打开建议。");
+        }
+        _ => {}
+    }
+}
+
+fn propose(
+    reviews: &mut WorkspaceReviews,
+    now: i64,
+    tick: i64,
+    lock: RecordedLock,
+) -> Result<WorkspaceResumeReply, DismissalFailure> {
+    use WorkspaceResumeReply::*;
+
+    let Some(before) = lock
+        .before
+        .filter(|before| before.duration_ms >= MIN_FOREGROUND_MS)
+    else {
+        return Ok(NoMatchingActivity);
+    };
+    let Some(app) = before.app else {
+        return Ok(NoMatchingActivity);
+    };
+    let Some(target) = reviews.resume_target(&app) else {
+        return Ok(NoMatchingActivity);
+    };
+
+    if reviews
+        .current_review(now)
+        .map_err(|_| DismissalFailure::Unavailable)?
+        .is_some_and(|review| matches!(review.status, Status::Pending { .. }))
+    {
+        return Ok(AlreadyPending);
+    }
+    match reviews
+        .offer_resume(now, tick, target)
+        .map_err(|_| DismissalFailure::Unavailable)?
+    {
+        Offer::Pending => {}
+        Offer::Skipped => return Ok(NoReview),
+        Offer::WorkspaceUnavailable => return Ok(WorkspaceUnavailable),
+    }
+    let Some(view) = reviews
+        .confirmation(now)
+        .map_err(|_| DismissalFailure::Unavailable)?
+        .filter(|view| matches!(view.confirmation.review.status, Status::Pending { .. }))
+    else {
+        return Ok(NoReview);
+    };
+    let Some(workspace) = view
+        .confirmation
+        .display_name
+        .filter(|name| name.len() <= MAX_REVIEW_LABEL_BYTES)
+    else {
+        return Ok(WorkspaceUnavailable);
+    };
+    Ok(Ready {
+        app,
+        foreground_ms: before.duration_ms,
+        workspace: workspace.to_owned(),
+    })
 }
 
 pub(super) fn valid_app(app: &str) -> bool {

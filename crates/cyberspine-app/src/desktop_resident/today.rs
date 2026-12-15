@@ -74,6 +74,33 @@ impl Timeline {
         }
     }
 
+    pub(super) fn observe_and_match_unlock(
+        &self,
+        now: Clock,
+        tick: i64,
+        revision: ControlRevision,
+        reading: Option<Reading<'_>>,
+    ) -> Option<RecordedLock> {
+        let mut recorder = self.0.lock().ok()?;
+        // Only the immediately preceding live lock can trigger a suggestion.
+        // Use the same continuity rule that builds the activity timeline.
+        let sample = SampleTime {
+            at: now.unix_ms,
+            tick,
+            revision,
+        };
+        let lock = (matches!(reading, Some(Reading::App(_) | Reading::Idle))
+            && !recorder.failed
+            && recorder
+                .active
+                .as_ref()
+                .is_some_and(|run| run.app.is_none() && sample.follows(run.last)))
+        .then(|| recorder.latest_lock(now).ok().flatten())
+        .flatten();
+        recorder.observe(now, tick, revision, reading);
+        lock.filter(|_| !recorder.failed)
+    }
+
     pub(super) fn interrupt(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
             recorder.close(None);
@@ -642,6 +669,40 @@ mod tests {
             }
             let lock = recorder.latest_lock(at(wall + 2_000)).unwrap().unwrap();
             assert!(lock.before.is_none());
+        }
+    }
+
+    #[test]
+    fn unlock_suggestion_requires_a_continuous_live_lock() {
+        let revision = ControlRevision::new_instance().unwrap();
+        for (unlocked_at, next_revision, unknown) in [
+            (67_000, revision, false),
+            (63_000, revision.next(), false),
+            (64_000, revision, true),
+        ] {
+            let scratch = Scratch::new();
+            let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
+            for ms in (0..=60_000).step_by(1_000) {
+                timeline.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+            }
+            for ms in [61_000, 62_000] {
+                timeline.observe(at(ms), ms, revision, Some(Reading::Locked));
+            }
+            if unknown {
+                timeline.observe(at(63_000), 63_000, revision, None);
+            }
+            assert!(
+                timeline
+                    .observe_and_match_unlock(
+                        at(unlocked_at),
+                        unlocked_at,
+                        next_revision,
+                        Some(Reading::Idle),
+                    )
+                    .is_none()
+            );
+            // History remains available for the manual request.
+            assert!(timeline.latest_lock(at(unlocked_at)).unwrap().is_some());
         }
     }
 
