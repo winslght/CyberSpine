@@ -299,6 +299,7 @@ fn print_help() {
          cyberspine --resume-workspace   核对锁屏前的活动，符合条件时提出打开建议（Windows）\n  \
          cyberspine --focus-wrap-up   读取今天已结束的长段前台活动和结束依据（Windows）\n  \
          cyberspine --launch --record-foreground-judgement   试记前台变化是否值得再看一眼（Windows）\n  \
+         cyberspine --launch --workspace LABEL ABS_DIR --suggest-workspace-on-return APP.exe   切回已登记的应用后，按活动记录判断是否建议打开目录（Windows，需主动开启）\n  \
          cyberspine --foreground-judgements   查看今天的判断试记（Windows）\n  \
          cyberspine --autostart enable|disable|status   Manage current-user Windows sign-in startup\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
