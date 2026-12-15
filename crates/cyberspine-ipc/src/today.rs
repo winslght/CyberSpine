@@ -3,6 +3,8 @@
 use crate::{Connector, ReadClient, Role, View, approval::JudgementSummary};
 use serde::{Deserialize, Serialize};
 
+pub mod summary;
+
 pub(super) const ACTIVITY_METHOD: &str = "today_activity";
 pub(super) const STATUS_METHOD: &str = "today_status";
 pub(super) const MAX_ACTIVITY_REPLY: usize = 16 * 1024;
@@ -33,6 +35,12 @@ pub struct ActivitySegment {
     pub duration_ms: u64,
 }
 
+impl ActivitySegment {
+    pub fn end_ms(&self) -> i64 {
+        self.start_ms.saturating_add_unsigned(self.duration_ms)
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TodayActivity {
@@ -53,6 +61,10 @@ pub struct TodayStatus {
 
 pub trait TodayActivityProvider: Send + Sync {
     fn today_activity(&self) -> Option<TodayActivity>;
+
+    fn daily_activity_summary(&self) -> Option<summary::DailySummary> {
+        None
+    }
 }
 
 impl<C: Connector> ReadClient<C> {
@@ -86,8 +98,17 @@ impl TodayActivity {
 const BEIJING_OFFSET_MS: i64 = 8 * 60 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
 
+fn beijing_seconds(unix_ms: i64) -> i64 {
+    (unix_ms.rem_euclid(DAY_MS) + BEIJING_OFFSET_MS).rem_euclid(DAY_MS) / 1_000
+}
+
+fn minute_of_day(unix_ms: i64) -> String {
+    let seconds = beijing_seconds(unix_ms);
+    format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
+}
+
 fn time_of_day(unix_ms: i64) -> String {
-    let seconds = (unix_ms.rem_euclid(DAY_MS) + BEIJING_OFFSET_MS).rem_euclid(DAY_MS) / 1_000;
+    let seconds = beijing_seconds(unix_ms);
     format!(
         "{:02}:{:02}:{:02}",
         seconds / 3600,
@@ -106,19 +127,48 @@ pub fn duration_text(ms: u64) -> String {
     }
 }
 
+pub fn summary_duration(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    if seconds < 60 {
+        return duration_text(ms);
+    }
+    let minutes = seconds / 60;
+    let remainder = seconds % 60;
+    if remainder == 0 {
+        duration_text(ms)
+    } else {
+        format!("{}{remainder}秒", duration_text(minutes * 60_000))
+    }
+}
+
+pub fn segment_line(segment: &ActivitySegment, show_end: bool) -> String {
+    let mut time = time_of_day(segment.start_ms);
+    if show_end {
+        time.push('–');
+        time.push_str(&time_of_day(segment.end_ms()));
+    }
+    format!(
+        "{time} · {} · {}",
+        segment.app.as_deref().unwrap_or("离开/锁屏"),
+        if show_end {
+            summary_duration(segment.duration_ms)
+        } else {
+            duration_text(segment.duration_ms)
+        },
+    )
+}
+
 pub fn activity_lines(activity: TodayActivity) -> Vec<String> {
     if activity.recent.is_empty() {
         return vec!["暂时没有今天的时段记录。".into()];
     }
     let mut lines = vec!["最近记录的时段（北京时间）".into()];
-    lines.extend(activity.recent.into_iter().map(|segment| {
-        format!(
-            "{} · {} · {}",
-            time_of_day(segment.start_ms),
-            segment.app.as_deref().unwrap_or("离开/锁屏"),
-            duration_text(segment.duration_ms),
-        )
-    }));
+    lines.extend(
+        activity
+            .recent
+            .iter()
+            .map(|segment| segment_line(segment, false)),
+    );
     lines
 }
 
@@ -146,6 +196,31 @@ mod tests {
                 }],
                 ..Default::default()
             })
+        }
+        fn daily_activity_summary(&self) -> Option<summary::DailySummary> {
+            Some(summary::DailySummary::from_segments(
+                57_610_000,
+                self.today_activity()?.recent,
+            ))
+        }
+    }
+
+    #[test]
+    fn summary_is_available_only_through_the_authenticated_ui() {
+        let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+        let reads = agent.provider();
+        for role in [Role::Ui, Role::Mcp] {
+            let (server, client) = pair(role).unwrap();
+            let server = server.with_today_activity_provider(Arc::new(Activity));
+            std::thread::scope(|scope| {
+                scope.spawn(|| server.serve_one(&reads).unwrap());
+                match role {
+                    Role::Ui => {
+                        assert_eq!(client.daily_activity_summary().unwrap().active_ms(), 6000)
+                    }
+                    Role::Mcp => assert!(client.request(summary::METHOD).is_none()),
+                }
+            });
         }
     }
 

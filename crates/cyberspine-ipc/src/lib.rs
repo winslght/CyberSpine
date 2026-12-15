@@ -170,6 +170,7 @@ enum View {
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
     TodayActivity(TodayActivity),
+    DailyActivitySummary(today::summary::DailySummary),
     TodayStatus(TodayStatus),
     ScreenStatus(ScreenStatus),
     Ready,
@@ -452,6 +453,7 @@ enum Method {
     PendingReviews,
     DailyFocus,
     TodayActivity,
+    DailyActivitySummary,
     TodayStatus,
     ScreenStatus,
     Ask(AskRequest),
@@ -647,6 +649,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
             (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
             (Role::Ui, today::ACTIVITY_METHOD) if plain => Ok(Method::TodayActivity),
+            (Role::Ui, today::summary::METHOD) if plain => Ok(Method::DailyActivitySummary),
             (Role::Ui, today::STATUS_METHOD) if plain => Ok(Method::TodayStatus),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
@@ -765,6 +768,7 @@ impl<L: Listener> ReadServer<L> {
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
+            Method::DailyActivitySummary => today::summary::MAX_REPLY,
             Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             _ => MAX_RESPONSE,
@@ -870,6 +874,12 @@ impl<L: Listener> ReadServer<L> {
                 .and_then(|provider| provider.daily_focus())
                 .map(View::DailyFocus),
             (Method::TodayActivity, _) => self.today_activity().map(View::TodayActivity),
+            (Method::DailyActivitySummary, _) => self
+                .today_activity
+                .as_ref()
+                .and_then(|provider| provider.daily_activity_summary())
+                .filter(today::summary::DailySummary::bounded)
+                .map(View::DailyActivitySummary),
             (Method::TodayStatus, _) => Some(View::TodayStatus(TodayStatus {
                 focus: self.today_activity().and_then(|activity| activity.focus),
                 latest_judgement: self

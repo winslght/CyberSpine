@@ -6,6 +6,7 @@ use cyberspine_ipc::{
     today::{
         ActivitySegment, AppTotal, MAX_RECENT_SEGMENTS, MAX_TODAY_APPS, TodayActivity,
         TodayActivityProvider, TodayFocus,
+        summary::{DailySummary, MAX_SEGMENTS},
     },
 };
 use rusqlite::{Connection, OpenFlags, params};
@@ -63,6 +64,15 @@ impl Timeline {
 impl TodayActivityProvider for Timeline {
     fn today_activity(&self) -> Option<TodayActivity> {
         self.0.try_lock().ok()?.today(clock()?).ok()
+    }
+
+    fn daily_activity_summary(&self) -> Option<DailySummary> {
+        let (now, segments) = {
+            let recorder = self.0.try_lock().ok()?;
+            let now = clock()?;
+            (now, recorder.summary_segments(now).ok()?)
+        };
+        Some(DailySummary::from_segments(now.unix_ms, segments))
     }
 }
 
@@ -189,7 +199,11 @@ impl Recorder {
         self.failed = result.is_err();
     }
 
-    fn today(&self, now: Clock) -> rusqlite::Result<TodayActivity> {
+    fn visit_today(
+        &self,
+        now: Clock,
+        mut visit: impl FnMut(ActivitySegment) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
         // Overlay the confirmed live span on its last disk checkpoint.
         let active = self.active.as_ref().filter(|run| run.keep());
@@ -208,26 +222,50 @@ impl Recorder {
             active.map(|run| run.start),
             active.map(|run| run.end),
         ])?;
-        let mut totals = HashMap::<String, u64>::new();
-        let mut today = TodayActivity::default();
-        let mut total_ms = 0;
-        let mut longest_ms = 0;
-        let mut stretch_ms = 0;
-        let mut last_app_end = None;
+        let mut prior_end = day;
         while let Some(row) = rows.next()? {
             let app: Option<String> = row.get(0)?;
             let start = row.get::<_, i64>(1)?.max(day);
             let end = row.get::<_, i64>(2)?.min(now.unix_ms);
             // Clock corrections can produce overlapping wall-clock ranges.
             // Keep a millisecond in only one span, in timeline order.
-            let start = today.recent.last().map_or(start, |prior| {
-                start.max(prior.start_ms + prior.duration_ms as i64)
-            });
+            let start = start.max(prior_end);
             if end <= start {
                 continue;
             }
-            let duration_ms = end.abs_diff(start);
-            if let Some(app) = &app {
+            prior_end = end;
+            visit(ActivitySegment {
+                app,
+                start_ms: start,
+                duration_ms: end.abs_diff(start),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn summary_segments(&self, now: Clock) -> rusqlite::Result<Vec<ActivitySegment>> {
+        let mut segments = Vec::new();
+        self.visit_today(now, |segment| {
+            if segments.len() == MAX_SEGMENTS {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            segments.push(segment);
+            Ok(())
+        })?;
+        Ok(segments)
+    }
+
+    fn today(&self, now: Clock) -> rusqlite::Result<TodayActivity> {
+        let mut totals = HashMap::<String, u64>::new();
+        let mut today = TodayActivity::default();
+        let mut total_ms = 0;
+        let mut longest_ms = 0;
+        let mut stretch_ms = 0;
+        let mut last_app_end = None;
+        self.visit_today(now, |segment| {
+            let start = segment.start_ms;
+            let duration_ms = segment.duration_ms;
+            if let Some(app) = &segment.app {
                 *totals.entry(app.clone()).or_default() += duration_ms;
                 total_ms += duration_ms;
                 if last_app_end != Some(start) {
@@ -235,19 +273,16 @@ impl Recorder {
                 }
                 stretch_ms += duration_ms;
                 longest_ms = longest_ms.max(stretch_ms);
-                last_app_end = Some(end);
+                last_app_end = Some(segment.end_ms());
             } else {
                 last_app_end = None;
             }
             if today.recent.len() == MAX_RECENT_SEGMENTS {
                 today.recent.remove(0);
             }
-            today.recent.push(ActivitySegment {
-                app,
-                start_ms: start,
-                duration_ms,
-            });
-        }
+            today.recent.push(segment);
+            Ok(())
+        })?;
         today.recent.reverse();
         today.apps = totals
             .into_iter()
@@ -368,6 +403,45 @@ mod tests {
                 (Some("Browser.exe"), at(6_000).unix_ms, 6_000),
                 (Some("Editor.exe"), at(0).unix_ms, 6_000),
             ]
+        );
+    }
+
+    #[test]
+    fn summary_reads_beyond_recent_list_and_uses_confirmed_live_end_once() {
+        let scratch = Scratch::new();
+        let mut recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(0)).unwrap();
+        for minute in 0..13 {
+            let start = at(minute * 60_000 - 1_000).unix_ms;
+            recorder
+                .db
+                .execute(
+                    "INSERT INTO segments VALUES ('Editor.exe', ?1, ?2)",
+                    params![start, start + 6_000],
+                )
+                .unwrap();
+        }
+        let revision = ControlRevision::new_instance().unwrap();
+        for second in 0..=7 {
+            recorder.observe(
+                at(900_000 + second * 1000),
+                second * 1000,
+                revision,
+                Some(Reading::App("Browser.exe")),
+            );
+        }
+        assert_eq!(
+            recorder.active.as_ref().unwrap().saved.unwrap().1,
+            at(905_000).unix_ms
+        );
+        let now = at(908_000);
+        let segments = recorder.summary_segments(now).unwrap();
+        let count = segments.len();
+        let summary = DailySummary::from_segments(now.unix_ms, segments);
+        assert_eq!(count, 14);
+        assert_eq!(summary.active_ms(), 5_000 + 12 * 6_000 + 7_000);
+        assert_eq!(
+            recorder.today(now).unwrap().recent.len(),
+            MAX_RECENT_SEGMENTS
         );
     }
 
