@@ -21,7 +21,7 @@ use cyberspine_agent::{
         },
     },
 };
-use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
+use cyberspine_app::workspace_review::{WorkspaceBinding, WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_cognition::wake_gate::situation::{
     SituationAssessment, SituationDecision, SituationReason, SituationTelemetry, SustainedDuration,
 };
@@ -57,7 +57,7 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
@@ -72,6 +72,7 @@ pub(super) struct Options {
     pub(super) daily_counts_dir: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
     resume_workspace_app: Option<String>,
+    resume_workspaces: Vec<WorkspaceBinding>,
     deepseek_approval: Option<Availability>,
     judgement_approval: Option<Availability>,
 }
@@ -125,6 +126,7 @@ impl Options {
             daily_counts_dir: None,
             workspaces: Vec::new(),
             resume_workspace_app: None,
+            resume_workspaces: Vec::new(),
             deepseek_approval: None,
             judgement_approval: None,
         };
@@ -157,6 +159,30 @@ impl Options {
                     }
                     options.resume_workspace_app = Some(app.clone());
                 }
+                "--resume-workspace-for" if windows => {
+                    let app = args.next()?;
+                    let display_name = args.next()?;
+                    let path = PathBuf::from(args.next()?);
+                    if !resume::valid_app(app)
+                        || options.resume_workspaces.iter().any(|binding| {
+                            binding.app.eq_ignore_ascii_case(app)
+                                || binding
+                                    .registration
+                                    .display_name
+                                    .trim()
+                                    .eq_ignore_ascii_case(display_name.trim())
+                        })
+                    {
+                        return None;
+                    }
+                    options.resume_workspaces.push(WorkspaceBinding {
+                        app: app.clone(),
+                        registration: WorkspaceRegistration {
+                            display_name: display_name.clone(),
+                            path,
+                        },
+                    });
+                }
                 "--approve-deepseek-brief" | "--approve-deepseek-judgement"
                     if windows
                         && options.deepseek_approval.is_none()
@@ -185,12 +211,15 @@ impl Options {
                 _ => return None,
             }
         }
-        if options.resume_workspace_app.is_some()
-            && (options.workspaces.len() != 1
-                || options.foreground == Some(false)
-                || options.idle == Some(false)
-                || options.deepseek_approval.is_some()
-                || options.judgement_approval.is_some())
+        let legacy_resume = options.resume_workspace_app.is_some();
+        let mapped_resume = !options.resume_workspaces.is_empty();
+        if (legacy_resume && (mapped_resume || options.workspaces.len() != 1))
+            || (mapped_resume && !options.workspaces.is_empty())
+            || ((legacy_resume || mapped_resume)
+                && (options.foreground == Some(false)
+                    || options.idle == Some(false)
+                    || options.deepseek_approval.is_some()
+                    || options.judgement_approval.is_some()))
         {
             return None;
         }
@@ -771,8 +800,9 @@ where
         sense_screen,
         approvals,
         daily_counts_dir,
-        workspaces,
+        mut workspaces,
         resume_workspace_app,
+        mut resume_workspaces,
         deepseek_approval,
         judgement_approval,
         ..
@@ -798,13 +828,23 @@ where
                 .map(cyberspine_journal::episode::resident_daily_count_sink),
         ),
     ));
+    let legacy_resume = resume_workspace_app.is_some();
+    if let Some(app) = resume_workspace_app {
+        let registration = workspaces.pop().ok_or(Error::Unavailable)?;
+        resume_workspaces.push(WorkspaceBinding { app, registration });
+    }
+    let manual_resume = !resume_workspaces.is_empty();
     let approvals = approvals.as_deref();
     let reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
         .and_then(|path| {
-            WorkspaceReviews::open(path, &workspaces)
-                .inspect_err(|_| eprintln!("Cannot open workspace review ledger"))
-                .ok()
+            if manual_resume {
+                WorkspaceReviews::open_for_resume(path, &resume_workspaces, legacy_resume)
+            } else {
+                WorkspaceReviews::open(path, &workspaces)
+            }
+            .inspect_err(|_| eprintln!("Cannot open workspace review ledger"))
+            .ok()
         })
         .map(|reviews| Arc::new(Mutex::new(reviews)));
     let approvals = approvals.and_then(|path| {
@@ -841,23 +881,23 @@ where
         reviews: reviews.clone(),
         revision: control.lock()?.1.revision,
     };
-    let automatic_reviews = if resume_workspace_app.is_none() {
-        reviews.as_deref()
-    } else {
+    let automatic_reviews = if manual_resume {
         None
+    } else {
+        reviews.as_deref()
     };
-    let server = match resume_workspace_app {
-        Some(app) => server.with_workspace_resume_handler(Arc::new(resume::Request {
+    let server = if manual_resume {
+        server.with_workspace_resume_handler(Arc::new(resume::Request {
             desktop: DesktopProviders {
                 host: host.clone(),
                 reviews: reviews.clone(),
                 observe,
             },
             timeline: timeline.clone(),
-            app,
             start,
-        })),
-        None => server,
+        }))
+    } else {
+        server
     };
     let weekly_counts = Arc::new(WeeklyCountsCache::default());
     let server = attach_desktop_providers(
@@ -1278,6 +1318,64 @@ mod tests {
     };
 
     const REVIEW_MS: i64 = 60_000;
+
+    #[test]
+    fn workspace_resume_options_require_unambiguous_manual_mappings() {
+        use super::{Options, WINDOWS_ENDPOINT_FLAG};
+
+        let args = [
+            WINDOWS_ENDPOINT_FLAG,
+            "sid",
+            "--resume-workspace-for",
+            "Editor.exe",
+            "Notes",
+            r"C:\Study\Notes",
+            "--resume-workspace-for",
+            "Reader.exe",
+            "Books",
+            r"C:\Study\Books",
+        ]
+        .map(str::to_owned);
+        let parsed = Options::parse(&args, WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(parsed.resume_workspaces[0].app, "Editor.exe");
+        assert_eq!(
+            parsed.resume_workspaces[1].registration.path,
+            PathBuf::from(r"C:\Study\Books")
+        );
+
+        for (index, value) in [(7, "EDITOR.exe"), (8, " notes ")] {
+            let mut ambiguous = args.clone();
+            ambiguous[index] = value.into();
+            assert!(Options::parse(&ambiguous, WINDOWS_ENDPOINT_FLAG).is_none());
+        }
+        for extra in [
+            &["--workspace", "Other", r"C:\Other"][..],
+            &["--resume-workspace-after-lock", "Other.exe"],
+            &["--no-sense-foreground"],
+            &["--approve-deepseek-judgement", "observed"],
+        ] {
+            let mut mixed = args.to_vec();
+            mixed.extend(extra.iter().map(|arg| (*arg).to_owned()));
+            assert!(Options::parse(&mixed, WINDOWS_ENDPOINT_FLAG).is_none());
+        }
+
+        assert!(
+            Options::parse(
+                &[
+                    WINDOWS_ENDPOINT_FLAG,
+                    "sid",
+                    "--workspace",
+                    "Notes",
+                    r"C:\Study\Notes",
+                    "--resume-workspace-after-lock",
+                    "Editor.exe",
+                ]
+                .map(str::to_owned),
+                WINDOWS_ENDPOINT_FLAG,
+            )
+            .is_some()
+        );
+    }
 
     #[cfg(unix)]
     mod unix_ipc {
@@ -2220,26 +2318,42 @@ mod tests {
         }
 
         #[test]
-        fn workspace_resume_checks_recorded_lock_and_waits_for_exact_approval() {
+        fn workspace_resume_selects_the_recorded_app_and_opens_only_its_approved_directory() {
             use crate::desktop_resident::{
                 resume,
                 today::{Reading, Timeline},
             };
+            use cyberspine_app::workspace_review::WorkspaceBinding;
             use cyberspine_ipc::{ControlRevision, WorkspaceResumeReply as Reply};
             use std::time::Instant;
 
             let day = 86_400_000;
             let clock = move |ms| at(day + ms);
             let scratch = Scratch::new();
-            let entry = scratch.register_directory();
+            let editor = scratch.register_directory();
+            let expected_editor = editor.path.canonicalize().unwrap();
+            let terminal_path = scratch.0.join("terminal");
+            std::fs::create_dir(&terminal_path).unwrap();
+            let expected_terminal = terminal_path.canonicalize().unwrap();
+            let mut bindings = [
+                WorkspaceBinding {
+                    app: "TERMINAL.exe".into(),
+                    registration: WorkspaceRegistration {
+                        display_name: "Terminal files".into(),
+                        path: terminal_path.clone(),
+                    },
+                },
+                WorkspaceBinding {
+                    app: "editor.exe".into(),
+                    registration: editor,
+                },
+            ];
             let path = scratch.0.join("approvals.db");
             let opened = Arc::new(Mutex::new(Vec::new()));
             let reviews = Arc::new(Mutex::new(
-                WorkspaceReviews::open_with_opener(
-                    &path,
-                    std::slice::from_ref(&entry),
-                    CountingOpener(opened.clone(), Ok(())),
-                )
+                WorkspaceReviews::open_for_resume_with_opener(&path, &bindings, false, || {
+                    CountingOpener(opened.clone(), Ok(()))
+                })
                 .unwrap(),
             ));
             let host = Arc::new(Mutex::new(
@@ -2257,7 +2371,7 @@ mod tests {
             let timeline = Arc::new(Timeline::open(&scratch.0, clock(0)).unwrap());
             let revision = ControlRevision::new_instance().unwrap();
             let sample = |ms, reading| timeline.observe(clock(ms), ms, revision, reading);
-            let exchange_request = |app: &str, ms, session| {
+            let exchange_request = |ms, session| {
                 let (server, ui) =
                     cyberspine_ipc::test_support::pair(cyberspine_ipc::Role::Ui).unwrap();
                 let server = server.with_workspace_resume_handler(Arc::new(resume::Request {
@@ -2267,7 +2381,6 @@ mod tests {
                         observe: move || Some((clock(ms), session)),
                     },
                     timeline: Some(timeline.clone()),
-                    app: app.into(),
                     start: Instant::now(),
                 }));
                 let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
@@ -2282,34 +2395,25 @@ mod tests {
                 sample(tick, Some(Reading::App("Editor.exe")));
             }
             assert_eq!(
-                exchange_request("editor.exe", 60_000, Session::Unlocked),
+                exchange_request(60_000, Session::Unlocked),
                 Reply::NoRecentLock
             );
             sample(61_000, Some(Reading::Locked));
             sample(62_000, Some(Reading::Locked));
             sample(63_000, Some(Reading::App("Terminal.exe")));
 
-            for (app, ms, session, expected) in [
-                ("editor.exe", 64_000, Session::Locked, Reply::Unavailable),
-                (
-                    "other.exe",
-                    64_000,
-                    Session::Unlocked,
-                    Reply::NoMatchingActivity,
-                ),
-                (
-                    "editor.exe",
-                    363_000,
-                    Session::Unlocked,
-                    Reply::NoRecentLock,
-                ),
-            ] {
-                assert_eq!(exchange_request(app, ms, session), expected);
-            }
+            assert_eq!(
+                exchange_request(64_000, Session::Locked),
+                Reply::Unavailable
+            );
+            assert_eq!(
+                exchange_request(363_000, Session::Unlocked),
+                Reply::NoRecentLock
+            );
             assert!(Ledger::open(&path).unwrap().records().unwrap().is_empty());
 
             assert_eq!(
-                exchange_request("editor.exe", 64_000, Session::Unlocked),
+                exchange_request(64_000, Session::Unlocked),
                 Reply::Ready {
                     app: "Editor.exe".into(),
                     foreground_ms: 61_000,
@@ -2317,12 +2421,14 @@ mod tests {
                 }
             );
             assert_eq!(
-                exchange_request("editor.exe", 64_000, Session::Unlocked),
+                exchange_request(64_000, Session::Unlocked),
                 Reply::AlreadyPending
             );
-            let cards =
-                gate2_exchange_with(&host, &reviews, day + 64_000, |ui| ui.pending_reviews())
-                    .unwrap();
+            let cards = gate2_exchange_with(&host, &reviews, day + 64_000, |ui| {
+                ui.named_pending_reviews()
+            })
+            .unwrap();
+            assert_eq!(cards[0].target_label.as_deref(), Some("Workspace"));
             let id = cards[0].proposal_id;
             assert!(opened.lock().unwrap().is_empty());
             assert_eq!(
@@ -2335,8 +2441,8 @@ mod tests {
                 .unwrap();
             assert_eq!(receipt.result, Ok(()));
             assert_eq!(
-                *opened.lock().unwrap(),
-                [entry.path.canonicalize().unwrap()]
+                opened.lock().unwrap().as_slice(),
+                std::slice::from_ref(&expected_editor),
             );
             // A later lock separated by an unobserved gap cannot use this app
             // or fall back to the earlier, qualifying lock.
@@ -2347,12 +2453,74 @@ mod tests {
             sample(127_000, Some(Reading::Locked));
             sample(128_000, Some(Reading::Locked));
             assert_eq!(
-                exchange_request("editor.exe", 129_000, Session::Unlocked),
+                exchange_request(129_000, Session::Unlocked),
                 Reply::NoMatchingActivity
             );
+            sample(129_000, Some(Reading::App("Unregistered.exe")));
+            for tick in (130_000..=189_000).step_by(1_000) {
+                sample(tick, Some(Reading::App("Unregistered.exe")));
+            }
+            sample(190_000, Some(Reading::Locked));
+            sample(191_000, Some(Reading::App("Terminal.exe")));
+            assert_eq!(
+                exchange_request(192_000, Session::Unlocked),
+                Reply::NoMatchingActivity
+            );
+
+            for tick in (192_000..=251_000).step_by(1_000) {
+                sample(tick, Some(Reading::App("Terminal.exe")));
+            }
+            sample(252_000, Some(Reading::Locked));
+            sample(253_000, Some(Reading::App("Editor.exe")));
+            assert_eq!(
+                exchange_request(254_000, Session::Unlocked),
+                Reply::Ready {
+                    app: "Terminal.exe".into(),
+                    foreground_ms: 61_000,
+                    workspace: "Terminal files".into(),
+                }
+            );
+            let cards = gate2_exchange_with(&host, &reviews, day + 254_000, |ui| {
+                ui.named_pending_reviews()
+            })
+            .unwrap();
+            assert_eq!(cards[0].target_label.as_deref(), Some("Terminal files"));
+            assert_eq!(
+                gate2_exchange_with(&host, &reviews, day + 254_000, |ui| ui.approve(id)),
+                Some(Err(ApprovalFailure::ClosedProposal))
+            );
+            assert_eq!(
+                opened.lock().unwrap().as_slice(),
+                std::slice::from_ref(&expected_editor),
+            );
+            let terminal_receipt = gate2_exchange_with(&host, &reviews, day + 254_000, |ui| {
+                ui.approve(cards[0].proposal_id)
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(terminal_receipt.result, Ok(()));
+            assert_eq!(
+                *opened.lock().unwrap(),
+                [expected_editor, expected_terminal]
+            );
+
+            // A missing mapped directory cannot produce a new review for another folder.
+            std::fs::remove_dir(&terminal_path).unwrap();
+            let ledger = Ledger::open(&path).unwrap();
+            let before = ledger.records().unwrap().len();
+            assert_eq!(
+                exchange_request(315_000, Session::Unlocked),
+                Reply::WorkspaceUnavailable
+            );
+            assert_eq!(ledger.records().unwrap().len(), before);
+
             drop(reviews);
-            let mut reopened = WorkspaceReviews::open(&path, &[entry]).unwrap();
-            assert_eq!(reopened.recent_receipts().unwrap(), [receipt]);
+            bindings.reverse();
+            let mut reopened = WorkspaceReviews::open_for_resume(&path, &bindings, false).unwrap();
+            assert_eq!(
+                reopened.recent_receipts().unwrap(),
+                [terminal_receipt, receipt]
+            );
         }
 
         #[test]
