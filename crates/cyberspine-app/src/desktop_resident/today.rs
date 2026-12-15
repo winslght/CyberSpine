@@ -1,6 +1,7 @@
 //! Short-lived local history of existing foreground samples and observed locks.
 
 use super::{Clock, clock, weekly_counts::beijing_day_start};
+use cyberspine_cognition::wake_gate::{Activity, situation::SituationTelemetry};
 use cyberspine_ipc::{
     ControlRevision,
     today::{
@@ -20,7 +21,22 @@ const CHECKPOINT_MS: i64 = 5_000;
 #[derive(PartialEq, Eq)]
 pub(super) enum Reading<'a> {
     App(&'a str),
+    Idle,
     Locked,
+}
+
+pub(super) fn unlocked_reading<'a>(
+    telemetry: SituationTelemetry,
+    foreground: Option<&'a str>,
+) -> Option<Reading<'a>> {
+    match telemetry {
+        SituationTelemetry::Sample { context, .. } => match context.activity {
+            Activity::Active => foreground.map(Reading::App),
+            Activity::Idle { .. } => Some(Reading::Idle),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn day_start(now: Clock) -> Option<i64> {
@@ -56,6 +72,8 @@ impl Timeline {
     pub(super) fn interrupt(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
             recorder.close();
+            recorder.before_idle = None;
+            recorder.idle_before_lock = None;
             recorder.retain(now);
         }
     }
@@ -90,15 +108,45 @@ struct Recorder {
     db: Connection,
     day: i64,
     active: Option<Run>,
+    before_idle: Option<PreLockIdle>,
+    idle_before_lock: Option<PreLockActivity>,
     failed: bool,
+}
+
+// Only the association is kept in memory. Idle samples stay out of the
+// activity database and contribute no foreground time.
+struct PreLockIdle {
+    app_end: i64,
+    last: SampleTime,
+}
+
+struct PreLockActivity {
+    app_end: i64,
+    lock_start: i64,
+}
+
+#[derive(Clone, Copy)]
+struct SampleTime {
+    at: i64,
+    tick: i64,
+    revision: ControlRevision,
+}
+
+impl SampleTime {
+    fn follows(self, previous: Self) -> bool {
+        let wall = self.at.saturating_sub(previous.at);
+        let elapsed = self.tick.saturating_sub(previous.tick);
+        self.revision == previous.revision
+            && (1..MAX_SAMPLE_GAP_MS).contains(&wall)
+            && (1..MAX_SAMPLE_GAP_MS).contains(&elapsed)
+            && wall.abs_diff(elapsed) < 500
+    }
 }
 
 struct Run {
     app: Option<String>,
     start: i64,
-    end: i64,
-    tick: i64,
-    revision: ControlRevision,
+    last: SampleTime,
     saved: Option<(i64, i64)>, // row id and confirmed end
 }
 
@@ -125,6 +173,8 @@ impl Recorder {
             db,
             day,
             active: None,
+            before_idle: None,
+            idle_before_lock: None,
             failed: false,
         })
     }
@@ -136,42 +186,62 @@ impl Recorder {
         revision: ControlRevision,
         reading: Option<Reading<'_>>,
     ) {
-        let end = now.unix_ms;
-        if let (Some(run), Some(reading)) = (&mut self.active, &reading)
-            && run.revision == revision
-            && (1..MAX_SAMPLE_GAP_MS).contains(&end.saturating_sub(run.end))
-            && (1..MAX_SAMPLE_GAP_MS).contains(&tick.saturating_sub(run.tick))
-        {
-            // A wall-clock jump creates a break rather than phantom focus.
-            if (end - run.end).abs_diff(tick - run.tick) < 500 {
-                run.end = end;
-                run.tick = tick;
-                let app = match reading {
-                    Reading::App(app) => Some(*app),
-                    Reading::Locked => None,
-                };
-                if app == run.app.as_deref() {
-                    if end - run.saved.map_or(run.start, |(_, end)| end) >= CHECKPOINT_MS {
-                        let result = run.save(&self.db);
-                        self.report(result);
-                    }
-                    self.retain(now);
-                    return;
+        let at = now.unix_ms;
+        let sample = SampleTime { at, tick, revision };
+        let before_idle = self
+            .before_idle
+            .take()
+            .filter(|idle| sample.follows(idle.last))
+            .map(|idle| idle.app_end);
+        let app = match reading {
+            Some(Reading::Idle) => {
+                let app_end = before_idle.or_else(|| {
+                    self.active
+                        .as_ref()
+                        .filter(|run| run.app.is_some() && run.keep() && sample.follows(run.last))
+                        .map(|run| run.last.at)
+                });
+                self.close();
+                if !self.failed {
+                    self.before_idle = app_end.map(|app_end| PreLockIdle {
+                        app_end,
+                        last: sample,
+                    });
                 }
+                self.retain(now);
+                return;
+            }
+            Some(Reading::App(app)) => Some(Some(app)),
+            Some(Reading::Locked) => Some(None),
+            None => None,
+        };
+
+        if let (Some(run), Some(app)) = (&mut self.active, app)
+            && sample.follows(run.last)
+        {
+            run.last = sample;
+            if app == run.app.as_deref() {
+                if at - run.saved.map_or(run.start, |(_, end)| end) >= CHECKPOINT_MS {
+                    let result = run.save(&self.db);
+                    self.report(result);
+                }
+                self.retain(now);
+                return;
             }
         }
 
         self.close();
         self.retain(now);
-        self.active = reading.map(|reading| Run {
-            app: match reading {
-                Reading::App(app) => Some(app.to_owned()),
-                Reading::Locked => None,
-            },
-            start: end,
-            end,
-            tick,
-            revision,
+        if app == Some(None) {
+            self.idle_before_lock = before_idle.map(|app_end| PreLockActivity {
+                app_end,
+                lock_start: at,
+            });
+        }
+        self.active = app.map(|app| Run {
+            app: app.map(str::to_owned),
+            start: at,
+            last: sample,
             saved: None,
         });
     }
@@ -218,7 +288,7 @@ impl Recorder {
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
         let (row, start, end) = match self.active.as_ref().filter(|run| run.app.is_none()) {
             // The live span may extend past its most recent disk checkpoint.
-            Some(run) if run.keep() => (run.saved.map(|(id, _)| id), run.start, run.end),
+            Some(run) if run.keep() => (run.saved.map(|(id, _)| id), run.start, run.last.at),
             Some(_) => return Ok(None),
             None => {
                 let Some((id, start, end)) = self
@@ -239,8 +309,13 @@ impl Recorder {
         if end > now.unix_ms || end <= day {
             return Ok(None);
         }
-        // Read the immediately preceding row in recording order. Wall-clock
-        // overlaps are normalized for display but cannot establish adjacency.
+        // Only the immediately preceding row can supply the app, either
+        // directly before locking or followed by continuously observed idle.
+        let app_end = self
+            .idle_before_lock
+            .as_ref()
+            .filter(|activity| activity.lock_start == start)
+            .map_or(start, |activity| activity.app_end);
         let before = self
             .db
             .query_row(
@@ -258,7 +333,7 @@ impl Recorder {
             .optional()?
             .and_then(|(app, began, ended)| {
                 let began = began.max(day);
-                (app.is_some() && ended == start && began < ended).then_some(ActivitySegment {
+                (app.is_some() && ended == app_end && began < ended).then_some(ActivitySegment {
                     app,
                     start_ms: began,
                     duration_ms: ended.abs_diff(began),
@@ -291,7 +366,7 @@ impl Recorder {
             saved_id,
             active.and_then(|run| run.app.as_deref()),
             active.map(|run| run.start),
-            active.map(|run| run.end),
+            active.map(|run| run.last.at),
         ])?;
         let mut prior_end = day;
         while let Some(row) = rows.next()? {
@@ -395,7 +470,7 @@ impl Recorder {
 
 impl Run {
     fn keep(&self) -> bool {
-        self.end > self.start && (self.app.is_none() || self.end - self.start >= MIN_APP_MS)
+        self.last.at > self.start && (self.app.is_none() || self.last.at - self.start >= MIN_APP_MS)
     }
 
     fn save(&mut self, db: &Connection) -> rusqlite::Result<()> {
@@ -403,23 +478,23 @@ impl Run {
             return Ok(());
         }
         let id = match self.saved {
-            Some((_, end)) if end == self.end => return Ok(()),
+            Some((_, end)) if end == self.last.at => return Ok(()),
             Some((id, _)) => {
                 db.execute(
                     "UPDATE segments SET end_ms = ?1 WHERE rowid = ?2",
-                    params![self.end, id],
+                    params![self.last.at, id],
                 )?;
                 id
             }
             None => {
                 db.execute(
                     "INSERT INTO segments (app, start_ms, end_ms) VALUES (?1, ?2, ?3)",
-                    params![self.app, self.start, self.end],
+                    params![self.app, self.start, self.last.at],
                 )?;
                 db.last_insert_rowid()
             }
         };
-        self.saved = Some((id, self.end));
+        self.saved = Some((id, self.last.at));
         Ok(())
     }
 }
@@ -433,6 +508,88 @@ mod tests {
         Clock {
             unix_ms: 144_000_000 + ms,
             offset_minutes_east: 0,
+        }
+    }
+
+    #[test]
+    fn observed_idle_preserves_pre_lock_app_without_crediting_idle_time() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(FILE_NAME);
+        let revision = ControlRevision::new_instance().unwrap();
+        let mut recorder = Recorder::open(&path, at(0)).unwrap();
+        for ms in (0..=60_000).step_by(1_000) {
+            recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+        }
+        for ms in (61_000..=300_000).step_by(1_000) {
+            let reading = unlocked_reading(
+                SituationTelemetry::Sample {
+                    context: cyberspine_cognition::wake_gate::CoarseContext {
+                        activity: Activity::Idle { long: true },
+                        ..Default::default()
+                    },
+                    valid_until_ms: ms + 2_000,
+                },
+                None,
+            );
+            recorder.observe(at(ms), ms, revision, reading);
+        }
+        for ms in (301_000..=310_000).step_by(1_000) {
+            recorder.observe(at(ms), ms, revision, Some(Reading::Locked));
+        }
+        recorder.observe(
+            at(311_000),
+            311_000,
+            revision,
+            Some(Reading::App("Terminal.exe")),
+        );
+        let now = at(312_000);
+        let lock = recorder.latest_lock(now).unwrap().unwrap();
+        assert_eq!(lock.end_ms, at(311_000).unix_ms);
+        assert_eq!(
+            lock.before.unwrap(),
+            ActivitySegment {
+                app: Some("Editor.exe".into()),
+                start_ms: at(0).unix_ms,
+                duration_ms: 60_000,
+            }
+        );
+        let distribution = recorder.distribution(now).unwrap();
+        assert_eq!(distribution.activity.focus.unwrap().total_ms, 60_000);
+        assert_eq!(distribution.unassigned_ms, 241_000);
+        assert_eq!(distribution.locked_ms, 10_000);
+
+        drop(recorder);
+        let reopened = Recorder::open(&path, now).unwrap();
+        assert!(reopened.latest_lock(now).unwrap().unwrap().before.is_none());
+    }
+
+    #[test]
+    fn pre_lock_idle_cannot_bridge_missing_samples_resumed_input_or_policy_changes() {
+        let revision = ControlRevision::new_instance().unwrap();
+        for (reading, wall, tick, next_revision) in [
+            (None, 62_000, 62_000, revision),
+            (Some(Reading::App("Other.exe")), 62_000, 62_000, revision),
+            (Some(Reading::Idle), 67_000, 67_000, revision),
+            (Some(Reading::Idle), 63_000, 62_000, revision),
+            (Some(Reading::Idle), 62_000, 62_000, revision.next()),
+        ] {
+            let scratch = Scratch::new();
+            let mut recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(0)).unwrap();
+            for ms in (0..=60_000).step_by(1_000) {
+                recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+            }
+            recorder.observe(at(61_000), 61_000, revision, Some(Reading::Idle));
+            recorder.observe(at(wall), tick, next_revision, reading);
+            for delta in [1_000, 2_000] {
+                recorder.observe(
+                    at(wall + delta),
+                    tick + delta,
+                    next_revision,
+                    Some(Reading::Locked),
+                );
+            }
+            let lock = recorder.latest_lock(at(wall + 2_000)).unwrap().unwrap();
+            assert!(lock.before.is_none());
         }
     }
 
