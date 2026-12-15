@@ -142,6 +142,10 @@ fn main() -> ExitCode {
         Some("--agent") if args.get(1).is_some_and(|arg| arg == "--serve") => {
             desktop_resident::serve(&args[2..])
         }
+        #[cfg(windows)]
+        Some("--agent") if args.get(1).is_some_and(|arg| arg == "--makeup-calendar") => {
+            desktop_resident::activity_goal::makeup::run(&args[2..])
+        }
         #[cfg(unix)]
         Some("--agent") if args.len() > 1 => resident(&args[1..]),
         #[cfg(not(unix))]
@@ -281,6 +285,7 @@ fn print_help() {
          cyberspine --status --ipc DIR   Check the resident connection (Unix)\n  \
          cyberspine --loop-once [--sense-power] [--sense-wifi] [--sense-idle]   Run one local pass with optional power, Wi-Fi, and coarse idle sensing\n  \
          cyberspine --activity-goal DB HH:MM HH:MM MIN APP.exe [APP.exe ...]   核对今天一段时间内指定应用的前台用时（北京时间）\n  \
+         cyberspine --agent --makeup-calendar 开始 结束 目标分钟 补时开始 应用名...   核对今天的目标后，确认保存补时日历文件（Windows 命令行版本，北京时间）\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
