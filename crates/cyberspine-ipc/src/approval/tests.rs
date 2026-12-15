@@ -50,3 +50,38 @@ fn approval_is_ui_only_and_rejects_extra_payload() {
         assert!(response.is_empty());
     }
 }
+
+impl crate::WorkspaceResumeHandler for UnexpectedApproval {
+    fn request_workspace_resume(&self) -> crate::WorkspaceResumeReply {
+        panic!("unauthorized resume request reached the resident");
+    }
+}
+
+#[test]
+fn workspace_resume_rejects_wrong_role_token_and_parameters() {
+    for (role, token, with_path) in [
+        (Role::Mcp, [1; 32], false),
+        (Role::Ui, [1; 32], false),
+        (Role::Ui, [2; 32], true),
+    ] {
+        let (server, client) = pair(role).unwrap();
+        let server = server.with_workspace_resume_handler(Arc::new(UnexpectedApproval));
+        let reads = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+        let mut frame = serde_json::json!({
+            "version": VERSION, "method": crate::workspace_resume::METHOD, "token": token,
+        });
+        if with_path {
+            frame["path"] = serde_json::json!("unexpected");
+        }
+        let frame = serde_json::to_vec(&frame).unwrap();
+        let mut stream = client.endpoint.connect().unwrap();
+        stream
+            .write_all(&(frame.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&frame).unwrap();
+        server.serve_one(&reads.provider()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty());
+    }
+}

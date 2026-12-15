@@ -27,6 +27,8 @@ pub use approval::{
 use approval::{
     ApprovalFrame, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY, MAX_JUDGEMENT_REPLY, RECEIPTS_METHOD,
 };
+mod workspace_resume;
+pub use workspace_resume::{WorkspaceResumeHandler, WorkspaceResumeReply};
 mod ask_ui;
 pub use ask_ui::AskCompletion;
 mod coarse_status;
@@ -188,6 +190,7 @@ enum View {
     DismissalAck,
     DismissalRejected(DismissalFailure),
     ApprovalReply(Result<ActionReceipt, ApprovalFailure>),
+    WorkspaceResume(WorkspaceResumeReply),
     ActionReceipts(Vec<ActionReceipt>),
     JudgementRounds(Vec<JudgementRound>),
 }
@@ -430,6 +433,7 @@ pub struct ReadServer<L> {
     ask: Option<Arc<dyn AskHandler>>,
     dismissal: Option<Arc<dyn DismissalHandler>>,
     approval: Option<Arc<dyn ApprovalHandler>>,
+    workspace_resume: Option<Arc<dyn WorkspaceResumeHandler>>,
     control: Option<Arc<dyn ControlHandler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
@@ -462,6 +466,7 @@ enum Method {
     Ask(AskRequest),
     Decline(DismissalMethod, DismissalRequest),
     Approve(u128),
+    WorkspaceResume,
     RecentActionReceipts,
     RecentJudgements,
 }
@@ -505,6 +510,14 @@ impl<L: Listener> ReadServer<L> {
     /// Attach the resident-owned approval and receipt path for authenticated Ui clients.
     pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approval = Some(handler);
+        self
+    }
+
+    pub fn with_workspace_resume_handler(
+        mut self,
+        handler: Arc<dyn WorkspaceResumeHandler>,
+    ) -> Self {
+        self.workspace_resume = Some(handler);
         self
     }
 
@@ -652,6 +665,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, review_feed::NAMED_REVIEW_FEED_METHOD) if plain => {
                 Ok(Method::PendingReviews { named: true })
             }
+            (Role::Ui, workspace_resume::METHOD) if plain => Ok(Method::WorkspaceResume),
             (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
             (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
             (Role::Ui, today::ACTIVITY_METHOD) if plain => Ok(Method::TodayActivity),
@@ -773,6 +787,7 @@ impl<L: Listener> ReadServer<L> {
             Method::PendingReviews { named: true } => review_feed::MAX_NAMED_REVIEW_FEED_RESPONSE,
             Method::PendingReviews { named: false } => MAX_REVIEW_FEED_RESPONSE,
             Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
+            Method::WorkspaceResume => workspace_resume::MAX_REPLY,
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
@@ -925,6 +940,13 @@ impl<L: Listener> ReadServer<L> {
                     .as_ref()
                     .ok_or(ApprovalFailure::Unavailable)
                     .and_then(|handler| handler.approve(id)),
+            )),
+            (Method::WorkspaceResume, _) => Some(View::WorkspaceResume(
+                self.workspace_resume
+                    .as_ref()
+                    .map_or(WorkspaceResumeReply::NotEnabled, |handler| {
+                        handler.request_workspace_resume()
+                    }),
             )),
             (Method::RecentJudgements, _) => self
                 .approval

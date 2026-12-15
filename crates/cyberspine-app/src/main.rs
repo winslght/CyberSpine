@@ -35,6 +35,8 @@ fn main() -> ExitCode {
         }
         Some("--status") => print_status(&args[1..]),
         Some("--autostart") => autostart::run(&args[1..]),
+        #[cfg(windows)]
+        Some("--resume-workspace") => desktop_resident::resume::run(&args[1..]),
         Some("--launch") => launcher::run(&args[1..]),
         #[cfg(windows)]
         Some("--tray-resident") => launcher::run_managed(&args[1..]),
@@ -280,6 +282,8 @@ fn print_help() {
          cyberspine --launch [RESIDENT OPTIONS]   Launch the Windows resident with local approvals, daily counts, foreground and idle sensing\n  \
              --no-sense-foreground / --no-sense-idle disable the corresponding sensor\n  \
              --sense-screen opts in to local foreground UI Automation summaries\n  \
+             --workspace LABEL ABS_DIR --resume-workspace-after-lock APP.exe   为应用登记一个工作区，解锁后可手动请求打开\n  \
+         cyberspine --resume-workspace   核对锁屏前的活动，符合条件时提出打开建议（Windows）\n  \
          cyberspine --autostart enable|disable|status   Manage current-user Windows sign-in startup\n  \
          cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
          cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
