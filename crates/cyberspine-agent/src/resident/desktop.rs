@@ -523,16 +523,29 @@ impl<A: AuditSink> ResidentController<A> {
         session: Session,
         approved_judgement: bool,
     ) -> Result<bool, Error> {
+        Ok(!self.drain_escalation_intents().is_empty()
+            && self.permits_workspace_review(session, approved_judgement)?)
+    }
+
+    /// Apply the ordinary workspace suggestion policy to a judgement made
+    /// from recorded activity, without requiring the generic wake edge.
+    pub fn permits_recorded_workspace_review(&mut self, session: Session) -> Result<bool, Error> {
+        self.permits_workspace_review(session, false)
+    }
+
+    fn permits_workspace_review(
+        &mut self,
+        session: Session,
+        approved_judgement: bool,
+    ) -> Result<bool, Error> {
         let selection = self.desktop_selection();
         let now = self
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.last_poll.map(|(_, wall)| wall));
-        let has_edge = !self.drain_escalation_intents().is_empty();
         let admission = self.policy.job_admission(session);
-        Ok(has_edge
-            && (admission == JobAdmission::Open
-                || (approved_judgement && admission == JobAdmission::Quiet))
+        Ok((admission == JobAdmission::Open
+            || (approved_judgement && admission == JobAdmission::Quiet))
             && selection.foreground
             && selection.idle
             && !self.agent.state()?.sensitive.is_lockdown()

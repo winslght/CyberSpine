@@ -1,0 +1,434 @@
+//! Reuse recorded foreground spans to judge a return to one registered app.
+
+use super::{Clock, Recorder, Timeline, day_start, wrap_up};
+use crate::desktop_resident::{Error, Host, Session, WorkspaceReviews, top_brain::Poll};
+use cyberspine_app::workspace_review::Offer;
+use cyberspine_core::review::Status;
+use rusqlite::{OptionalExtension, params};
+use std::sync::Mutex;
+
+const MIN_AWAY_MS: i64 = 5_000;
+const MAX_AWAY_MS: i64 = 2 * 60_000;
+const MIN_RETURN_MS: i64 = 15_000;
+
+pub(in crate::desktop_resident) struct Watch {
+    app: String,
+    target: usize,
+    checked_start: Option<i64>,
+    finished: bool,
+}
+
+impl Watch {
+    pub(in crate::desktop_resident) fn new(app: String, target: usize) -> Self {
+        Self {
+            app,
+            target,
+            checked_start: None,
+            finished: false,
+        }
+    }
+
+    pub(in crate::desktop_resident) fn consider(
+        &mut self,
+        timeline: &Timeline,
+        host: &mut Host,
+        reviews: &Mutex<WorkspaceReviews>,
+        poll: &Poll,
+        session: Session,
+    ) -> Result<(), Error> {
+        let evidence = if self.finished {
+            None
+        } else {
+            let recorder = timeline.0.lock().map_err(|_| Error::Unavailable)?;
+            match self.read(&recorder, poll.now) {
+                Ok(evidence) => evidence,
+                Err(_) => {
+                    eprintln!("本地判断暂时无法核对活动记录。");
+                    None
+                }
+            }
+        };
+        let now = poll.now.unix_ms;
+        let mut reviews = reviews.lock().map_err(|_| Error::Unavailable)?;
+        let Some(evidence) = evidence else {
+            return reviews.observe(now, poll.tick, false);
+        };
+        self.finished = true;
+        let admitted = host.permits_recorded_workspace_review(session)?;
+        let result = if admitted {
+            offer(&mut reviews, now, poll.tick, self.target)?
+        } else {
+            reviews.observe(now, poll.tick, false)?;
+            "当前状态不适合询问，未提出打开建议。"
+        };
+        eprintln!(
+            "本地判断：{} 先连续在前台 {} 分钟，切去另一个应用 {} 秒，回来后又连续在前台至少 {} 秒。{}",
+            self.app.escape_debug(),
+            evidence.before_ms / 60_000,
+            evidence.away_ms / 1_000,
+            MIN_RETURN_MS / 1_000,
+            result,
+        );
+        Ok(())
+    }
+
+    fn read(&mut self, recorder: &Recorder, now: Clock) -> rusqlite::Result<Option<Evidence>> {
+        let Some(run) = &recorder.active else {
+            return Ok(None);
+        };
+        let Some((id, end)) = run.saved else {
+            return Ok(None);
+        };
+        if recorder.failed
+            || run.last.at != now.unix_ms
+            || self.checked_start == Some(run.start)
+            || end - run.start < MIN_RETURN_MS
+            || !run
+                .app
+                .as_ref()
+                .is_some_and(|app| app.eq_ignore_ascii_case(&self.app))
+        {
+            return Ok(None);
+        }
+        self.checked_start = Some(run.start);
+        let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
+        // Require two exact handoffs and only these three rows across the
+        // interval. Idle, lock, missing samples and overlapping spans cannot
+        // stand in for a short visit to another app.
+        let mut query = recorder.db.prepare_cached(
+            "SELECT before.end_ms - MAX(before.start_ms, ?1), away.end_ms - away.start_ms
+             FROM segments AS away
+             JOIN segments AS before ON before.end_ms = away.start_ms
+             WHERE away.end_ms = ?2
+               AND away.app <> ?3 COLLATE NOCASE
+               AND away.end_ms - away.start_ms BETWEEN ?4 AND ?5
+               AND before.app = ?3 COLLATE NOCASE AND before.end_reason = 'switch'
+               AND before.end_ms - MAX(before.start_ms, ?1) >= ?6
+               AND (SELECT COUNT(*) FROM segments AS span
+                    WHERE span.end_ms > MAX(before.start_ms, ?1)
+                      AND span.start_ms < ?7) = 3
+               AND EXISTS (SELECT 1 FROM segments AS returned
+                           WHERE returned.rowid = ?8 AND returned.start_ms = ?2
+                             AND returned.end_ms = ?7 AND returned.app = ?3 COLLATE NOCASE)",
+        )?;
+        query
+            .query_row(
+                params![
+                    day,
+                    run.start,
+                    self.app,
+                    MIN_AWAY_MS,
+                    MAX_AWAY_MS,
+                    wrap_up::MIN_MS,
+                    end,
+                    id
+                ],
+                |row| {
+                    Ok(Evidence {
+                        before_ms: row.get(0)?,
+                        away_ms: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+    }
+}
+
+struct Evidence {
+    before_ms: i64,
+    away_ms: i64,
+}
+
+fn offer(
+    reviews: &mut WorkspaceReviews,
+    now: i64,
+    tick: i64,
+    target: usize,
+) -> Result<&'static str, Error> {
+    if reviews
+        .current_review(now)?
+        .is_some_and(|review| matches!(review.status, Status::Pending { .. }))
+    {
+        return Ok("已有待确认的建议，这次未再询问。");
+    }
+    Ok(match reviews.offer_resume(now, tick, target)? {
+        Offer::Pending
+            if reviews
+                .confirmation(now)?
+                .is_some_and(|view| view.blocked.is_none()) =>
+        {
+            "待确认的建议：打开已登记的工作目录。"
+        }
+        Offer::Pending | Offer::WorkspaceUnavailable => "无法核对已登记的工作目录，暂时无法打开。",
+        Offer::Skipped => "暂时无法提出打开建议。",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_resident::{
+        PollSelection, SituationSignals, resume,
+        tests::Scratch,
+        today::{Reading, RecordedLock},
+    };
+    use cyberspine_agent::resident::desktop::{PollSource, PollUnavailable};
+    use cyberspine_app::workspace_review::{WorkspaceBinding, WorkspaceRegistration};
+    use cyberspine_cognition::wake_gate::situation::SituationTelemetry;
+    use cyberspine_executor::{OpenError, Opener};
+    use cyberspine_ipc::{ControlRevision, WorkspaceResumeReply, today::ActivitySegment};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    fn at(ms: i64) -> Clock {
+        Clock {
+            unix_ms: 144_000_000 + ms,
+            offset_minutes_east: 0,
+        }
+    }
+
+    fn record(timeline: &Timeline, until: i64, away: Option<Reading<'_>>) -> ControlRevision {
+        let revision = ControlRevision::new_instance().unwrap();
+        for ms in (0..=until).step_by(1_000) {
+            let reading = match ms {
+                0..600_000 => Some(Reading::App("Editor.exe")),
+                600_000..630_000 => away.as_ref().map(|reading| match reading {
+                    Reading::App(app) => Reading::App(app),
+                    Reading::Locked => Reading::Locked,
+                    Reading::Idle => Reading::Idle,
+                }),
+                _ => Some(Reading::App("EDITOR.EXE")),
+            };
+            timeline.observe(at(ms), ms, revision, reading);
+        }
+        revision
+    }
+
+    #[test]
+    fn return_requires_saved_continuous_app_spans() {
+        for away in [
+            Some(Reading::App("Browser.exe")),
+            Some(Reading::Locked),
+            Some(Reading::Idle),
+            None,
+        ] {
+            let expected = matches!(away, Some(Reading::App(_)));
+            let scratch = Scratch::new();
+            let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
+            let revision = record(&timeline, 644_000, away);
+            let mut watch = Watch::new("editor.exe".into(), 0);
+            assert!(
+                watch
+                    .read(&timeline.0.lock().unwrap(), at(644_000))
+                    .unwrap()
+                    .is_none()
+            );
+            timeline.observe(
+                at(645_000),
+                645_000,
+                revision,
+                Some(Reading::App("EDITOR.EXE")),
+            );
+            assert_eq!(
+                watch
+                    .read(&timeline.0.lock().unwrap(), at(645_000))
+                    .unwrap()
+                    .is_some(),
+                expected
+            );
+            assert!(
+                watch
+                    .read(&timeline.0.lock().unwrap(), at(645_000))
+                    .unwrap()
+                    .is_none()
+            );
+            if expected {
+                let recorder = timeline.0.lock().unwrap();
+                recorder
+                    .db
+                    .execute(
+                        "INSERT INTO segments (app, start_ms, end_ms) VALUES ('Other.exe', ?1, ?2)",
+                        [at(610_000).unix_ms, at(620_000).unix_ms],
+                    )
+                    .unwrap();
+                let mut watch = Watch::new("editor.exe".into(), 0);
+                assert!(watch.read(&recorder, at(645_000)).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unlock_and_return_preserve_the_first_pending_card() {
+        for unlock_first in [true, false] {
+            let scratch = Scratch::new();
+            let notes = scratch.register_directory();
+            let terminal = scratch.0.join("terminal");
+            std::fs::create_dir(&terminal).unwrap();
+            let reviews = Mutex::new(
+                WorkspaceReviews::open_for_resume(
+                    &scratch.0.join("approvals.db"),
+                    &[
+                        WorkspaceBinding {
+                            app: "Editor.exe".into(),
+                            registration: notes,
+                        },
+                        WorkspaceBinding {
+                            app: "Terminal.exe".into(),
+                            registration: WorkspaceRegistration {
+                                display_name: "Terminal files".into(),
+                                path: terminal,
+                            },
+                        },
+                    ],
+                    false,
+                )
+                .unwrap(),
+            );
+            let tick = 100_000;
+            let now = at(tick);
+            let unlock = || {
+                resume::on_unlock(
+                    &reviews,
+                    now,
+                    tick,
+                    RecordedLock {
+                        end_ms: now.unix_ms,
+                        before: Some(ActivitySegment {
+                            app: Some("Editor.exe".into()),
+                            start_ms: now.unix_ms - 62_000,
+                            duration_ms: 61_000,
+                        }),
+                    },
+                )
+            };
+            let app_return = || {
+                let mut reviews = reviews.lock().unwrap();
+                let target = reviews.resume_target("terminal.exe").unwrap();
+                offer(&mut reviews, now.unix_ms, tick, target).unwrap()
+            };
+            let card = || {
+                let mut reviews = reviews.lock().unwrap();
+                let view = reviews.confirmation(now.unix_ms).unwrap().unwrap();
+                (
+                    view.confirmation.review.identity.proposal_id,
+                    view.confirmation.display_name.unwrap().to_owned(),
+                )
+            };
+            if unlock_first {
+                assert!(matches!(unlock(), WorkspaceResumeReply::Ready { .. }));
+                let first = card();
+                assert_eq!(first.1, "Workspace");
+                app_return();
+                assert_eq!(card(), first);
+            } else {
+                app_return();
+                let first = card();
+                assert_eq!(first.1, "Terminal files");
+                assert_eq!(unlock(), WorkspaceResumeReply::AlreadyPending);
+                assert_eq!(card(), first);
+            }
+        }
+    }
+
+    #[test]
+    fn recorded_return_creates_an_ordinary_review_and_opens_only_after_approval() {
+        struct Editor;
+        impl PollSource for Editor {
+            fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+                Ok("editor.exe".into())
+            }
+            fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+                Ok(0)
+            }
+        }
+        struct RecordingOpener(Arc<Mutex<Vec<PathBuf>>>);
+        impl Opener for RecordingOpener {
+            fn open(&mut self, path: &Path) -> Result<(), OpenError> {
+                self.0.lock().unwrap().push(path.to_owned());
+                Ok(())
+            }
+        }
+
+        let scratch = Scratch::new();
+        let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
+        let registration = scratch.register_directory();
+        let db = scratch.0.join("approvals.db");
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let reviews = Mutex::new(
+            WorkspaceReviews::open_with_opener(
+                &db,
+                std::slice::from_ref(&registration),
+                RecordingOpener(opened.clone()),
+            )
+            .unwrap(),
+        );
+        let mut host = Host::start_with_desktop(
+            at(0),
+            vec![],
+            Editor,
+            PollSelection {
+                foreground: true,
+                idle: true,
+            },
+        )
+        .unwrap();
+        let mut watch = Watch::new("editor.exe".into(), 0);
+        let tick = 645_000;
+        let now = at(tick);
+        record(&timeline, tick, Some(Reading::App("Browser.exe")));
+        host.poll_with_coarse_signals(now, tick, Session::Unlocked, SituationSignals::default())
+            .unwrap();
+        let poll = Poll {
+            now,
+            tick,
+            telemetry: SituationTelemetry::Unavailable,
+            assessment: None,
+            wake_allowed: false,
+            dismissal_cooldown: false,
+            blocked: None,
+        };
+        let mut locked_watch = Watch::new("editor.exe".into(), 0);
+        locked_watch
+            .consider(&timeline, &mut host, &reviews, &poll, Session::Locked)
+            .unwrap();
+        assert!(
+            reviews
+                .lock()
+                .unwrap()
+                .current_review(now.unix_ms)
+                .unwrap()
+                .is_none()
+        );
+        watch
+            .consider(&timeline, &mut host, &reviews, &poll, Session::Unlocked)
+            .unwrap();
+        let id = {
+            let mut reviews = reviews.lock().unwrap();
+            let view = reviews.confirmation(now.unix_ms).unwrap().unwrap();
+            assert_eq!(view.confirmation.display_name, Some("Workspace"));
+            assert!(matches!(
+                view.confirmation.review.status,
+                Status::Pending { .. }
+            ));
+            assert!(opened.lock().unwrap().is_empty());
+            let id = view.confirmation.review.identity.proposal_id;
+            assert!(reviews.approve(id ^ 1, now.unix_ms).is_err());
+            assert!(opened.lock().unwrap().is_empty());
+            assert_eq!(reviews.approve(id, now.unix_ms).unwrap().result, Ok(()));
+            assert!(reviews.approve(id, now.unix_ms).is_err());
+            id
+        };
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [registration.path.canonicalize().unwrap()]
+        );
+        assert!(watch.finished);
+        drop(reviews);
+        let mut restarted = WorkspaceReviews::open(&db, &[registration]).unwrap();
+        let receipt = restarted.recent_receipts().unwrap().pop().unwrap();
+        assert_eq!(receipt.proposal_id, id);
+        assert_eq!(receipt.result, Ok(()));
+    }
+}

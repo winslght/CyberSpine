@@ -1,6 +1,7 @@
 //! Short-lived local history of existing foreground samples and observed locks.
 
 pub(crate) mod foreground_review;
+pub(in crate::desktop_resident) mod workspace_return;
 pub(super) mod wrap_up;
 
 use super::{Clock, clock, weekly_counts::beijing_day_start};
