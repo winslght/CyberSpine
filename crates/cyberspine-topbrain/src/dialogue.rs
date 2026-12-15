@@ -31,6 +31,7 @@ pub struct ChatTurn {
 pub enum ChatError {
     NotConfigured,
     InvalidConfiguration,
+    UnsafeHarnessConfig,
     InvalidCredential,
     InvalidInput,
     TooLarge,

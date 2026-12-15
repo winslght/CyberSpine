@@ -71,7 +71,7 @@ pub(super) struct TurnAccess<'a> {
 }
 
 pub(super) trait TurnExecutor: Send + Sync + 'static {
-    fn is_configured(&self, backend: DialogueBackendKind) -> bool;
+    fn configuration(&self, backend: DialogueBackendKind) -> Result<(), ChatError>;
 
     #[allow(clippy::too_many_arguments)]
     fn execute(
@@ -89,10 +89,12 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
 struct RealTurnExecutor;
 
 impl TurnExecutor for RealTurnExecutor {
-    fn is_configured(&self, backend: DialogueBackendKind) -> bool {
+    fn configuration(&self, backend: DialogueBackendKind) -> Result<(), ChatError> {
         match backend {
-            DialogueBackendKind::DeepSeek => deepseek_chat::is_configured(),
-            DialogueBackendKind::Codex => codex::is_configured(),
+            DialogueBackendKind::DeepSeek => deepseek_chat::is_configured()
+                .then_some(())
+                .ok_or(ChatError::NotConfigured),
+            DialogueBackendKind::Codex => codex::configuration(),
         }
     }
 
@@ -150,14 +152,14 @@ impl TurnExecutor for RealTurnExecutor {
 
 #[derive(Default)]
 struct SessionTracker {
-    last: Option<Session>,
+    last: Option<(Session, u64)>,
     epoch: u64,
 }
 
 impl SessionTracker {
-    fn context(&mut self, session: Session) -> SessionContext {
-        if self.last != Some(session) {
-            self.last = Some(session);
+    fn context(&mut self, session: Session, lock_epoch: u64) -> SessionContext {
+        if self.last != Some((session, lock_epoch)) {
+            self.last = Some((session, lock_epoch));
             self.epoch = self.epoch.wrapping_add(1);
         }
         SessionContext {
@@ -249,12 +251,15 @@ struct TurnJob {
     ticket: AskTicket,
 }
 
+type TurnObservation<'a> = dyn Fn() -> Option<(Clock, Session, u64)> + Send + Sync + 'a;
+
 pub(super) struct Service {
     host: Arc<Mutex<Host>>,
     overview: Arc<dyn TodayActivityProvider>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
     observe: Arc<dyn Fn() -> Option<(Clock, Session)> + Send + Sync>,
     session_tracker: Arc<Mutex<SessionTracker>>,
+    observe_codex: Arc<TurnObservation<'static>>,
     inner: Arc<Mutex<DialogueInner>>,
     executor: Arc<dyn TurnExecutor>,
     worker_tx: Mutex<Option<Sender<WorkerCmd>>>,
@@ -268,6 +273,7 @@ impl Service {
         reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
         observe: impl Fn() -> Option<(Clock, Session)> + Send + Sync + 'static,
         clock: impl Fn() -> Option<Clock> + Send + Sync + 'static,
+        observe_codex: impl Fn() -> Option<(Clock, Session, u64)> + Send + Sync + 'static,
     ) -> Self {
         let preference = match std::env::var(BACKEND_ENV).as_deref() {
             Ok("deepseek") => DialogueBackendPreference::DeepSeek,
@@ -279,17 +285,20 @@ impl Service {
             reviews,
             Arc::new(observe),
             Arc::new(clock),
+            Arc::new(observe_codex),
             preference,
             Arc::new(RealTurnExecutor),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_executor(
         host: Arc<Mutex<Host>>,
         overview: Arc<dyn TodayActivityProvider>,
         reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
         observe: Arc<dyn Fn() -> Option<(Clock, Session)> + Send + Sync>,
         clock: Arc<dyn Fn() -> Option<Clock> + Send + Sync>,
+        observe_codex: Arc<TurnObservation<'static>>,
         preference: DialogueBackendPreference,
         executor: Arc<dyn TurnExecutor>,
     ) -> Self {
@@ -300,6 +309,7 @@ impl Service {
         let worker_host = Arc::clone(&host);
         let worker_observe = Arc::clone(&observe);
         let worker_clock = Arc::clone(&clock);
+        let worker_observe_codex = Arc::clone(&observe_codex);
         let worker_tracker = Arc::clone(&session_tracker);
         let worker_inner = Arc::clone(&inner);
         let worker_executor = Arc::clone(&executor);
@@ -326,10 +336,18 @@ impl Service {
                                 codex_scope = Some(scope);
                             }
                         }
+                        let observe_deepseek =
+                            || worker_observe().map(|(now, session)| (now, session, 0));
+                        let observe: &TurnObservation<'_> =
+                            if job.backend == DialogueBackendKind::Codex {
+                                &*worker_observe_codex
+                            } else {
+                                &observe_deepseek
+                            };
                         run_worker_turn(
                             *job,
                             &worker_host,
-                            &*worker_observe,
+                            observe,
                             &*worker_clock,
                             &worker_tracker,
                             &worker_inner,
@@ -349,6 +367,7 @@ impl Service {
             reviews,
             observe,
             session_tracker,
+            observe_codex,
             inner,
             executor,
             worker_tx: Mutex::new(Some(tx)),
@@ -356,52 +375,57 @@ impl Service {
         }
     }
 
-    fn backend_availability(&self) -> (bool, bool) {
-        (
-            self.executor.is_configured(DialogueBackendKind::DeepSeek),
-            self.executor.is_configured(DialogueBackendKind::Codex),
-        )
+    fn preferred_backend(preference: DialogueBackendPreference) -> DialogueBackendKind {
+        match preference {
+            DialogueBackendPreference::Auto | DialogueBackendPreference::DeepSeek => {
+                DialogueBackendKind::DeepSeek
+            }
+            DialogueBackendPreference::Codex => DialogueBackendKind::Codex,
+        }
+    }
+
+    fn backend_configuration(
+        &self,
+        preference: DialogueBackendPreference,
+    ) -> Result<DialogueBackendKind, ChatError> {
+        let backend = Self::preferred_backend(preference);
+        self.executor.configuration(backend).map(|()| backend)
     }
 
     fn resolve_backend(
         &self,
         preference: DialogueBackendPreference,
     ) -> Option<DialogueBackendKind> {
-        let (deepseek_ready, codex_ready) = self.backend_availability();
-        match preference {
-            DialogueBackendPreference::Auto => {
-                deepseek_ready.then_some(DialogueBackendKind::DeepSeek)
-            }
-            DialogueBackendPreference::DeepSeek => {
-                deepseek_ready.then_some(DialogueBackendKind::DeepSeek)
-            }
-            DialogueBackendPreference::Codex => codex_ready.then_some(DialogueBackendKind::Codex),
-        }
+        self.backend_configuration(preference).ok()
     }
 
     fn build_state(&self, inner: &DialogueInner) -> DialogueState {
-        let (deepseek_ready, codex_ready) = self.backend_availability();
-        let active_backend = self.resolve_backend(inner.preference);
-        let status_notice = inner.status_notice.clone().or_else(|| {
-            if active_backend.is_none() {
-                Some(unconfigured_notice(inner.preference).to_owned())
-            } else {
-                None
-            }
-        });
+        let deepseek = self.executor.configuration(DialogueBackendKind::DeepSeek);
+        let codex = self.executor.configuration(DialogueBackendKind::Codex);
+        let preferred = Self::preferred_backend(inner.preference);
+        let backend = match preferred {
+            DialogueBackendKind::DeepSeek => deepseek,
+            DialogueBackendKind::Codex => codex,
+        }
+        .map(|()| preferred);
+        let status_notice = if backend == Err(ChatError::UnsafeHarnessConfig) {
+            Some(UNSAFE_CONFIG_NOTICE.to_owned())
+        } else {
+            inner.status_notice.clone().or_else(|| {
+                backend
+                    .err()
+                    .map(|err| unconfigured_notice(inner.preference, err).to_owned())
+            })
+        };
         DialogueState {
             preference: inner.preference,
-            active_backend,
-            deepseek_ready,
-            codex_ready,
+            active_backend: backend.ok(),
+            deepseek_ready: deepseek.is_ok(),
+            codex_ready: codex.is_ok(),
             busy: inner.busy,
             status_notice,
             messages: inner.messages.iter().cloned().collect(),
         }
-    }
-
-    fn sample_session_context(&self) -> Option<(Clock, SessionContext)> {
-        sample_session_context(&*self.observe, &self.session_tracker)
     }
 
     fn gather_context(&self, now: Clock, allows_text: impl Fn(&str) -> bool) -> GroundedActivity {
@@ -515,13 +539,6 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Denied;
         }
 
-        let Some((now, session_ctx)) = self.sample_session_context() else {
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.status_notice = Some("当前无法确认桌面状态，暂时不能对话。".into());
-            }
-            return DialogueSendReply::Unavailable;
-        };
-
         let (preference, busy, generation) = {
             let Ok(inner) = self.inner.lock() else {
                 return DialogueSendReply::Unavailable;
@@ -532,11 +549,28 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Busy;
         }
 
-        let Some(backend) = self.resolve_backend(preference) else {
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.status_notice = Some(unconfigured_notice(preference).to_owned());
+        let backend = match self.backend_configuration(preference) {
+            Ok(backend) => backend,
+            Err(err) => {
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.status_notice = Some(unconfigured_notice(preference, err).to_owned());
+                }
+                return DialogueSendReply::NotConfigured;
             }
-            return DialogueSendReply::NotConfigured;
+        };
+
+        let observe_deepseek = || (self.observe)().map(|(now, session)| (now, session, 0));
+        let observe: &TurnObservation<'_> = if backend == DialogueBackendKind::Codex {
+            &*self.observe_codex
+        } else {
+            &observe_deepseek
+        };
+        let Some((now, session_ctx)) = sample_session_context(observe, &self.session_tracker)
+        else {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.status_notice = Some("当前无法确认桌面状态，暂时不能对话。".into());
+            }
+            return DialogueSendReply::Unavailable;
         };
 
         let ticket = {
@@ -702,19 +736,19 @@ impl DialogueHandler for Service {
 }
 
 fn sample_session_context(
-    observe: &(dyn Fn() -> Option<(Clock, Session)> + Send + Sync),
+    observe: &TurnObservation<'_>,
     tracker: &Mutex<SessionTracker>,
 ) -> Option<(Clock, SessionContext)> {
-    let (now, session) = observe()?;
     let mut tracker = tracker.lock().ok()?;
-    Some((now, tracker.context(session)))
+    let (now, session, lock_epoch) = observe()?;
+    Some((now, tracker.context(session, lock_epoch)))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_worker_turn(
     job: TurnJob,
     host: &Mutex<Host>,
-    observe: &(dyn Fn() -> Option<(Clock, Session)> + Send + Sync),
+    observe: &TurnObservation<'_>,
     clock: &(dyn Fn() -> Option<Clock> + Send + Sync),
     tracker: &Mutex<SessionTracker>,
     inner: &Mutex<DialogueInner>,
@@ -802,7 +836,7 @@ fn run_worker_turn(
     });
 
     if job.backend == DialogueBackendKind::Codex
-        && (!finish_ok || tainted || job.cancel.is_cancelled())
+        && (sanitized.is_err() || !finish_ok || tainted || job.cancel.is_cancelled())
     {
         *codex_session = None;
     }
@@ -912,7 +946,13 @@ fn run_worker_turn(
     }
 }
 
-fn unconfigured_notice(preference: DialogueBackendPreference) -> &'static str {
+const UNSAFE_CONFIG_NOTICE: &str =
+    "查记录模式没有启动。请让开发者恢复只读配置，移除额外工具或放宽权限的规则。";
+
+fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) -> &'static str {
+    if error == ChatError::UnsafeHarnessConfig {
+        return UNSAFE_CONFIG_NOTICE;
+    }
     match preference {
         DialogueBackendPreference::Auto => {
             "当前没有可用的对话模型，请先配置 DeepSeek，或手动选择已配置的查记录模式。"
@@ -927,6 +967,7 @@ fn unconfigured_notice(preference: DialogueBackendPreference) -> &'static str {
 fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static str> {
     Some(match err {
         ChatError::Cancelled => return None,
+        ChatError::UnsafeHarnessConfig => UNSAFE_CONFIG_NOTICE,
         ChatError::NotConfigured => match backend {
             DialogueBackendKind::DeepSeek => {
                 "DeepSeek 还没配置密钥（需要设置环境变量 DEEPSEEK_API_KEY）。"
@@ -994,7 +1035,7 @@ fn record_label(tool: RecordTool) -> &'static str {
 fn read_local_record(
     tool: RecordTool,
     host: &Mutex<Host>,
-    observe: &(dyn Fn() -> Option<(Clock, Session)> + Send + Sync),
+    observe: &TurnObservation<'_>,
     tracker: &Mutex<SessionTracker>,
     overview: &dyn TodayActivityProvider,
     reviews: Option<&Mutex<WorkspaceReviews>>,
@@ -1054,10 +1095,11 @@ fn read_local_record(
 
     // Admit at the final Host check. Keep stdio outside the lock so a stalled child cannot
     // prevent the resident from pausing or servicing the desktop.
-    let Ok(host) = host.lock() else {
+    let Some((now, session)) = sample_session_context(observe, tracker) else {
         return Ok(false);
     };
-    let Some((now, session)) = sample_session_context(observe, tracker) else {
+    // A contended Host is a refusal here, so the desktop sample cannot age while waiting.
+    let Ok(host) = host.try_lock() else {
         return Ok(false);
     };
     if cancel.is_cancelled() || !host.recheck_ask(now, session, ticket) {
@@ -1484,11 +1526,13 @@ mod tests {
     }
 
     impl TurnExecutor for CapturingExecutor {
-        fn is_configured(&self, backend: DialogueBackendKind) -> bool {
+        fn configuration(&self, backend: DialogueBackendKind) -> Result<(), ChatError> {
             match backend {
                 DialogueBackendKind::DeepSeek => self.deepseek_ready,
                 DialogueBackendKind::Codex => self.codex_ready,
             }
+            .then_some(())
+            .ok_or(ChatError::NotConfigured)
         }
 
         fn execute(
@@ -1541,6 +1585,146 @@ mod tests {
             unix_ms: 1_765_800_000_000,
             offset_minutes_east: 480,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_dialogue_replaces_thread_after_interturn_lock_or_invalid_reply() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::atomic::AtomicU64};
+
+        const FIXTURE_MODE: &str = "CYBERSPINE_TEST_TASK295";
+        if let Ok(mode) = std::env::var(FIXTURE_MODE) {
+            let now = test_clock();
+            let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
+            host.start(now);
+            let lock_epoch = Arc::new(AtomicU64::new(0));
+            let epoch = lock_epoch.clone();
+            let service = Service::with_executor(
+                Arc::new(Mutex::new(host)),
+                Arc::new(StaticToday(Mutex::new(None))),
+                None,
+                Arc::new(move || Some((now, Session::Unlocked))),
+                Arc::new(move || Some(now)),
+                Arc::new(move || Some((now, Session::Unlocked, epoch.load(Ordering::Acquire)))),
+                DialogueBackendPreference::Codex,
+                Arc::new(RealTurnExecutor),
+            );
+            if mode == "config" {
+                let state = service.state().unwrap();
+                assert!(!state.codex_ready);
+                assert_eq!(state.status_notice.as_deref(), Some(UNSAFE_CONFIG_NOTICE));
+                assert_eq!(
+                    service.send("first".into()),
+                    DialogueSendReply::NotConfigured
+                );
+                return;
+            }
+            let send = |query: &str| {
+                let DialogueSendReply::Accepted { message_id } = service.send(query.into()) else {
+                    panic!("fixture request was rejected");
+                };
+                for _ in 0..500 {
+                    let state = service.state().unwrap();
+                    if !state.busy {
+                        let message = state.messages.last().unwrap();
+                        let delivery = service.details(Some(message_id)).unwrap().delivery;
+                        return (message.text.clone(), delivery);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                panic!("fixture reply timed out");
+            };
+            let (first, delivery) = send("first");
+            assert_eq!(delivery, DialogueDelivery::Answered);
+            let (second, delivery) = send("second");
+            assert_eq!(delivery, DialogueDelivery::Answered);
+            assert_eq!(
+                first, second,
+                "an ordinary follow-up should reuse the thread"
+            );
+            if mode == "lock" {
+                // OS notification for lock/unlock while the request sampler sees only Unlocked.
+                lock_epoch.fetch_add(1, Ordering::Release);
+            } else {
+                assert_eq!(send("invalid").1, DialogueDelivery::Unconfirmed);
+            }
+            let (last, delivery) = send("last");
+            assert_eq!(delivery, DialogueDelivery::Answered);
+            assert_ne!(first, last, "{mode} must start a fresh app-server thread");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("cyberspine-dialogue-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("home")).unwrap();
+        fs::write(
+            dir.join("home/config.toml"),
+            "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\ncli_auth_credentials_store = \"file\"\nskills.bundled.enabled = false\n",
+        )
+        .unwrap();
+        let bin = dir.join("cyberspine-codex-app-server");
+        fs::write(
+            &bin,
+            r#"#!/usr/bin/python3
+import json, os, sys
+thread = str(os.getpid())
+def send(msg):
+    print(json.dumps(msg), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"id": msg["id"], "result": {}})
+    elif method == "thread/start":
+        send({"id": msg["id"], "result": {"thread": {"id": thread}, "isolatedDynamicTools": True,
+              "approvalsReviewer": "user", "approvalPolicy": "untrusted", "sandbox": "read-only"}})
+    elif method == "turn/start":
+        assert msg["params"]["threadId"] == thread
+        send({"id": msg["id"], "result": {"turn": {"id": "turn"}}})
+        text = "\u202e" if msg["params"]["input"][0]["text"] == "invalid" else thread
+        send({"method": "item/completed", "params": {"threadId": thread, "turnId": "turn",
+              "item": {"type": "agentMessage", "text": text}}})
+        send({"method": "turn/completed", "params": {"threadId": thread,
+              "turn": {"id": "turn", "status": "completed"}}})
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let test = format!(
+            "{}::record_dialogue_replaces_thread_after_interturn_lock_or_invalid_reply",
+            module_path!()
+        );
+        let test = test.split_once("::").unwrap().1;
+        let statuses = ["lock", "invalid", "config"].map(|mode| {
+            if mode == "config" {
+                use std::io::Write;
+                let mut config = fs::OpenOptions::new()
+                    .append(true)
+                    .open(dir.join("home/config.toml"))
+                    .unwrap();
+                writeln!(config, "[mcp_servers.extra]\ncommand = \"unexpected\"").unwrap();
+            }
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(codex::HARNESS_DIR_ENV, &dir)
+                .env_remove(codex::MODEL_ENV)
+                .env(FIXTURE_MODE, mode)
+                .output()
+                .unwrap()
+        });
+        fs::remove_dir_all(dir).unwrap();
+        let mut failed = false;
+        for (mode, output) in ["lock", "invalid", "config"].into_iter().zip(statuses) {
+            if !output.status.success()
+                || !String::from_utf8_lossy(&output.stdout).contains("1 passed")
+            {
+                eprintln!("{mode}: {}", String::from_utf8_lossy(&output.stdout));
+                failed = true;
+            }
+        }
+        assert!(!failed);
     }
 
     #[test]
@@ -1601,6 +1785,7 @@ mod tests {
             None,
             Arc::new(move || Some((now, Session::Unlocked))),
             Arc::new(move || Some(now)),
+            Arc::new(move || Some((now, Session::Unlocked, 0))),
             DialogueBackendPreference::Auto,
             exec.clone(),
         );
@@ -1758,6 +1943,7 @@ mod tests {
                 ))
             }),
             Arc::new(move || Some(now)),
+            Arc::new(move || Some((now, Session::Unlocked, 0))),
             DialogueBackendPreference::Auto,
             exec,
         );
@@ -1822,6 +2008,7 @@ mod tests {
             let host = Arc::new(Mutex::new(host));
             let locked = Arc::new(AtomicBool::new(false));
             let locked_observe = Arc::clone(&locked);
+            let codex_lock = Arc::clone(&locked);
             let read_host = Arc::clone(&host);
             let overview = Arc::new(AfternoonToday {
                 now,
@@ -1855,6 +2042,14 @@ mod tests {
                     Some((now, session))
                 }),
                 Arc::new(move || Some(now)),
+                Arc::new(move || {
+                    let session = if codex_lock.load(Ordering::Relaxed) {
+                        Session::Locked
+                    } else {
+                        Session::Unlocked
+                    };
+                    Some((now, session, 0))
+                }),
                 DialogueBackendPreference::Auto,
                 exec.clone(),
             );

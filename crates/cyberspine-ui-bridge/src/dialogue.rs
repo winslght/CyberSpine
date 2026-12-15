@@ -69,9 +69,10 @@ fn dialogue_reply(
                 Some(DialogueSendReply::Denied) => {
                     Some("这一句和附带的记录都没发出。内容未通过隐私检查。")
                 }
-                Some(DialogueSendReply::NotConfigured) => {
-                    Some("这一句和附带的记录都没发出。所选对话服务还没配置。")
-                }
+                Some(DialogueSendReply::NotConfigured) => state
+                    .as_ref()
+                    .is_none_or(|state| state.status_notice.is_none())
+                    .then_some("这一句和附带的记录都没发出。所选对话服务还没配置。"),
                 Some(DialogueSendReply::Unavailable) => {
                     Some("这一句和附带的记录都没发出。请确认桌面已解锁、记录正在运行，再试一次。")
                 }
@@ -200,6 +201,24 @@ mod tests {
                 .unwrap()
                 .contains("所选对话服务还没配置")
         );
+
+        let unsafe_config = dialogue_reply(
+            Some(DialogueAction::Send {
+                query: "你好".into(),
+            }),
+            || {
+                Some(DialogueState {
+                    status_notice: Some("查记录模式没有启动。请让开发者恢复只读配置。".into()),
+                    ..DialogueState::default()
+                })
+            },
+            |_| None,
+            |_| Some(DialogueSendReply::NotConfigured),
+            || None,
+            |_| None,
+        );
+        assert!(unsafe_config.notice.is_none());
+        assert!(unsafe_config.state.unwrap().status_notice.is_some());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Persistent `codex app-server` (openai/codex Apache-2.0) JSON-RPC stdio client.
 
 use super::{ChatError, MAX_CHAT_REPLY_BYTES, validate_reply_text};
-use crate::{Cancellation, deepseek, wire::valid_brief_model};
+use crate::{Cancellation, wire::valid_brief_model};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -55,47 +55,139 @@ pub type DeliverRecord<'a> = dyn FnMut(&str) -> Result<(), ChatError> + 'a;
 pub type ReadRecord<'a> =
     dyn FnMut(RecordTool, &mut DeliverRecord<'_>) -> Result<bool, ChatError> + 'a;
 
-pub fn is_configured() -> bool {
-    env::var_os(HARNESS_DIR_ENV)
-        .and_then(staged_harness)
-        .is_some()
+pub fn configuration() -> Result<(), ChatError> {
+    configured_harness().map(|_| ())
 }
 
-fn staged_harness(dir: impl AsRef<Path>) -> Option<PathBuf> {
-    let dir = dir.as_ref();
-    if !dir.is_absolute()
-        || !std::fs::symlink_metadata(dir.join("home")).ok()?.is_dir()
-        || !std::fs::symlink_metadata(dir.join("home/config.toml"))
-            .ok()?
-            .is_file()
+fn configured_harness() -> Result<PathBuf, ChatError> {
+    let dir = env::var_os(HARNESS_DIR_ENV).ok_or(ChatError::NotConfigured)?;
+    staged_harness(Path::new(&dir))
+}
+
+fn staged_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    #[cfg(windows)]
     {
-        return None;
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "reparse point"));
+        }
+    }
+    Ok(metadata)
+}
+
+fn staged_harness(dir: &Path) -> Result<PathBuf, ChatError> {
+    let missing = ChatError::NotConfigured;
+    if !dir.is_absolute() || !staged_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err(missing);
     }
     let bin = dir.join(HARNESS_FILE);
-    let meta = std::fs::symlink_metadata(&bin).ok()?;
+    let meta = staged_metadata(&bin).map_err(|_| missing)?;
+    if !meta.is_file() {
+        return Err(missing);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o111 == 0 {
-            return None;
+            return Err(missing);
         }
     }
-    meta.is_file().then_some(bin)
+
+    let unsafe_config = ChatError::UnsafeHarnessConfig;
+    let home = dir.join("home");
+    let config = home.join("config.toml");
+    if !staged_metadata(&home).is_ok_and(|m| m.is_dir())
+        || !staged_metadata(&config).is_ok_and(|m| m.is_file())
+    {
+        return Err(unsafe_config);
+    }
+    match staged_metadata(&home.join("auth.json")) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(unsafe_config),
+    }
+    // Refuse the usual adjacent sources of executable instructions in the staged layout.
+    for path in [
+        home.join("rules"),
+        home.join("hooks.json"),
+        home.join("plugins"),
+        home.join("skills"),
+        home.join("AGENTS.md"),
+        home.join("AGENTS.override.md"),
+        dir.join(".codex"),
+        dir.join(".agents"),
+        dir.join("AGENTS.md"),
+        dir.join("AGENTS.override.md"),
+    ] {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(unsafe_config),
+        }
+    }
+
+    const CONFIG_LIMIT: u64 = 4 * 1024;
+    let mut text = String::new();
+    std::fs::File::open(config)
+        .and_then(|file| file.take(CONFIG_LIMIT + 1).read_to_string(&mut text))
+        .map_err(|_| unsafe_config)?;
+    if text.len() as u64 > CONFIG_LIMIT || !allowed_config(&text) {
+        return Err(unsafe_config);
+    }
+    Ok(bin)
+}
+
+// Deliberately accept a small subset of TOML. A general-purpose user config can
+// introduce extra config layers, providers and tool processes before initialize.
+fn allowed_config(text: &str) -> bool {
+    let mut keys = BTreeSet::new();
+    fn trim(part: &str) -> &str {
+        part.trim_matches([' ', '\t'])
+    }
+    for line in text.lines() {
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            return false;
+        }
+        let statement = trim(line.split_once('#').map_or(line, |(left, _)| left));
+        if statement.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = statement.split_once('=') else {
+            return false;
+        };
+        let key = trim(key);
+        if !matches!(
+            (key, trim(value)),
+            ("approval_policy", "\"untrusted\"")
+                | ("sandbox_mode", "\"read-only\"")
+                | ("cli_auth_credentials_store", "\"file\"")
+                | ("skills.bundled.enabled", "false")
+        ) || !keys.insert(key)
+        {
+            return false;
+        }
+    }
+    keys.len() == 4
 }
 
 fn build_command(bin: &Path) -> Command {
     let dir = bin.parent().expect("staged harness directory");
     let mut cmd = Command::new(bin);
+    cmd.env_clear();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Win32 needs the system directory. Keep other launch variables out.
+        if let Some(root) = env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
     }
     cmd.args(["app-server", "--listen", "stdio://"])
         .current_dir(dir)
         .env("CODEX_HOME", dir.join("home"))
-        .env_remove(deepseek::API_KEY_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -142,9 +234,7 @@ impl CodexSession {
         timeout: Duration,
         cancel: &Cancellation,
     ) -> Result<Self, ChatError> {
-        let bin = env::var_os(HARNESS_DIR_ENV)
-            .and_then(staged_harness)
-            .ok_or(ChatError::NotConfigured)?;
+        let bin = configured_harness()?;
         let model = match env::var_os(MODEL_ENV).filter(|m| !m.is_empty()) {
             Some(value) => {
                 let model = value
@@ -662,6 +752,74 @@ fn map_turn_error(error: &Value) -> ChatError {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_harness_refuses_mcp_and_permissive_configuration() {
+        let dir = env::temp_dir().join(format!("cyberspine-config-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let bin = dir.join(HARNESS_FILE);
+        std::fs::hard_link("/usr/bin/true", &bin)
+            .or_else(|_| std::fs::copy("/usr/bin/true", &bin).map(|_| ()))
+            .unwrap();
+        let config = home.join("config.toml");
+        let safe = "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\ncli_auth_credentials_store = \"file\"\nskills.bundled.enabled = false\n";
+        std::fs::write(&config, safe).unwrap();
+        let accepts_safe = staged_harness(&dir).is_ok();
+        let rejected = [
+            format!("{safe}[mcp_servers.extra]\ncommand = \"unexpected\"\n"),
+            safe.replace("untrusted", "never"),
+            safe.replace("read-only", "danger-full-access"),
+            format!("{safe}approval_policy = \"untrusted\"\n"),
+            format!("{safe}[[rules.prefix_rules]]\ndecision = \"allow\"\n"),
+        ]
+        .map(|value| {
+            std::fs::write(&config, value).unwrap();
+            staged_harness(&dir) == Err(ChatError::UnsafeHarnessConfig)
+        });
+        std::fs::write(&config, safe).unwrap();
+        std::fs::create_dir(home.join("rules")).unwrap();
+        let rejects_sidecar = staged_harness(&dir) == Err(ChatError::UnsafeHarnessConfig);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(accepts_safe && rejects_sidecar);
+        assert_eq!(rejected, [true; 5]);
+    }
+
+    #[test]
+    fn harness_child_has_only_explicit_environment() {
+        if env::var_os("CYBERSPINE_TEST_UNRELATED_TOKEN").is_none() {
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dialogue::codex::tests::harness_child_has_only_explicit_environment",
+                ])
+                .env("CYBERSPINE_TEST_UNRELATED_TOKEN", "fake-test-value")
+                .env("OPENAI_API_KEY", "fake-test-value")
+                .env("DEEPSEEK_API_KEY", "fake-test-value")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("cyberspine-env-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join(HARNESS_FILE);
+        std::fs::write(
+            &bin,
+            "#!/usr/bin/python3\nimport os, json\nprint(json.dumps(sorted(os.environ)))\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = build_command(&bin).output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(output.status.success());
+        // Python may synthesize LC_CTYPE on startup. It is not passed by the resident.
+        let mut names: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        names.retain(|name| name != "LC_CTYPE");
+        assert!(names == ["CODEX_HOME"]);
+    }
 
     #[test]
     fn persistent_codex_session_reuses_thread_and_declines_approvals() {

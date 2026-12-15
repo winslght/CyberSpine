@@ -6,6 +6,8 @@ mod overview;
 pub(crate) mod resume;
 #[cfg(windows)]
 mod screen;
+#[cfg(windows)]
+mod session_watch;
 mod today;
 #[cfg(windows)]
 pub(crate) use today::foreground_review::run as foreground_judgements;
@@ -1062,12 +1064,26 @@ where
         timeline: timeline.clone(),
         start,
     });
+    #[cfg(windows)]
+    let session_watch = std::env::var_os(cyberspine_topbrain::dialogue::codex::HARNESS_DIR_ENV)
+        .and_then(|_| session_watch::SessionWatch::start());
+    #[cfg(windows)]
+    let observe_codex = session_watch
+        .as_ref()
+        .map(session_watch::SessionWatch::observer);
+    let observe_codex = move || {
+        #[cfg(windows)]
+        return observe_codex.as_ref()?();
+        #[cfg(not(windows))]
+        None
+    };
     let dialogue = Arc::new(dialogue::Service::new(
         Arc::clone(&host),
         overview_reads.clone(),
         reviews.clone(),
         observe,
         clock,
+        observe_codex,
     ));
     let server = attach_desktop_providers(
         server,
@@ -1114,6 +1130,10 @@ where
             );
             (|| {
                 while !stopping() && !listener.is_finished() {
+                    #[cfg(windows)]
+                    if let Some(watch) = &session_watch {
+                        watch.pump();
+                    }
                     #[cfg(windows)]
                     let mut screen_ticked = false;
                     let mut activity_ticked = false;
@@ -1265,6 +1285,11 @@ where
                                 round.run(&control, start, flight, reviews)?;
                             }
                         }
+                    }
+                    #[cfg(windows)]
+                    if let Some(watch) = &session_watch {
+                        watch.wait(POLL_INTERVAL);
+                        continue;
                     }
                     thread::sleep(POLL_INTERVAL);
                 }
