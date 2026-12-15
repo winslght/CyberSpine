@@ -76,9 +76,9 @@ fn render_review(
     card: &ReviewFeedCard,
     tokens: FluentTokens,
     approve: Button,
-    reject: Button,
+    reject: Option<Button>,
     dismiss: Button,
-    target: Option<&str>,
+    target: Option<&cyberspine_ui::overview::ReviewTarget>,
     disabled_reason: Option<&'static str>,
 ) -> Div {
     card_surface(tokens)
@@ -86,12 +86,28 @@ fn render_review(
             tokens.typography.body_strong,
             target.map_or_else(
                 || card.description_zh_cn().to_owned(),
-                |name| format!("用资源管理器打开「{name}」"),
+                |target| match target.trial_deadline {
+                    Some(_) => "【试用】用资源管理器打开文件夹".to_owned(),
+                    None => format!("用资源管理器打开「{}」", target.name),
+                },
             ),
         ))
+        .children(
+            target
+                .filter(|target| target.trial_deadline.is_some())
+                .map(|target| text(tokens.typography.body, target.name.clone())),
+        )
         .child(
-            text(tokens.typography.caption, card.remaining().label_zh_cn())
-                .text_color(color(tokens.colors.text_secondary)),
+            text(
+                tokens.typography.caption,
+                target
+                    .and_then(|target| target.trial_deadline.as_ref())
+                    .map_or_else(
+                        || card.remaining().label_zh_cn().to_owned(),
+                        |deadline| format!("{deadline}到期"),
+                    ),
+            )
+            .text_color(color(tokens.colors.text_secondary)),
         )
         .children(target.map(|_| text(tokens.typography.body, "批准仅用于打开这一次。")))
         .child(
@@ -100,7 +116,7 @@ fn render_review(
                 .flex_wrap()
                 .gap(px(f32::from(tokens.spacing_px[2])))
                 .child(approve)
-                .child(reject)
+                .children(reject)
                 .child(dismiss),
         )
         .children(disabled_reason.map(|reason| text(tokens.typography.caption, reason)))
@@ -191,12 +207,18 @@ struct StatusWindow {
     logs: LogPage,
     settings: SettingsPage,
     directory_notice: Option<&'static str>,
+    trial_work: Option<Task<()>>,
+    trial_notice: Option<&'static str>,
 }
 
 impl StatusWindow {
-    fn review_target(&self, id: ReviewItemId, now: Instant) -> Option<&str> {
-        let (target_id, target) = self.source.overview(now)?.review_target.as_ref()?;
-        (*target_id == id).then_some(target.as_str())
+    fn review_target(
+        &self,
+        id: ReviewItemId,
+        now: Instant,
+    ) -> Option<&cyberspine_ui::overview::ReviewTarget> {
+        let target = self.source.overview(now)?.review_target.as_ref()?;
+        (target.id == id).then_some(target)
     }
 
     fn approval_focused(&self, window: &Window) -> bool {
@@ -435,10 +457,15 @@ impl StatusWindow {
                 _ => button.disabled(true),
             }
         };
-        let reject = decline_button("拒绝", "reject", true);
+        let reject = target
+            .is_none_or(|target| target.trial_deadline.is_none())
+            .then(|| decline_button("拒绝", "reject", true));
         let dismiss = decline_button("忽略", "dismiss", false);
         if target.is_none() && disabled_reason.is_none() {
             disabled_reason = Some("暂时读不到工作区名称，无法批准。");
+        }
+        if target.is_some_and(|target| target.trial_deadline.is_some()) && !card.approve_enabled() {
+            disabled_reason = Some("文件夹已变化或不可用，不能批准。");
         }
         render_review(
             card,
@@ -600,6 +627,8 @@ pub fn run() -> ExitCode {
                     logs: LogPage::default(),
                     settings: SettingsPage::default(),
                     directory_notice: None,
+                    trial_work: None,
+                    trial_notice: None,
                 }
             })
         });

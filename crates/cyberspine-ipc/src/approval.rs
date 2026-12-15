@@ -33,6 +33,8 @@ pub enum ExecutionFailure {
     ApprovalExpired,
     OpenFailed,
     PlatformUnavailable,
+    Ignored,
+    TimedOut,
 }
 
 impl ExecutionFailure {
@@ -45,6 +47,8 @@ impl ExecutionFailure {
             Self::ApprovalExpired => "approval_expired",
             Self::OpenFailed => "open_failed",
             Self::PlatformUnavailable => "platform_unavailable",
+            Self::Ignored => "ignored",
+            Self::TimedOut => "timed_out",
         }
     }
 }

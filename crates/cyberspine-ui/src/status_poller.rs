@@ -12,6 +12,7 @@ use crate::status_window::{StatusHistory, StatusWindowInput, StatusWindowSource}
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 enum Command {
+    Refresh,
     Stop,
     Decline(ReviewDismissal, bool),
     Approve(ReviewItemId),
@@ -61,7 +62,7 @@ impl StatusPoller {
                             (Some(dismiss(item, rejection)), None)
                         }
                         Ok(Command::Approve(id)) => (None, Some(approve(id))),
-                        Err(RecvTimeoutError::Timeout) => (None, None),
+                        Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => (None, None),
                         Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     };
                     // Serialize the refresh with the dismissal so an older read cannot
@@ -96,6 +97,10 @@ impl StatusPoller {
 
     pub fn approve(&self, id: ReviewItemId) -> bool {
         self.commands.send(Command::Approve(id)).is_ok()
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.commands.send(Command::Refresh);
     }
 }
 

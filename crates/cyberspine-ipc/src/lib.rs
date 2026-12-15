@@ -65,7 +65,7 @@ pub use escalation_draft::{
 mod review_feed;
 pub use review_feed::{
     MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, PendingReviewItem, ReviewExpiryBucket,
-    ReviewFeedProvider,
+    ReviewFeedProvider, TrialReply, TrialTarget, valid_trial_path,
 };
 use review_feed::{MAX_REVIEW_FEED_RESPONSE, REVIEW_FEED_METHOD};
 #[cfg(any(unix, windows))]
@@ -170,6 +170,7 @@ enum View {
     ControlStatus(ControlStatus),
     ControlReply(ControlReply),
     PendingReviews(Vec<PendingReviewItem>),
+    TrialReply(TrialReply),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
     DailyFocus(DailyFocusSummary),
     TodayActivity(TodayActivity),
@@ -457,6 +458,7 @@ enum Method {
     ControlStatus,
     SetControl(ControlRequest),
     PendingReviews { named: bool },
+    StartConfirmationTrial,
     DailyFocus,
     TodayActivity,
     DailyActivitySummary,
@@ -662,6 +664,9 @@ impl<L: Listener> ReadServer<L> {
                 Ok(Method::CoarseResidentStatus { with_control: true })
             }
             (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews { named: false }),
+            (Role::Ui, review_feed::START_TRIAL_METHOD) if plain => {
+                Ok(Method::StartConfirmationTrial)
+            }
             (Role::Ui, review_feed::NAMED_REVIEW_FEED_METHOD) if plain => {
                 Ok(Method::PendingReviews { named: true })
             }
@@ -886,6 +891,13 @@ impl<L: Listener> ReadServer<L> {
                 self.record(role, &peer, outcome, request.target.method())?;
                 Some(View::ControlReply(reply))
             }
+            (Method::StartConfirmationTrial, _) => Some(View::TrialReply(
+                self.review_feed
+                    .as_ref()
+                    .map_or(TrialReply::Unavailable, |provider| {
+                        provider.start_confirmation_trial()
+                    }),
+            )),
             (Method::PendingReviews { named }, _) => self
                 .review_feed
                 .as_ref()
@@ -899,6 +911,7 @@ impl<L: Listener> ReadServer<L> {
                     } else {
                         for item in &mut items {
                             item.target_label = None;
+                            item.trial = None;
                         }
                     }
                     Some(View::PendingReviews(items))

@@ -87,6 +87,10 @@ impl ReviewFeedCard {
         self.0.id
     }
 
+    pub fn approve_enabled(&self) -> bool {
+        self.0.approve_enabled
+    }
+
     pub fn description_zh_cn(&self) -> &'static str {
         self.0
             .kind

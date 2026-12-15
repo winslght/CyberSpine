@@ -10,7 +10,7 @@ use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
-    JudgementRound,
+    JudgementRound, TrialReply, TrialTarget, valid_trial_path,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -63,6 +63,7 @@ impl WorkspaceBlocked {
 pub struct WorkspaceReviewView<'a> {
     pub confirmation: WorkspaceConfirmation<'a>,
     pub blocked: Option<WorkspaceBlocked>,
+    pub trial: Option<&'a TrialTarget>,
 }
 
 struct Pending {
@@ -70,6 +71,7 @@ struct Pending {
     expires: i64,
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
+    trial: Option<TrialTarget>,
 }
 
 struct WorkspaceDismissal {
@@ -163,11 +165,78 @@ impl WorkspaceReviews {
     }
 
     pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
-        self.offer(now, tick, edge, None).map(|_| ())
+        self.offer(now, tick, edge, None, None).map(|_| ())
     }
 
     pub fn offer_judgement(&mut self, now: i64, tick: i64, id: u128) -> Result<bool, Error> {
-        self.offer(now, tick, true, Some(id))
+        self.offer(now, tick, true, Some(id), None)
+    }
+
+    pub fn start_trial(&mut self, now: i64) -> TrialReply {
+        let Ok((_, identity)) = &self.workspace else {
+            return TrialReply::WorkspaceUnavailable;
+        };
+        let Some(path) = identity.canonical_path().to_str() else {
+            return TrialReply::WorkspaceUnavailable;
+        };
+        let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            path.strip_prefix(r"\\?\")
+                .filter(|local| local.as_bytes().get(1) == Some(&b':'))
+                .unwrap_or(path)
+                .to_owned()
+        };
+        if !valid_trial_path(&path) || check_workspace(&self.workspace).is_err() {
+            return TrialReply::WorkspaceUnavailable;
+        }
+        match self.offer(now, 0, true, None, Some(path)) {
+            Ok(true) => TrialReply::Started,
+            Ok(false) => TrialReply::Busy,
+            Err(_) => TrialReply::Unavailable,
+        }
+    }
+
+    pub fn expire(&mut self, now: i64) -> Result<(), Error> {
+        let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| now >= pending.expires)
+        else {
+            return Ok(());
+        };
+        let id = pending.proposal_id;
+        if pending.trial.is_some() {
+            self.receipt_audit
+                .prepare()
+                .map_err(|_| Error::Unavailable)?;
+            self.book.advance(now).map_err(dismissal_error)?;
+            self.book.drain_events();
+            let result = self.record_skip(id, now, ExecutionFailure::TimedOut);
+            self.pending = None;
+            self.last_expired_proposal_id = Some(id);
+            return result.map_err(|_| Error::Unavailable);
+        }
+        self.pending = None;
+        self.last_expired_proposal_id = Some(id);
+        Ok(())
+    }
+
+    fn record_skip(
+        &mut self,
+        id: u128,
+        now: i64,
+        reason: ExecutionFailure,
+    ) -> Result<(), ApprovalFailure> {
+        self.receipt_audit.record(
+            id,
+            ActionReceipt {
+                proposal_id: id,
+                action_kind: DismissalActionKind::OpenWorkspace,
+                at_ms: now,
+                result: Err(reason),
+            },
+        )
     }
 
     pub fn write_judgement(&mut self, round: &JudgementRound) -> Result<(), Error> {
@@ -188,14 +257,13 @@ impl WorkspaceReviews {
         tick: i64,
         edge: bool,
         judgement_id: Option<u128>,
+        trial_path: Option<String>,
     ) -> Result<bool, Error> {
         // A transient audit failure may be recovered without another window request.
         let _ = self.receipt_audit.flush();
-        if let Some(expired) = self.pending.take_if(|pending| now >= pending.expires) {
-            self.last_expired_proposal_id = Some(expired.proposal_id);
-        }
+        self.expire(now)?;
         if !edge
-            || self.dismissal_cooldown_active(tick)
+            || (trial_path.is_none() && self.dismissal_cooldown_active(tick))
             || self.receipt_audit.legacy_scope_busy(now)
             || self.pending.is_some()
         {
@@ -223,6 +291,10 @@ impl WorkspaceReviews {
                     expires,
                     challenge,
                     blocked,
+                    trial: trial_path.map(|path| TrialTarget {
+                        path,
+                        expires_at_ms: expires,
+                    }),
                 });
                 Ok(true)
             }
@@ -236,6 +308,13 @@ impl WorkspaceReviews {
     /// Read the resident's current card and recheck the registered directory.
     /// Once blocked, a pending review stays blocked for its lifetime.
     pub fn confirmation(&mut self, now: i64) -> Result<Option<WorkspaceReviewView<'_>>, Error> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.trial.is_some())
+        {
+            self.expire(now)?;
+        }
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
@@ -253,6 +332,7 @@ impl WorkspaceReviews {
         Ok(Some(WorkspaceReviewView {
             confirmation,
             blocked: pending.blocked,
+            trial: pending.trial.as_ref(),
         }))
     }
 
@@ -261,6 +341,13 @@ impl WorkspaceReviews {
         use ApprovalFailure::{Blocked, ClosedProposal, ExpiredProposal, Unavailable};
 
         let start = Instant::now();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.proposal_id == id && pending.trial.is_some())
+        {
+            self.expire(now).map_err(|_| Unavailable)?;
+        }
         if self
             .pending
             .as_ref()
@@ -284,6 +371,7 @@ impl WorkspaceReviews {
         self.receipt_audit.prepare()?;
         let executor = self.executor.as_mut().ok_or(Blocked)?;
         let pending = self.pending.as_ref().ok_or(Unavailable)?;
+        let trial = pending.trial.is_some();
         let candidate = self
             .book
             .pending(&pending.challenge)
@@ -322,6 +410,9 @@ impl WorkspaceReviews {
                 .result()
                 .map_err(|reason| execution_failure(reason, &self.workspace)),
         };
+        if trial {
+            self.pending = None;
+        }
         self.receipt_audit.record(id, receipt)?;
         Ok(receipt)
     }
@@ -378,6 +469,14 @@ impl WorkspaceReviews {
     ) -> Result<bool, DismissalFailure> {
         use DismissalFailure::{Denied, ExpiredProposal, Unavailable, UnknownProposal};
 
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.trial.is_some())
+        {
+            self.expire(now).map_err(|_| Unavailable)?;
+        }
+
         if let Some(record) = self
             .dismissal
             .as_ref()
@@ -412,6 +511,13 @@ impl WorkspaceReviews {
         let until_tick = tick
             .checked_add(OPEN_WORKSPACE_DISMISSAL_COOLDOWN_MS)
             .ok_or(Unavailable)?;
+        let trial = pending.trial.is_some();
+        if trial {
+            if rejection {
+                return Err(Denied);
+            }
+            self.receipt_audit.prepare().map_err(|_| Unavailable)?;
+        }
         let decision = if rejection {
             self.book.reject(&pending.challenge, now)
         } else {
@@ -429,6 +535,11 @@ impl WorkspaceReviews {
         });
         if let Some(cancel) = self.dispatch_cancel.take() {
             cancel.cancel();
+        }
+        if trial {
+            self.pending = None;
+            self.record_skip(proposal_id, now, ExecutionFailure::Ignored)
+                .map_err(|_| Unavailable)?;
         }
         Ok(true)
     }

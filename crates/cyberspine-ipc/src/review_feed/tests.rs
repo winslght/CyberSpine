@@ -23,6 +23,7 @@ const ITEM: PendingReviewItem = PendingReviewItem {
     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
     approve_enabled: false,
     target_label: None,
+    trial: None,
 };
 
 fn read_feed(provider: Option<Feed>) -> Option<Vec<PendingReviewItem>> {
