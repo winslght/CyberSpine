@@ -71,11 +71,11 @@ pub(super) fn explain_unlock(reply: WorkspaceResumeReply) {
     use WorkspaceResumeReply::*;
     let mut output = stderr().lock();
     match reply {
-        Ready { foreground_ms, .. } => {
+        Ready { .. } => {
             let _ = writeln!(
                 output,
                 "解锁后建议打开此前的工作目录，因为为该目录登记的应用在锁屏前连续位于前台至少 {} 分钟。请在 CyberSpine 的待确认事项中查看。",
-                foreground_ms / 60_000
+                MIN_FOREGROUND_MS / 60_000
             );
         }
         NoMatchingActivity => {

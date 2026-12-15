@@ -211,3 +211,41 @@ fn log_status(status: &ScreenStatus) {
         ScreenStatus::Disabled | ScreenStatus::Waiting => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_resident::tests::capture_resident_log;
+    use cyberspine_sensing::screen::ScreenSummary;
+
+    #[test]
+    fn screen_log_reports_status_without_provider_text() {
+        const APP: &str = "task282-screen-app.exe";
+        const TITLE: &str = "task282-private-window-title";
+        const FRAGMENT: &str = "task282-private-screen-fragment";
+        let test = concat!(
+            module_path!(),
+            "::screen_log_reports_status_without_provider_text"
+        );
+        if let Some((stdout, stderr)) = capture_resident_log(test) {
+            for private in [APP, TITLE, FRAGMENT] {
+                assert!(
+                    !stdout.contains(private) && !stderr.contains(private),
+                    "屏幕明细进入了日志"
+                );
+            }
+            assert!(
+                stdout.contains("screen_uia observed at_ms=1 app_known=true title_present=true")
+            );
+            assert!(stdout.contains("fragments=1"));
+            assert!(stderr.contains("reason=ledger_unavailable"));
+            return;
+        }
+        let mut summary = ScreenSummary::start(Some(APP), TITLE.chars());
+        summary.fragments.push(FRAGMENT.into());
+        log_status(&ScreenStatus::Observed { summary, at_ms: 1 });
+        log_status(&ScreenStatus::Unavailable {
+            reason: ScreenReason::LedgerUnavailable,
+        });
+    }
+}

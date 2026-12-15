@@ -394,11 +394,9 @@ impl Recorder {
             .is_none_or(|last| last.elapsed() >= OVERFLOW_LOG_INTERVAL)
         {
             self.last_overflow_log = Some(Instant::now());
-            let start = beijing_time(run.start);
-            let end = beijing_time(run.last.at);
             let _ = writeln!(
                 io::stderr().lock(),
-                "活动记录出错。等待补存的记录已满，丢失了一段活动记录（北京时间 {start} 至 {end}）。时间线可能缺段，今日用时可能少算。"
+                "活动记录出错。等待补存的记录已满，丢失了一段活动记录。时间线可能缺段，今日用时可能少算。"
             );
         }
     }
@@ -692,7 +690,7 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::Scratch;
+    use super::super::tests::{Scratch, capture_resident_log};
     use super::*;
 
     fn at(ms: i64) -> Clock {
@@ -741,6 +739,33 @@ mod tests {
 
     #[test]
     fn full_retry_queue_reports_drops_at_most_once_per_minute() {
+        const PRIVATE_APP: &str = "task282-private-dropped-app.exe";
+        let test = concat!(
+            module_path!(),
+            "::full_retry_queue_reports_drops_at_most_once_per_minute"
+        );
+        if let Some((stdout, stderr)) = capture_resident_log(test) {
+            for private in [PRIVATE_APP, "00:00:56", "00:01:01", "00:01:10", "00:01:15"] {
+                assert!(
+                    !stdout.contains(private) && !stderr.contains(private),
+                    "补存失败的活动明细进入了日志"
+                );
+            }
+            let reports = stderr
+                .lines()
+                .filter(|line| line.contains("丢失了一段活动记录"));
+            let mut count = 0;
+            for report in reports {
+                assert_eq!(
+                    report,
+                    "活动记录出错。等待补存的记录已满，丢失了一段活动记录。时间线可能缺段，今日用时可能少算。"
+                );
+                count += 1;
+            }
+            assert_eq!(count, 2);
+            return;
+        }
+
         let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         let revision = ControlRevision::new_instance().unwrap();
@@ -753,7 +778,7 @@ mod tests {
         let close_run = |recorder: &mut Recorder, index: usize| {
             let start = index as i64 * 7_000;
             for ms in (start..=start + 5_000).step_by(1_000) {
-                recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+                recorder.observe(at(ms), ms, revision, Some(Reading::App(PRIVATE_APP)));
             }
             recorder.observe(at(start + 6_000), start + 6_000, revision, None);
         };

@@ -36,23 +36,23 @@ impl Watch {
         poll: &Poll,
         session: Session,
     ) -> Result<(), Error> {
-        let evidence = if self.finished {
-            None
+        let matched = if self.finished {
+            false
         } else {
             let recorder = timeline.0.lock().map_err(|_| Error::Unavailable)?;
             match self.read(&recorder, poll.now) {
-                Ok(evidence) => evidence,
+                Ok(matched) => matched,
                 Err(_) => {
                     eprintln!("本地判断暂时无法核对活动记录。");
-                    None
+                    false
                 }
             }
         };
         let now = poll.now.unix_ms;
         let mut reviews = reviews.lock().map_err(|_| Error::Unavailable)?;
-        let Some(evidence) = evidence else {
+        if !matched {
             return reviews.observe(now, poll.tick, false);
-        };
+        }
         self.finished = true;
         let admitted = host.permits_recorded_workspace_review(session)?;
         let result = if admitted {
@@ -62,22 +62,19 @@ impl Watch {
             "当前状态不适合询问，未提出打开建议。"
         };
         eprintln!(
-            "本地判断：{} 先连续在前台 {} 分钟，切去另一个应用 {} 秒，回来后又连续在前台至少 {} 秒。{}",
-            self.app.escape_debug(),
-            evidence.before_ms / 60_000,
-            evidence.away_ms / 1_000,
+            "本地判断：已登记的应用持续在前台，短暂切走后又回到前台至少 {} 秒。{}",
             MIN_RETURN_MS / 1_000,
             result,
         );
         Ok(())
     }
 
-    fn read(&mut self, recorder: &Recorder, now: Clock) -> rusqlite::Result<Option<Evidence>> {
+    fn read(&mut self, recorder: &Recorder, now: Clock) -> rusqlite::Result<bool> {
         let Some(run) = &recorder.active else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some((id, end)) = run.saved else {
-            return Ok(None);
+            return Ok(false);
         };
         if recorder.failed
             || run.last.at != now.unix_ms
@@ -88,7 +85,7 @@ impl Watch {
                 .as_ref()
                 .is_some_and(|app| app.eq_ignore_ascii_case(&self.app))
         {
-            return Ok(None);
+            return Ok(false);
         }
         self.checked_start = Some(run.start);
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
@@ -96,7 +93,7 @@ impl Watch {
         // interval. Idle, lock, missing samples and overlapping spans cannot
         // stand in for a short visit to another app.
         let mut query = recorder.db.prepare_cached(
-            "SELECT before.end_ms - MAX(before.start_ms, ?1), away.end_ms - away.start_ms
+            "SELECT 1
              FROM segments AS away
              JOIN segments AS before ON before.end_ms = away.start_ms
              WHERE away.end_ms = ?2
@@ -123,20 +120,11 @@ impl Watch {
                     end,
                     id
                 ],
-                |row| {
-                    Ok(Evidence {
-                        before_ms: row.get(0)?,
-                        away_ms: row.get(1)?,
-                    })
-                },
+                |_| Ok(()),
             )
             .optional()
+            .map(|matched| matched.is_some())
     }
-}
-
-struct Evidence {
-    before_ms: i64,
-    away_ms: i64,
 }
 
 fn offer(
@@ -173,7 +161,7 @@ mod tests {
     use super::*;
     use crate::desktop_resident::{
         PollSelection, SituationSignals, resume,
-        tests::Scratch,
+        tests::{Scratch, capture_resident_log},
         today::{Reading, RecordedLock},
     };
     use cyberspine_agent::resident::desktop::{PollSource, PollUnavailable};
@@ -186,6 +174,8 @@ mod tests {
         sync::Arc,
     };
 
+    const PRIVATE_APP: &str = "task282-private-app.exe";
+
     fn at(ms: i64) -> Clock {
         Clock {
             unix_ms: 144_000_000 + ms,
@@ -197,13 +187,13 @@ mod tests {
         let revision = ControlRevision::new_instance().unwrap();
         for ms in (0..=until).step_by(1_000) {
             let reading = match ms {
-                0..600_000 => Some(Reading::App("Editor.exe")),
+                0..600_000 => Some(Reading::App(PRIVATE_APP)),
                 600_000..630_000 => away.as_ref().map(|reading| match reading {
                     Reading::App(app) => Reading::App(app),
                     Reading::Locked => Reading::Locked,
                     Reading::Idle => Reading::Idle,
                 }),
-                _ => Some(Reading::App("EDITOR.EXE")),
+                _ => Some(Reading::App(PRIVATE_APP)),
             };
             timeline.observe(at(ms), ms, revision, reading);
         }
@@ -222,31 +212,28 @@ mod tests {
             let scratch = Scratch::new();
             let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
             let revision = record(&timeline, 644_000, away);
-            let mut watch = Watch::new("editor.exe".into(), 0);
+            let mut watch = Watch::new(PRIVATE_APP.to_ascii_uppercase(), 0);
             assert!(
-                watch
+                !watch
                     .read(&timeline.0.lock().unwrap(), at(644_000))
                     .unwrap()
-                    .is_none()
             );
             timeline.observe(
                 at(645_000),
                 645_000,
                 revision,
-                Some(Reading::App("EDITOR.EXE")),
+                Some(Reading::App(PRIVATE_APP)),
             );
             assert_eq!(
                 watch
                     .read(&timeline.0.lock().unwrap(), at(645_000))
-                    .unwrap()
-                    .is_some(),
+                    .unwrap(),
                 expected
             );
             assert!(
-                watch
+                !watch
                     .read(&timeline.0.lock().unwrap(), at(645_000))
                     .unwrap()
-                    .is_none()
             );
             if expected {
                 let recorder = timeline.0.lock().unwrap();
@@ -257,8 +244,8 @@ mod tests {
                         [at(610_000).unix_ms, at(620_000).unix_ms],
                     )
                     .unwrap();
-                let mut watch = Watch::new("editor.exe".into(), 0);
-                assert!(watch.read(&recorder, at(645_000)).unwrap().is_none());
+                let mut watch = Watch::new(PRIVATE_APP.into(), 0);
+                assert!(!watch.read(&recorder, at(645_000)).unwrap());
             }
         }
     }
@@ -342,10 +329,40 @@ mod tests {
 
     #[test]
     fn recorded_return_creates_an_ordinary_review_and_opens_only_after_approval() {
+        const PRIVATE_WORKSPACE: &str = "task282-private-workspace";
+        let test = concat!(
+            module_path!(),
+            "::recorded_return_creates_an_ordinary_review_and_opens_only_after_approval"
+        );
+        if let Some((stdout, stderr)) = capture_resident_log(test) {
+            for private in [
+                PRIVATE_APP,
+                PRIVATE_WORKSPACE,
+                "10 分钟",
+                "30 秒",
+                "47 分钟",
+            ] {
+                assert!(
+                    !stdout.contains(private) && !stderr.contains(private),
+                    "活动明细进入了日志"
+                );
+            }
+            assert!(stderr.contains("当前状态不适合询问，未提出打开建议。"));
+            assert!(stderr.contains("短暂切走后又回到前台至少 15 秒。待确认的建议"));
+            assert!(stderr.contains("锁屏前连续位于前台至少 1 分钟"));
+            return;
+        }
+
+        resume::explain_unlock(WorkspaceResumeReply::Ready {
+            app: PRIVATE_APP.into(),
+            workspace: PRIVATE_WORKSPACE.into(),
+            foreground_ms: 47 * 60_000,
+        });
+
         struct Editor;
         impl PollSource for Editor {
             fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
-                Ok("editor.exe".into())
+                Ok(PRIVATE_APP.into())
             }
             fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
                 Ok(0)
@@ -382,7 +399,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut watch = Watch::new("editor.exe".into(), 0);
+        let mut watch = Watch::new(PRIVATE_APP.into(), 0);
         let tick = 645_000;
         let now = at(tick);
         record(&timeline, tick, Some(Reading::App("Browser.exe")));
@@ -397,7 +414,7 @@ mod tests {
             dismissal_cooldown: false,
             blocked: None,
         };
-        let mut locked_watch = Watch::new("editor.exe".into(), 0);
+        let mut locked_watch = Watch::new(PRIVATE_APP.into(), 0);
         locked_watch
             .consider(&timeline, &mut host, &reviews, &poll, Session::Locked)
             .unwrap();

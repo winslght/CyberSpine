@@ -2,6 +2,7 @@ use super::*;
 use std::{fs, path::PathBuf, thread, time::Instant};
 
 const KEY: &str = "task152-synthetic-key-canary";
+const PRIVATE_ACTIVITY: &str = "task282-private-activity-canary";
 
 struct StubCurl<F>(F);
 
@@ -25,6 +26,35 @@ fn script(source: &str) -> Command {
 
 #[test]
 fn curl_uses_stdin_for_auth_and_fails_closed_on_bad_replies() {
+    // An inherited curl stderr would bypass Rust's test output capture.
+    // Capture the OS streams from this fixture as the tray does for the resident.
+    const CHILD: &str = "CYBERSPINE_TEST_CAPTURE_CURL_LOG";
+    if env::var_os(CHILD).is_none() {
+        let test = concat!(
+            module_path!(),
+            "::curl_uses_stdin_for_auth_and_fails_closed_on_bad_replies"
+        );
+        let (_, test) = test.split_once("::").unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove(API_KEY_ENV)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"));
+        assert!(
+            !stdout.contains(KEY) && !stderr.contains(KEY),
+            "curl credential reached the resident output"
+        );
+        assert!(
+            !stdout.contains(PRIVATE_ACTIVITY) && !stderr.contains(PRIVATE_ACTIVITY),
+            "curl activity detail reached the resident output"
+        );
+        return;
+    }
+
     let fixture = Fixture::new("replies");
     let stub = fixture.0.join("curl.sh");
     fs::write(
@@ -48,7 +78,7 @@ fn curl_uses_stdin_for_auth_and_fails_closed_on_bad_replies() {
             esac
         done
         [ "$url:$authorization:$data" = ok:ok:ok ] || exit 94
-        printf '%s\n' "$EXPECTED_KEY" >&2
+        printf '%s\n' "$EXPECTED_KEY" "$PRIVATE_ACTIVITY" >&2
         printf '%s\n{"http_code":%s,"content_type":"application/json"}\n' "$BODY" "$STATUS"
         exit "$EXIT"
         "#,
@@ -56,7 +86,7 @@ fn curl_uses_stdin_for_auth_and_fails_closed_on_bad_replies() {
     .unwrap();
     let brief = brief();
     let valid = completion().to_string();
-    let malformed = format!("{{\"content\":\"{KEY}\"");
+    let malformed = format!("{{\"content\":\"{KEY} {PRIVATE_ACTIVITY}\"");
     for (status, exit, body, expected) in [
         (201, "0", valid.as_str(), Ok(())),
         (302, "0", valid.as_str(), Err(Error::HttpStatus)),
@@ -73,6 +103,7 @@ fn curl_uses_stdin_for_auth_and_fails_closed_on_bad_replies() {
                     .env_clear()
                     .arg(&stub)
                     .env("EXPECTED_KEY", KEY)
+                    .env("PRIVATE_ACTIVITY", PRIVATE_ACTIVITY)
                     .env("BODY", body)
                     .env("STATUS", status.to_string())
                     .env("EXIT", exit);

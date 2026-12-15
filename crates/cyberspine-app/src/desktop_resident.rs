@@ -1550,6 +1550,28 @@ mod tests {
 
     const REVIEW_MS: i64 = 60_000;
 
+    // Capture the same streams the Windows tray appends to resident.log.
+    pub(super) fn capture_resident_log(test: &str) -> Option<(String, String)> {
+        const CHILD: &str = "CYBERSPINE_TEST_CAPTURE_RESIDENT_LOG";
+        let (_, test) = test.split_once("::").unwrap();
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            return None;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .env_remove(cyberspine_topbrain::deepseek::API_KEY_ENV)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test}: log fixture did not pass"
+        );
+        Some((stdout, stderr))
+    }
+
     #[test]
     fn workspace_resume_options_require_unambiguous_manual_mappings() {
         use super::{Options, WINDOWS_ENDPOINT_FLAG};
