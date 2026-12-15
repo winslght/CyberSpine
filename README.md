@@ -97,4 +97,8 @@ cargo test --workspace
 
 Changes to desktop interactions also need validation on a Windows PC. When submitting a change, describe what triggered the behavior, what you observed, and what still needs testing.
 
-[Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Early design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md) · [Approval and receipt checks](tools/gate2-acceptance/README.md) · [MIT](LICENSE)
+[Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Early design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md) · [Approval and receipt checks](tools/gate2-acceptance/README.md) · [AGPL-3.0](LICENSE)
+
+## License
+
+CyberSpine is dual-licensed: AGPL-3.0 for community and personal use, and a commercial license for closed-source commercial use. Contact the author for commercial licensing.
