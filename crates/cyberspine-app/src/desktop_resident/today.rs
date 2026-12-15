@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
 use wrap_up::EndReason;
 
-const FILE_NAME: &str = "activity.db";
+pub(super) const FILE_NAME: &str = "activity.db";
 const MIN_APP_MS: i64 = 5_000;
 const MAX_SAMPLE_GAP_MS: i64 = 5_000;
 const CHECKPOINT_MS: i64 = 5_000;
@@ -207,6 +207,10 @@ impl Recorder {
         if foreground_review::prune(&db, day).is_err() {
             eprintln!("无法清理前台变化的判断试记。");
         }
+        #[cfg(any(windows, test))]
+        if super::activity_goal::makeup::prune(&db, day).is_err() {
+            eprintln!("无法清理补时日历的保存记录。");
+        }
         Ok(Self {
             db,
             day,
@@ -312,6 +316,10 @@ impl Recorder {
                 self.day = day;
                 if foreground_review::prune(&self.db, day).is_err() {
                     eprintln!("无法清理前台变化的判断试记。");
+                }
+                #[cfg(any(windows, test))]
+                if super::activity_goal::makeup::prune(&self.db, day).is_err() {
+                    eprintln!("无法清理补时日历的保存记录。");
                 }
                 if let Some(run) = &mut self.active
                     && run.saved.is_some_and(|(_, end)| end <= day)

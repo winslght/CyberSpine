@@ -11,6 +11,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(windows, test))]
+pub(crate) mod makeup;
+
 const MINUTE_MS: i64 = 60_000;
 const EMPTY: &str = "这段时间没有已保存的活动记录，无法判断。";
 
@@ -59,6 +62,19 @@ impl<'a> Goal<'a> {
         let [db, from, until, target, app_names @ ..] = args else {
             return Err(());
         };
+        Ok((
+            Path::new(db),
+            Self::from_window(from, until, target, app_names, now)?,
+        ))
+    }
+
+    fn from_window(
+        from: &'a str,
+        until: &'a str,
+        target: &str,
+        app_names: &'a [String],
+        now: Clock,
+    ) -> Result<Self, ()> {
         let (first, rest) = app_names.split_first().ok_or(())?;
         let mut selected = vec![first.as_str()];
         for app in rest {
@@ -86,16 +102,13 @@ impl<'a> Goal<'a> {
         if end_ms > now.unix_ms || target_ms <= 0 || target_ms > end_ms - start_ms {
             return Err(());
         }
-        Ok((
-            Path::new(db),
-            Self {
-                start_ms,
-                end_ms,
-                target_ms,
-                hours: (from, until),
-                apps: selected,
-            },
-        ))
+        Ok(Self {
+            start_ms,
+            end_ms,
+            target_ms,
+            hours: (from, until),
+            apps: selected,
+        })
     }
 
     fn read_report(&self, path: &Path) -> rusqlite::Result<String> {
@@ -104,6 +117,14 @@ impl<'a> Goal<'a> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(Duration::from_millis(100))?;
+        Ok(match self.read(&db)? {
+            Evidence::Conflict => "这段时间的活动记录有冲突，无法判断。".into(),
+            Evidence::Empty => EMPTY.into(),
+            Evidence::Recorded(recorded) => self.report_for(&recorded),
+        })
+    }
+
+    fn read(&self, db: &Connection) -> rusqlite::Result<Evidence> {
         let mut query = db.prepare(
             "SELECT app, start_ms, end_ms FROM segments
              WHERE end_ms > ?1 AND start_ms < ?2 ORDER BY start_ms, end_ms",
@@ -122,7 +143,7 @@ impl<'a> Goal<'a> {
             // Conflicting wall-clock coverage cannot establish how long an app
             // was in front. Refuse the conclusion instead of picking a winner.
             if start < previous_end || end <= start {
-                return Ok("这段时间的活动记录有冲突，无法判断。".into());
+                return Ok(Evidence::Conflict);
             }
             let elapsed = end - start;
             previous_end = end;
@@ -140,14 +161,14 @@ impl<'a> Goal<'a> {
             }
         }
         if previous_end == self.start_ms {
-            return Ok(EMPTY.into());
+            return Ok(Evidence::Empty);
         }
-        Ok(self.report(recorded))
+        Ok(Evidence::Recorded(recorded))
     }
 
-    fn report(&self, recorded: Recorded) -> String {
+    fn report_for(&self, recorded: &Recorded) -> String {
         let (from, until) = self.hours;
-        let counted_ms = recorded.by_app.iter().sum();
+        let counted_ms = recorded.selected_ms();
         let target = self.target_ms / MINUTE_MS;
         let decision = if counted_ms >= self.target_ms {
             "已达到目标。已记录的指定应用前台时间足够。"
@@ -160,7 +181,7 @@ impl<'a> Goal<'a> {
             "应用用时核对（今天 {from}–{until}，北京时间）\n             {decision}\n             目标 {target} 分钟，指定应用合计 {}。",
             duration(counted_ms),
         );
-        for (app, elapsed) in self.apps.iter().zip(recorded.by_app) {
+        for (app, &elapsed) in self.apps.iter().zip(&recorded.by_app) {
             write!(report, "\n  {}  {}", app.escape_debug(), duration(elapsed))
                 .expect("writing to a String cannot fail");
         }
@@ -176,11 +197,25 @@ impl<'a> Goal<'a> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Evidence {
+    Empty,
+    Conflict,
+    Recorded(Recorded),
+}
+
+#[derive(PartialEq, Eq)]
 struct Recorded {
     by_app: Vec<i64>,
     other_ms: i64,
     locked_ms: i64,
     missing_ms: i64,
+}
+
+impl Recorded {
+    fn selected_ms(&self) -> i64 {
+        self.by_app.iter().sum()
+    }
 }
 
 fn time_of_day(input: &str) -> Option<i64> {
