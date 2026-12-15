@@ -370,6 +370,46 @@ mod tests {
     const PREFIX: [&str; 4] = ["--agent", "--serve", WINDOWS_ENDPOINT_FLAG, SID];
 
     #[test]
+    fn workspace_return_is_opt_in_and_survives_launcher_defaults() {
+        let root = std::env::temp_dir();
+        let args = [
+            "--workspace",
+            "Editor",
+            root.to_str().unwrap(),
+            "--suggest-workspace-on-return",
+            "editor.exe",
+        ]
+        .map(str::to_owned);
+        let forwarded = resident_args(SID, &args, |_| Ok(root.clone())).unwrap();
+        let options = Options::parse(&forwarded[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(options.foreground, Some(true));
+        assert_eq!(options.idle, Some(true));
+        let mut disabled = forwarded.clone();
+        disabled.push("--no-sense-idle".into());
+        assert!(Options::parse(&disabled[2..], WINDOWS_ENDPOINT_FLAG).is_none());
+        assert!(Options::parse(&forwarded[2..], "--ipc").is_none());
+        let no_workspace = [&forwarded[2..4], &args[3..]].concat();
+        assert!(Options::parse(&no_workspace, WINDOWS_ENDPOINT_FLAG).is_none());
+
+        let both = [
+            "--resume-workspace-for",
+            "Editor.exe",
+            "Editor",
+            root.to_str().unwrap(),
+            "--suggest-workspace-on-unlock",
+            "--suggest-workspace-on-return",
+            "editor.exe",
+        ]
+        .map(str::to_owned);
+        let forwarded = resident_args(SID, &both, |_| Ok(root.clone())).unwrap();
+        assert!(Options::parse(&forwarded[2..], WINDOWS_ENDPOINT_FLAG).is_some());
+        let mut unregistered = both;
+        unregistered[6] = "other.exe".into();
+        let forwarded = resident_args(SID, &unregistered, |_| Ok(root.clone())).unwrap();
+        assert!(Options::parse(&forwarded[2..], WINDOWS_ENDPOINT_FLAG).is_none());
+    }
+
+    #[test]
     fn adds_default_local_paths_and_both_sensors_with_no_options() {
         let root = PathBuf::from(r"C:\Example User\AppData\Local\CyberSpine");
         let argv = resident_args(SID, &[], |needs_counts| {

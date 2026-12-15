@@ -63,7 +63,7 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--suggest-workspace-on-unlock] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--suggest-workspace-on-unlock] [--suggest-workspace-on-return APP.exe] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
@@ -74,6 +74,7 @@ pub(super) struct Options {
     sense_power: bool,
     pub(super) sense_screen: bool,
     record_foreground_judgement: bool,
+    workspace_on_return: Option<String>,
     endpoint: String,
     pub(super) approvals: Option<PathBuf>,
     pub(super) daily_counts_dir: Option<PathBuf>,
@@ -130,6 +131,7 @@ impl Options {
             sense_power: false,
             sense_screen: false,
             record_foreground_judgement: false,
+            workspace_on_return: None,
             endpoint: String::new(),
             approvals: None,
             daily_counts_dir: None,
@@ -238,6 +240,15 @@ impl Options {
                 "--record-foreground-judgement" if windows => {
                     options.record_foreground_judgement = true;
                 }
+                "--suggest-workspace-on-return"
+                    if windows && options.workspace_on_return.is_none() =>
+                {
+                    let app = args.next()?;
+                    if !resume::valid_app(app) {
+                        return None;
+                    }
+                    options.workspace_on_return = Some(app.clone());
+                }
                 _ => return None,
             }
         }
@@ -266,6 +277,27 @@ impl Options {
                     || options.judgement_approval.is_some()))
         {
             return None;
+        }
+        if let Some(app) = &options.workspace_on_return {
+            let registered = if mapped_resume {
+                options.resume_workspaces.iter().any(|binding| {
+                    binding.app.eq_ignore_ascii_case(app) && binding.registration.path.is_absolute()
+                })
+            } else {
+                matches!(&options.workspaces[..], [workspace] if workspace.path.is_absolute())
+                    && options
+                        .resume_workspace_app
+                        .as_ref()
+                        .is_none_or(|name| name.eq_ignore_ascii_case(app))
+            };
+            if !registered
+                || options.foreground == Some(false)
+                || options.idle == Some(false)
+                || options.judgement_approval.is_some()
+                || options.deepseek_approval.is_some()
+            {
+                return None;
+            }
         }
         options.endpoint = endpoint?;
         Some(options)
@@ -849,6 +881,7 @@ where
         sense_power,
         sense_screen,
         record_foreground_judgement,
+        workspace_on_return,
         approvals,
         daily_counts_dir,
         mut workspaces,
@@ -937,6 +970,20 @@ where
     } else {
         None
     };
+    let watch_for_return = workspace_on_return.is_some();
+    let mut workspace_return = workspace_on_return.and_then(|app| {
+        timeline.as_ref()?;
+        let reviews = reviews.as_ref()?.lock().ok()?;
+        let target = if resume_mapped {
+            reviews.resume_target(&app)?
+        } else {
+            0
+        };
+        Some(today::workspace_return::Watch::new(app, target))
+    });
+    if watch_for_return && workspace_return.is_none() {
+        eprintln!("无法读取活动记录或审批记录，未启用切回应用后打开目录的建议。");
+    }
     let start = Instant::now();
     let control = Arc::new(Control::new(host.clone(), start)?);
     let observe = || Some((clock()?, session()));
@@ -951,7 +998,7 @@ where
         reviews: reviews.clone(),
         revision: control.lock()?.1.revision,
     };
-    let automatic_reviews = if resume_mapped {
+    let automatic_reviews = if resume_mapped || watch_for_return {
         None
     } else {
         reviews.as_deref()
@@ -1103,6 +1150,11 @@ where
                                     }
                                 } else {
                                     timeline.observe(now, tick, revision, reading);
+                                }
+                                if let (Some(watch), Some(reviews)) =
+                                    (&mut workspace_return, reviews.as_deref())
+                                {
+                                    watch.consider(timeline, host, reviews, &poll, session)?;
                                 }
                                 if let Some(review) = &mut foreground_review {
                                     if host.policy().enabled(SourceId::ForegroundApp)
@@ -3267,7 +3319,7 @@ mod tests {
             scratch
         }
 
-        fn register_directory(&self) -> WorkspaceRegistration {
+        pub(super) fn register_directory(&self) -> WorkspaceRegistration {
             let path = self.0.join("workspace");
             std::fs::create_dir(&path).unwrap();
             WorkspaceRegistration {
