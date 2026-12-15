@@ -9,9 +9,17 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
+[features]
+default = ["native-tray"]
+native-tray = ["dep:cyberspine-ipc", "dep:tray-icon"]
+
+[[bin]]
+name = "cyberspine-tray"
+required-features = ["native-tray"]
+
 [target.'cfg(windows)'.dependencies]
-cyberspine-ipc = { path = "../cyberspine-ipc" }
-tray-icon = { version = "=0.28.0", default-features = false }
+cyberspine-ipc = { path = "../cyberspine-ipc", optional = true }
+tray-icon = { version = "=0.28.0", default-features = false, optional = true }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_System_RemoteDesktop",

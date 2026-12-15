@@ -3,6 +3,24 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::RunEntry;
 
+/// Read or change the same current-user startup registration as the tray menu.
+#[cfg(windows)]
+pub fn sign_in_startup(
+    launcher: &std::path::Path,
+    previous: Option<MenuState>,
+    click: Option<Click>,
+) -> MenuState {
+    let tray = launcher.with_file_name("cyberspine-tray.exe");
+    let mut registration = RunEntry {
+        tray: &tray,
+        launcher,
+    };
+    match click {
+        Some(click) => MenuState::click(click, &mut registration),
+        None => MenuState::read(&registration, previous),
+    }
+}
+
 const RUN_LIMIT: usize = 260;
 
 pub(crate) enum Entry {
@@ -94,14 +112,24 @@ pub enum MenuState {
 
 impl MenuState {
     pub(crate) fn read(registration: &impl Registration, previous: Option<Self>) -> Self {
-        let observed = status(registration);
+        status(registration)
+            .map_or_else(Self::Unavailable, Self::Observed)
+            .with_retry(previous)
+    }
+
+    /// Keep a failed operation visible alongside a fresh read until its target is verified.
+    pub fn with_retry(self, previous: Option<Self>) -> Self {
         // Keep the explicit retry available until a read verifies the requested state.
         if let Some(Self::Retry(change, reason)) = previous
-            && observed != Ok(change.target())
+            && self != Self::Observed(change.target())
         {
-            return Self::Retry(change, observed.err().unwrap_or(reason));
+            let reason = match self {
+                Self::Unavailable(reason) => reason,
+                _ => reason,
+            };
+            return Self::Retry(change, reason);
         }
-        observed.map_or_else(Self::Unavailable, Self::Observed)
+        self
     }
 
     pub(crate) fn click(click: Click, registration: &mut impl Registration) -> Self {

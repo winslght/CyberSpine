@@ -321,6 +321,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyberspine-tray"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "cyberspine-ui"
 version = "0.1.0"
 dependencies = [
@@ -335,6 +342,7 @@ name = "cyberspine-ui-bridge"
 version = "0.1.0"
 dependencies = [
  "cyberspine-ipc",
+ "cyberspine-tray",
  "cyberspine-ui",
  "serde",
  "serde_json",

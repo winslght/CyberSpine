@@ -20,25 +20,8 @@ pub fn open_log_directory() -> std::io::Result<()> {
     diagnostics::open_log_directory()
 }
 
-pub use crate::autostart::{Click as StartupClick, MenuState as StartupState};
 pub use crate::host::recording_row;
-
-/// Read or change the same current-user startup registration as the tray menu.
-pub fn sign_in_startup(
-    launcher: &std::path::Path,
-    previous: Option<StartupState>,
-    click: Option<StartupClick>,
-) -> StartupState {
-    let tray = launcher.with_file_name("cyberspine-tray.exe");
-    let mut registration = crate::autostart::RunEntry {
-        tray: &tray,
-        launcher,
-    };
-    match click {
-        Some(click) => StartupState::click(click, &mut registration),
-        None => StartupState::read(&registration, previous),
-    }
-}
+pub use crate::{StartupClick, StartupState, sign_in_startup};
 
 pub fn run_host() -> Result<(), Box<dyn std::error::Error>> {
     run_with_args(&[])

@@ -1,5 +1,7 @@
-//! Read-only WinUI adapter. Transport framing, discovery and authentication stay in IPC.
+//! WinUI adapter. Transport framing, discovery and authentication stay in IPC.
 #![cfg(windows)]
+
+mod settings;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -113,6 +115,13 @@ fn resident_image() -> io::Result<PathBuf> {
     parse_resident_image(&path)
 }
 
+fn ui_client(image: PathBuf) -> Option<Client> {
+    let verify = resident_image_verifier(image).ok()?;
+    // Rediscover the current UI token on each request, including after a restart.
+    let token = read_ui_token().ok()?;
+    Some(Client::open_pipe(Role::Ui, token, verify))
+}
+
 fn read_snapshot(image: PathBuf) -> Snapshot {
     let mut snapshot = Snapshot {
         version: 1,
@@ -122,12 +131,10 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
         judgements: None,
         rules: Vec::new(),
     };
-    let (Ok(verify), Ok(token)) = (resident_image_verifier(image), read_ui_token()) else {
+    let Some(client) = ui_client(image) else {
         return snapshot;
     };
-    // Rediscover the current UI token on each refresh, including after a restart.
-    let client =
-        Client::open_pipe(Role::Ui, token, verify).with_frame_timeout(Duration::from_secs(1));
+    let client = client.with_frame_timeout(Duration::from_secs(1));
     if let Some(overview) = client.overview_activity() {
         snapshot.connected = true;
         snapshot.live = Some(Live {

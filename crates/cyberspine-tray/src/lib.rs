@@ -6,13 +6,18 @@ use status::{DraftBucket, HeartbeatBucket, ResidentBucket, TooltipState};
 
 #[cfg(any(windows, test))]
 mod autostart;
-#[cfg(any(windows, test))]
-mod host;
-#[cfg(any(windows, test))]
-mod resident_launch;
-#[cfg(any(windows, test))]
-mod status_window;
 #[cfg(windows)]
+pub use autostart::{
+    Change as StartupChange, Click as StartupClick, MenuState as StartupState,
+    Status as StartupStatus, sign_in_startup,
+};
+#[cfg(any(all(windows, feature = "native-tray"), test))]
+mod host;
+#[cfg(any(all(windows, feature = "native-tray"), test))]
+mod resident_launch;
+#[cfg(any(all(windows, feature = "native-tray"), test))]
+mod status_window;
+#[cfg(all(windows, feature = "native-tray"))]
 pub mod windows;
 
 /// Host-supplied resident connection and sensing snapshot status.
