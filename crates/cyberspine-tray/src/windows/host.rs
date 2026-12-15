@@ -37,6 +37,7 @@ use crate::{
     host::{HostIcon, LaunchAvailability, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
+    status_window::{STATUS_WINDOW_SETTING, StatusWindow},
 };
 
 use super::{
@@ -61,7 +62,33 @@ pub(super) fn run(
     let job = ProcessJob::new()
         .map_err(|error| format!("Cannot create desktop process job ({})", error.kind()))?;
     let image = resident_launch::sibling_launcher(tray_image);
-    let window_image = crate::status_window::sibling_of(tray_image);
+    let setting = std::env::var_os(STATUS_WINDOW_SETTING);
+    let status_window = StatusWindow::from_setting(setting.as_deref()).unwrap_or_else(|_| {
+        diagnostics::record(
+            &log,
+            format_args!("Invalid {STATUS_WINDOW_SETTING}; using the GPUI status window"),
+        );
+        StatusWindow::default()
+    });
+    let window_image = status_window.sibling_of(tray_image);
+    let window_name = status_window.executable();
+    let status_entry = |available, failure| {
+        let mut entry = crate::open_status_window_entry(available);
+        if !available && status_window == StatusWindow::WinUi {
+            entry.label = "打开状态窗口（缺少 WinUI 程序或无法访问）";
+        } else if available && let Some(reason) = failure {
+            entry.label = reason;
+        }
+        entry
+    };
+    let log_missing_window = || {
+        diagnostics::record(
+            &log,
+            format_args!(
+                "Status window unavailable: missing or inaccessible sibling {window_name}"
+            ),
+        );
+    };
     // SAFETY: the name is NUL-terminated. A zero-size query copies no key data.
     let key_configured =
         unsafe { GetEnvironmentVariableW(windows_sys::w!("DEEPSEEK_API_KEY"), null_mut(), 0) > 1 };
@@ -71,11 +98,10 @@ pub(super) fn run(
         "DeepSeek · 未连接（未配置密钥）"
     };
     diagnostics::record(&log, format_args!("Tray starting. {deepseek}"));
-    if !window_image.is_file() {
-        diagnostics::record(
-            &log,
-            format_args!("Missing sibling cyberspine-ui-preview.exe"),
-        );
+    diagnostics::record(&log, format_args!("Status window selected: {window_name}"));
+    let mut window_available = window_image.is_file();
+    if !window_available {
+        log_missing_window();
     }
     let start = || {
         let resident_log = diagnostics::open(diagnostics::RESIDENT_LOG).map_err(|error| {
@@ -111,7 +137,8 @@ pub(super) fn run(
     let initial = initial_read.view_at(now);
     let (control_label, request) = initial_read.control_entry(now);
     let displayed_request = Arc::new(Mutex::new(request));
-    let [_, open, quit] = initial.entries(window_image.is_file());
+    let [_, _, quit] = initial.entries(window_available);
+    let open = status_entry(window_available, None);
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
     let control_item = MenuItem::new(control_label, false, None);
@@ -410,16 +437,18 @@ pub(super) fn run(
             if ui_index == Some(wake) {
                 let mut child = ui_child.take().expect("waited status window");
                 let code = child.wait().ok().and_then(|status| status.code());
-                open_failure = match code {
-                    Some(0) => None,
-                    Some(20) => Some("重试打开状态窗口（窗口创建失败）"),
-                    Some(21) => Some("重试打开状态窗口（状态读取线程启动失败）"),
+                open_failure = match (status_window, code) {
+                    (_, Some(0)) => None,
+                    (StatusWindow::Gpui, Some(20)) => Some("重试打开状态窗口（窗口创建失败）"),
+                    (StatusWindow::Gpui, Some(21)) => {
+                        Some("重试打开状态窗口（状态读取线程启动失败）")
+                    }
                     _ => Some("重试打开状态窗口（进程异常退出）"),
                 };
                 if let Some(reason) = open_failure {
                     diagnostics::record(
                         &log,
-                        format_args!("Status window stopped: {reason} ({code:?})"),
+                        format_args!("Status window stopped: {window_name} {reason} ({code:?})"),
                     );
                 }
             }
@@ -441,7 +470,14 @@ pub(super) fn run(
             if opening {
                 duplicate_notice = false;
                 let _ = tray.set_tooltip(Some(session_tooltip(false)));
-                if ui_child.is_none() && window_image.is_file() {
+            }
+            if status_refreshed || opening || ui_index == Some(wake) {
+                let available = window_image.is_file();
+                if window_available && !available {
+                    log_missing_window();
+                }
+                window_available = available;
+                if opening && ui_child.is_none() && available {
                     match status_window::open(&window_image, &job) {
                         Ok(child) => {
                             ui_child = child;
@@ -452,20 +488,14 @@ pub(super) fn run(
                             diagnostics::record(
                                 &log,
                                 format_args!(
-                                    "Cannot open sibling cyberspine-ui-preview.exe ({})",
+                                    "Cannot open sibling {window_name} ({})",
                                     error.kind()
                                 ),
                             );
                         }
                     }
                 }
-            }
-            if status_refreshed || opening || ui_index == Some(wake) {
-                let available = window_image.is_file();
-                let mut entry = crate::open_status_window_entry(available);
-                if available && let Some(reason) = open_failure {
-                    entry.label = reason;
-                }
+                let entry = status_entry(available, open_failure);
                 if entry != shown_open {
                     open_item.set_text(entry.label);
                     open_item.set_enabled(entry.enabled());
