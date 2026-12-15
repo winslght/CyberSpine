@@ -81,7 +81,6 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int DialogueNative(byte* input, uint length, byte* output, uint capacity);
 
-    internal static unsafe string Decide(string id, ReviewDecision decision)
     internal static unsafe ReviewDecisionReply Decide(string id, ReviewDecision decision, ulong window)
     {
         if (!UInt128.TryParse(id, out var proposalId))
