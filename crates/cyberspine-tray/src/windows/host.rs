@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cyberspine_ipc::today::TodayStatus;
 use cyberspine_ipc::{
     ControlRejectReason, ControlReply, ControlRequest, ControlState, ControlStatus,
     DraftAbsenceReason, PendingProposalCountBucket, ResidentState, Role,
@@ -35,7 +34,7 @@ use windows_sys::Win32::{
 use crate::{
     PendingConfirmations, ResidentStatusSnapshot,
     autostart::{MenuState as AutostartMenu, RunEntry},
-    host::{HostIcon, HostView, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
+    host::{HostIcon, LaunchAvailability, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
 };
@@ -79,7 +78,7 @@ pub(super) fn run(
         );
     }
     let start = || {
-        let resident_log = diagnostics::open("resident.log").map_err(|error| {
+        let resident_log = diagnostics::open(diagnostics::RESIDENT_LOG).map_err(|error| {
             diagnostics::record(
                 &log,
                 format_args!("Cannot open resident.log ({})", error.kind()),
@@ -106,7 +105,6 @@ pub(super) fn run(
             control: None,
         },
         None,
-        TodayStatus::default(),
     )));
     let now = Instant::now();
     let initial_read = latest.lock().unwrap().0;
@@ -114,10 +112,6 @@ pub(super) fn run(
     let (control_label, request) = initial_read.control_entry(now);
     let displayed_request = Arc::new(Mutex::new(request));
     let [_, open, quit] = initial.entries(window_image.is_file());
-    let initial_info = initial_read.info_lines(now, TodayStatus::default());
-    let info_items = initial_info
-        .each_ref()
-        .map(|line| MenuItem::new(line, false, None));
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
     let control_item = MenuItem::new(control_label, false, None);
@@ -132,19 +126,18 @@ pub(super) fn run(
     let (autostart_label, click) = autostart.row();
     let autostart_item = MenuItem::new(autostart_label, true, None);
     let displayed_autostart_click = Arc::new(Mutex::new(click));
-    let provider_item = MenuItem::new(deepseek, false, None);
     let menu = Menu::with_items(&[
-        &info_items[0],
-        &info_items[1],
-        &info_items[2],
-        &provider_item,
         &control_item,
         &launch_item,
         &autostart_item,
         &open_item,
         &quit_item,
     ])?;
-    let tray = create_icon(status_icon(initial.icon)?, &tooltip(initial), menu)?;
+    let tray = create_icon(
+        status_icon(initial.icon)?,
+        session_tooltip(false),
+        menu.clone(),
+    )?;
 
     let refreshed = Arc::new(event()?);
     let quit = Arc::new(event()?);
@@ -174,7 +167,7 @@ pub(super) fn run(
                     notice = command_notice(request, reply);
                 }
                 let started_at = Instant::now();
-                let (evidence, control, today) = read_status(&image);
+                let (evidence, control) = read_status(&image);
                 let control_state = control.map(|status| status.state);
                 if last_control != control_state {
                     diagnostics::record(
@@ -197,7 +190,6 @@ pub(super) fn run(
                         control,
                     },
                     notice,
-                    today,
                 );
                 signal(&refreshed);
                 let interval =
@@ -287,19 +279,19 @@ pub(super) fn run(
     launch.start(start);
     let mut startup_at = Instant::now();
     let mut timeout_reported = false;
-    let run_loop = || -> Result<()> {
+    let mut run_loop = || -> Result<()> {
         let mut shown = Some(initial);
         let mut attempted = initial;
         let mut status_refreshed = false;
         let mut open_failure = None;
         let mut shown_open = open;
-        let mut shown_control = (control_label, request);
+        let mut shown_control = ((control_label, request), None);
         let mut shown_launch = initial_launch;
-        let mut shown_info = initial_info;
+        let mut launch_visible = true;
         let mut duplicate_notice = false;
         let mut ui_child: Option<Child> = None;
         loop {
-            let (read, notice, today) = *latest.lock().unwrap();
+            let (read, notice) = *latest.lock().unwrap();
             let now = Instant::now();
             let desired = read.view_at(now);
             let availability = read.launch_availability(now);
@@ -318,30 +310,30 @@ pub(super) fn run(
             } else {
                 launch.entry(availability)
             };
+            let show_launch = availability != LaunchAvailability::Connected;
+            if launch_visible != show_launch {
+                if show_launch {
+                    menu.insert(&launch_item, 1)?;
+                } else {
+                    menu.remove(&launch_item)?;
+                }
+                launch_visible = show_launch;
+            }
             if shown_launch != launch_entry {
                 launch_item.set_text(launch_entry.0);
                 launch_item.set_enabled(launch_entry.1);
                 shown_launch = launch_entry;
             }
             let entry = read.control_entry(now);
-            if shown_control != entry {
-                control_item.set_text(entry.0);
+            if shown_control != (entry, notice) {
+                let label = notice.map_or_else(
+                    || entry.0.to_owned(),
+                    |notice| format!("{}（{notice}）", entry.0),
+                );
+                control_item.set_text(label);
                 control_item.set_enabled(entry.1.is_some());
                 *displayed_request.lock().unwrap() = entry.1;
-                shown_control = entry;
-            }
-            let mut info = read.info_lines(now, today);
-            if let Some(notice) = notice.filter(|_| desired.icon != HostIcon::Unavailable) {
-                info[2].push_str(&format!(" · {notice}"));
-            }
-            if duplicate_notice {
-                info[2].push_str(" · CyberSpine 已运行");
-            }
-            for ((item, previous), next) in info_items.iter().zip(&mut shown_info).zip(info) {
-                if *previous != next {
-                    item.set_text(&next);
-                    *previous = next;
-                }
+                shown_control = (entry, notice);
             }
             if Some(desired) != shown && (status_refreshed || desired != attempted) {
                 attempted = desired;
@@ -349,7 +341,7 @@ pub(super) fn run(
                 // read, while tray-icon handles re-registration on TaskbarCreated.
                 shown = (tray.set_icon(Some(status_icon(desired.icon)?)).is_ok()
                     && tray
-                        .set_tooltip(Some(session_tooltip(desired, duplicate_notice)))
+                        .set_tooltip(Some(session_tooltip(duplicate_notice)))
                         .is_ok())
                 .then_some(desired);
             }
@@ -405,7 +397,7 @@ pub(super) fn run(
             }
             if wake == WAIT_OBJECT_0 + 5 {
                 duplicate_notice = true;
-                let _ = tray.set_tooltip(Some(session_tooltip(desired, true)));
+                let _ = tray.set_tooltip(Some(session_tooltip(true)));
                 diagnostics::record(&log, format_args!("Duplicate launch; existing tray kept"));
             }
             if resident_index == Some(wake) {
@@ -448,7 +440,7 @@ pub(super) fn run(
             }
             if opening {
                 duplicate_notice = false;
-                let _ = tray.set_tooltip(Some(session_tooltip(desired, false)));
+                let _ = tray.set_tooltip(Some(session_tooltip(false)));
                 if ui_child.is_none() && window_image.is_file() {
                     match status_window::open(&window_image, &job) {
                         Ok(child) => {
@@ -553,30 +545,13 @@ fn connect(image: &Path) -> io::Result<Client> {
     Ok(Client::open_pipe(Role::Ui, token, verify).with_frame_timeout(Duration::from_secs(1)))
 }
 
-fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>, TodayStatus) {
+fn read_status(image: &Path) -> (StatusEvidence, Option<ControlStatus>) {
     use ResidentStatusSnapshot as Snapshot;
     use StatusEvidence as Evidence;
 
     let Ok(client) = connect(image) else {
-        return (
-            Evidence::Snapshot(Snapshot::Disconnected),
-            None,
-            TodayStatus::default(),
-        );
+        return (Evidence::Snapshot(Snapshot::Disconnected), None);
     };
-    let (evidence, control) = read_resident_status(&client);
-    let today = if matches!(evidence, Evidence::Snapshot(Snapshot::Disconnected)) {
-        TodayStatus::default()
-    } else {
-        client.today_status().unwrap_or_default()
-    };
-    (evidence, control, today)
-}
-
-fn read_resident_status(client: &Client) -> (StatusEvidence, Option<ControlStatus>) {
-    use ResidentStatusSnapshot as Snapshot;
-    use StatusEvidence as Evidence;
-
     if let Some(status) = client.ui_resident_status_with_control() {
         return status_evidence(status);
     }
@@ -650,20 +625,17 @@ pub(super) fn duplicate_event() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn session_tooltip(view: HostView, duplicate: bool) -> String {
+fn session_tooltip(duplicate: bool) -> &'static str {
     if duplicate {
-        return "CyberSpine 已运行 · 在托盘菜单打开状态窗口".into();
+        "CyberSpine 已运行 · 在托盘菜单打开状态窗口"
+    } else {
+        "CyberSpine · 右键打开菜单"
     }
-    tooltip(view)
 }
 
 pub(super) fn signal(event: &OwnedHandle) {
     // SAFETY: the event handle is owned for the duration of the call.
     unsafe { SetEvent(event.as_raw_handle()) };
-}
-
-fn tooltip(view: HostView) -> String {
-    format!("CyberSpine · {}", view.label)
 }
 
 fn status_icon(state: HostIcon) -> Result<Icon> {

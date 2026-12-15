@@ -1,6 +1,5 @@
 use cyberspine_ipc::{
     ControlRequest, ControlState, ControlStatus, ControlTarget, PerceptionFreshness,
-    today::{TodayStatus, duration_text},
 };
 use std::time::{Duration, Instant};
 
@@ -8,6 +7,26 @@ use crate::{
     MenuEntry, ResidentStatusSnapshot, TrayIntent, TrayMenu, TrayStatus, open_status_window_entry,
     status::{DraftBucket, HeartbeatBucket, ResidentBucket},
 };
+
+/// Describe the authenticated recording control and bind its displayed revision.
+pub fn recording_row(control: Option<ControlStatus>) -> (&'static str, Option<ControlRequest>) {
+    let Some(control) = control else {
+        return ("重读记录状态（暂时读不到）", None);
+    };
+    let (label, target) = match control.state {
+        ControlState::Running => ("暂停记录", ControlTarget::PauseFull),
+        ControlState::Paused => ("恢复记录", ControlTarget::Resume),
+        ControlState::Pausing => return ("暂停处理中", None),
+        ControlState::Unavailable => return ("重读记录状态（暂停控制不可用）", None),
+    };
+    (
+        label,
+        Some(ControlRequest {
+            target,
+            revision: control.revision,
+        }),
+    )
+}
 
 const MAX_AGE: Duration = Duration::from_secs(10);
 
@@ -80,52 +99,6 @@ impl StatusRead {
         }
     }
 
-    pub(super) fn info_lines(self, now: Instant, today: TodayStatus) -> [String; 3] {
-        let fresh = self.expires_at().is_some_and(|expires| now < expires);
-        let today = if fresh { today } else { TodayStatus::default() };
-        let state = if !fresh {
-            "暂无"
-        } else if let Some(control) = self.control {
-            match control.state {
-                ControlState::Running => "运行中",
-                ControlState::Paused => "已暂停",
-                ControlState::Pausing => "正在暂停",
-                ControlState::Unavailable => "暂无",
-            }
-        } else {
-            match self.evidence {
-                StatusEvidence::Snapshot(ResidentStatusSnapshot::Current {
-                    resident: ResidentBucket::Running,
-                    ..
-                }) => "运行中",
-                StatusEvidence::Snapshot(ResidentStatusSnapshot::Current {
-                    resident: ResidentBucket::Paused,
-                    ..
-                }) => "已暂停",
-                _ => "暂无",
-            }
-        };
-        [
-            today.focus.map_or_else(
-                || "今日专注 暂无 · 最长一段 暂无".into(),
-                |focus| {
-                    format!(
-                        "今日专注 {} · 最长一段 {}",
-                        duration_text(focus.total_ms),
-                        duration_text(focus.longest_ms),
-                    )
-                },
-            ),
-            format!(
-                "最近判断 · {}",
-                today
-                    .latest_judgement
-                    .map_or("暂无", |judgement| judgement.sentence())
-            ),
-            format!("状态 · {state}"),
-        ]
-    }
-
     pub(super) fn control_entry(self, now: Instant) -> (&'static str, Option<ControlRequest>) {
         if self.expires_at().is_some_and(|expires| now >= expires) {
             return ("暂停/恢复记录（后台程序状态已过期）", None);
@@ -142,19 +115,10 @@ impl StatusRead {
             };
             return (label, None);
         };
-        let (label, target) = match control.state {
-            ControlState::Running => ("暂停记录", ControlTarget::PauseFull),
-            ControlState::Paused => ("恢复记录", ControlTarget::Resume),
-            ControlState::Pausing => return ("暂停处理中", None),
-            ControlState::Unavailable => return ("暂停/恢复记录（控制不可用）", None),
-        };
-        (
-            label,
-            Some(ControlRequest {
-                target,
-                revision: control.revision,
-            }),
-        )
+        if control.state == ControlState::Unavailable {
+            return ("暂停/恢复记录（控制不可用）", None);
+        }
+        recording_row(Some(control))
     }
 
     pub(super) fn launch_availability(self, now: Instant) -> LaunchAvailability {
@@ -321,49 +285,40 @@ mod tests {
     use cyberspine_ipc::ControlRevision;
 
     #[test]
-    fn menu_keeps_missing_and_expired_values_honest() {
-        use cyberspine_ipc::today::TodayFocus;
-
-        let now = Instant::now();
-        let mut read = StatusRead {
-            started_at: now,
-            evidence: StatusEvidence::Snapshot(current(
-                ResidentBucket::Running,
-                HeartbeatBucket::Fresh,
-            )),
-            control: None,
-        };
-        let missing = [
-            "今日专注 暂无 · 最长一段 暂无",
-            "最近判断 · 暂无",
-            "状态 · 运行中",
-        ];
-        assert_eq!(read.info_lines(now, TodayStatus::default()), missing);
-
-        read.control = Some(ControlStatus {
-            revision: ControlRevision::new_instance().unwrap(),
-            state: ControlState::Paused,
-            heartbeat: PerceptionFreshness::Unknown,
-        });
-        let today = TodayStatus {
-            focus: Some(TodayFocus {
-                total_ms: 8_100_000,
-                longest_ms: 2_880_000,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            read.info_lines(now, today),
-            [
-                "今日专注 2小时15分 · 最长一段 48分",
-                "最近判断 · 暂无",
-                "状态 · 已暂停",
-            ]
-        );
-        assert_eq!(
-            read.info_lines(now + MAX_AGE, today),
-            [missing[0], missing[1], "状态 · 暂无"]
-        );
+    fn recording_row_requires_current_control_and_binds_the_displayed_revision() {
+        let revision = ControlRevision::new_instance().unwrap();
+        assert_eq!(recording_row(None), ("重读记录状态（暂时读不到）", None));
+        for (state, label, target) in [
+            (
+                ControlState::Running,
+                "暂停记录",
+                Some(ControlTarget::PauseFull),
+            ),
+            (
+                ControlState::Paused,
+                "恢复记录",
+                Some(ControlTarget::Resume),
+            ),
+            (ControlState::Pausing, "暂停处理中", None),
+            (
+                ControlState::Unavailable,
+                "重读记录状态（暂停控制不可用）",
+                None,
+            ),
+        ] {
+            let control = ControlStatus {
+                state,
+                revision,
+                heartbeat: PerceptionFreshness::Unknown,
+            };
+            assert_eq!(
+                recording_row(Some(control)),
+                (
+                    label,
+                    target.map(|target| ControlRequest { target, revision })
+                )
+            );
+        }
     }
 
     fn current(resident: ResidentBucket, heartbeat: HeartbeatBucket) -> ResidentStatusSnapshot {

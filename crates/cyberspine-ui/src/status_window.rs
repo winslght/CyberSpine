@@ -170,8 +170,8 @@ impl StatusWindowSource {
                 } else {
                     let types = summary
                         .controls
-                        .iter()
-                        .map(|(kind, count)| format!("{} {count}", kind.label()))
+                        .keys()
+                        .map(|kind| kind.label())
                         .collect::<Vec<_>>()
                         .join(" · ");
                     lines.push(types);
@@ -353,7 +353,7 @@ mod tests {
         let observed = input(ScreenStatus::Observed { at_ms: 1, summary });
         assert_eq!(
             observed.screen_lines(now),
-            ["sample.exe · Sample window", "文本 1", "Visible label"]
+            ["sample.exe · Sample window", "文本", "Visible label"]
         );
         assert_eq!(
             observed.screen_lines(now + STATUS_FRESHNESS_WINDOW),

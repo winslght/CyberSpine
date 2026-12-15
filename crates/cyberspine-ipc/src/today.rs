@@ -108,28 +108,9 @@ pub fn duration_text(ms: u64) -> String {
 
 pub fn activity_lines(activity: TodayActivity) -> Vec<String> {
     if activity.recent.is_empty() {
-        return vec!["今天还没有记录，切换几个应用再回来看看。".into()];
+        return vec!["暂时没有今天的时段记录。".into()];
     }
-    let mut lines = Vec::new();
-    if let Some(focus) = activity.focus {
-        lines.push(format!(
-            "今日专注 {} · 最长一段 {}",
-            duration_text(focus.total_ms),
-            duration_text(focus.longest_ms)
-        ));
-        lines.extend(
-            activity
-                .apps
-                .into_iter()
-                .map(|app| format!("{} · {}", app.app, duration_text(app.duration_ms))),
-        );
-        if activity.more_apps {
-            lines.push("这里只显示使用时间最长的 64 个应用。".into());
-        }
-    } else {
-        lines.push("今天还没有应用使用记录。".into());
-    }
-    lines.push("最近时段（北京时间）".into());
+    let mut lines = vec!["最近记录的时段（北京时间）".into()];
     lines.extend(activity.recent.into_iter().map(|segment| {
         format!(
             "{} · {} · {}",
@@ -169,6 +150,22 @@ mod tests {
     }
 
     #[test]
+    fn missing_desktop_extensions_do_not_invent_a_timeline_or_control_state() {
+        let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+        let reads = agent.provider();
+        let (server, client) = pair(Role::Ui).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&reads).unwrap());
+            assert!(client.today_activity().is_none());
+        });
+        let (server, client) = pair(Role::Ui).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&reads).unwrap());
+            assert!(client.control_status().is_none());
+        });
+    }
+
+    #[test]
     fn authenticated_status_and_timeline_share_evidence_and_keep_gaps() {
         let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
         let reads = agent.provider();
@@ -203,7 +200,7 @@ mod tests {
         );
         assert_eq!(
             activity_lines(TodayActivity::default()),
-            ["今天还没有记录，切换几个应用再回来看看。"]
+            ["暂时没有今天的时段记录。"]
         );
     }
 }

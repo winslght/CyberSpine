@@ -30,7 +30,7 @@ fn startup_command(tray: &str, launcher: &str) -> Option<String> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Status {
+pub enum Status {
     Enabled,
     Disabled,
     Mismatch,
@@ -48,7 +48,7 @@ fn status(registration: &impl Registration) -> Result<Status, &'static str> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Change {
+pub enum Change {
     Enable,
     Disable,
     Repair,
@@ -80,13 +80,13 @@ impl Change {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Click {
+pub enum Click {
     Change(Change),
     Refresh,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MenuState {
+pub enum MenuState {
     Observed(Status),
     Unavailable(&'static str),
     Retry(Change, &'static str),
@@ -113,7 +113,7 @@ impl MenuState {
         }
     }
 
-    pub(crate) fn row(self) -> (String, Click) {
+    pub fn row(self) -> (String, Click) {
         let (label, change) = match self {
             Self::Observed(Status::Enabled) => ("开机自启：已启用（点击关闭）", Change::Disable),
             Self::Observed(Status::Disabled) => ("开机自启：未启用（点击启用）", Change::Enable),

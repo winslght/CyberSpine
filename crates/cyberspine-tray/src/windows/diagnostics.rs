@@ -3,21 +3,26 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
-    ptr::null_mut,
+    ptr::{null, null_mut},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use windows_sys::{
     Win32::{
-        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle,
+        },
         System::Com::CoTaskMemFree,
         UI::{
-            Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, ShellExecuteW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL},
         },
     },
     w,
@@ -48,6 +53,14 @@ fn local_app_data() -> io::Result<PathBuf> {
     Ok(base)
 }
 
+pub(super) const RESIDENT_LOG: &str = "resident.log";
+
+fn log_paths() -> io::Result<(PathBuf, PathBuf)> {
+    let root = local_app_data()?.join("CyberSpine");
+    let logs = root.join("logs");
+    Ok((root, logs))
+}
+
 fn create_local_dir(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
         Ok(()) => {}
@@ -62,9 +75,8 @@ fn create_local_dir(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn open(name: &str) -> io::Result<File> {
-    let root = local_app_data()?.join("CyberSpine");
+    let (root, logs) = log_paths()?;
     create_local_dir(&root)?;
-    let logs = root.join("logs");
     create_local_dir(&logs)?;
     let log = OpenOptions::new()
         .create(true)
@@ -76,6 +88,65 @@ pub(super) fn open(name: &str) -> io::Result<File> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(log)
+}
+
+// Keep both directories open without delete sharing until the fixed file is
+// opened. This prevents a directory swap between validation and the open.
+fn pin_directory(path: &Path) -> io::Result<File> {
+    let dir = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(dir)
+}
+
+pub(super) fn open_resident_log() -> io::Result<File> {
+    let (root, logs) = log_paths()?;
+    let _root = pin_directory(&root)?;
+    let _logs = pin_directory(&logs)?;
+    let log = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(logs.join(RESIDENT_LOG))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is live and the information structure is writable.
+    if unsafe { GetFileInformationByHandle(log.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !log.metadata()?.is_file()
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(log)
+}
+
+pub(super) fn open_log_directory() -> io::Result<()> {
+    let (root, logs) = log_paths()?;
+    let _root = pin_directory(&root)?;
+    let _logs = pin_directory(&logs)?;
+    let path: Vec<_> = logs.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the operation and absolute directory are NUL-terminated.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(io::Error::other("Windows could not open the log directory"));
+    }
+    Ok(())
 }
 
 fn append(mut log: &File, message: std::fmt::Arguments<'_>) -> io::Result<()> {
