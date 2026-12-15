@@ -52,9 +52,9 @@ function Assert-Package([string]$Directory) {
             throw "Expected a file in the package: $file"
         }
     }
-    foreach ($directory in @('tools', 'tools/gate2-acceptance')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $Directory $directory) -PathType Container)) {
-            throw "Expected a directory in the package: $directory"
+    foreach ($subdir in @('tools', 'tools/gate2-acceptance')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Directory $subdir) -PathType Container)) {
+            throw "Expected a directory in the package: $subdir"
         }
     }
     $lines = @(Get-Content -LiteralPath (Join-Path $Directory 'VERSION.txt'))
