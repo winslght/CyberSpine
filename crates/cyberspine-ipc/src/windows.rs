@@ -154,6 +154,7 @@ impl Server {
             control: None,
             review_feed: None,
             daily_focus: None,
+            today_activity: None,
             screen_status: None,
             situation: None,
             escalation_draft: None,

@@ -279,48 +279,48 @@ mod tests {
     fn resident_snapshot_projects_sensing_quiet_drafts_and_review_evidence() {
         use PendingConfirmations as Reviews;
         for (draft, pending_reviews, summary, tooltip, pending_label) in [
-            (DraftBucket::Unknown, None, "感知中", "感知中", None),
+            (DraftBucket::Unknown, None, "运行中", "运行中", None),
             (
                 DraftBucket::Unreadable,
                 Some(Reviews::None),
-                "感知中",
-                "感知中",
+                "运行中",
+                "运行中",
                 None,
             ),
-            (DraftBucket::None, None, "感知中", "感知中", None),
+            (DraftBucket::None, None, "运行中", "运行中", None),
             (
                 DraftBucket::None,
                 Some(Reviews::None),
-                "感知中 · 无待看草案",
-                "感知中 · 无待看草案",
+                "运行中 · 暂无情况说明",
+                "运行中 · 暂无情况说明",
                 None,
             ),
             (
                 DraftBucket::Expired,
                 Some(Reviews::None),
-                "感知中 · 无待看草案",
-                "感知中 · 无待看草案",
+                "运行中 · 暂无情况说明",
+                "运行中 · 暂无情况说明",
                 None,
             ),
             (
                 DraftBucket::Present,
                 None,
-                "感知中 · 有待看草案",
-                "感知中 · 有待看草案",
+                "运行中 · 有情况说明",
+                "运行中 · 有情况说明",
                 None,
             ),
             (
                 DraftBucket::Present,
                 Some(Reviews::One),
-                "感知中 · 有待看草案",
-                "感知中 · 有待确认",
+                "运行中 · 有情况说明",
+                "运行中 · 有待确认",
                 Some("待确认 1 项"),
             ),
             (
                 DraftBucket::None,
                 Some(Reviews::TwoOrMore),
-                "感知中",
-                "感知中 · 有待确认",
+                "运行中",
+                "运行中 · 有待确认",
                 Some("待确认 2 项以上"),
             ),
         ] {
@@ -363,16 +363,16 @@ mod tests {
                 HeartbeatBucket::Fresh
             ))
             .tooltip_text(),
-            "感知中 · 有待确认"
+            "运行中 · 有待确认"
         );
         for (snapshot, tooltip, label) in [
             (
                 Snapshot::Disconnected,
-                "常驻不可用 · 未连接",
-                "常驻不可用 · 未连接",
+                "后台暂不可用 · 未连接",
+                "后台暂不可用 · 未连接",
             ),
             (Snapshot::Stale, "状态已过期", "状态已过期"),
-            (Snapshot::Unknown, "感知状态未知", "状态未知"),
+            (Snapshot::Unknown, "暂无记录状态", "状态未知"),
             (
                 current(ResidentBucket::Running, HeartbeatBucket::Stale),
                 "状态已过期",
@@ -380,18 +380,18 @@ mod tests {
             ),
             (
                 current(ResidentBucket::Running, HeartbeatBucket::Unknown),
-                "感知状态未知",
+                "暂无记录状态",
                 "状态未知",
             ),
             (
                 current(ResidentBucket::Unknown, HeartbeatBucket::Fresh),
-                "感知状态未知",
+                "暂无记录状态",
                 "状态未知",
             ),
             (
                 current(ResidentBucket::NotStarted, HeartbeatBucket::Fresh),
-                "常驻服务未启动",
-                "常驻服务未启动",
+                "后台程序未启动",
+                "后台程序未启动",
             ),
         ] {
             let menu = TrayMenu::from_resident_status(snapshot);
@@ -415,7 +415,7 @@ mod tests {
             draft: DraftBucket::Present,
             pending_reviews: Some(PendingConfirmations::One),
         });
-        assert_eq!(menu.tooltip_text(), "感知已暂停");
+        assert_eq!(menu.tooltip_text(), "已暂停");
         assert_eq!(
             menu.entries().take(3).collect::<Vec<_>>(),
             [
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn snapshot_tooltips_prioritize_connection_and_sensing() {
-        assert_eq!(TrayMenu::default().tooltip_text(), "感知状态未知");
+        assert_eq!(TrayMenu::default().tooltip_text(), "暂无记录状态");
         for pending in [
             PendingConfirmations::None,
             PendingConfirmations::One,
@@ -436,16 +436,16 @@ mod tests {
             PendingConfirmations::TenOrMore,
         ] {
             let running = if pending == PendingConfirmations::None {
-                "感知中"
+                "运行中"
             } else {
-                "感知中 · 有待确认"
+                "运行中 · 有待确认"
             };
             for (status, expected) in [
                 (TrayStatus::Running, running),
-                (TrayStatus::Paused, "感知已暂停"),
+                (TrayStatus::Paused, "已暂停"),
                 (TrayStatus::Stale, "状态已过期"),
-                (TrayStatus::Disconnected, "常驻不可用 · 未连接"),
-                (TrayStatus::Unknown, "感知状态未知"),
+                (TrayStatus::Disconnected, "后台暂不可用 · 未连接"),
+                (TrayStatus::Unknown, "暂无记录状态"),
             ] {
                 let tooltip = TrayMenu::new(status)
                     .with_pending_confirmations(pending)
@@ -475,7 +475,7 @@ mod tests {
             assert_eq!(
                 menu.entries().collect::<Vec<_>>(),
                 [
-                    MenuEntry::new("感知中", Some(true), TrayIntent::None),
+                    MenuEntry::new("运行中", Some(true), TrayIntent::None),
                     open_status_window_entry(available),
                     MenuEntry::new("退出", None, TrayIntent::Quit),
                 ]

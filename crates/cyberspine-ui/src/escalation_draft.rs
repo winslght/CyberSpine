@@ -31,9 +31,9 @@ impl EscalationDraftSummary {
 
         match (self.category, self.reason, self.duration) {
             (Escalate, OfflineSustained, UnderOneMinute) => {
-                "网络已持续断开，本地已备好情况说明草案。"
+                "网络已断开一段时间，已准备一份情况说明。"
             }
-            (Escalate, OfflineSustained, OneMinuteOrMore) => "已离线较久，本地已备好情况说明草案。",
+            (Escalate, OfflineSustained, OneMinuteOrMore) => "已离线较久，已准备一份情况说明。",
         }
     }
 }

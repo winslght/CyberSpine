@@ -54,9 +54,9 @@ impl ReceiptAudit {
         })
     }
 
-    pub(super) fn write_judgement(&mut self, round: JudgementRound) -> Result<(), Error> {
+    pub(super) fn write_judgement(&mut self, round: &JudgementRound) -> Result<(), Error> {
         let unavailable = |_| Error::Unavailable;
-        let body = serde_json::to_string(&round).map_err(|_| Error::Unavailable)?;
+        let body = serde_json::to_string(round).map_err(|_| Error::Unavailable)?;
         let tx = self.connection.transaction().map_err(unavailable)?;
         tx.execute(
             "INSERT INTO judgement_rounds (round_id, round_json) VALUES (?1, ?2)

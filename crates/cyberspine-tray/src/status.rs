@@ -1,6 +1,6 @@
 //! Portable status for a tray icon, tooltip or menu row.
 
-const FRESH_DRAFT_LABEL: &str = "感知有更新 · 有待看草案";
+const FRESH_DRAFT_LABEL: &str = "记录有更新 · 有情况说明";
 
 pub(crate) enum TooltipState {
     NotStarted,
@@ -18,15 +18,15 @@ impl TooltipState {
     /// Returns a fixed, single-line tooltip of at most 16 UTF-16 code units.
     pub(crate) const fn text(self) -> &'static str {
         match self {
-            Self::NotStarted => "常驻服务未启动",
-            Self::Disconnected => "常驻不可用 · 未连接",
-            Self::Paused => "感知已暂停",
+            Self::NotStarted => "后台程序未启动",
+            Self::Disconnected => "后台暂不可用 · 未连接",
+            Self::Paused => "已暂停",
             Self::Stale => "状态已过期",
-            Self::Running => "感知中",
-            Self::PendingConfirmation => "感知中 · 有待确认",
-            Self::DraftPresent => "感知中 · 有待看草案",
-            Self::FreshQuiet => "感知中 · 无待看草案",
-            Self::Unknown => "感知状态未知",
+            Self::Running => "运行中",
+            Self::PendingConfirmation => "运行中 · 有待确认",
+            Self::DraftPresent => "运行中 · 有情况说明",
+            Self::FreshQuiet => "运行中 · 暂无情况说明",
+            Self::Unknown => "暂无记录状态",
         }
     }
 }
@@ -89,26 +89,26 @@ impl TrayStatusProjection {
         use TrayIconState as Icon;
 
         let (icon, label) = match (resident, heartbeat, draft) {
-            (Resident::NotStarted, _, _) => (Icon::NotStarted, "常驻服务未启动"),
-            (Resident::Paused, _, _) | (_, Heartbeat::Paused, _) => (Icon::Paused, "感知已暂停"),
-            (_, Heartbeat::Stale, _) => (Icon::Stale, "感知已有一段时间未更新"),
+            (Resident::NotStarted, _, _) => (Icon::NotStarted, "后台程序未启动"),
+            (Resident::Paused, _, _) | (_, Heartbeat::Paused, _) => (Icon::Paused, "已暂停"),
+            (_, Heartbeat::Stale, _) => (Icon::Stale, "记录已有一段时间未更新"),
             (Resident::Running, Heartbeat::Fresh, Draft::Present) => {
                 (Icon::DraftPresent, FRESH_DRAFT_LABEL)
             }
-            (_, _, Draft::Present) => (Icon::DraftPresent, "感知状态未知 · 有待看草案"),
+            (_, _, Draft::Present) => (Icon::DraftPresent, "暂无记录状态 · 有情况说明"),
             (Resident::Running, Heartbeat::Fresh, Draft::None) => {
-                (Icon::FreshQuiet, "感知有更新 · 无待看草案")
+                (Icon::FreshQuiet, "记录有更新 · 暂无情况说明")
             }
             (Resident::Running, Heartbeat::Fresh, Draft::Expired) => {
-                (Icon::FreshQuiet, "感知有更新 · 草案已过期")
+                (Icon::FreshQuiet, "记录有更新 · 情况说明已过期")
             }
             (Resident::Running, Heartbeat::Fresh, Draft::Unreadable) => {
-                (Icon::Unknown, "感知有更新 · 草案暂不可读")
+                (Icon::Unknown, "记录有更新 · 暂时读不到情况说明")
             }
             (Resident::Running, Heartbeat::Fresh, Draft::Unknown) => {
-                (Icon::Unknown, "感知有更新 · 草案状态未知")
+                (Icon::Unknown, "记录有更新 · 情况说明状态未知")
             }
-            _ => (Icon::Unknown, "感知状态未知"),
+            _ => (Icon::Unknown, "暂无记录状态"),
         };
         Self { icon, label }
     }
@@ -145,42 +145,42 @@ mod tests {
                 Heartbeat::Paused,
                 Draft::Present,
                 Icon::NotStarted,
-                "常驻服务未启动",
+                "后台程序未启动",
             ),
             (
                 Resident::Paused,
                 Heartbeat::Stale,
                 Draft::Present,
                 Icon::Paused,
-                "感知已暂停",
+                "已暂停",
             ),
             (
                 Resident::Running,
                 Heartbeat::Stale,
                 Draft::Present,
                 Icon::Stale,
-                "感知已有一段时间未更新",
+                "记录已有一段时间未更新",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::Present,
                 Icon::DraftPresent,
-                "感知有更新 · 有待看草案",
+                "记录有更新 · 有情况说明",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::None,
                 Icon::FreshQuiet,
-                "感知有更新 · 无待看草案",
+                "记录有更新 · 暂无情况说明",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::Expired,
                 Icon::FreshQuiet,
-                "感知有更新 · 草案已过期",
+                "记录有更新 · 情况说明已过期",
             ),
         ] {
             assert_eq!(
@@ -199,49 +199,49 @@ mod tests {
                 Heartbeat::default(),
                 Draft::default(),
                 Icon::Unknown,
-                "感知状态未知",
+                "暂无记录状态",
             ),
             (
                 Resident::Unknown,
                 Heartbeat::Fresh,
                 Draft::None,
                 Icon::Unknown,
-                "感知状态未知",
+                "暂无记录状态",
             ),
             (
                 Resident::Running,
                 Heartbeat::Unknown,
                 Draft::None,
                 Icon::Unknown,
-                "感知状态未知",
+                "暂无记录状态",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::Unknown,
                 Icon::Unknown,
-                "感知有更新 · 草案状态未知",
+                "记录有更新 · 情况说明状态未知",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::Unreadable,
                 Icon::Unknown,
-                "感知有更新 · 草案暂不可读",
+                "记录有更新 · 暂时读不到情况说明",
             ),
             (
                 Resident::Running,
                 Heartbeat::Unknown,
                 Draft::Present,
                 Icon::DraftPresent,
-                "感知状态未知 · 有待看草案",
+                "暂无记录状态 · 有情况说明",
             ),
             (
                 Resident::Unknown,
                 Heartbeat::Fresh,
                 Draft::Present,
                 Icon::DraftPresent,
-                "感知状态未知 · 有待看草案",
+                "暂无记录状态 · 有情况说明",
             ),
         ] {
             assert_eq!(
@@ -267,19 +267,14 @@ mod tests {
                 Resident::NotStarted,
                 Heartbeat::Fresh,
                 Draft::Present,
-                "常驻服务未启动",
+                "后台程序未启动",
             ),
-            (
-                Resident::Paused,
-                Heartbeat::Stale,
-                Draft::Present,
-                "感知已暂停",
-            ),
+            (Resident::Paused, Heartbeat::Stale, Draft::Present, "已暂停"),
             (
                 Resident::Running,
                 Heartbeat::Paused,
                 Draft::Present,
-                "感知已暂停",
+                "已暂停",
             ),
             (
                 Resident::Running,
@@ -291,19 +286,19 @@ mod tests {
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::None,
-                "感知中 · 无待看草案",
+                "运行中 · 暂无情况说明",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::Expired,
-                "感知中 · 无待看草案",
+                "运行中 · 暂无情况说明",
             ),
             (
                 Resident::Running,
                 Heartbeat::Fresh,
                 Draft::Present,
-                "感知中 · 有待看草案",
+                "运行中 · 有情况说明",
             ),
         ] {
             let projection = TrayStatusProjection::project(heartbeat, draft, resident);
@@ -323,7 +318,7 @@ mod tests {
             (Resident::Running, Heartbeat::Fresh, Draft::Unknown),
         ] {
             let projection = TrayStatusProjection::project(heartbeat, draft, resident);
-            assert_eq!(projection.tooltip_text(), "感知状态未知");
+            assert_eq!(projection.tooltip_text(), "暂无记录状态");
         }
     }
 
@@ -333,7 +328,7 @@ mod tests {
             icon: Icon::DraftPresent,
             label: "Unrecognized projection label with extra detail",
         };
-        assert_eq!(projection.tooltip_text(), "感知状态未知");
+        assert_eq!(projection.tooltip_text(), "暂无记录状态");
     }
 
     #[test]

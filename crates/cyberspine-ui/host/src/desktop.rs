@@ -334,7 +334,7 @@ impl Render for StatusWindow {
             }))
             .children(cards);
         let receipts = match self.source.action_receipts(now) {
-            Some([]) => vec![text(tokens.typography.body, "暂无执行回执。")],
+            Some([]) => vec![text(tokens.typography.body, "暂无操作结果。")],
             Some(receipts) => receipts
                 .iter()
                 .map(|receipt| {
@@ -350,7 +350,7 @@ impl Render for StatusWindow {
                     )
                 })
                 .collect(),
-            None => vec![text(tokens.typography.body, "暂时无法读取执行回执。")],
+            None => vec![text(tokens.typography.body, "暂时无法读取操作结果。")],
         };
         let judgements = match self.source.judgements(now) {
             Some([]) => vec![text(tokens.typography.body, "暂无判断记录。")],
@@ -360,6 +360,7 @@ impl Render for StatusWindow {
                 .collect(),
             None => vec![text(tokens.typography.body, "暂时无法读取判断记录。")],
         };
+        let today = self.source.today_lines(now);
         let mut root = div()
             .id("status-window")
             .flex()
@@ -370,30 +371,19 @@ impl Render for StatusWindow {
             .gap(spacing[4])
             .font_family(tokens.typography.font_family)
             .text_color(color(tokens.colors.text_primary))
-            .child(render_resident(
-                resident,
-                self.source.situation(now).sentence(),
-                self.source.escalation_draft_line(now),
-                tokens,
-            ))
             .child(
                 card_surface(tokens)
-                    .id("daily-focus")
-                    .role(Role::Status)
-                    .child(text(
-                        tokens.typography.body,
-                        self.source.daily_focus(now).sentence(),
-                    )),
-            )
-            .child(
-                card_surface(tokens)
-                    .id("screen-summary")
-                    .child(text(tokens.typography.subtitle, "屏幕感知"))
+                    .id("today")
+                    .child(text(tokens.typography.subtitle, "今天"))
                     .children(
-                        self.source
-                            .screen_lines(now)
-                            .into_iter()
-                            .map(|line| text(tokens.typography.body, line)),
+                        today
+                            .iter()
+                            .map(|line| text(tokens.typography.body, line.clone())),
+                    )
+                    .children(
+                        today
+                            .is_empty()
+                            .then(|| text(tokens.typography.body, "暂时无法读取今天的记录。")),
                     ),
             )
             .child(
@@ -402,7 +392,48 @@ impl Render for StatusWindow {
                     .flex_col()
                     .gap(spacing[2])
                     .child(text(tokens.typography.subtitle, "最近判断"))
-                    .child(card_surface(tokens).children(judgements)),
+                    .children(
+                        self.source
+                            .judgements(now)
+                            .is_some_and(|rounds| !rounds.is_empty())
+                            .then(|| {
+                                text(
+                                    tokens.typography.body,
+                                    "当前的本地判断由 DeepSeek 提供首轮结果。",
+                                )
+                            }),
+                    )
+                    .children(
+                        judgements
+                            .into_iter()
+                            .map(|entry| card_surface(tokens).child(entry)),
+                    ),
+            )
+            .child(render_resident(
+                resident,
+                self.source.situation(now).sentence(),
+                self.source.escalation_draft_line(now),
+                tokens,
+            ))
+            .children(today.is_empty().then(|| {
+                card_surface(tokens)
+                    .id("daily-focus")
+                    .role(Role::Status)
+                    .child(text(
+                        tokens.typography.body,
+                        self.source.daily_focus(now).sentence(),
+                    ))
+            }))
+            .child(
+                card_surface(tokens)
+                    .id("screen-summary")
+                    .child(text(tokens.typography.subtitle, "屏幕摘要"))
+                    .children(
+                        self.source
+                            .screen_lines(now)
+                            .into_iter()
+                            .map(|line| text(tokens.typography.body, line)),
+                    ),
             )
             .child(confirmation)
             .child(
@@ -410,7 +441,7 @@ impl Render for StatusWindow {
                     .flex()
                     .flex_col()
                     .gap(spacing[2])
-                    .child(text(tokens.typography.subtitle, "最近执行回执"))
+                    .child(text(tokens.typography.subtitle, "最近操作结果"))
                     .child(card_surface(tokens).children(receipts)),
             );
         if self.opaque {

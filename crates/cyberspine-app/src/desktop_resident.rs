@@ -2,6 +2,7 @@ mod control;
 mod judgement;
 #[cfg(windows)]
 mod screen;
+mod today;
 mod top_brain;
 mod weekly_counts;
 
@@ -782,6 +783,22 @@ where
             .inspect_err(|_| eprintln!("Cannot open pending review ledger"))
             .ok()
     });
+    // A custom coarse-count directory may be redirected. Keep app names in
+    // the launcher's per-user local directory even in that configuration.
+    #[cfg(windows)]
+    let activity_root = crate::launcher::prepare_default_dirs(true)
+        .ok()
+        .map(|root| root.join(crate::launcher::DAILY_COUNTS));
+    #[cfg(not(windows))]
+    let activity_root = daily_counts_dir.clone();
+    let timeline = activity_root
+        .as_deref()
+        .filter(|root| selected.foreground || today::Timeline::exists(root))
+        .and_then(|root| today::Timeline::open(root, initial_clock).ok())
+        .map(Arc::new);
+    if selected.foreground && timeline.is_none() {
+        eprintln!("Cannot open desktop activity history");
+    }
     let start = Instant::now();
     let control = Arc::new(Control::new(host.clone(), start)?);
     let observe = || Some((clock()?, session()));
@@ -805,6 +822,10 @@ where
         weekly_counts.clone(),
     )
     .with_control_handler(control.clone());
+    let server = match &timeline {
+        Some(timeline) => server.with_today_activity_provider(timeline.clone()),
+        None => server,
+    };
     #[cfg(windows)]
     let mut screen = screen::ScreenRuntime::start(sense_screen);
     #[cfg(windows)]
@@ -829,11 +850,12 @@ where
                 while !stopping() && !listener.is_finished() {
                     #[cfg(windows)]
                     let mut screen_ticked = false;
+                    let mut activity_ticked = false;
                     let tick = runtime.prepare_tick(
                         &control,
                         || elapsed_ms(start),
                         clock,
-                        |host, detector, activity, now, tick, _revision, approved_judgement| {
+                        |host, detector, activity, now, tick, revision, approved_judgement| {
                             let session = if selected.foreground || selected.idle || sense_screen {
                                 session()
                             } else {
@@ -842,7 +864,7 @@ where
                             #[cfg(windows)]
                             {
                                 screen_ticked = true;
-                                screen.tick(now.unix_ms, session, _revision);
+                                screen.tick(now.unix_ms, session, revision);
                             }
                             let signals = CoarseSignals::poll(&permissions);
                             let poll = if judgement_approval.is_some() {
@@ -866,6 +888,18 @@ where
                                     activity,
                                 )?
                             };
+                            if selected.foreground && let Some(timeline) = &timeline {
+                                activity_ticked = true;
+                                let reading = match session {
+                                    Session::Locked => Some(today::Reading::Locked),
+                                    Session::Unlocked if !selected.idle || matches!(
+                                        poll.telemetry,
+                                        SituationTelemetry::Sample { context, .. } if context.activity == Activity::Active
+                                    ) => host.foreground_at(tick).map(today::Reading::App),
+                                    _ => None,
+                                };
+                                timeline.observe(now, tick, revision, reading);
+                            }
                             if let Some(root) = &daily_counts_dir {
                                 weekly_counts.refresh(root, now);
                             }
@@ -883,6 +917,9 @@ where
                     #[cfg(windows)]
                     if !screen_ticked {
                         screen.suspend();
+                    }
+                    if !activity_ticked && let (Some(timeline), Some(now)) = (&timeline, clock()) {
+                        timeline.interrupt(now);
                     }
                     if let Some((work, flight)) = tick {
                         match work {
@@ -903,6 +940,9 @@ where
         (poll_result, listener.join())
     });
     if let Some(now) = clock() {
+        if let Some(timeline) = &timeline {
+            timeline.interrupt(now);
+        }
         host.lock().map_err(|_| Error::Unavailable)?.stop(now);
     }
     poll_result?;
@@ -976,6 +1016,7 @@ impl DesktopLoop {
             return Ok(judgement::Round::prepare(
                 approval,
                 poll,
+                host.foreground_at(tick),
                 observed,
                 &mut reviews,
                 &mut gate,
@@ -2262,8 +2303,23 @@ mod tests {
                 }
                 assert_eq!([local_calls, top_calls], [1, usize::from(top.is_some())]);
                 assert_eq!(rounds.len(), 1);
-                let round = rounds[0];
+                let round = &rounds[0];
                 assert_eq!(round.at_ms, at(1_000).unix_ms);
+                let context = round.observations.as_ref().unwrap();
+                assert_eq!(context.app.as_deref(), Some("B.exe"));
+                assert_eq!(context.wifi_connected, Some(true));
+                assert_eq!(context.on_battery, Some(false));
+                let explanation = round.explanation("08:00");
+                assert!(explanation.contains("前台：B.exe，Wi-Fi 已连接，已接电源"));
+                assert!(explanation.contains(if top.is_some() {
+                    "已请它看看，因为本地判断建议再核对一步"
+                } else {
+                    "不用打扰，这次切换没有产生需要确认的建议。云端大脑：未询问"
+                }));
+                assert_eq!(
+                    explanation.contains("待确认建议：打开工作区"),
+                    top == Some(Ok(true))
+                );
                 assert_eq!(round.top_called, Some(top.is_some()));
                 assert_eq!(
                     round.local,
@@ -2647,10 +2703,10 @@ mod tests {
         }
     }
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let scratch = Self(std::env::temp_dir().join(format!(
                 "cyberspine-workspace-{}-{}",
                 std::process::id(),

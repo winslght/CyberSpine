@@ -431,11 +431,11 @@ fn dismissed_identity_stays_terminal_while_a_new_review_can_be_approved() {
 #[test]
 fn confirmed_dismissal_sends_once_and_only_ack_clears_the_review() {
     for (result, expected_label) in [
-        (DismissalStatus::Acknowledged, "已忽略，常驻服务已记录冷却"),
+        (DismissalStatus::Acknowledged, "已忽略，短时间内不会再提醒"),
         (DismissalStatus::Denied, "忽略请求被拒绝"),
         (
             DismissalStatus::Unavailable,
-            "忽略未生效，常驻服务暂无法处理",
+            "忽略未生效，后台程序暂无法处理",
         ),
         (DismissalStatus::NotDelivered, "未确认送达，未收到有效回复"),
     ] {

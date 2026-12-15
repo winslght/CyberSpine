@@ -142,18 +142,18 @@ impl ResidentStatusCard {
         let stale = connection == ConnectionStatus::Stale;
         let lines = match (connection, input) {
             (ConnectionStatus::Unavailable, _) => [
-                "常驻不可用 · 未收到回复，请确认常驻服务已启动",
-                "待审核请求 · 未连接，无法读取",
+                "后台暂不可用 · 未收到回复，请确认后台程序已启动",
+                "待确认建议 · 未连接，无法读取",
                 "最近活动 · 未连接，无法读取",
-                "感知 · 未连接，无法读取",
-                "草案 · 未连接，无法读取",
+                "记录 · 未连接，无法读取",
+                "情况说明 · 未连接，无法读取",
             ],
             (ConnectionStatus::Stale, _) => [
-                "常驻不可用 · 未收到新回复，上次状态已过期",
+                "后台暂不可用 · 未收到新回复，上次状态已过期",
                 if evidence.status {
-                    "待审核请求 · 上次计数已过期"
+                    "待确认建议 · 上次计数已过期"
                 } else {
-                    "待审核请求 · 无法读取"
+                    "待确认建议 · 无法读取"
                 },
                 if evidence.status {
                     "最近活动 · 上次状态已过期"
@@ -161,21 +161,21 @@ impl ResidentStatusCard {
                     "最近活动 · 无法读取"
                 },
                 if evidence.perception {
-                    "感知 · 上次心跳状态已过期"
+                    "记录 · 上次状态已过期"
                 } else {
-                    "感知 · 无法读取心跳状态"
+                    "记录 · 暂时读不到状态"
                 },
                 if evidence.draft {
-                    "草案 · 上次状态已过期"
+                    "情况说明 · 上次状态已过期"
                 } else {
-                    "草案 · 无法读取状态"
+                    "情况说明 · 无法读取状态"
                 },
             ],
             (ConnectionStatus::Connected, None) => [
                 "连接状态 · 已连接（运行状态暂不可用）",
-                "待审核请求 · 暂不可用",
+                "待确认建议 · 暂不可用",
                 "最近活动 · 暂不可用",
-                "感知 · 心跳状态暂不可用",
+                "记录 · 暂时读不到状态",
                 draft_line(DraftAbsenceReason::Unknown, has_draft_summary),
             ],
             (ConnectionStatus::Connected, Some(input)) => [
@@ -184,9 +184,9 @@ impl ResidentStatusCard {
                     ResidentState::Paused => "连接状态 · 已连接（已暂停）",
                 },
                 match input.pending_proposals {
-                    PendingProposalBucket::Zero => "待审核请求 · 无",
-                    PendingProposalBucket::One => "待审核请求 · 1 项",
-                    PendingProposalBucket::TwoOrMore => "待审核请求 · 2 项或以上",
+                    PendingProposalBucket::Zero => "待确认建议 · 无",
+                    PendingProposalBucket::One => "待确认建议 · 1 项",
+                    PendingProposalBucket::TwoOrMore => "待确认建议 · 2 项或以上",
                 },
                 match input.last_episode {
                     LastEpisodeKind::Fact => "最近活动 · 已记录观察结果",
@@ -197,9 +197,9 @@ impl ResidentStatusCard {
                     LastEpisodeKind::None => "最近活动 · 无记录",
                 },
                 match input.perception_freshness {
-                    PerceptionFreshness::Unknown => "感知 · 心跳状态暂不可用",
-                    PerceptionFreshness::Recent => "感知 · 最近有更新",
-                    PerceptionFreshness::Stale => "感知 · 心跳已过期，已有一段时间未更新",
+                    PerceptionFreshness::Unknown => "记录 · 暂时读不到状态",
+                    PerceptionFreshness::Recent => "记录 · 最近有更新",
+                    PerceptionFreshness::Stale => "记录 · 已有一段时间未更新",
                 },
                 draft_line(input.draft_absence_reason, has_draft_summary),
             ],
@@ -218,7 +218,7 @@ impl ResidentStatusCard {
         }
         let palette = FluentTokens::for_theme(theme).colors;
         Self {
-            title: "常驻服务状态",
+            title: "后台运行状态",
             lines,
             daily_counts_line,
             weekly_counts_line,
@@ -234,12 +234,12 @@ impl ResidentStatusCard {
 
 fn draft_line(reason: DraftAbsenceReason, has_summary: bool) -> &'static str {
     match reason {
-        DraftAbsenceReason::NoDraft => "草案 · 暂无草案",
-        DraftAbsenceReason::Expired => "草案 · 常驻服务报告草案已过期",
-        _ if has_summary => "草案 · 有草案",
-        DraftAbsenceReason::Present => "草案 · 有草案，摘要暂不可用",
-        DraftAbsenceReason::Unreadable => "草案 · 暂时读不到",
-        DraftAbsenceReason::Unknown => "草案 · 状态暂不可用",
+        DraftAbsenceReason::NoDraft => "情况说明 · 暂无",
+        DraftAbsenceReason::Expired => "情况说明 · 已过期",
+        _ if has_summary => "情况说明 · 已准备好",
+        DraftAbsenceReason::Present => "情况说明 · 已准备好，摘要暂不可用",
+        DraftAbsenceReason::Unreadable => "情况说明 · 暂时读不到",
+        DraftAbsenceReason::Unknown => "情况说明 · 状态暂不可用",
     }
 }
 
@@ -262,15 +262,15 @@ mod tests {
     fn default_card_reports_only_disconnected_and_unavailable_values() {
         for theme in [FluentTheme::Light, FluentTheme::Dark] {
             let card = ResidentStatusCard::project(None, theme);
-            assert_eq!(card.title, "常驻服务状态");
+            assert_eq!(card.title, "后台运行状态");
             assert_eq!(
                 card.lines,
                 [
-                    "常驻不可用 · 未收到回复，请确认常驻服务已启动",
-                    "待审核请求 · 未连接，无法读取",
+                    "后台暂不可用 · 未收到回复，请确认后台程序已启动",
+                    "待确认建议 · 未连接，无法读取",
                     "最近活动 · 未连接，无法读取",
-                    "感知 · 未连接，无法读取",
-                    "草案 · 未连接，无法读取",
+                    "记录 · 未连接，无法读取",
+                    "情况说明 · 未连接，无法读取",
                 ]
             );
             assert_eq!(card.daily_counts_line.kind, DailyFocusCountsKind::Unknown);
@@ -284,10 +284,10 @@ mod tests {
             ResidentStatusCard::project(Some(EMPTY), FluentTheme::Light).lines,
             [
                 "连接状态 · 已连接（运行中）",
-                "待审核请求 · 无",
+                "待确认建议 · 无",
                 "最近活动 · 无记录",
-                "感知 · 心跳状态暂不可用",
-                "草案 · 状态暂不可用",
+                "记录 · 暂时读不到状态",
+                "情况说明 · 状态暂不可用",
             ]
         );
     }
@@ -295,9 +295,9 @@ mod tests {
     #[test]
     fn paused_status_reports_each_pending_bucket() {
         for (pending_proposals, expected) in [
-            (PendingProposalBucket::Zero, "待审核请求 · 无"),
-            (PendingProposalBucket::One, "待审核请求 · 1 项"),
-            (PendingProposalBucket::TwoOrMore, "待审核请求 · 2 项或以上"),
+            (PendingProposalBucket::Zero, "待确认建议 · 无"),
+            (PendingProposalBucket::One, "待确认建议 · 1 项"),
+            (PendingProposalBucket::TwoOrMore, "待确认建议 · 2 项或以上"),
         ] {
             let input = ResidentStatusInput {
                 state: ResidentState::Paused,
@@ -334,11 +334,8 @@ mod tests {
     #[test]
     fn perception_line_uses_the_reported_bucket() {
         for (perception_freshness, expected) in [
-            (PerceptionFreshness::Recent, "感知 · 最近有更新"),
-            (
-                PerceptionFreshness::Stale,
-                "感知 · 心跳已过期，已有一段时间未更新",
-            ),
+            (PerceptionFreshness::Recent, "记录 · 最近有更新"),
+            (PerceptionFreshness::Stale, "记录 · 已有一段时间未更新"),
         ] {
             let input = ResidentStatusInput {
                 perception_freshness,
@@ -354,10 +351,13 @@ mod tests {
     #[test]
     fn draft_line_uses_the_reported_bucket() {
         for (draft_absence_reason, expected) in [
-            (DraftAbsenceReason::Present, "草案 · 有草案，摘要暂不可用"),
-            (DraftAbsenceReason::NoDraft, "草案 · 暂无草案"),
-            (DraftAbsenceReason::Expired, "草案 · 常驻服务报告草案已过期"),
-            (DraftAbsenceReason::Unreadable, "草案 · 暂时读不到"),
+            (
+                DraftAbsenceReason::Present,
+                "情况说明 · 已准备好，摘要暂不可用",
+            ),
+            (DraftAbsenceReason::NoDraft, "情况说明 · 暂无"),
+            (DraftAbsenceReason::Expired, "情况说明 · 已过期"),
+            (DraftAbsenceReason::Unreadable, "情况说明 · 暂时读不到"),
         ] {
             let input = ResidentStatusInput {
                 draft_absence_reason,
@@ -391,7 +391,7 @@ mod tests {
                     escalated: zero,
                 },
                 DailyFocusCountsKind::Recorded,
-                "今天记录到感知0轮、安静0次、升级0次。",
+                "今天判断0轮、不用打扰0次、需要再判断0次。",
             ),
         ] {
             let input = ResidentStatusInput {

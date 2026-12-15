@@ -12,7 +12,7 @@ use crate::situation::{SituationStatus, SituationView};
 
 use super::StatusWindowSource;
 
-const RESIDENT_UNAVAILABLE: &str = "常驻不可用，无法忽略待确认动作。";
+const RESIDENT_UNAVAILABLE: &str = "后台暂不可用，无法忽略待确认动作。";
 
 #[derive(Default)]
 pub struct ReviewInteraction {
@@ -131,15 +131,15 @@ impl ReviewInteraction {
         }
         if self.rejection {
             return self.result.map(|status| match status {
-                DismissalStatus::Acknowledged => "已拒绝，常驻服务已记录冷却。",
-                DismissalStatus::Denied => "常驻服务无法接受此次拒绝。",
-                DismissalStatus::Unavailable => "常驻服务暂时无法处理拒绝。",
+                DismissalStatus::Acknowledged => "已拒绝，短时间内不会再提醒。",
+                DismissalStatus::Denied => "后台程序无法接受此次拒绝。",
+                DismissalStatus::Unavailable => "后台程序暂时无法处理拒绝。",
                 DismissalStatus::NotDelivered => status.label_zh_cn(),
             });
         }
         self.result.map(|status| match status {
-            DismissalStatus::Acknowledged => "上次忽略已确认，常驻服务已记录冷却。",
-            DismissalStatus::Unavailable => "上次忽略未生效，常驻服务当时无法处理。",
+            DismissalStatus::Acknowledged => "上次忽略已确认，短时间内不会再提醒。",
+            DismissalStatus::Unavailable => "上次忽略未生效，后台程序当时无法处理。",
             status => status.label_zh_cn(),
         })
     }
@@ -154,16 +154,16 @@ impl ReviewInteraction {
             return Some(RESIDENT_UNAVAILABLE);
         }
         if self.in_flight.is_some() || self.approval_in_flight {
-            return Some("正在提交决定，请等待常驻服务回复。");
+            return Some("正在提交决定，请等待后台程序回复。");
         }
         if source.is_paused(now) {
-            return Some("常驻服务已暂停，暂时无法忽略。");
+            return Some("后台程序已暂停，暂时无法忽略。");
         }
         match card.dismissal() {
             Some(item) if self.can_submit(item, source, now) => None,
             Some(item) if self.acknowledged.contains(&item) => Some("此请求已忽略。"),
             Some(item) if self.unavailable_for == Some(item) => {
-                Some("常驻服务暂无法处理忽略，请等待刷新。")
+                Some("后台程序暂无法处理忽略，请等待刷新。")
             }
             Some(_) => Some("待确认列表已失效，请等待刷新。"),
             None => Some("无法识别此动作的类型，暂时无法忽略。"),
@@ -178,24 +178,24 @@ impl ReviewInteraction {
     ) -> &'static str {
         if source.connection(now) != ConnectionStatus::Connected {
             return if status == CardStatus::Stale {
-                "常驻不可用，待确认列表已过期，暂时无法忽略。"
+                "后台暂不可用，待确认列表已过期，暂时无法忽略。"
             } else {
                 RESIDENT_UNAVAILABLE
             };
         }
         match status {
             CardStatus::Unavailable if source.is_paused(now) => {
-                "常驻服务已暂停，暂时无法读取待确认列表。"
+                "后台程序已暂停，暂时无法读取待确认列表。"
             }
             CardStatus::Unavailable => "已连接，暂时无法读取待确认列表。",
             CardStatus::NoPending
                 if source.situation(now)
                     == SituationView::Current(SituationStatus::WatchDismissalCooldown) =>
             {
-                "暂无待确认动作。常驻服务报告提醒仍在冷却中。"
+                "暂无待确认动作。短时间内不会再提醒。"
             }
-            CardStatus::Dismissed if self.rejection => "此请求已拒绝，等待常驻服务刷新列表。",
-            CardStatus::Dismissed => "此请求已忽略，等待常驻服务刷新列表。",
+            CardStatus::Dismissed if self.rejection => "此请求已拒绝，等待列表更新。",
+            CardStatus::Dismissed => "此请求已忽略，等待列表更新。",
             status => status.label_zh_cn(),
         }
     }

@@ -208,9 +208,9 @@ pub enum DismissalStatus {
 impl DismissalStatus {
     pub fn label_zh_cn(self) -> &'static str {
         match self {
-            Self::Acknowledged => "已忽略，常驻服务已记录冷却",
+            Self::Acknowledged => "已忽略，短时间内不会再提醒",
             Self::Denied => "忽略请求被拒绝",
-            Self::Unavailable => "忽略未生效，常驻服务暂无法处理",
+            Self::Unavailable => "忽略未生效，后台程序暂无法处理",
             Self::NotDelivered => "未确认送达，未收到有效回复",
         }
     }

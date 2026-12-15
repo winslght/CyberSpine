@@ -1,5 +1,6 @@
 use cyberspine_ipc::{
     ControlRequest, ControlState, ControlStatus, ControlTarget, PerceptionFreshness,
+    today::{TodayStatus, duration_text},
 };
 use std::time::{Duration, Instant};
 
@@ -45,13 +46,13 @@ impl StatusRead {
                 ControlState::Pausing => {
                     return HostView {
                         icon: HostIcon::Connected,
-                        label: "正在暂停 · 等待在途请求退出",
+                        label: "正在暂停 · 等待正在处理的请求结束",
                     };
                 }
                 ControlState::Unavailable => {
                     return HostView {
                         icon: HostIcon::Connected,
-                        label: "常驻已连接 · 暂停控制不可用",
+                        label: "后台已连接 · 暂停控制不可用",
                     };
                 }
             };
@@ -74,32 +75,78 @@ impl StatusRead {
             StatusEvidence::Snapshot(snapshot) => HostView::from_snapshot(snapshot),
             StatusEvidence::Ready => HostView {
                 icon: HostIcon::Connected,
-                label: "常驻已连接 · 状态不可用",
+                label: "后台已连接 · 状态不可用",
             },
         }
     }
 
+    pub(super) fn info_lines(self, now: Instant, today: TodayStatus) -> [String; 3] {
+        let fresh = self.expires_at().is_some_and(|expires| now < expires);
+        let today = if fresh { today } else { TodayStatus::default() };
+        let state = if !fresh {
+            "暂无"
+        } else if let Some(control) = self.control {
+            match control.state {
+                ControlState::Running => "运行中",
+                ControlState::Paused => "已暂停",
+                ControlState::Pausing => "正在暂停",
+                ControlState::Unavailable => "暂无",
+            }
+        } else {
+            match self.evidence {
+                StatusEvidence::Snapshot(ResidentStatusSnapshot::Current {
+                    resident: ResidentBucket::Running,
+                    ..
+                }) => "运行中",
+                StatusEvidence::Snapshot(ResidentStatusSnapshot::Current {
+                    resident: ResidentBucket::Paused,
+                    ..
+                }) => "已暂停",
+                _ => "暂无",
+            }
+        };
+        [
+            today.focus.map_or_else(
+                || "今日专注 暂无 · 最长一段 暂无".into(),
+                |focus| {
+                    format!(
+                        "今日专注 {} · 最长一段 {}",
+                        duration_text(focus.total_ms),
+                        duration_text(focus.longest_ms),
+                    )
+                },
+            ),
+            format!(
+                "最近判断 · {}",
+                today
+                    .latest_judgement
+                    .map_or("暂无", |judgement| judgement.sentence())
+            ),
+            format!("状态 · {state}"),
+        ]
+    }
+
     pub(super) fn control_entry(self, now: Instant) -> (&'static str, Option<ControlRequest>) {
         if self.expires_at().is_some_and(|expires| now >= expires) {
-            return ("暂停/恢复感知（常驻状态已过期）", None);
+            return ("暂停/恢复记录（后台程序状态已过期）", None);
         }
         let Some(control) = self.control else {
             let label = match self.evidence {
                 StatusEvidence::Snapshot(ResidentStatusSnapshot::Disconnected) => {
-                    "暂停/恢复感知（常驻不可用）"
+                    "暂停/恢复记录（后台暂不可用）"
                 }
                 StatusEvidence::Snapshot(ResidentStatusSnapshot::Unknown) => {
-                    "暂停/恢复感知（等待常驻状态）"
+                    "暂停/恢复记录（等待后台程序状态）"
                 }
-                _ => "暂停/恢复感知（控制不可用）",
+                _ => "暂停/恢复记录（控制不可用）",
             };
             return (label, None);
         };
         let (label, target) = match control.state {
-            ControlState::Running => ("暂停感知", ControlTarget::PauseFull),
-            ControlState::Paused => ("恢复感知", ControlTarget::Resume),
+            ControlState::Running => ("暂停记录", ControlTarget::PauseFull),
+            ControlState::Paused => ("恢复记录", ControlTarget::Resume),
             ControlState::Pausing => return ("暂停处理中", None),
-            ControlState::Unavailable => return ("暂停/恢复感知（控制不可用）", None),
+            ControlState::Unavailable => return ("暂停/恢复记录（控制不可用）", None),
         };
         (
             label,
@@ -154,12 +201,12 @@ impl<T> ResidentLaunch<T> {
             _ if let Self::Failed(reason) = self => {
                 (*reason, availability == LaunchAvailability::Available)
             }
-            LaunchAvailability::Connected => ("启动常驻（常驻已连接）", false),
-            _ if matches!(self, Self::Starting(_)) => ("正在启动常驻 · 等待连接", false),
-            _ if matches!(self, Self::Running(_)) => ("常驻待重新连接", false),
-            LaunchAvailability::Unknown => ("启动常驻（等待常驻状态）", false),
-            LaunchAvailability::Stale => ("启动常驻（常驻状态已过期）", false),
-            LaunchAvailability::Available => ("启动常驻", true),
+            LaunchAvailability::Connected => ("后台已在运行", false),
+            _ if matches!(self, Self::Starting(_)) => ("正在启动后台 · 等待连接", false),
+            _ if matches!(self, Self::Running(_)) => ("等待重新连接后台程序", false),
+            LaunchAvailability::Unknown => ("启动后台（等待状态）", false),
+            LaunchAvailability::Stale => ("启动后台（上次状态已过期）", false),
+            LaunchAvailability::Available => ("启动后台", true),
         }
     }
 
@@ -237,11 +284,13 @@ impl HostView {
         let current = matches!(snapshot, ResidentStatusSnapshot::Current { .. });
         let (icon, label) = match menu.status {
             TrayStatus::Running => (HostIcon::Running, menu.tooltip_text()),
-            TrayStatus::Paused => (HostIcon::Paused, "已暂停感知"),
-            TrayStatus::Stale if current => (HostIcon::Stale, "常驻已连接 · 感知过期"),
-            TrayStatus::Stale => (HostIcon::Unavailable, "常驻不可用 · 上次状态已过期"),
-            TrayStatus::Unknown if current => (HostIcon::Connected, "常驻已连接 · 感知未知"),
-            TrayStatus::Unknown => (HostIcon::Unavailable, "常驻连接状态未知"),
+            TrayStatus::Paused => (HostIcon::Paused, "已暂停"),
+            TrayStatus::Stale if current => {
+                (HostIcon::Stale, "后台已连接 · 记录已有一段时间未更新")
+            }
+            TrayStatus::Stale => (HostIcon::Unavailable, "后台暂不可用 · 上次状态已过期"),
+            TrayStatus::Unknown if current => (HostIcon::Connected, "后台已连接 · 暂无记录状态"),
+            TrayStatus::Unknown => (HostIcon::Unavailable, "后台程序连接状态未知"),
             TrayStatus::Disconnected => (HostIcon::Unavailable, menu.tooltip_text()),
             TrayStatus::NotStarted => (HostIcon::Unavailable, menu.tooltip_text()),
         };
@@ -271,6 +320,52 @@ mod tests {
     use crate::PendingConfirmations;
     use cyberspine_ipc::ControlRevision;
 
+    #[test]
+    fn menu_keeps_missing_and_expired_values_honest() {
+        use cyberspine_ipc::today::TodayFocus;
+
+        let now = Instant::now();
+        let mut read = StatusRead {
+            started_at: now,
+            evidence: StatusEvidence::Snapshot(current(
+                ResidentBucket::Running,
+                HeartbeatBucket::Fresh,
+            )),
+            control: None,
+        };
+        let missing = [
+            "今日专注 暂无 · 最长一段 暂无",
+            "最近判断 · 暂无",
+            "状态 · 运行中",
+        ];
+        assert_eq!(read.info_lines(now, TodayStatus::default()), missing);
+
+        read.control = Some(ControlStatus {
+            revision: ControlRevision::new_instance().unwrap(),
+            state: ControlState::Paused,
+            heartbeat: PerceptionFreshness::Unknown,
+        });
+        let today = TodayStatus {
+            focus: Some(TodayFocus {
+                total_ms: 8_100_000,
+                longest_ms: 2_880_000,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            read.info_lines(now, today),
+            [
+                "今日专注 2小时15分 · 最长一段 48分",
+                "最近判断 · 暂无",
+                "状态 · 已暂停",
+            ]
+        );
+        assert_eq!(
+            read.info_lines(now + MAX_AGE, today),
+            [missing[0], missing[1], "状态 · 暂无"]
+        );
+    }
+
     fn current(resident: ResidentBucket, heartbeat: HeartbeatBucket) -> ResidentStatusSnapshot {
         ResidentStatusSnapshot::Current {
             resident,
@@ -291,42 +386,42 @@ mod tests {
             (
                 StatusEvidence::Snapshot(Snapshot::Disconnected),
                 Duration::ZERO,
-                ("启动常驻", true),
+                ("启动后台", true),
             ),
             (
                 StatusEvidence::Snapshot(current(Resident::NotStarted, Heartbeat::Fresh)),
                 Duration::ZERO,
-                ("启动常驻", true),
+                ("启动后台", true),
             ),
             (
                 StatusEvidence::Snapshot(current(Resident::Running, Heartbeat::Fresh)),
                 Duration::ZERO,
-                ("启动常驻（常驻已连接）", false),
+                ("后台已在运行", false),
             ),
             (
                 StatusEvidence::Snapshot(current(Resident::Paused, Heartbeat::Stale)),
                 Duration::ZERO,
-                ("启动常驻（常驻已连接）", false),
+                ("后台已在运行", false),
             ),
             (
                 StatusEvidence::Snapshot(current(Resident::Running, Heartbeat::Stale)),
                 Duration::ZERO,
-                ("启动常驻（常驻已连接）", false),
+                ("后台已在运行", false),
             ),
             (
                 StatusEvidence::Ready,
                 Duration::ZERO,
-                ("启动常驻（常驻已连接）", false),
+                ("后台已在运行", false),
             ),
             (
                 StatusEvidence::Ready,
                 MAX_AGE,
-                ("启动常驻（常驻状态已过期）", false),
+                ("启动后台（上次状态已过期）", false),
             ),
             (
                 StatusEvidence::Snapshot(Snapshot::Unknown),
                 Duration::ZERO,
-                ("启动常驻（等待常驻状态）", false),
+                ("启动后台（等待状态）", false),
             ),
         ] {
             let read = StatusRead {
@@ -351,15 +446,15 @@ mod tests {
         launch.begin(Available, || Ok(()));
         launch.observe(Available);
         launch.observe(Stale);
-        assert_eq!(launch.entry(Available), ("正在启动常驻 · 等待连接", false));
+        assert_eq!(launch.entry(Available), ("正在启动后台 · 等待连接", false));
         launch.begin(Available, || panic!("duplicate launch"));
         assert!(launch.child().is_some());
 
         launch.observe(Connected);
-        assert_eq!(launch.entry(Connected), ("启动常驻（常驻已连接）", false));
+        assert_eq!(launch.entry(Connected), ("后台已在运行", false));
         launch.observe(Connected);
         assert!(launch.child().is_some());
-        assert_eq!(launch.entry(Available), ("常驻待重新连接", false));
+        assert_eq!(launch.entry(Available), ("等待重新连接后台程序", false));
         launch.begin(Available, || {
             panic!("lost ownership after a disconnected read")
         });
@@ -371,28 +466,28 @@ mod tests {
 
         let mut launch = ResidentLaunch::Idle;
         launch.begin(Available, || {
-            Err("重试启动常驻（缺少同目录 cyberspine.exe）")
+            Err("重试启动后台（缺少同目录 cyberspine.exe）")
         });
         assert_eq!(
             launch.entry(Available),
-            ("重试启动常驻（缺少同目录 cyberspine.exe）", true)
+            ("重试启动后台（缺少同目录 cyberspine.exe）", true)
         );
 
         launch.begin(Available, || Ok(()));
-        launch.launcher_exited("重试启动常驻（IPC 绑定失败）");
+        launch.launcher_exited("重试启动后台（IPC 绑定失败）");
         assert_eq!(
             launch.entry(Available),
-            ("重试启动常驻（IPC 绑定失败）", true)
+            ("重试启动后台（IPC 绑定失败）", true)
         );
 
         launch.observe(Connected);
         assert_eq!(
             launch.entry(Connected),
-            ("重试启动常驻（IPC 绑定失败）", false)
+            ("重试启动后台（IPC 绑定失败）", false)
         );
         assert_eq!(
             launch.entry(Available),
-            ("重试启动常驻（IPC 绑定失败）", true)
+            ("重试启动后台（IPC 绑定失败）", true)
         );
     }
 
@@ -403,41 +498,45 @@ mod tests {
         use ResidentStatusSnapshot as Snapshot;
 
         for (snapshot, icon, label) in [
-            (Snapshot::Unknown, HostIcon::Unavailable, "常驻连接状态未知"),
+            (
+                Snapshot::Unknown,
+                HostIcon::Unavailable,
+                "后台程序连接状态未知",
+            ),
             (
                 Snapshot::Disconnected,
                 HostIcon::Unavailable,
-                "常驻不可用 · 未连接",
+                "后台暂不可用 · 未连接",
             ),
             (
                 Snapshot::Stale,
                 HostIcon::Unavailable,
-                "常驻不可用 · 上次状态已过期",
+                "后台暂不可用 · 上次状态已过期",
             ),
             (
                 current(Resident::Running, Heartbeat::Fresh),
                 HostIcon::Running,
-                "感知中 · 有待确认",
+                "运行中 · 有待确认",
             ),
             (
                 current(Resident::Paused, Heartbeat::Stale),
                 HostIcon::Paused,
-                "已暂停感知",
+                "已暂停",
             ),
             (
                 current(Resident::Running, Heartbeat::Stale),
                 HostIcon::Stale,
-                "常驻已连接 · 感知过期",
+                "后台已连接 · 记录已有一段时间未更新",
             ),
             (
                 current(Resident::Running, Heartbeat::Unknown),
                 HostIcon::Connected,
-                "常驻已连接 · 感知未知",
+                "后台已连接 · 暂无记录状态",
             ),
             (
                 current(Resident::NotStarted, Heartbeat::Fresh),
                 HostIcon::Unavailable,
-                "常驻服务未启动",
+                "后台程序未启动",
             ),
         ] {
             let view = HostView::from_snapshot(snapshot);
@@ -478,10 +577,10 @@ mod tests {
             live.view_at(expires - Duration::from_millis(1)).icon,
             HostIcon::Running
         );
-        assert_eq!(live.view_at(expires).label, "常驻不可用 · 上次状态已过期");
+        assert_eq!(live.view_at(expires).label, "后台暂不可用 · 上次状态已过期");
         assert_eq!(
             live.control_entry(expires),
-            ("暂停/恢复感知（常驻状态已过期）", None)
+            ("暂停/恢复记录（后台程序状态已过期）", None)
         );
 
         let failed = StatusRead {
@@ -493,7 +592,7 @@ mod tests {
         assert_eq!(failed.view_at(expires).icon, HostIcon::Unavailable);
         assert_eq!(
             failed.control_entry(expires),
-            ("暂停/恢复感知（常驻不可用）", None)
+            ("暂停/恢复记录（后台暂不可用）", None)
         );
         let recovered = StatusRead {
             started_at: expires,
@@ -524,14 +623,17 @@ mod tests {
                 paused.view_at(now),
                 HostView {
                     icon: HostIcon::Paused,
-                    label: "已暂停感知",
+                    label: "已暂停",
                 }
             );
         }
         assert_eq!(paused.view_at(expires).icon, HostIcon::Unavailable);
 
         let resumed = read(expires, current(Resident::Running, Heartbeat::Stale));
-        assert_eq!(resumed.view_at(expires).label, "常驻已连接 · 感知过期");
+        assert_eq!(
+            resumed.view_at(expires).label,
+            "后台已连接 · 记录已有一段时间未更新"
+        );
 
         let fresh_at = expires + Duration::from_secs(1);
         let fresh = read(
@@ -547,7 +649,7 @@ mod tests {
             fresh.view_at(fresh_at),
             HostView {
                 icon: HostIcon::Running,
-                label: "感知中 · 无待看草案",
+                label: "运行中 · 暂无情况说明",
             }
         );
     }
@@ -564,7 +666,7 @@ mod tests {
             read.view_at(started_at),
             HostView {
                 icon: HostIcon::Connected,
-                label: "常驻已连接 · 状态不可用",
+                label: "后台已连接 · 状态不可用",
             }
         );
         assert_eq!(
