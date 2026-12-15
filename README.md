@@ -7,7 +7,7 @@
 <h3 align="center">Giving AI agents a spinal cord</h3>
 
 <p align="center">
-  An AI that lives on your PC: it watches how you work, remembers, speaks up when help is useful, and gets things done — no prompting skills required
+  Exploring embodied intelligence on a PC through a bionic nervous-system architecture — an AI that lives on your computer, watches how you work, and helps proactively
 </p>
 
 <p align="center">
