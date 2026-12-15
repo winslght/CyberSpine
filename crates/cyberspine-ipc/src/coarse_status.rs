@@ -2,7 +2,7 @@ pub use cyberspine_mcp::{
     CoarseResidentStatus, EpisodeKind, PendingProposalCountBucket, ResidentState,
 };
 pub use cyberspine_ui::resident_status::{DraftAbsenceReason, PerceptionFreshness};
-pub use cyberspine_ui::situation::SituationStatus;
+pub use cyberspine_ui::situation::{SituationStatus, SituationView};
 use serde::{Deserialize, Serialize};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},

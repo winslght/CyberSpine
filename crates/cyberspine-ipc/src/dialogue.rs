@@ -1,0 +1,334 @@
+//! Authenticated UI-role dialogue transport for CyberSpine's resident session.
+
+use super::{Connector, ReadClient, Role, Token, VERSION, View, next_request_id};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_DIALOGUE_QUERY_BYTES: usize = 1024;
+pub const MAX_DIALOGUE_MESSAGES: usize = 32;
+pub const MAX_DIALOGUE_TEXT_BYTES: usize = 8 * 1024;
+pub const MAX_DIALOGUE_NOTICE_BYTES: usize = 512;
+pub(super) const MAX_DIALOGUE_REPLY: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueBackendPreference {
+    #[default]
+    Auto,
+    DeepSeek,
+    Codex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueBackendKind {
+    DeepSeek,
+    Codex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueRole {
+    User,
+    Assistant,
+    SystemNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogueMessage {
+    pub id: u64,
+    pub at_ms: i64,
+    pub role: DialogueRole,
+    pub text: String,
+    pub backend: Option<DialogueBackendKind>,
+    pub context_used: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialogueState {
+    pub preference: DialogueBackendPreference,
+    pub active_backend: Option<DialogueBackendKind>,
+    pub deepseek_ready: bool,
+    pub codex_ready: bool,
+    pub busy: bool,
+    pub status_notice: Option<String>,
+    pub messages: Vec<DialogueMessage>,
+}
+
+impl DialogueState {
+    pub fn bounded(&self) -> bool {
+        self.messages.len() <= MAX_DIALOGUE_MESSAGES
+            && self
+                .messages
+                .iter()
+                .all(|msg| msg.text.len() <= MAX_DIALOGUE_TEXT_BYTES)
+            && self
+                .status_notice
+                .as_deref()
+                .is_none_or(|notice| notice.len() <= MAX_DIALOGUE_NOTICE_BYTES)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogueSendReply {
+    Accepted { message_id: u64 },
+    Busy,
+    Denied,
+    NotConfigured,
+    Unavailable,
+}
+
+pub trait DialogueHandler: Send + Sync {
+    fn state(&self) -> Option<DialogueState>;
+    fn send(&self, query: String) -> DialogueSendReply;
+    fn reset(&self) -> Option<DialogueState>;
+    fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum DialogueMethod {
+    #[serde(rename = "dialogue_state")]
+    State,
+    #[serde(rename = "dialogue_send")]
+    Send,
+    #[serde(rename = "dialogue_reset")]
+    Reset,
+    #[serde(rename = "dialogue_set_backend")]
+    SetBackend,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DialogueFrame {
+    pub(super) version: u8,
+    pub(super) token: Token,
+    pub(super) method: DialogueMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) backend: Option<DialogueBackendPreference>,
+}
+
+pub(super) enum DialogueCommand {
+    State,
+    Send { query: String, request_id: u64 },
+    Reset,
+    SetBackend { backend: DialogueBackendPreference },
+}
+
+impl DialogueFrame {
+    pub(super) fn into_command(self) -> Option<DialogueCommand> {
+        match self.method {
+            DialogueMethod::State => {
+                (self.query.is_none() && self.request_id.is_none() && self.backend.is_none())
+                    .then_some(DialogueCommand::State)
+            }
+            DialogueMethod::Send => {
+                let query = self.query?;
+                let request_id = self.request_id?;
+                self.backend
+                    .is_none()
+                    .then_some(DialogueCommand::Send { query, request_id })
+            }
+            DialogueMethod::Reset => {
+                (self.query.is_none() && self.request_id.is_none() && self.backend.is_none())
+                    .then_some(DialogueCommand::Reset)
+            }
+            DialogueMethod::SetBackend => {
+                let backend = self.backend?;
+                (self.query.is_none() && self.request_id.is_none())
+                    .then_some(DialogueCommand::SetBackend { backend })
+            }
+        }
+    }
+}
+
+impl<C: Connector> ReadClient<C> {
+    pub fn dialogue_state(&self) -> Option<DialogueState> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        let frame = DialogueFrame {
+            version: VERSION,
+            token: self.token,
+            method: DialogueMethod::State,
+            query: None,
+            request_id: None,
+            backend: None,
+        };
+        match self
+            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
+            .ok()?
+        {
+            View::DialogueState(state) if state.bounded() => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn dialogue_send(&self, query: &str) -> Option<DialogueSendReply> {
+        if self.role != Role::Ui
+            || query.trim().is_empty()
+            || query.len() > MAX_DIALOGUE_QUERY_BYTES
+        {
+            return None;
+        }
+        let frame = DialogueFrame {
+            version: VERSION,
+            token: self.token,
+            method: DialogueMethod::Send,
+            query: Some(query.to_owned()),
+            request_id: Some(next_request_id()),
+            backend: None,
+        };
+        match self
+            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
+            .ok()?
+        {
+            View::DialogueSendReply(reply) => Some(reply),
+            _ => None,
+        }
+    }
+
+    pub fn dialogue_reset(&self) -> Option<DialogueState> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        let frame = DialogueFrame {
+            version: VERSION,
+            token: self.token,
+            method: DialogueMethod::Reset,
+            query: None,
+            request_id: None,
+            backend: None,
+        };
+        match self
+            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
+            .ok()?
+        {
+            View::DialogueState(state) if state.bounded() => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn dialogue_set_backend(
+        &self,
+        backend: DialogueBackendPreference,
+    ) -> Option<DialogueState> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        let frame = DialogueFrame {
+            version: VERSION,
+            token: self.token,
+            method: DialogueMethod::SetBackend,
+            query: None,
+            request_id: None,
+            backend: Some(backend),
+        };
+        match self
+            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
+            .ok()?
+        {
+            View::DialogueState(state) if state.bounded() => Some(state),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::unix::test_support::pair;
+    use cyberspine_agent::Agent;
+    use cyberspine_store::Store;
+    use std::{
+        sync::{Arc, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    struct MockDialogue(Mutex<DialogueState>);
+
+    impl DialogueHandler for MockDialogue {
+        fn state(&self) -> Option<DialogueState> {
+            Some(self.0.lock().unwrap().clone())
+        }
+
+        fn send(&self, query: String) -> DialogueSendReply {
+            let mut state = self.0.lock().unwrap();
+            let id = state.messages.len() as u64 + 1;
+            state.messages.push(DialogueMessage {
+                id,
+                at_ms: 1000,
+                role: DialogueRole::User,
+                text: query,
+                backend: None,
+                context_used: true,
+            });
+            DialogueSendReply::Accepted { message_id: id }
+        }
+
+        fn reset(&self) -> Option<DialogueState> {
+            let mut state = self.0.lock().unwrap();
+            state.messages.clear();
+            Some(state.clone())
+        }
+
+        fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState> {
+            let mut state = self.0.lock().unwrap();
+            state.preference = backend;
+            Some(state.clone())
+        }
+    }
+
+    #[test]
+    fn ui_role_can_drive_dialogue_and_mcp_role_is_rejected() {
+        let reads = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+        let provider = reads.provider();
+        let handler = Arc::new(MockDialogue(Mutex::new(DialogueState {
+            deepseek_ready: true,
+            active_backend: Some(DialogueBackendKind::DeepSeek),
+            ..Default::default()
+        })));
+
+        macro_rules! exchange {
+            ($call:ident $(, $arg:expr)?) => {{
+                let (server, client) = pair(Role::Ui).unwrap();
+                let server = server.with_dialogue_handler(handler.clone());
+                thread::scope(|scope| {
+                    scope.spawn(|| server.serve_one(&provider).unwrap());
+                    client.$call($($arg)?)
+                })
+            }};
+        }
+
+        assert_eq!(
+            exchange!(dialogue_send, "今天用了什么？"),
+            Some(DialogueSendReply::Accepted { message_id: 1 })
+        );
+        let st = exchange!(dialogue_state).unwrap();
+        assert_eq!(st.messages.len(), 1);
+        assert_eq!(st.messages[0].text, "今天用了什么？");
+        let st = exchange!(dialogue_set_backend, DialogueBackendPreference::Codex).unwrap();
+        assert_eq!(st.preference, DialogueBackendPreference::Codex);
+        let st = exchange!(dialogue_reset).unwrap();
+        assert!(st.messages.is_empty());
+
+        let (server, mcp_client) = pair(Role::Mcp).unwrap();
+        let server = server.with_dialogue_handler(handler);
+        thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&provider).unwrap());
+            let bad = ReadClient {
+                endpoint: mcp_client.endpoint,
+                role: Role::Ui,
+                timeout: Duration::from_secs(1),
+                token: mcp_client.token,
+            };
+            assert!(bad.dialogue_state().is_none());
+        });
+    }
+}

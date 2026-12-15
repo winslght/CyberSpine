@@ -36,7 +36,7 @@ pub use coarse_status::{
     CoarseResidentStatus, DailyCount, DailyCountsBucket, DailyCountsProvider, DraftAbsenceReason,
     DraftAbsenceReasonProvider, EpisodeKind, PendingProposalCountBucket, PerceptionFreshness,
     PerceptionHeartbeatProvider, RecordedWeek, ResidentState, SituationProvider, SituationStatus,
-    UiResidentStatus, WeeklyCountsBucket, WeeklyCountsProvider, WeeklyDayCounts,
+    SituationView, UiResidentStatus, WeeklyCountsBucket, WeeklyCountsProvider, WeeklyDayCounts,
 };
 mod control;
 use control::ControlFrame;
@@ -45,6 +45,12 @@ pub use control::{
     ControlState, ControlStatus, ControlTarget,
 };
 mod daily_focus;
+pub mod dialogue;
+pub use dialogue::{
+    DialogueBackendKind, DialogueBackendPreference, DialogueHandler, DialogueMessage, DialogueRole,
+    DialogueSendReply, DialogueState,
+};
+use dialogue::{DialogueCommand, DialogueFrame, MAX_DIALOGUE_QUERY_BYTES, MAX_DIALOGUE_REPLY};
 pub mod today;
 use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
 pub use daily_focus::{
@@ -152,6 +158,7 @@ enum IncomingRequest {
     Approval(ApprovalFrame),
     Dismissal(DismissalFrame),
     Control(ControlFrame),
+    Dialogue(DialogueFrame),
     Existing(Request),
 }
 
@@ -195,6 +202,8 @@ enum View {
     WorkspaceResume(WorkspaceResumeReply),
     ActionReceipts(Vec<ActionReceipt>),
     JudgementRounds(Vec<JudgementRound>),
+    DialogueState(DialogueState),
+    DialogueSendReply(DialogueSendReply),
 }
 
 /// One explicit user Ask over the Ui role. The handler owns gating,
@@ -433,6 +442,7 @@ pub struct ReadServer<L> {
     timeout: Duration,
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
+    dialogue: Option<Arc<dyn DialogueHandler>>,
     dismissal: Option<Arc<dyn DismissalHandler>>,
     approval: Option<Arc<dyn ApprovalHandler>>,
     workspace_resume: Option<Arc<dyn WorkspaceResumeHandler>>,
@@ -467,6 +477,7 @@ enum Method {
     TodayStatus,
     ScreenStatus,
     Ask(AskRequest),
+    Dialogue(DialogueCommand),
     Decline(DismissalMethod, DismissalRequest),
     Approve(u128),
     WorkspaceResume,
@@ -501,6 +512,12 @@ impl<L: Listener> ReadServer<L> {
     /// Ask cannot starve MCP reads; `serve_one` stays sequential.
     pub fn with_ask_handler(mut self, handler: Arc<dyn AskHandler>) -> Self {
         self.ask = Some(handler);
+        self
+    }
+
+    /// Attach the resident's multi-turn dialogue handler for authenticated Ui clients.
+    pub fn with_dialogue_handler(mut self, handler: Arc<dyn DialogueHandler>) -> Self {
+        self.dialogue = Some(handler);
         self
     }
 
@@ -602,6 +619,24 @@ impl<L: Listener> ReadServer<L> {
         self
     }
 
+    fn record_request_id(&self, request_id: u64) -> io::Result<()> {
+        if request_id == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut seen = self
+            .seen_asks
+            .lock()
+            .map_err(|_| io::Error::other("Ask replay guard unavailable"))?;
+        if seen.contains(&request_id) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        seen.push_back(request_id);
+        while seen.len() > MAX_SEEN_ASK_IDS {
+            seen.pop_front();
+        }
+        Ok(())
+    }
+
     fn authorize(
         &self,
         stream: &mut L::Stream,
@@ -617,6 +652,7 @@ impl<L: Listener> ReadServer<L> {
             IncomingRequest::Approval(frame) => (frame.version, &frame.token),
             IncomingRequest::Dismissal(frame) => (frame.version, &frame.token),
             IncomingRequest::Control(frame) => (frame.version, &frame.token),
+            IncomingRequest::Dialogue(frame) => (frame.version, &frame.token),
             IncomingRequest::Existing(request) => (request.version, &request.token),
         };
         let expected = match role {
@@ -647,6 +683,19 @@ impl<L: Listener> ReadServer<L> {
                 return Ok(Method::SetControl(frame.into_request()));
             }
             IncomingRequest::Control(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            IncomingRequest::Dialogue(frame) if role == Role::Ui => {
+                let command = frame
+                    .into_command()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+                if let DialogueCommand::Send { query, request_id } = &command {
+                    if query.trim().is_empty() || query.len() > MAX_DIALOGUE_QUERY_BYTES {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    self.record_request_id(*request_id)?;
+                }
+                return Ok(Method::Dialogue(command));
+            }
+            IncomingRequest::Dialogue(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             IncomingRequest::Existing(request) => request,
         };
         let plain = request.query.is_none()
@@ -704,26 +753,11 @@ impl<L: Listener> ReadServer<L> {
                     Some(ms) if (1..=MAX_ASK_DEADLINE_MS).contains(&ms) => ms,
                     Some(_) => return Err(io::ErrorKind::InvalidData.into()),
                 };
-                let request_id = match request.request_id {
-                    Some(id) if id != 0 => id,
-                    _ => return Err(io::ErrorKind::InvalidData.into()),
-                };
+                let request_id = request.request_id.ok_or(io::ErrorKind::InvalidData)?;
                 // Replay guard: an identical captured frame re-sent on a
                 // new connection must not re-execute against fresh
                 // context. Bounded FIFO; eviction only after 1024 asks.
-                {
-                    let mut seen = self
-                        .seen_asks
-                        .lock()
-                        .map_err(|_| io::Error::other("Ask replay guard unavailable"))?;
-                    if seen.contains(&request_id) {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    seen.push_back(request_id);
-                    while seen.len() > MAX_SEEN_ASK_IDS {
-                        seen.pop_front();
-                    }
-                }
+                self.record_request_id(request_id)?;
                 Ok(Method::Ask(AskRequest {
                     query,
                     include_context: request.include_context,
@@ -815,6 +849,7 @@ impl<L: Listener> ReadServer<L> {
             Method::OverviewActivity => today::MAX_OVERVIEW_REPLY,
             Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
+            Method::Dialogue(_) => MAX_DIALOGUE_REPLY,
             _ => MAX_RESPONSE,
         };
         let result = match (method, reads) {
@@ -1024,6 +1059,26 @@ impl<L: Listener> ReadServer<L> {
                         Ok(AskReply::Unavailable) | Err(_) => View::Unavailable,
                     }
                 }
+            }),
+            (Method::Dialogue(command), _) => Some(match &self.dialogue {
+                None => View::Unavailable,
+                Some(handler) => match command {
+                    DialogueCommand::State => handler
+                        .state()
+                        .filter(DialogueState::bounded)
+                        .map_or(View::Unavailable, View::DialogueState),
+                    DialogueCommand::Send { query, .. } => {
+                        View::DialogueSendReply(handler.send(query))
+                    }
+                    DialogueCommand::Reset => handler
+                        .reset()
+                        .filter(DialogueState::bounded)
+                        .map_or(View::Unavailable, View::DialogueState),
+                    DialogueCommand::SetBackend { backend } => handler
+                        .set_backend(backend)
+                        .filter(DialogueState::bounded)
+                        .map_or(View::Unavailable, View::DialogueState),
+                },
             }),
             _ => None,
         };

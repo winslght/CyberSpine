@@ -23,6 +23,7 @@
                     <Setter Property="TextWrapping" Value="Wrap" />
                 </Style>
                 <DataTemplate x:Key="FilterOption" x:DataType="local:FilterOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
+                <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
                 <DataTemplate x:Key="AppRow" x:DataType="local:AppRow">
                     <Grid Padding="0,6" RowSpacing="5" ColumnSpacing="12">
                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -54,6 +55,17 @@
                         </StackPanel>
                     </Border>
                 </DataTemplate>
+                <DataTemplate x:Key="DialogueMessageRow" x:DataType="local:DialogueMessageRow">
+                    <Border Style="{StaticResource Card}"
+                            HorizontalAlignment="{x:Bind BubbleAlignment}"
+                            Margin="{x:Bind BubbleMargin}"
+                            Padding="14,12">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="{x:Bind Header}" FontSize="12" Style="{StaticResource Muted}" />
+                            <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        </StackPanel>
+                    </Border>
+                </DataTemplate>
             </ResourceDictionary>
         </Grid.Resources>
         <NavigationView x:Name="Navigation" IsBackButtonVisible="Collapsed" IsSettingsVisible="False"
@@ -61,103 +73,193 @@
                         ExpandedModeThresholdWidth="1008" CompactModeThresholdWidth="640"
                         SelectionChanged="Navigate">
             <NavigationView.MenuItems>
+                <NavigationViewItem Content="对话" Tag="dialogue" Icon="Message"/>
                 <NavigationViewItem Content="今日概览" Tag="home" Icon="Home"/>
-                <NavigationViewItem Content="活动时间线" Tag="history" Icon="Clock"/>
+                <NavigationViewItem x:Name="HistoryNavItem" Content="活动时间线" Tag="history" Icon="Clock"/>
                 <NavigationViewItem Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
                 <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
             </NavigationView.MenuItems>
-            <ScrollViewer x:Name="Scroll" HorizontalScrollMode="Disabled">
-                <StackPanel MaxWidth="1000" Padding="28,16,28,32" Spacing="14">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <StackPanel MaxWidth="1000" HorizontalAlignment="Stretch" Padding="28,16,28,8" Spacing="12">
                     <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                        <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Text="今日概览"
+                        <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Text="对话"
                                    AutomationProperties.HeadingLevel="Level1" TextWrapping="Wrap"/>
                         <Button Grid.Column="1" x:Name="RefreshButton" Click="RefreshClicked" VerticalAlignment="Center">
                             <StackPanel Orientation="Horizontal" Spacing="7"><SymbolIcon Symbol="Refresh"/><TextBlock Text="刷新"/></StackPanel>
                         </Button>
                     </Grid>
                     <InfoBar x:Name="Connection" IsOpen="True" IsClosable="False" Title="正在连接后台"/>
-                    <StackPanel x:Name="HomePage" Spacing="12">
-                        <Border Style="{StaticResource Card}">
-                            <StackPanel Spacing="8">
-                                <TextBlock Text="当前前台" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                <TextBlock x:Name="CurrentApp" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap"
-                                           AutomationProperties.AutomationId="CurrentApp"/>
-                                <TextBlock x:Name="CurrentDetail" Style="{StaticResource Muted}"/>
-                            </StackPanel>
-                        </Border>
-                        <StackPanel Spacing="8">
-                            <TextBlock Text="最近判断" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                            <TextBlock x:Name="LatestEmpty" Style="{StaticResource Muted}"/>
-                            <ContentControl x:Name="LatestDecision" ContentTemplate="{StaticResource DecisionRow}"
-                                            HorizontalContentAlignment="Stretch"/>
-                        </StackPanel>
-                        <Border Style="{StaticResource Card}">
-                            <StackPanel Spacing="8">
-                                <TextBlock Text="今天的应用用时" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                <TextBlock x:Name="TodayTotal" Style="{StaticResource Muted}" AutomationProperties.AutomationId="TodayTotal"/>
-                                <ListView x:Name="Apps" ItemTemplate="{StaticResource AppRow}" SelectionMode="None"
-                                          IsItemClickEnabled="True" ItemClick="AppClicked"
-                                          AutomationProperties.Name="应用用时，选择应用查看时段">
-                                    <ListView.ItemContainerStyle>
-                                        <Style TargetType="ListViewItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
-                                    </ListView.ItemContainerStyle>
-                                </ListView>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                    <StackPanel x:Name="HistoryPage" Spacing="12" Visibility="Collapsed">
-                        <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" />
-                        <ComboBox x:Name="Filter" Header="查看应用" SelectionChanged="FilterChanged"
-                                  MinWidth="200" ItemTemplate="{StaticResource FilterOption}" AutomationProperties.Name="筛选活动时段"/>
-                        <Border Style="{StaticResource Card}">
-                            <StackPanel Spacing="4">
-                                <TextBlock Text="最近时段" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                <TextBlock Text="北京时间（UTC+8）· 未记录的间隔为未知" Style="{StaticResource Muted}"/>
-                                <TextBlock x:Name="PeriodEmpty" Style="{StaticResource Muted}"/>
-                                <ItemsControl x:Name="Periods" ItemTemplate="{StaticResource PeriodRow}" AutomationProperties.Name="最近活动时段"/>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                    <StackPanel x:Name="JudgementPage" Spacing="6" Visibility="Collapsed">
-                        <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}"/>
-                        <ItemsControl x:Name="Decisions" ItemTemplate="{StaticResource DecisionRow}" AutomationProperties.Name="最近判断依据"/>
-                    </StackPanel>
-                    <StackPanel x:Name="ReviewPage" Spacing="12" Visibility="Collapsed">
-                        <TextBlock x:Name="ReviewNotice" Text="正在读取待确认建议" Style="{StaticResource Muted}"/>
-                        <InfoBar x:Name="ReviewFeedback" IsClosable="True"/>
-                        <Border x:Name="ReviewCard" Style="{StaticResource Card}" Visibility="Collapsed">
-                            <StackPanel Spacing="8">
-                                <TextBlock x:Name="ReviewTitle" Style="{StaticResource Section}" TextWrapping="Wrap"
-                                           AutomationProperties.HeadingLevel="Level2"/>
-                                <TextBlock x:Name="ReviewReason" TextWrapping="Wrap"/>
-                                <TextBlock x:Name="ReviewDeadline" Style="{StaticResource Muted}"/>
-                                <TextBlock x:Name="ReviewBlocked" Style="{StaticResource Muted}" Visibility="Collapsed"/>
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button x:Name="ApproveButton" Content="批准打开" Style="{StaticResource AccentButtonStyle}" Click="ApproveClicked"/>
-                                    <Button x:Name="IgnoreButton" Content="忽略" Click="IgnoreClicked"/>
-                                    <Button x:Name="RejectButton" Content="拒绝" Click="RejectClicked"/>
-                                </StackPanel>
-                            </StackPanel>
-                        </Border>
-                        <Border Style="{StaticResource Card}">
-                            <StackPanel Spacing="8">
-                                <TextBlock Text="最近打开记录" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                <TextBlock x:Name="ReceiptNotice" Text="正在读取打开记录" Style="{StaticResource Muted}"/>
-                                <ItemsControl x:Name="Receipts">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,6"/>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                    <local:SettingsPage x:Name="Settings" Visibility="Collapsed"/>
                 </StackPanel>
-            </ScrollViewer>
+
+                <Grid x:Name="DialoguePage" Grid.Row="1" MaxWidth="1000" HorizontalAlignment="Stretch"
+                      Padding="28,4,28,24" RowSpacing="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Spacing="8">
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <ComboBox x:Name="BackendSelector" Header="对话模型"
+                                      SelectionChanged="BackendChanged"
+                                      MinWidth="200"
+                                      ItemTemplate="{StaticResource BackendOption}"
+                                      AutomationProperties.Name="选择对话模型"/>
+                            <TextBlock Grid.Column="1" x:Name="DialogueBackendInfo"
+                                       Style="{StaticResource Muted}"
+                                       VerticalAlignment="Bottom" Margin="0,0,0,6"/>
+                            <Button Grid.Column="2" x:Name="NewDialogueButton"
+                                    Click="NewDialogueClicked" VerticalAlignment="Bottom">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <SymbolIcon Symbol="Add"/>
+                                    <TextBlock Text="新对话"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <InfoBar x:Name="DialogueNotice" IsOpen="False" IsClosable="False" Severity="Informational"/>
+                    </StackPanel>
+
+                    <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" HorizontalScrollMode="Disabled">
+                        <StackPanel Spacing="12" Padding="0,4,0,8">
+                            <Border x:Name="DialogueEmptyState" Style="{StaticResource Card}">
+                                <StackPanel Spacing="12">
+                                    <TextBlock Text="可以直接问我你今天用了哪些应用、各用了多久，或者最近一次判断是怎么来的。"
+                                               TextWrapping="Wrap"/>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="今天用了哪些应用？"
+                                                Tag="我今天都在用什么应用，各自用了多久？"
+                                                Click="QuickAskClicked"/>
+                                        <Button Content="最近有什么判断？"
+                                                Tag="你最近做过什么判断，为什么这么判断？"
+                                                Click="QuickAskClicked"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                            <ItemsControl x:Name="DialogueMessages"
+                                          ItemTemplate="{StaticResource DialogueMessageRow}"
+                                          AutomationProperties.Name="对话记录"/>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <Grid Grid.Row="2" ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="DialogueInput"
+                                 AcceptsReturn="True"
+                                 TextWrapping="Wrap"
+                                 MaxHeight="120"
+                                 PlaceholderText="和 CyberSpine 说点什么…（回车发送，Shift+回车换行）"
+                                 PreviewKeyDown="DialogueInputPreviewKeyDown"
+                                 TextChanged="DialogueInputTextChanged"
+                                 AutomationProperties.Name="输入对话内容"/>
+                        <Button Grid.Column="1" x:Name="SendDialogueButton"
+                                Click="SendDialogueClicked"
+                                VerticalAlignment="Bottom"
+                                IsEnabled="False">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <SymbolIcon Symbol="Send"/>
+                                <TextBlock Text="发送"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </Grid>
+
+                <ScrollViewer x:Name="Scroll" Grid.Row="1" HorizontalScrollMode="Disabled" Visibility="Collapsed">
+                    <StackPanel MaxWidth="1000" Padding="28,4,28,32" Spacing="14">
+                        <StackPanel x:Name="HomePage" Spacing="12" Visibility="Collapsed">
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="当前前台" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="CurrentApp" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap"
+                                               AutomationProperties.AutomationId="CurrentApp"/>
+                                    <TextBlock x:Name="CurrentDetail" Style="{StaticResource Muted}"/>
+                                </StackPanel>
+                            </Border>
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="最近判断" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                <TextBlock x:Name="LatestEmpty" Style="{StaticResource Muted}"/>
+                                <ContentControl x:Name="LatestDecision" ContentTemplate="{StaticResource DecisionRow}"
+                                                HorizontalContentAlignment="Stretch"/>
+                            </StackPanel>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="今天的应用用时" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="TodayTotal" Style="{StaticResource Muted}" AutomationProperties.AutomationId="TodayTotal"/>
+                                    <ListView x:Name="Apps" ItemTemplate="{StaticResource AppRow}" SelectionMode="None"
+                                              IsItemClickEnabled="True" ItemClick="AppClicked"
+                                              AutomationProperties.Name="应用用时，选择应用查看时段">
+                                        <ListView.ItemContainerStyle>
+                                            <Style TargetType="ListViewItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
+                                        </ListView.ItemContainerStyle>
+                                    </ListView>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                        <StackPanel x:Name="HistoryPage" Spacing="12" Visibility="Collapsed">
+                            <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" />
+                            <ComboBox x:Name="Filter" Header="查看应用" SelectionChanged="FilterChanged"
+                                      MinWidth="200" ItemTemplate="{StaticResource FilterOption}" AutomationProperties.Name="筛选活动时段"/>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="最近时段" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock Text="北京时间（UTC+8）· 未记录的间隔为未知" Style="{StaticResource Muted}"/>
+                                    <TextBlock x:Name="PeriodEmpty" Style="{StaticResource Muted}"/>
+                                    <ItemsControl x:Name="Periods" ItemTemplate="{StaticResource PeriodRow}" AutomationProperties.Name="最近活动时段"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                        <StackPanel x:Name="JudgementPage" Spacing="6" Visibility="Collapsed">
+                            <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}"/>
+                            <ItemsControl x:Name="Decisions" ItemTemplate="{StaticResource DecisionRow}" AutomationProperties.Name="最近判断依据"/>
+                        </StackPanel>
+                        <StackPanel x:Name="ReviewPage" Spacing="12" Visibility="Collapsed">
+                            <TextBlock x:Name="ReviewNotice" Text="正在读取待确认建议" Style="{StaticResource Muted}"/>
+                            <InfoBar x:Name="ReviewFeedback" IsClosable="True"/>
+                            <Border x:Name="ReviewCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                                <StackPanel Spacing="8">
+                                    <TextBlock x:Name="ReviewTitle" Style="{StaticResource Section}" TextWrapping="Wrap"
+                                               AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="ReviewReason" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="ReviewDeadline" Style="{StaticResource Muted}"/>
+                                    <TextBlock x:Name="ReviewBlocked" Style="{StaticResource Muted}" Visibility="Collapsed"/>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="ApproveButton" Content="批准打开" Style="{StaticResource AccentButtonStyle}" Click="ApproveClicked"/>
+                                        <Button x:Name="IgnoreButton" Content="忽略" Click="IgnoreClicked"/>
+                                        <Button x:Name="RejectButton" Content="拒绝" Click="RejectClicked"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="最近打开记录" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="ReceiptNotice" Text="正在读取打开记录" Style="{StaticResource Muted}"/>
+                                    <ItemsControl x:Name="Receipts">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                        <local:SettingsPage x:Name="Settings" Visibility="Collapsed"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
         </NavigationView>
     </Grid>
 </Window>

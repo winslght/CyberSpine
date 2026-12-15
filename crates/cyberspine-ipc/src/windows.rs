@@ -149,6 +149,7 @@ impl Server {
             audit: Mutex::new(audit),
             timeout: FRAME_TIMEOUT,
             ask: None,
+            dialogue: None,
             dismissal: None,
             approval: None,
             workspace_resume: None,

@@ -1,22 +1,39 @@
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using System.Globalization;
+using Windows.UI.Core;
 
 namespace CyberSpine.WinUI;
 
 public sealed partial class MainWindow : Window
 {
+    private static readonly DialogueBackendOption[] BackendOptions =
+    [
+        new("自动（优先 DeepSeek）", "auto"),
+        new("DeepSeek", "deepseek"),
+        new("本地 Codex", "codex"),
+    ];
+
     private readonly DispatcherQueueTimer timer;
+    private readonly DispatcherQueueTimer dialogueTimer;
     private readonly CancellationTokenSource lifetime = new();
     private readonly CancellationToken closing;
     private int failures;
     private bool refreshing;
+    private bool dialogueRefreshing;
     private bool updatingFilter;
+    private bool updatingBackend;
+    private bool backendConnected;
+    private bool dialogueBusy;
+    private string? localDialogueError;
     private AppRow[] appRows = [];
     private PeriodRow[] periodRows = [];
     private DecisionRow[] decisionRows = [];
     private PendingReview? pendingReview;
+    private DialogueMessageRow[] dialogueRows = [];
 
     public MainWindow()
     {
@@ -26,12 +43,21 @@ public sealed partial class MainWindow : Window
         timer = DispatcherQueue.CreateTimer();
         timer.IsRepeating = false;
         timer.Tick += Poll;
+        dialogueTimer = DispatcherQueue.CreateTimer();
+        dialogueTimer.IsRepeating = false;
+        dialogueTimer.Interval = TimeSpan.FromMilliseconds(350);
+        dialogueTimer.Tick += PollDialogue;
         Closed += (_, _) =>
         {
             timer.Stop();
+            dialogueTimer.Stop();
             lifetime.Cancel();
             lifetime.Dispose();
         };
+        updatingBackend = true;
+        BackendSelector.ItemsSource = BackendOptions;
+        BackendSelector.SelectedIndex = 0;
+        updatingBackend = false;
         Root.Loaded += OnLoaded;
         Navigation.SelectedItem = Navigation.MenuItems[0];
     }
@@ -43,6 +69,7 @@ public sealed partial class MainWindow : Window
     }
 
     private async void Poll(DispatcherQueueTimer sender, object args) => await RefreshAsync();
+    private async void PollDialogue(DispatcherQueueTimer sender, object args) => await RefreshDialogueAsync();
     private async void RefreshClicked(object sender, RoutedEventArgs args) => await RefreshAsync();
 
     private async void ApproveClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Approve);
@@ -83,11 +110,15 @@ public sealed partial class MainWindow : Window
                     return;
                 ShowReviewFeedback(reply);
             }
-            var result = await Task.Run(ResidentClient.Read);
+            var snapshotTask = Task.Run(ResidentClient.Read);
+            var dialogueTask = Task.Run(ResidentClient.ReadDialogue);
+            await Task.WhenAll(snapshotTask, dialogueTask);
             if (closing.IsCancellationRequested)
                 return;
 
+            var result = await snapshotTask;
             Render(result);
+            RenderDialogue(await dialogueTask);
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
         }
         finally
@@ -103,10 +134,32 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task RefreshDialogueAsync()
+    {
+        if (dialogueRefreshing || closing.IsCancellationRequested)
+            return;
+
+        dialogueTimer.Stop();
+        dialogueRefreshing = true;
+        try
+        {
+            var result = await Task.Run(ResidentClient.ReadDialogue);
+            if (!closing.IsCancellationRequested)
+                RenderDialogue(result);
+        }
+        finally
+        {
+            dialogueRefreshing = false;
+            if (!closing.IsCancellationRequested && dialogueBusy)
+                dialogueTimer.Start();
+        }
+    }
+
     private void Render(ReadResult result)
     {
         var data = result.Data;
         var connected = data is { Connected: true };
+        backendConnected = connected;
         var partial = connected && (data!.Live is null || data.History is null || data.Judgements is null);
         var title = connected ? partial ? "后台已连接，部分数据暂不可用" : "后台已连接" : "后台未连接";
         var message = result.Error ?? (connected ? "" : "请确认后台正在运行。客户端会自动重连。");
@@ -132,7 +185,197 @@ public sealed partial class MainWindow : Window
         RenderHistory(data?.History);
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
         RenderReviews(data?.Reviews, data?.Receipts);
+        UpdateDialogueControls();
     }
+
+    private void RenderDialogue(DialogueReadResult result)
+    {
+        var reply = result.Data;
+        var state = reply?.State;
+        if (reply is not { Connected: true } || state is null)
+        {
+            dialogueBusy = false;
+            dialogueTimer.Stop();
+            DialogueBackendInfo.Text = "后台未连接";
+            var offlineNotice = result.Error ?? reply?.Notice ?? "暂时无法连接后台对话服务。";
+            DialogueNotice.Title = offlineNotice;
+            DialogueNotice.Severity = InfoBarSeverity.Warning;
+            DialogueNotice.IsOpen = true;
+            UpdateDialogueControls();
+            return;
+        }
+
+        var matchedOption = BackendOptions.FirstOrDefault(o => o.Value == state.Preference) ?? BackendOptions[0];
+        if (!Equals(BackendSelector.SelectedItem, matchedOption))
+        {
+            updatingBackend = true;
+            BackendSelector.SelectedItem = matchedOption;
+            updatingBackend = false;
+        }
+
+        DialogueBackendInfo.Text = state.ActiveBackend switch
+        {
+            "deepseek" => "当前使用：DeepSeek",
+            "codex" => "当前使用：本地 Codex",
+            _ => "当前没有可用的对话模型",
+        };
+
+        var previousLastId = dialogueRows.LastOrDefault()?.Id ?? 0;
+        var rows = state.Messages
+            .Select(m => new DialogueMessageRow(m.Id, m.AtMs, m.Role, m.Text, m.Backend, m.ContextUsed))
+            .ToArray();
+        if (!dialogueRows.SequenceEqual(rows))
+        {
+            dialogueRows = rows;
+            DialogueMessages.ItemsSource = rows;
+            DialogueEmptyState.Visibility = Show(rows.Length == 0);
+            var newLastId = rows.LastOrDefault()?.Id ?? 0;
+            if (newLastId != previousLastId && rows.Length > 0)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!closing.IsCancellationRequested)
+                    {
+                        DialogueScroll.UpdateLayout();
+                        DialogueScroll.ChangeView(null, DialogueScroll.ScrollableHeight, null, true);
+                    }
+                });
+            }
+        }
+        else
+        {
+            DialogueEmptyState.Visibility = Show(rows.Length == 0);
+        }
+
+        dialogueBusy = state.Busy;
+        if (dialogueBusy)
+        {
+            localDialogueError = null;
+            if (!dialogueTimer.IsRunning)
+                dialogueTimer.Start();
+        }
+        else
+        {
+            dialogueTimer.Stop();
+        }
+
+        var notice = localDialogueError ?? reply.Notice ?? state.StatusNotice;
+        if (dialogueBusy)
+        {
+            DialogueNotice.Title = "CyberSpine 正在结合你的今天记录思考…";
+            DialogueNotice.Severity = InfoBarSeverity.Informational;
+            DialogueNotice.IsOpen = true;
+        }
+        else if (!string.IsNullOrEmpty(notice))
+        {
+            DialogueNotice.Title = notice;
+            DialogueNotice.Severity = InfoBarSeverity.Warning;
+            DialogueNotice.IsOpen = true;
+        }
+        else
+        {
+            DialogueNotice.IsOpen = false;
+        }
+
+        UpdateDialogueControls();
+    }
+
+    private void UpdateDialogueControls()
+    {
+        var hasText = !string.IsNullOrWhiteSpace(DialogueInput.Text);
+        SendDialogueButton.IsEnabled = backendConnected && !dialogueBusy && hasText;
+        NewDialogueButton.IsEnabled = backendConnected;
+        BackendSelector.IsEnabled = backendConnected;
+    }
+
+    private async void SendDialogueClicked(object sender, RoutedEventArgs args) =>
+        await SendQueryAsync(DialogueInput.Text, clearInput: true);
+
+    private async void QuickAskClicked(object sender, RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: string query })
+            await SendQueryAsync(query, clearInput: false);
+    }
+
+    private async Task SendQueryAsync(string rawQuery, bool clearInput)
+    {
+        var query = rawQuery.Trim();
+        if (string.IsNullOrEmpty(query) || dialogueBusy || closing.IsCancellationRequested)
+            return;
+
+        localDialogueError = null;
+        dialogueBusy = true;
+        UpdateDialogueControls();
+        if (clearInput)
+            DialogueInput.Text = "";
+
+        var result = await Task.Run(() => ResidentClient.SendDialogue(query));
+        if (closing.IsCancellationRequested)
+            return;
+
+        if (result.Error is not null)
+        {
+            localDialogueError = result.Error;
+            dialogueBusy = false;
+            if (clearInput && string.IsNullOrEmpty(DialogueInput.Text))
+                DialogueInput.Text = query;
+            DialogueNotice.Title = result.Error;
+            DialogueNotice.Severity = InfoBarSeverity.Warning;
+            DialogueNotice.IsOpen = true;
+            UpdateDialogueControls();
+            return;
+        }
+
+        RenderDialogue(result);
+    }
+
+    private async void NewDialogueClicked(object sender, RoutedEventArgs args)
+    {
+        if (closing.IsCancellationRequested)
+            return;
+
+        localDialogueError = null;
+        NewDialogueButton.IsEnabled = false;
+        try
+        {
+            var result = await Task.Run(ResidentClient.ResetDialogue);
+            if (!closing.IsCancellationRequested)
+                RenderDialogue(result);
+        }
+        finally
+        {
+            if (!closing.IsCancellationRequested)
+                UpdateDialogueControls();
+        }
+    }
+
+    private async void BackendChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (updatingBackend || closing.IsCancellationRequested)
+            return;
+        if (BackendSelector.SelectedItem is not DialogueBackendOption option)
+            return;
+
+        localDialogueError = null;
+        var result = await Task.Run(() => ResidentClient.SetDialogueBackend(option.Value));
+        if (!closing.IsCancellationRequested)
+            RenderDialogue(result);
+    }
+
+    private async void DialogueInputPreviewKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key != Windows.System.VirtualKey.Enter)
+            return;
+        var shift = InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift);
+        if (shift.HasFlag(CoreVirtualKeyStates.Down))
+            return;
+
+        args.Handled = true;
+        await SendQueryAsync(DialogueInput.Text, clearInput: true);
+    }
+
+    private void DialogueInputTextChanged(object sender, TextChangedEventArgs args) =>
+        UpdateDialogueControls();
 
     private void RenderHistory(History? history)
     {
@@ -262,13 +505,15 @@ public sealed partial class MainWindow : Window
         ReviewFeedback.IsOpen = true;
     }
 
-    private void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     private async void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItem is not NavigationViewItem item)
             return;
 
         Heading.Text = (string)item.Content;
+        var isDialogue = item.Tag is "dialogue";
+        DialoguePage.Visibility = Show(isDialogue);
+        Scroll.Visibility = Show(!isDialogue);
         HomePage.Visibility = Show(item.Tag is "home");
         HistoryPage.Visibility = Show(item.Tag is "history");
         JudgementPage.Visibility = Show(item.Tag is "judgements");
@@ -276,7 +521,8 @@ public sealed partial class MainWindow : Window
         var showSettings = item.Tag is "settings";
         Settings.Visibility = Show(showSettings);
         Connection.Visibility = RefreshButton.Visibility = Show(!showSettings);
-        Scroll.ChangeView(null, 0, null, true);
+        if (!isDialogue)
+            Scroll.ChangeView(null, 0, null, true);
         await Settings.SetActiveAsync(showSettings);
     }
 
@@ -285,7 +531,7 @@ public sealed partial class MainWindow : Window
         if (args.ClickedItem is AppRow row && Filter.ItemsSource is FilterOption[] options)
         {
             Filter.SelectedItem = options.FirstOrDefault(option => option.App == row.Name);
-            Navigation.SelectedItem = Navigation.MenuItems[1];
+            Navigation.SelectedItem = HistoryNavItem;
         }
     }
 
@@ -331,5 +577,4 @@ public sealed partial class MainWindow : Window
     }
 
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
-
 }

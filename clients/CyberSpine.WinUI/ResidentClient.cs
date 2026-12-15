@@ -1,7 +1,9 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace CyberSpine.WinUI;
 
@@ -23,9 +25,23 @@ internal sealed record Judgement(long AtMs, string Observed, string Assessment, 
 internal sealed record Rule(long AtMs, string Assessment);
 internal sealed record ReadResult(Snapshot? Data, string? Error);
 
+internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string Text,
+    string? Backend, bool ContextUsed);
+internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
+    bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages);
+internal sealed record DialogueReply(uint Version, bool Connected, JsonElement? SendReply,
+    DialogueState? State, string? Notice);
+internal sealed record DialogueReadResult(DialogueReply? Data, string? Error);
+
+internal sealed record DialogueCommand(
+    string Action,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Query = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Backend = null);
+
 internal static partial class ResidentClient
 {
     private const string Bridge = "cyberspine_ui_bridge";
+    internal const int MaxDialogueQueryBytes = 1024;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -52,6 +68,10 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int DecideNative(ulong idLow, ulong idHigh, ReviewDecision decision,
         byte* output, uint capacity);
+
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_dialogue_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int DialogueNative(byte* input, uint length, byte* output, uint capacity);
 
     internal static unsafe string Decide(string id, ReviewDecision decision)
     {
@@ -103,4 +123,55 @@ internal static partial class ResidentClient
 
     private static bool BridgeError(Exception error) =>
         error is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or JsonException;
+
+    internal static DialogueReadResult ReadDialogue() => CallDialogue(null);
+
+    internal static DialogueReadResult SendDialogue(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return new(null, "请先输入要说的话。");
+        if (Encoding.UTF8.GetByteCount(query) > MaxDialogueQueryBytes)
+            return new(null, "这条消息太长了，请精简后再发送。");
+        return CallDialogue(new DialogueCommand("send", Query: query));
+    }
+
+    internal static DialogueReadResult ResetDialogue() => CallDialogue(new DialogueCommand("reset"));
+
+    internal static DialogueReadResult SetDialogueBackend(string backend) =>
+        CallDialogue(new DialogueCommand("set_backend", Backend: backend));
+
+    private static unsafe DialogueReadResult CallDialogue(DialogueCommand? command)
+    {
+        byte[]? inputBytes = command is null
+            ? null
+            : JsonSerializer.SerializeToUtf8Bytes(command, JsonOptions);
+        Span<byte> payload = stackalloc byte[64 * 1024];
+        try
+        {
+            int length;
+            fixed (byte* inputPtr = inputBytes)
+            fixed (byte* outputPtr = payload)
+            {
+                length = DialogueNative(
+                    inputPtr,
+                    inputBytes is null ? 0u : (uint)inputBytes.Length,
+                    outputPtr,
+                    (uint)payload.Length);
+            }
+
+            if (length == -2)
+                return new(null, "缺少后台路径。请用启动脚本指定正在运行的后台。");
+            if (length <= 0 || length > payload.Length)
+                return new(null, "暂时无法读取对话状态。");
+
+            var reply = JsonSerializer.Deserialize<DialogueReply>(payload[..length], JsonOptions);
+            return reply is { Version: 1 }
+                ? new(reply, null)
+                : new(null, "对话数据格式不兼容。");
+        }
+        catch (Exception error) when (BridgeError(error))
+        {
+            return new(null, "客户端组件缺失或版本不匹配。请重新构建。");
+        }
+    }
 }

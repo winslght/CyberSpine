@@ -202,7 +202,7 @@ pub unsafe extern "C" fn cyberspine_autostart_v1(
 /// Return a UTF-8 byte count without a NUL terminator. Errors leave the output
 /// untouched: -1 invalid input or capacity, -2 missing/invalid local configuration,
 /// -3 internal failure. Capacity must be between MIN_OUTPUT and MAX_OUTPUT.
-unsafe fn settings_output<T: Serialize>(
+pub(super) unsafe fn settings_output<T: Serialize>(
     output: *mut u8,
     capacity: u32,
     reply: impl FnOnce() -> Result<T, i32> + std::panic::UnwindSafe,

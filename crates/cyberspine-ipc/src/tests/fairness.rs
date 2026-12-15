@@ -70,6 +70,7 @@ fn server() -> ReadServer<QueuedPairs> {
         timeout: FRAME_TIMEOUT,
         audit: Mutex::new(Store::open_in_memory().unwrap()),
         ask: Some(Arc::new(Answer)),
+        dialogue: None,
         dismissal: None,
         approval: None,
         workspace_resume: None,

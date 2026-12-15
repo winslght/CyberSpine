@@ -1,5 +1,6 @@
 pub(crate) mod activity_goal;
 mod control;
+mod dialogue;
 mod judgement;
 mod overview;
 pub(crate) mod resume;
@@ -1021,6 +1022,18 @@ where
         server
     };
     let weekly_counts = Arc::new(WeeklyCountsCache::default());
+    let overview_reads = Arc::new(overview::Reads {
+        control: control.clone(),
+        timeline: timeline.clone(),
+        start,
+    });
+    let dialogue = Arc::new(dialogue::Service::new(
+        Arc::clone(&host),
+        overview_reads.clone(),
+        reviews.clone(),
+        observe,
+        clock,
+    ));
     let server = attach_desktop_providers(
         server,
         Arc::clone(&host),
@@ -1030,11 +1043,8 @@ where
         weekly_counts.clone(),
     )
     .with_control_handler(control.clone())
-    .with_today_activity_provider(Arc::new(overview::Reads {
-        control: control.clone(),
-        timeline: timeline.clone(),
-        start,
-    }));
+    .with_dialogue_handler(dialogue.clone())
+    .with_today_activity_provider(overview_reads);
     #[cfg(windows)]
     let mut screen = screen::ScreenRuntime::start(sense_screen);
     #[cfg(windows)]
