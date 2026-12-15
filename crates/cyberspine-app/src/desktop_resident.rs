@@ -1,3 +1,4 @@
+pub(crate) mod activity_goal;
 mod control;
 mod judgement;
 mod overview;

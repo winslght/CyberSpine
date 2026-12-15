@@ -41,6 +41,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("--tray-resident") => launcher::run_managed(&args[1..]),
         Some("--loop-once") => loop_once::run(&args[1..]),
+        #[cfg(any(unix, windows))]
+        Some("--activity-goal") => desktop_resident::activity_goal::run(&args[1..]),
         Some("--diagnose") => {
             println!(
                 "{}",
@@ -274,6 +276,7 @@ fn print_help() {
          cyberspine --status         Print a one-line local status summary\n  \
          cyberspine --status --ipc DIR   Check the resident connection (Unix)\n  \
          cyberspine --loop-once [--sense-power] [--sense-wifi] [--sense-idle]   Run one local pass with optional power, Wi-Fi, and coarse idle sensing\n  \
+         cyberspine --activity-goal DB HH:MM HH:MM MIN APP.exe [APP.exe ...]   核对今天一段时间内指定应用的前台用时（北京时间）\n  \
          cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
          cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
          cyberspine --ask-demo          Check gated ask loop with synthetic context offline\n  \
