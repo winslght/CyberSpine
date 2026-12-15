@@ -1,91 +1,79 @@
 <p align="center">
-  <img src="docs/assets/cyberspine.svg" width="100%" alt="CyberSpine · 为 Windows 上的 AI 助手提供本地上下文">
+  <img src="docs/assets/cyberspine.svg" width="100%" alt="CyberSpine · 面向 Windows 的本地优先 AI 神经系统">
 </p>
 
-<h3 align="center">让 AI 助手知道你刚才在忙什么，也知道什么时候该等你点头。</h3>
+<h3 align="center">为 Windows 构建一套本地优先的 AI 神经系统</h3>
 
 <p align="center">
-  <a href="#试一张确认卡">上手试用</a>　·　
-  <a href="docs/mcp-stdio.md">接入 MCP</a>　·　
-  <a href="docs/architecture.md">架构</a>　·　
-  <a href="docs/roadmap.md">路线图</a>　·　
+  <a href="docs/product.md">项目愿景</a>　·
+  <a href="docs/architecture.md">系统架构</a>　·
+  <a href="docs/roadmap.md">开发路线</a>　·
+  <a href="#参与开发">参与开发</a>　·
   <a href="LICENSE">MIT</a>
 </p>
 
-## 离开一会儿，回来接着做
+## 为什么叫 CyberSpine？
 
-锁屏前，你在用 Windows 终端调试一个项目。吃完饭回来，桌面上还开着十几个窗口。刚才那个项目放在哪儿了？
+今天的 AI Agent 已经能写代码、调用工具、执行复杂任务。可一旦对话结束，电脑上发生的事就很难进入下一次判断。用户得重新解释自己在做什么、刚才被什么打断、希望从哪里继续。
 
-如果你事先把终端和项目目录关联起来，解锁后就可以请 CyberSpine 查一查。它会核对锁屏前的前台应用，匹配到你登记的目录时，给出类似下面的建议。
+CyberSpine 想探索一个问题：**如果 AI 在本机持续感知有限的信号，它能否判断什么时候值得帮忙，什么时候应该保持安静？**
 
-> **要打开「个人项目」吗？**
->
-> 锁屏前你在使用 Windows 终端。你为它登记的目录是 `D:\Projects\Personal`。
->
-> **批准打开**　 ·　 忽略
+名字里的 *Spine* 来自脊髓。我们希望把一部分判断留在离信号最近的地方。应用切换、空闲、锁屏等变化先由本机处理。只有值得进一步推理的变化，才需要交给更强的模型。模型可以提出行动建议，执行权限始终由本机策略和用户共同决定。
 
-点「批准打开」，资源管理器就会打开这个目录。下次打开 CyberSpine，还能查到这次的执行结果。
+> **早期研发中。** 当前在 Windows 上验证从真实活动记录到一次有用行动的完整过程。下文的架构描述长期目标，开发进展以 `develop` 分支为准。
 
-[试试解锁后恢复工作区 →](HANDOFF.md#resume-after-unlock)
+## 系统如何协作
 
-## 它能记住什么？
-
-CyberSpine 常驻 Windows 托盘，在本机整理你允许记录的活动。你可以自己查看，也可以通过 MCP 让 AI 助手读取经过筛选的上下文。
-
-| 你想知道 | CyberSpine 能提供 |
+| 层次 | 职责 |
 | :--- | :--- |
-| 今天的时间花在哪儿了？ | 查看前台应用和使用时长，按时间段核对指定应用的累计前台时间。 |
-| 助手现在能看到什么？ | 读取当前上下文快照，查看哪些感知来源已开启、哪些暂时取不到数据。 |
-| 刚才那次操作成功了吗？ | 查看确认记录和执行回执，核对系统是否接受了打开工作区的请求。 |
+| **感知与反射** | Rust 常驻进程采集获准的系统信号，在本机去重、过滤、判断时效。数据缺失时保留「未知」状态。 |
+| **本地判断** | 目标是让小型模型结合近期活动形成有依据的推断，决定继续观察、保持安静，或请求更深入的分析。 |
+| **上层推理** | 可替换的模型接收经过筛选的上下文，处理复杂判断、规划与对话。 |
+| **工具与专业 Agent** | 由工具或 Codex、Antigravity 等专业 Agent 承担范围明确的任务。常驻进程负责核对授权、约束执行并记录结果。 |
 
-**默认不采集**窗口标题、键入内容、剪贴板内容、鼠标坐标和屏幕画面。常驻进程在本机筛选数据并记录读取和执行结果。云端判断需要单独启用，下面的确认卡试用无需配置模型。
+### 从观察到行动，中间隔着什么？
 
-## 试一张确认卡
-
-当前是 **Windows x64 开发预览版**。试用时只需选一个已有文件夹，看看点「批准」和「忽略」分别会发生什么。
-
-<details>
-<summary><strong>第一次使用？从源码构建 Windows 预览包</strong></summary>
-
-准备好 Git、Rust 的 x64 MSVC 工具链和 Visual Studio C++ 生成工具。在 PowerShell 中运行：
-
-```powershell
-git clone --branch develop https://github.com/winslght/CyberSpine.git
-Set-Location CyberSpine
-.\tools\Package-Gate1.ps1
+```text
+Fact  ──▶  Hypothesis  ──▶  Proposal  ──▶  Approval  ──▶  ActionResult
 ```
 
-打包脚本要求已跟踪文件没有本地改动。完成后，终端最后一行会显示 `dist` 下新生成的包目录。进入该目录，再运行下面的试用命令。
+以「解锁后恢复工作区」这项开发实验为例。系统观察到锁屏前终端在前台，这是**事实**。用户可能想继续刚才的工作，这是**推断**。即便终端已经关联了某个项目目录，系统仍要把具体路径写进**提议**，等待用户**批准**，最后记录操作系统返回的**执行结果**。
 
-</details>
+每一步都有独立的证据和权限边界。比如，资源管理器接受了打开请求，只能说明请求已送达。用户是否真的回到了工作状态，仍然未知。
 
-在**预览包目录**打开 PowerShell。如果托盘里已有 CyberSpine，先从菜单退出。下面用你的用户文件夹做示例。
+默认采集范围排除窗口标题、键入内容、剪贴板、鼠标坐标和屏幕画面。模型能读到哪些信息、可以提出哪些动作，由本机策略限制。用户过去批准过的操作仍需逐次授权。
 
-```powershell
-.\cyberspine-tray.exe --workspace "我的文件夹" "$env:USERPROFILE"
-```
+## 现在开发到哪了
 
-1. 打开 CyberSpine，进入 **关于 →【试用】试用确认卡**。
-2. 核对路径，点 **批准打开**。在资源管理器里查看打开的目录，再回到 **待确认** 查看结果。
-3. 也可以选择 **忽略**，或等 60 秒让卡片过期。两种情况下都不会打开目录。
+- **已有实现**　Rust 常驻进程、Windows 前台活动记录、SQLite 事件与审计存储、MCP 上下文读取，以及工作区提议、确认和执行回执。
+- **正在验证**　活动时间线能否还原真实使用过程，判断理由能否解释一次提醒或沉默，以及用户批准后动作是否只执行一次、重启后回执是否仍可查。
+- **后续目标**　现阶段用可选的 DeepSeek 云端 API 验证判断流程。常驻本地小模型、按需调用更强模型、协调专业 Agent 是后续研发方向。
 
-[查看完整试用步骤与回执核对方法 →](tools/gate2-acceptance/README.md)
+桌面端正从 GPUI 向 **C# / WinUI 3** 迁移。目标是让窗口关闭时前端进程退出，Rust 核心继续常驻。当前主线中的 GPUI 客户端用于对照和验证。
 
 ## 参与开发
 
-开发主线是 `develop`。Rust 常驻进程负责感知、判断、执行和审计。当前预览包使用 GPUI，下一代桌面客户端采用 C# 和 WinUI 3。
+从 `develop` 创建功能分支。首次阅读源码，建议从一个问题入手，沿调用链往下看。
 
-<details>
-<summary><strong>在仓库根目录运行诊断、上下文示例和测试</strong></summary>
+| 想了解什么 | 从哪里开始 |
+| :--- | :--- |
+| Windows 信号如何变成上下文？ | [系统采集](crates/cyberspine-sensing-win) → [上下文筛选](crates/cyberspine-context) → [MCP 接口](crates/cyberspine-mcp) |
+| 谁决定是否请求模型判断？ | [桌面常驻进程](crates/cyberspine-app/src/desktop_resident.rs) → [判断逻辑](crates/cyberspine-app/src/desktop_resident/judgement.rs) |
+| 如何核对批准与实际执行？ | [工作区审批](crates/cyberspine-app/src/desktop_resident/workspace_review.rs) → [执行回执](crates/cyberspine-app/src/desktop_resident/workspace_review/receipt_audit.rs) |
+
+在仓库根目录使用 Rust 工具链运行以下命令。Windows 开发使用 x64 MSVC 工具链和 Visual Studio C++ 生成工具。
 
 ```powershell
+# 查看脱敏诊断信息
 cargo run -p cyberspine-app -- --diagnose
+
+# 用模拟数据观察上下文快照
 cargo run -p cyberspine-app -- --context-demo
+
+# 运行工作区测试
 cargo test --workspace
 ```
 
-`--diagnose` 输出脱敏诊断信息，`--context-demo` 用模拟数据展示 AI 助手能读到的上下文结构。
+涉及桌面交互的改动还需要在 Windows 真机上验证。提交时请说明触发条件、实际观察到的行为，以及还有哪些环节待验证。
 
-</details>
-
-[产品设计](docs/product.md) · [技术选型](docs/research-2026-12-12.md) · [Windows 验证](tools/windows-validation/README.md) · [开发约定](AGENTS.md)
+[开发约定](AGENTS.md) · [Windows 真机验证](tools/windows-validation/README.md) · [确认与回执验收](tools/gate2-acceptance/README.md) · [技术选型记录](docs/research-2026-12-12.md)

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="324" viewBox="0 0 1200 324" role="img" aria-labelledby="title">
-  <title id="title">CyberSpine · Local-first AI for Windows</title>
+  <title id="title">CyberSpine · A local-first AI nervous system for Windows</title>
   <defs>
     <radialGradient id="sky" cx="76%" cy="46%" r="72%">
       <stop stop-color="#10395a"/>
@@ -49,6 +49,6 @@
     <path d="M76 78h34" stroke="#70ffe0" stroke-width="4"/>
     <text x="126" y="84" font-weight="600" font-size="18" letter-spacing="4" fill="#82edda">WINDOWS</text>
     <text x="70" y="188" font-weight="700" font-size="102" letter-spacing="-4" fill="#f5faff">Cyber<tspan fill="#77e9de">Spine</tspan></text>
-    <text x="76" y="246" font-size="27" letter-spacing="1" fill="#b7cbe4">Local-first context for AI agents</text>
+    <text x="76" y="246" font-size="27" letter-spacing="1" fill="#b7cbe4">A local-first AI nervous system</text>
   </g>
 </svg>
