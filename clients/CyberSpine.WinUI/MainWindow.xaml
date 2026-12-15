@@ -80,7 +80,7 @@
                 <NavigationViewItem Content="对话" Tag="dialogue" Icon="Message"/>
                 <NavigationViewItem Content="今日概览" Tag="home" Icon="Home"/>
                 <NavigationViewItem x:Name="HistoryNavItem" Content="活动时间线" Tag="history" Icon="Clock"/>
-                <NavigationViewItem Content="判断" Tag="judgements" Icon="View"/>
+                <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
                 <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
             </NavigationView.MenuItems>
@@ -196,6 +196,29 @@
                                     <TextBlock x:Name="CurrentApp" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap"
                                                AutomationProperties.AutomationId="CurrentApp"/>
                                     <TextBlock x:Name="CurrentDetail" Style="{StaticResource Muted}"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="当前情况" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="SituationLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    <HyperlinkButton x:Name="SituationRecords" Content="查看最近判断" Click="SituationRecordsClicked"
+                                                     Visibility="Collapsed"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="情况说明" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="DraftLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="近七日专注统计" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="WeeklyLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    <Expander x:Name="WeeklyBreakdown" Header="按天查看（北京时间）" Visibility="Collapsed">
+                                        <TextBlock x:Name="WeeklyDays" TextWrapping="Wrap"/>
+                                    </Expander>
                                 </StackPanel>
                             </Border>
                             <StackPanel Spacing="8">

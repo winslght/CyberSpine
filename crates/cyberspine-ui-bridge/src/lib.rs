@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 mod dialogue;
+mod overview;
 mod review;
 mod settings;
 
@@ -16,6 +17,7 @@ use cyberspine_ipc::today::{
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
 use cyberspine_ipc::{ControlState, JudgementRound, PendingReviewItem, Role};
 use cyberspine_ui::situation::SituationView;
+use overview::OverviewCards;
 use review::Receipt;
 use serde::Serialize;
 
@@ -32,6 +34,7 @@ struct Snapshot {
     rules: Vec<Rule>,
     reviews: Option<Vec<PendingReviewItem>>,
     receipts: Option<Vec<Receipt>>,
+    overview_cards: Option<OverviewCards>,
 }
 
 #[derive(Serialize)]
@@ -137,6 +140,7 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
         rules: Vec::new(),
         reviews: None,
         receipts: None,
+        overview_cards: None,
     };
     let Some(client) = ui_client(image) else {
         return snapshot;
@@ -179,11 +183,13 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
     snapshot.receipts = client
         .recent_action_receipts()
         .map(|items| items.into_iter().map(Receipt::from).collect());
+    snapshot.overview_cards = client.ui_resident_status().map(OverviewCards::from);
     snapshot.connected = snapshot.connected
         || snapshot.history.is_some()
         || snapshot.judgements.is_some()
         || snapshot.reviews.is_some()
         || snapshot.receipts.is_some()
+        || snapshot.overview_cards.is_some()
         || client.probe();
     snapshot
 }

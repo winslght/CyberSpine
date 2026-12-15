@@ -34,6 +34,9 @@ public sealed partial class MainWindow : Window
     private int previewRevision;
     private string? localDialogueError;
     private AppRow[] appRows = [];
+    private string? staleSituation;
+    private string? staleDraft;
+    private string? staleWeekly;
     private PeriodRow[] periodRows = [];
     private DecisionRow[] decisionRows = [];
     private PendingReview? pendingReview;
@@ -191,6 +194,7 @@ public sealed partial class MainWindow : Window
         });
         CurrentDetail.Text = foreground is null ? "" :
             $"已记录 {Duration(foreground.DurationMs)} · 自 {Time(foreground.StartedMs)} 起 · 更新于 {Time(foreground.ObservedMs)}（北京时间）";
+        RenderOverviewCards(data?.OverviewCards, data?.Rules is { Length: > 0 });
 
         RenderHistory(data?.History);
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
@@ -448,6 +452,26 @@ public sealed partial class MainWindow : Window
 
     private void DialogueInputTextChanged(object sender, TextChangedEventArgs args) =>
         UpdateDialogueControls();
+
+    private void RenderOverviewCards(OverviewCards? cards, bool hasRules)
+    {
+        const string unavailable = "暂时读不到后台记录。";
+        staleSituation = cards?.Situation.StaleText ?? staleSituation;
+        staleDraft = cards?.Draft.StaleText ?? staleDraft;
+        staleWeekly = cards?.Weekly.StaleText ?? staleWeekly;
+
+        SituationLine.Text = cards?.Situation.Text ?? staleSituation ?? unavailable;
+        DraftLine.Text = cards?.Draft.Text ?? staleDraft ?? unavailable;
+        WeeklyLine.Text = cards?.Weekly.Text ?? staleWeekly ?? unavailable;
+        SituationRecords.Visibility = Show(hasRules);
+
+        var days = cards?.Days ?? [];
+        WeeklyDays.Text = string.Join("\n", days);
+        WeeklyBreakdown.Visibility = Show(days.Length > 0);
+    }
+
+    private void SituationRecordsClicked(object sender, RoutedEventArgs args) =>
+        Navigation.SelectedItem = JudgementNavItem;
 
     private void RenderHistory(History? history)
     {

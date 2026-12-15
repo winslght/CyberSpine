@@ -8,7 +8,11 @@ using System.Text.Json.Serialization;
 namespace CyberSpine.WinUI;
 
 internal sealed record Snapshot(uint Version, bool Connected, Live? Live, History? History,
-    Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null);
+    Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null,
+    OverviewCards? OverviewCards = null);
+internal sealed record OverviewCards(OverviewCardLine Situation, OverviewCardLine Draft,
+    OverviewCardLine Weekly, string[] Days);
+internal sealed record OverviewCardLine(string Text, string? StaleText);
 internal sealed record ReviewDetails(string Reason, long ExpiresAtMs);
 internal sealed record TrialTarget(string Path);
 internal sealed record PendingReview(string ProposalId, string ActionKind, bool ApproveEnabled = false,

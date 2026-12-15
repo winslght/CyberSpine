@@ -15,3 +15,9 @@ cyberspine-tray = { path = "../cyberspine-tray", default-features = false }
 cyberspine-ui = { path = "../cyberspine-ui" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+cyberspine-ipc = { path = "../cyberspine-ipc" }
+cyberspine-ui = { path = "../cyberspine-ui" }
+serde.workspace = true
+serde_json.workspace = true
