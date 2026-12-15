@@ -1,53 +1,6 @@
 //! Payload-free presentation of the latest closed-loop episode.
 
-use cyberspine_journal::episode::{
-    Code, Completeness, EpisodeRow, LimbOutcome, Stage, StageState as JournalStageState,
-};
-
-/// Render the selected journal row, or an empty state if the source has no row.
-/// The only times displayed are the observation buckets supplied by the row.
-pub fn journal_episode_lines(row: Option<&EpisodeRow>) -> Vec<String> {
-    let Some(row) = row else {
-        return vec!["Latest episode · No episode recorded".into()];
-    };
-
-    let mut lines = vec![completeness_line(row.completeness()).into()];
-    lines.extend(Stage::ALL.into_iter().map(|stage| {
-        let name = stage_name(stage);
-        let (label, bucket) = match row.stage(stage) {
-            JournalStageState::Unknown => return format!("{name} · Not recorded"),
-            JournalStageState::Observed { code, bucket } => (observation_label(code), bucket),
-            JournalStageState::LimbOutcome { outcome, bucket } => {
-                let label = match outcome {
-                    LimbOutcome::Completed => "Completed",
-                    LimbOutcome::Failed => "Failed",
-                    LimbOutcome::Unknown => "Unknown",
-                    LimbOutcome::NotRun => "Not run",
-                };
-                (label, bucket)
-            }
-        };
-        format!("{name} · {label} · Unix minute {}", bucket.unix_minute())
-    }));
-    lines
-}
-
-fn observation_label(code: Code) -> &'static str {
-    match code {
-        Code::Sensed | Code::BriefSent | Code::PlanReceived | Code::ActionProposed => "Done",
-        Code::WakeEscalate => "Escalated",
-        Code::WakeQuiet => "Quiet",
-        Code::WakeDeferred => "Deferred",
-        Code::Approved => "Approved",
-        Code::Rejected => "Rejected",
-        Code::ApprovalExpired => "Expired",
-        Code::Executed => "Observed (limb receipt missing)",
-        Code::Succeeded => "Succeeded",
-        Code::Failed => "Failed",
-        Code::Stopped => "Stopped",
-        Code::Indeterminate => "Indeterminate",
-    }
-}
+use cyberspine_journal::episode::{Completeness, Stage};
 
 fn stage_name(stage: Stage) -> &'static str {
     match stage {
@@ -168,6 +121,3 @@ impl LatestEpisode {
         lines
     }
 }
-
-#[cfg(test)]
-mod tests;
