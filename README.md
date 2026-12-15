@@ -1,98 +1,100 @@
-<p align="center">
-  <img src="docs/assets/cyberspine.svg" width="100%" alt="CyberSpine · 以仿生神经架构探索计算机具身智能">
-</p>
-
-<h3 align="center">给 AI Agent 一条「脊髓」</h3>
+<p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a></p>
 
 <p align="center">
-  以仿生神经架构为灵感，探索计算机具身智能
+  <img src="docs/assets/cyberspine.svg" width="100%" alt="CyberSpine · A local-first AI nervous system for Windows">
+</p>
+
+<h3 align="center">Giving AI agents a spinal cord</h3>
+
+<p align="center">
+  Exploring embodied intelligence on a PC through an architecture inspired by the nervous system
 </p>
 
 <p align="center">
-  <a href="#为什么叫-cyberspine">项目起点</a>　·
-  <a href="#从感知到行动">仿生架构</a>　·
-  <a href="#万物皆可插件">插件生态</a>　·
-  <a href="#现在开发到哪了">研发进展</a>　·
-  <a href="#参与开发">参与开发</a>
+  <a href="#why-cyberspine">Origins</a> ·
+  <a href="#from-perception-to-action">Architecture</a> ·
+  <a href="#everything-can-be-a-plugin">Plugins</a> ·
+  <a href="#development-status">Status</a> ·
+  <a href="#contributing">Contributing</a>
 </p>
 
-## 为什么叫 CyberSpine？
+## Why CyberSpine?
 
-很多 AI Agent 用起来仍像一台终端。你输入一条指令，它思考、调用工具、返回结果，然后等待下一次输入。
+Working with many AI agents still feels like using a terminal. You enter a command. The agent thinks, calls tools, returns a result, and waits for your next input.
 
-可在两次输入之间，电脑上的世界一直在变化。一次构建结束了，一个应用失去了响应，或者你刚刚回到电脑前。**如果用户没有开口，谁来发现这些变化，又由谁判断是否值得唤醒 Agent？**
+Between prompts, the world on your computer keeps changing. A build finishes, an application stops responding, or you return to your desk. **When you haven't asked for anything, what notices these changes? What decides whether to wake the agent?**
 
-CyberSpine 的设想，是在计算机和主脑 Agent 之间加入一层受脊髓启发的常驻系统。神经末梢持续感知环境，中枢神经网关从连续的信号中提取有意义的变化。即使主脑暂时休眠，这一层也能继续工作，在需要深入思考时带着上下文唤醒它。
+CyberSpine proposes a system that stays active between the computer and the primary agent, much like a spinal cord. Plugins act as nerve endings, sensing changes in the environment. A central gateway picks out meaningful events from that stream. It keeps working while the primary agent sleeps, waking it with relevant context when a situation calls for deeper reasoning.
 
-这就是名字里 *Spine* 的由来。除了用户的指令，环境的变化也能触发 Agent 的下一轮思考。
+That's where *Spine* comes from. A change in the environment can start a new round of reasoning, just as a user prompt can.
 
-> **早期研发中** · CyberSpine 以中枢神经框架为核心，首先在 Windows 上探索计算机具身智能。下面是系统的长期设计，当前实现见[研发进展](#现在开发到哪了)。
+> **Early research and development** · We're starting on Windows, exploring how a computer can give an AI agent a body through which to sense and act. The architecture below describes the long-term design. See [development status](#development-status) for what works today.
 
-## 从感知到行动
+## From perception to action
 
-在这个设想里，计算机是 Agent 的「身体」。它通过插件感知应用、设备和外部服务的变化，通过工具影响环境，再从环境的反馈中判断行动是否奏效。
+In this design, the computer is the agent's body. Plugins sense changes in applications, devices, and external services. Tools let the agent act on its environment. Feedback from that environment tells the agent whether its actions worked.
 
 ```mermaid
 flowchart TD
-    E["计算机与外部环境"] --> P["神经末梢插件 · 持续感知"]
-    P --> S["中枢神经网关 · 提取信息、判断是否唤醒"]
-    S -->|继续观察| P
-    S -->|携带上下文唤醒| A["主脑 Agent · 主动思考与规划"]
-    A -->|提出行动方案| H["Harness · 编排工具与专业 Agent"]
-    H -->|本机策略检查与用户授权| X["执行插件 · 在授权范围内行动"]
-    X -->|改变环境| E
-    X -->|回传结果| S
+    E["Computer and environment"] --> P["Sensor plugins · Monitor events"]
+    P --> S["Central gateway · Filter signals and decide when to wake the agent"]
+    S -->|Keep observing| P
+    S -->|Wake with context| A["Primary agent · Reason and plan"]
+    A -->|Propose a plan| H["Harness · Coordinate tools and specialist agents"]
+    H -->|Local policy checks and user approval| X["Action plugins · Execute within scope"]
+    X -->|Change the environment| E
+    X -->|Report results| S
     style S fill:#10395a,stroke:#65e5cb,color:#ffffff,stroke-width:2px
 ```
 
-**以一次耗时构建为例。** 假设你已经切到编辑器继续写代码，后台构建还在不断输出日志。按这套设计，接下来会发生什么？
+**Imagine a long-running build.** You've switched back to your editor while the build keeps writing logs in the background. How would CyberSpine handle it?
 
-1. **末梢感知。** 构建插件监听任务状态，报告哪项任务结束了、是否成功，以及获准读取的错误摘要。
-2. **脊髓筛选。** 网关用规则或轻量 AI 核心合并重复信号。一次自动重试就能恢复的错误可以继续观察，连续失败且阻塞后续任务时才唤醒主脑。
-3. **主脑思考。** 主脑结合当前任务判断是否需要介入。它可以解释失败原因、提出修复方案，也可以判断此刻无需打扰用户。
-4. **行动与反馈。** Harness 是承接计划、调度工具和跟踪执行的运行框架。如果方案需要修改代码，系统先核对权限并征求确认，再交给编程 Agent 执行。下一次构建的结果会重新进入感知链路。
+1. **Sense the outcome.** A build plugin reports which job finished, whether it succeeded, and any error summary it has permission to read.
+2. **Filter the signals.** The gateway uses rules or a lightweight AI model to group repeated events. It can wait for an automatic retry to resolve a transient error, then wake the primary agent if repeated failures block the next task.
+3. **Decide whether to intervene.** The primary agent considers the failure in the context of your work. It might explain the cause, suggest a fix, or decide that an interruption would be unhelpful.
+4. **Act and observe.** The harness turns a plan into tool calls and tracks execution. If the fix requires code changes, the system checks permissions and asks for approval before assigning the task to a coding agent. The next build result feeds back into the same loop.
 
-这里有两道独立的判断。**什么值得思考**由中枢网关决定，**什么可以执行**由本机策略和用户授权决定。唤醒主脑本身不授予任何操作权限。
+The gateway decides **what deserves attention**. Local policy and user approval determine **what may run**. Waking the primary agent grants it no additional permissions.
 
-## 万物皆可插件
+## Everything can be a plugin
 
-我们希望未来的开发者可以从一个很小的能力开始参与。比如写一个能感知构建结果的末梢，让一款新设备接入感知网络，或者把某个专业工具接入 Harness。
+We want developers to be able to contribute one capability at a time. A plugin could report build results, connect a new device to the sensory network, or make a specialist tool available to the harness.
 
-长期目标是建立社区驱动的**插件商店**。开发者可以发布和维护插件，用户可以按需组合自己的感官与行动能力。每个插件都应说明它能读取什么、会向中枢提供什么、可以执行哪些动作。权限由中枢统一管理，用户可以随时停用某个末梢。
+Our long-term goal is a **community-run plugin store** where developers publish and maintain plugins and users choose what their agents can sense and do. Each plugin should declare what it reads, what it sends to the gateway, and what actions it can perform. The central framework manages permissions, and users can disable any sensor at any time.
 
-当前先在核心框架里验证这些边界。第三方插件运行时和商店属于后续规划。
+We're testing these boundaries in the core framework first. The third-party plugin runtime and store are planned for later.
 
-## 现在开发到哪了
+## Development status
 
-- **已有实现**　Rust 常驻进程、Windows 前台活动记录、SQLite 事件与审计存储、MCP 上下文读取，以及工作区提议、确认和执行回执。
-- **正在验证**　活动时间线能否还原真实使用过程，判断理由能否解释一次提醒或沉默，以及用户批准后动作是否只执行一次、重启后回执是否仍可查。
-- **后续目标**　现阶段用可选的 DeepSeek 云端 API 验证判断流程。常驻本地小模型、按需调用更强模型、协调专业 Agent 是后续研发方向。
+- **Implemented** · A resident Rust process, Windows foreground activity tracking, SQLite event and audit storage, context reads over MCP, and a workflow for proposing, approving, and recording the outcome of opening a workspace.
+- **Under validation** · Does the timeline reflect actual activity? Can the system explain why it spoke up or stayed quiet? Does an approved action run exactly once, and can we retrieve its receipt after a restart?
+- **Ahead** · We're using the optional DeepSeek cloud API to test the decision process. Longer-term goals include a small resident model, on-demand reasoning by a stronger model, and coordination across specialist agents.
 
-桌面端正从 GPUI 向 **C# / WinUI 3** 迁移。目标是让窗口关闭时前端进程退出，Rust 核心继续常驻。当前主线中的 GPUI 客户端用于对照和验证。
+The desktop client is moving from GPUI to **C# and WinUI 3**. The goal is for the UI process to exit when the window closes while the Rust core stays active. The GPUI client on `develop` serves as a baseline for comparison and validation.
 
-## 参与开发
+## Contributing
 
-从 `develop` 创建功能分支。首次阅读源码，建议从一个问题入手，沿调用链往下看。
+Create a feature branch from `develop`. If you're new to the codebase, pick a question and follow the relevant code path.
 
-| 想了解什么 | 从哪里开始 |
+| Question | Where to start |
 | :--- | :--- |
-| Windows 信号如何变成上下文？ | [系统采集](crates/cyberspine-sensing-win) → [上下文筛选](crates/cyberspine-context) → [MCP 接口](crates/cyberspine-mcp) |
-| 谁决定是否请求模型判断？ | [桌面常驻进程](crates/cyberspine-app/src/desktop_resident.rs) → [判断逻辑](crates/cyberspine-app/src/desktop_resident/judgement.rs) |
-| 如何核对批准与实际执行？ | [工作区审批](crates/cyberspine-app/src/desktop_resident/workspace_review.rs) → [执行回执](crates/cyberspine-app/src/desktop_resident/workspace_review/receipt_audit.rs) |
+| How do Windows signals become context? | [Windows sensors](crates/cyberspine-sensing-win) → [Context filtering](crates/cyberspine-context) → [MCP interface](crates/cyberspine-mcp) |
+| What triggers a request for model reasoning? | [Desktop resident](crates/cyberspine-app/src/desktop_resident.rs) → [Decision logic](crates/cyberspine-app/src/desktop_resident/judgement.rs) |
+| How can I check what was approved against what ran? | [Workspace review](crates/cyberspine-app/src/desktop_resident/workspace_review.rs) → [Execution receipts](crates/cyberspine-app/src/desktop_resident/workspace_review/receipt_audit.rs) |
 
-在仓库根目录使用 Rust 工具链运行以下命令。Windows 开发使用 x64 MSVC 工具链和 Visual Studio C++ 生成工具。
+Run these commands from the repository root with Rust installed. On Windows, use the x64 MSVC toolchain and Visual Studio C++ Build Tools.
 
 ```powershell
-# 查看脱敏诊断信息
+# Print redacted diagnostics
 cargo run -p cyberspine-app -- --diagnose
 
-# 用模拟数据观察上下文快照
+# Inspect a context snapshot built from simulated data
 cargo run -p cyberspine-app -- --context-demo
 
-# 运行工作区测试
+# Run the workspace tests
 cargo test --workspace
 ```
 
-涉及桌面交互的改动还需要在 Windows 真机上验证。提交时请说明触发条件、实际观察到的行为，以及还有哪些环节待验证。
+Changes to desktop interactions also need validation on a Windows PC. When submitting a change, describe what triggered the behavior, what you observed, and what still needs testing.
 
-[系统架构](docs/architecture.md) · [开发路线](docs/roadmap.md) · [技术选型](docs/research-2026-12-12.md) · [开发约定](AGENTS.md) · [Windows 真机验证](tools/windows-validation/README.md) · [确认与回执验收](tools/gate2-acceptance/README.md) · [MIT](LICENSE)
+[Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md) · [Approval and receipt checks](tools/gate2-acceptance/README.md) · [MIT](LICENSE)
