@@ -14,6 +14,7 @@ internal sealed record TrialTarget(string Path);
 internal sealed record PendingReview(string ProposalId, string ActionKind, bool ApproveEnabled = false,
     string? TargetLabel = null, TrialTarget? Trial = null, ReviewDetails? Details = null);
 internal sealed record WorkspaceReceipt(long AtMs, string Text);
+internal sealed record ReviewDecisionReply(string Message, string? Basis = null);
 internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
 internal sealed record Live(string Recording, bool Enabled, Foreground? Foreground);
 internal sealed record Foreground(string App, long StartedMs, long ObservedMs, ulong DurationMs);
@@ -64,9 +65,9 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadNative(byte* output, uint capacity);
 
-    [LibraryImport(Bridge, EntryPoint = "cyberspine_decide_v1")]
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_decide_v2")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe partial int DecideNative(ulong idLow, ulong idHigh, ReviewDecision decision,
+    private static unsafe partial int DecideNative(ulong idLow, ulong idHigh, ReviewDecision decision, ulong window,
         byte* output, uint capacity);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_dialogue_v1")]
@@ -74,26 +75,27 @@ internal static partial class ResidentClient
     private static unsafe partial int DialogueNative(byte* input, uint length, byte* output, uint capacity);
 
     internal static unsafe string Decide(string id, ReviewDecision decision)
+    internal static unsafe ReviewDecisionReply Decide(string id, ReviewDecision decision, ulong window)
     {
         if (!UInt128.TryParse(id, out var proposalId))
-            return "无法识别这条建议，请刷新。";
+            return new("无法识别这条建议，请刷新。");
 
         Span<byte> payload = stackalloc byte[1024];
         try
         {
             int length;
             fixed (byte* address = payload)
-                length = DecideNative((ulong)proposalId, (ulong)(proposalId >> 64), decision,
+                length = DecideNative((ulong)proposalId, (ulong)(proposalId >> 64), decision, window,
                     address, (uint)payload.Length);
             if (length > 0 && length <= payload.Length &&
-                JsonSerializer.Deserialize<string>(payload[..length], JsonOptions) is { } reply)
+                JsonSerializer.Deserialize<ReviewDecisionReply>(payload[..length], JsonOptions) is { } reply)
                 return reply;
         }
         catch (Exception error) when (BridgeError(error))
         {
-            return "客户端组件缺失或版本不匹配。请重新构建。";
+            return new("客户端组件缺失或版本不匹配。请重新构建。");
         }
-        return "没有收到后台回复，请查看最新建议和打开记录。";
+        return new("没有收到后台回复，请查看最新建议和打开记录。");
     }
 
     internal static unsafe ReadResult Read()

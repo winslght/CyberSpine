@@ -105,10 +105,13 @@ public sealed partial class MainWindow : Window
             if (review is not null)
             {
                 ShowReviewFeedback("正在提交决定…");
-                var reply = await Task.Run(() => ResidentClient.Decide(review.ProposalId, decision));
+                var window = decision == ReviewDecision.Approve
+                    ? unchecked((ulong)WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64())
+                    : 0;
+                var reply = await Task.Run(() => ResidentClient.Decide(review.ProposalId, decision, window));
                 if (closing.IsCancellationRequested)
                     return;
-                ShowReviewFeedback(reply);
+                ShowReviewFeedback(reply.Message, reply.Basis);
             }
             var snapshotTask = Task.Run(ResidentClient.Read);
             var dialogueTask = Task.Run(ResidentClient.ReadDialogue);
@@ -499,9 +502,22 @@ public sealed partial class MainWindow : Window
         IgnoreButton.IsEnabled = RejectButton.IsEnabled = ready && pendingReview is not null;
     }
 
-    private void ShowReviewFeedback(string message)
+    private void ShowReviewFeedback(string message, string? basis = null)
     {
         ReviewFeedback.Title = message;
+        ReviewFeedback.Message = string.Empty;
+        ReviewFeedback.ActionButton = null;
+        if (basis is not null)
+        {
+            var details = new Button { Content = "查看原因" };
+            details.Click += (_, _) =>
+            {
+                var show = ReviewFeedback.Message.Length == 0;
+                ReviewFeedback.Message = show ? basis : string.Empty;
+                details.Content = show ? "收起原因" : "查看原因";
+            };
+            ReviewFeedback.ActionButton = details;
+        }
         ReviewFeedback.IsOpen = true;
     }
 

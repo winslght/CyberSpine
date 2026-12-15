@@ -2,6 +2,7 @@
 //! user SID and independent installation tokens.
 use super::*;
 pub use crate::pipe::BindPipeError;
+mod approval_context;
 mod discovery;
 mod verifier;
 pub use discovery::{PublishedUiToken, current_user_sid, publish_ui_token, read_ui_token};
@@ -256,6 +257,15 @@ impl Listener for PipeListener {
                 ..admission::Facts::default()
             },
         }
+    }
+
+    fn approval_check<'a>(
+        &self,
+        stream: &'a Connection,
+        peer: &'a PeerIdentity,
+        client: ApprovalClient,
+    ) -> Result<Option<ApprovalCheck<'a>>, ApprovalFailure> {
+        approval_context::prepare(stream, peer, client, self.server_session)
     }
 
     fn accept(&self) -> io::Result<(Role, Connection)> {

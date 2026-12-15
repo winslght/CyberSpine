@@ -20,6 +20,7 @@ pub enum OpenError {
     DirectoryMissing,
     PlatformUnavailable,
     ApprovalExpired,
+    ApprovalContextChanged,
     DispatchFailed,
 }
 

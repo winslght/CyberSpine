@@ -22,6 +22,17 @@ $resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\release\cyberspine
 
 SDK 若在工作树中便携安装，将其完整路径传给 `-DotNet`。构建输出在仓库同级的 `Builds/WinUI3`，其中的 `CyberSpine.WinUI.exe` 可以直接启动。保留同目录的 DLL、PRI、XBF 和 `resident-image.txt`。构建中间文件放在 `Builds/Cache`。构建脚本使用 `dotnet build` 的完整输出，普通 `dotnet publish` 在本机验证中漏掉了本项目的 PRI/XBF。
 
+## 手动试用工作区批准
+
+WinUI 批准默认关闭。构建 WinUI 后，在启动 Rust 后台的 PowerShell 中，把
+`CYBERSPINE_WINUI_REVIEW_IMAGE` 设为本次构建的 `CyberSpine.WinUI.exe` 完整路径。
+退出旧后台再用同一版本启动。默认托盘入口仍为 GPUI，按现有试用步骤把 GPUI
+可执行文件和后台放在同一目录。
+
+在本机解锁的桌面打开 WinUI「待确认」，切到窗口前台后点「批准打开」。后台会在
+接受批准前和发出打开请求前向 Windows 核对登录、输入桌面及请求窗口。被拦截时可点
+「查看原因」。看到「资源管理器已接受打开请求」后，可在资源管理器确认实际目录。
+
 ## 数据与边界
 
 Rust 桥接 DLL 复用现有 `cyberspine-ipc` 的 UI 令牌发现、管道角色、认证、映像和用户校验。服务端仍按原规则校验会话。由于前端单独部署，构建时把已选定的后台映像路径写进伴随配置。每次读取都校验该映像，后台更新到另一目录后须更新这一配置。

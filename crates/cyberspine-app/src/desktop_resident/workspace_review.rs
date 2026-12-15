@@ -478,6 +478,16 @@ impl WorkspaceReviews {
 
     /// Accept the explicit confirmation of the exact resident-held proposal.
     pub fn approve(&mut self, id: u128, now: i64) -> Result<ActionReceipt, ApprovalFailure> {
+        self.approve_checked(id, now, || Ok(()))
+    }
+
+    /// Require fresh context before recording approval and before dispatch.
+    pub fn approve_checked(
+        &mut self,
+        id: u128,
+        now: i64,
+        mut check: impl FnMut() -> Result<(), ApprovalFailure>,
+    ) -> Result<ActionReceipt, ApprovalFailure> {
         use ApprovalFailure::{Blocked, ClosedProposal, ExpiredProposal, Unavailable};
 
         let start = Instant::now();
@@ -521,10 +531,15 @@ impl WorkspaceReviews {
         if start.elapsed() >= remaining {
             return Err(ExpiredProposal);
         }
+        check()?;
+        if start.elapsed() >= remaining {
+            return Err(ExpiredProposal);
+        }
         let approval = self
             .book
             .approve(&pending.challenge, now)
             .map_err(|_| Unavailable)?;
+        let mut dispatch_denial = None;
         let execution = executor.execute_checked(
             &mut self.book,
             approval,
@@ -533,6 +548,10 @@ impl WorkspaceReviews {
             now,
             || {
                 check_workspace(&target.workspace).map_err(identity_open_error)?;
+                if let Err(reason) = check() {
+                    dispatch_denial = Some(reason);
+                    return Err(OpenError::ApprovalContextChanged);
+                }
                 if start.elapsed() >= remaining {
                     return Err(OpenError::ApprovalExpired);
                 }
@@ -555,7 +574,9 @@ impl WorkspaceReviews {
             self.pending = None;
         }
         self.receipt_audit.record(id, receipt)?;
-        Ok(receipt)
+        // Keep the durable receipt compatible with existing GPUI readers.
+        // The original WinUI request gets the specific dispatch refusal.
+        dispatch_denial.map_or(Ok(receipt), Err)
     }
 
     pub fn recent_receipts(&mut self) -> Result<Vec<ActionReceipt>, ApprovalFailure> {
@@ -734,6 +755,7 @@ fn execution_failure(
         OpenError::DispatchFailed => ExecutionFailure::OpenFailed,
         OpenError::PlatformUnavailable => ExecutionFailure::PlatformUnavailable,
         OpenError::ApprovalExpired => ExecutionFailure::ApprovalExpired,
+        OpenError::ApprovalContextChanged => ExecutionFailure::AuthorizationFailed,
     }
 }
 

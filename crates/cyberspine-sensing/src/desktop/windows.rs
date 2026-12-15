@@ -67,6 +67,10 @@ impl ForegroundWindow {
         self.hwnd
     }
 
+    pub fn process_id(self) -> u32 {
+        self.pid
+    }
+
     pub fn is_current(self) -> bool {
         Self::current() == Some(self)
     }

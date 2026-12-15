@@ -20,12 +20,13 @@ mod admission;
 pub use admission::PeerIdentity;
 mod approval;
 pub use approval::{
-    ActionReceipt, ApprovalFailure, ApprovalHandler, ExecutionFailure, JudgementBlock,
-    JudgementObservations, JudgementOutcome, JudgementRound, JudgementSummary, LocalVerdict,
-    MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
+    ActionReceipt, ApprovalCheck, ApprovalClient, ApprovalFailure, ApprovalHandler,
+    ExecutionFailure, JudgementBlock, JudgementObservations, JudgementOutcome, JudgementRound,
+    JudgementSummary, LocalVerdict, MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
 };
 use approval::{
-    ApprovalFrame, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY, MAX_JUDGEMENT_REPLY, RECEIPTS_METHOD,
+    ApprovalFrame, ApprovalMethod, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY, MAX_JUDGEMENT_REPLY,
+    RECEIPTS_METHOD,
 };
 mod workspace_resume;
 pub use workspace_resume::{WorkspaceResumeHandler, WorkspaceResumeReply};
@@ -424,6 +425,18 @@ pub trait Listener {
     fn identity(&self, _stream: &Self::Stream) -> PeerIdentity {
         PeerIdentity::default()
     }
+
+    fn approval_check<'a>(
+        &self,
+        _stream: &'a Self::Stream,
+        _peer: &'a PeerIdentity,
+        client: ApprovalClient,
+    ) -> Result<Option<ApprovalCheck<'a>>, ApprovalFailure> {
+        match client {
+            ApprovalClient::Legacy => Ok(None),
+            ApprovalClient::WinUi { .. } => Err(ApprovalFailure::ContextUnverified),
+        }
+    }
 }
 
 pub trait StoppableListener: Listener {
@@ -479,7 +492,7 @@ enum Method {
     Ask(AskRequest),
     Dialogue(DialogueCommand),
     Decline(DismissalMethod, DismissalRequest),
-    Approve(u128),
+    Approve(u128, ApprovalClient),
     WorkspaceResume,
     RecentActionReceipts,
     RecentJudgements,
@@ -668,7 +681,14 @@ impl<L: Listener> ReadServer<L> {
         }
         let request = match incoming {
             IncomingRequest::Approval(frame) if role == Role::Ui => {
-                return Ok(Method::Approve(frame.proposal_id));
+                let client = match (frame.method, frame.window) {
+                    (ApprovalMethod::Approve, None) => ApprovalClient::Legacy,
+                    (ApprovalMethod::ApproveWinui, Some(window)) => {
+                        ApprovalClient::WinUi { window }
+                    }
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                };
+                return Ok(Method::Approve(frame.proposal_id, client));
             }
             IncomingRequest::Approval(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             IncomingRequest::Dismissal(frame) if role == Role::Ui => {
@@ -840,7 +860,7 @@ impl<L: Listener> ReadServer<L> {
                 review_feed::MAX_NAMED_REVIEW_FEED_RESPONSE
             }
             Method::PendingReviews { named: false, .. } => MAX_REVIEW_FEED_RESPONSE,
-            Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
+            Method::Approve(..) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
             Method::WorkspaceResume => workspace_resume::MAX_REPLY,
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
@@ -1003,12 +1023,25 @@ impl<L: Listener> ReadServer<L> {
                 .filter(bounded_screen_status)
                 .map(View::ScreenStatus),
             (Method::Probe, _) => Some(View::Ready),
-            (Method::Approve(id), _) => Some(View::ApprovalReply(
-                self.approval
-                    .as_ref()
-                    .ok_or(ApprovalFailure::Unavailable)
-                    .and_then(|handler| handler.approve(id)),
-            )),
+            (Method::Approve(id, client), _) => {
+                let reply = (|| {
+                    let handler = self.approval.as_ref().ok_or(ApprovalFailure::Unavailable)?;
+                    let check = self.listener.approval_check(&stream, &peer, client)?;
+                    match (client, check) {
+                        (ApprovalClient::Legacy, None) => handler.approve(id),
+                        (ApprovalClient::WinUi { .. }, Some(mut check)) => {
+                            handler.approve_winui(id, &mut check)
+                        }
+                        _ => Err(ApprovalFailure::ContextUnverified),
+                    }
+                })();
+                if let Err(reason) = reply
+                    && let Some(tag) = reason.context_tag()
+                {
+                    self.record(role, &peer, "ipc_approval_refused", tag)?;
+                }
+                Some(View::ApprovalReply(reply))
+            }
             (Method::WorkspaceResume, _) => Some(View::WorkspaceResume(
                 self.workspace_resume
                     .as_ref()

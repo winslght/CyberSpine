@@ -114,6 +114,9 @@ impl ExecutionReceipt {
             (OpenWorkspace, Err(Refusal::Opener(OpenError::ApprovalExpired))) => {
                 "未打开工作区，批准已过期。"
             }
+            (OpenWorkspace, Err(Refusal::Opener(OpenError::ApprovalContextChanged))) => {
+                "未打开工作区，打开前的批准核验未通过。"
+            }
             _ => "操作结果未知。",
         }
     }

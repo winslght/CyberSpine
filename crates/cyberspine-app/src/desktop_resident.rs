@@ -438,6 +438,13 @@ fn resident_is_running() -> bool {
 
 type Host = ResidentController<Vec<DropAudit>>;
 
+enum LiveReviewFailure {
+    Blocked,
+    Locked,
+    SessionUnknown,
+    Unavailable,
+}
+
 struct DesktopProviders<F> {
     host: Arc<Mutex<Host>>,
     reviews: Option<Arc<Mutex<WorkspaceReviews>>>,
@@ -452,24 +459,37 @@ where
         &self,
         use_reviews: impl FnOnce(&mut WorkspaceReviews, i64) -> Result<T, DismissalFailure>,
     ) -> Result<T, DismissalFailure> {
-        use DismissalFailure::{Denied, Unavailable};
+        self.with_review_context(use_reviews)
+            .map_err(|failure| match failure {
+                LiveReviewFailure::Blocked | LiveReviewFailure::Locked => DismissalFailure::Denied,
+                LiveReviewFailure::Unavailable | LiveReviewFailure::SessionUnknown => {
+                    DismissalFailure::Unavailable
+                }
+            })?
+    }
+
+    fn with_review_context<T>(
+        &self,
+        use_reviews: impl FnOnce(&mut WorkspaceReviews, i64) -> T,
+    ) -> Result<T, LiveReviewFailure> {
+        use LiveReviewFailure::{Blocked, Locked, SessionUnknown, Unavailable};
 
         let reviews = self.reviews.as_ref().ok_or(Unavailable)?;
         // Polling takes the same locks in this order.
         let host = self.host.lock().map_err(|_| Unavailable)?;
         let mut reviews = reviews.lock().map_err(|_| Unavailable)?;
         if host.policy().state() != LifecycleState::Running {
-            return Err(Denied);
+            return Err(Blocked);
         }
         let (now, session) = (self.observe)().ok_or(Unavailable)?;
-        if session == Session::Unknown {
-            return Err(Unavailable);
+        match session {
+            Session::Unknown => return Err(SessionUnknown),
+            Session::Locked => return Err(Locked),
+            Session::Unlocked => {}
         }
-        if session == Session::Locked
-            || host.policy().recovery().is_some()
-            || !host.policy().may_collect(SourceId::ForegroundApp)
+        if host.policy().recovery().is_some() || !host.policy().may_collect(SourceId::ForegroundApp)
         {
-            return Err(Denied);
+            return Err(Blocked);
         }
         if host
             .policy()
@@ -478,7 +498,7 @@ where
         {
             return Err(Unavailable);
         }
-        use_reviews(&mut reviews, now.unix_ms)
+        Ok(use_reviews(&mut reviews, now.unix_ms))
     }
 
     fn live_idle_host(&self) -> Option<(MutexGuard<'_, Host>, Clock)> {
@@ -553,6 +573,20 @@ where
             .map_err(|failure| match failure {
                 DismissalFailure::Denied => ApprovalFailure::Blocked,
                 _ => ApprovalFailure::Unavailable,
+            })?
+    }
+
+    fn approve_winui(
+        &self,
+        proposal_id: u128,
+        check: &mut dyn FnMut() -> Result<(), ApprovalFailure>,
+    ) -> Result<ActionReceipt, ApprovalFailure> {
+        self.with_review_context(|reviews, now| reviews.approve_checked(proposal_id, now, check))
+            .map_err(|failure| match failure {
+                LiveReviewFailure::Blocked => ApprovalFailure::Blocked,
+                LiveReviewFailure::Locked => ApprovalFailure::ScreenLocked,
+                LiveReviewFailure::SessionUnknown => ApprovalFailure::ContextUnverified,
+                LiveReviewFailure::Unavailable => ApprovalFailure::Unavailable,
             })?
     }
 
@@ -4027,6 +4061,60 @@ mod tests {
             let receipts = reviews.recent_receipts().unwrap();
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].result, expected);
+            drop(reviews);
+            let mut restarted = WorkspaceReviews::open(&db, &[entry]).unwrap();
+            assert_eq!(restarted.recent_receipts().unwrap(), receipts);
+        }
+    }
+
+    #[test]
+    fn winui_checks_before_approval_and_again_before_opening() {
+        use cyberspine_ipc::ExecutionFailure;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingOpener(Arc<AtomicUsize>);
+        impl cyberspine_executor::Opener for RecordingOpener {
+            fn open(&mut self, _: &std::path::Path) -> Result<(), cyberspine_executor::OpenError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        for second in [Ok(()), Err(ApprovalFailure::WindowChanged)] {
+            let scratch = Scratch::new();
+            let entry = scratch.register_directory();
+            let db = scratch.0.join("approvals.db");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut reviews = WorkspaceReviews::open_with_opener(
+                &db,
+                std::slice::from_ref(&entry),
+                RecordingOpener(calls.clone()),
+            )
+            .unwrap();
+            let id = show_registered(&mut reviews).proposal_id;
+
+            assert_eq!(
+                reviews.approve_checked(id, 3, || Err(ApprovalFailure::ContextUnverified)),
+                Err(ApprovalFailure::ContextUnverified)
+            );
+            assert!(reviews.recent_receipts().unwrap().is_empty());
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            let mut reads = [Ok(()), second].into_iter();
+            assert_eq!(
+                reviews
+                    .approve_checked(id, 4, || reads.next().unwrap())
+                    .map(|receipt| receipt.result),
+                second.map(|()| Ok(()))
+            );
+            assert!(reads.next().is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(second.is_ok()));
+            assert!(reviews.approve_checked(id, 5, || unreachable!()).is_err());
+            let receipts = reviews.recent_receipts().unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(
+                receipts[0].result,
+                second.map_err(|_| ExecutionFailure::AuthorizationFailed)
+            );
             drop(reviews);
             let mut restarted = WorkspaceReviews::open(&db, &[entry]).unwrap();
             assert_eq!(restarted.recent_receipts().unwrap(), receipts);

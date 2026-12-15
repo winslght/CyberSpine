@@ -42,30 +42,91 @@ enum Decision {
     Reject,
 }
 
-fn decide(image: PathBuf, id: u128, decision: Decision) -> &'static str {
+#[derive(Serialize)]
+struct DecisionReply {
+    message: &'static str,
+    basis: Option<&'static str>,
+}
+
+impl From<&'static str> for DecisionReply {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            basis: None,
+        }
+    }
+}
+
+fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
+    use ApprovalFailure::*;
+    let (message, basis) = match reason {
+        ExpiredProposal => (
+            "这条建议已过期，未打开文件夹。",
+            "后台按自己记录的截止时间检查了这条建议。",
+        ),
+        ClosedProposal | UnknownProposal => {
+            ("这条建议已不再等待确认。", "后台找不到仍可批准的这条建议。")
+        }
+        Blocked => (
+            "后台暂时不允许打开这个工作区。",
+            "打开前须允许处理建议，并能核对已登记的文件夹。",
+        ),
+        Unavailable => (
+            "后台暂时无法处理批准，请稍后刷新。",
+            "后台无法完成批准前的检查，因此停止处理。",
+        ),
+        ReceiptUnavailable => return "后台未能确认结果已保存，请查看打开记录和资源管理器。".into(),
+        WinUiNotEnabled => (
+            "尚未手动启用这里的批准，未打开文件夹。",
+            "后台启动时需要指定这套 WinUI 客户端的安装位置。",
+        ),
+        RequesterUnverified => (
+            "无法确认请求来自已指定的客户端，未打开文件夹。",
+            "后台向 Windows 核对了连接进程的身份和存活状态。",
+        ),
+        ScreenLocked => (
+            "电脑已锁屏，未打开文件夹。",
+            "Windows 报告当前会话处于锁定状态。解锁后回到待确认页。",
+        ),
+        SessionChanged => (
+            "当前登录环境不符合批准条件，未打开文件夹。",
+            "客户端须与后台属于同一次登录，而且该会话须在本机控制台活动。",
+        ),
+        DesktopChanged => (
+            "待确认窗口已离开当前可操作的桌面，未打开文件夹。",
+            "Windows 当前接收输入的桌面找不到这个窗口。",
+        ),
+        WindowChanged => (
+            "待确认窗口已不在前台，未打开文件夹。",
+            "后台向 Windows 核对了前台窗口及其所属进程。请切回待确认页。",
+        ),
+        ContextUnverified => (
+            "暂时无法确认窗口或登录状态，未打开文件夹。",
+            "后台未能从 Windows 取得完整读数。请回到待确认页后再试。",
+        ),
+    };
+    DecisionReply {
+        message,
+        basis: Some(basis),
+    }
+}
+
+fn decide(image: PathBuf, id: u128, decision: Decision, window: u64) -> DecisionReply {
     const NO_REPLY: &str = "没有收到后台回复，请查看最新建议和打开记录。";
     let Some(client) = ui_client(image) else {
-        return "暂时连不上后台，请稍后刷新。";
+        return "暂时连不上后台，请稍后刷新。".into();
     };
     let client = client.with_frame_timeout(Duration::from_secs(1));
     if matches!(decision, Decision::Approve) {
-        return match client.approve(id) {
-            Some(Ok(receipt)) => Receipt::from(receipt).text,
-            Some(Err(ApprovalFailure::ExpiredProposal)) => "这条建议已过期。",
-            Some(Err(ApprovalFailure::ClosedProposal | ApprovalFailure::UnknownProposal)) => {
-                "这条建议已不再等待确认。"
-            }
-            Some(Err(ApprovalFailure::Blocked)) => "后台暂时不允许打开这个工作区。",
-            Some(Err(ApprovalFailure::Unavailable)) => "后台暂时无法处理批准，请稍后刷新。",
-            Some(Err(ApprovalFailure::ReceiptUnavailable)) => {
-                "后台未能确认结果已保存，请查看打开记录和资源管理器。"
-            }
-            None => NO_REPLY,
+        return match client.approve_winui(id, window) {
+            Some(Ok(receipt)) => Receipt::from(receipt).text.into(),
+            Some(Err(reason)) => approval_refusal(reason),
+            None => NO_REPLY.into(),
         };
     }
 
     let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return "系统时间不可用，未提交决定。";
+        return "系统时间不可用，未提交决定。".into();
     };
     let request = DismissalRequest {
         proposal_id: id,
@@ -82,16 +143,18 @@ fn decide(image: PathBuf, id: u128, decision: Decision) -> &'static str {
         Some(DismissalReply::Rejected(_)) => "后台未能接受这次决定，请刷新确认建议状态。",
         None => NO_REPLY,
     }
+    .into()
 }
 
-/// Sends one decision about the exact proposal ID. Returns a JSON string.
+/// Sends one decision about the exact proposal ID. Returns a JSON object. The window is an untrusted WinUI HWND hint.
 /// # Safety
 /// The caller owns a writable, exclusive output buffer of at least capacity bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cyberspine_decide_v1(
+pub unsafe extern "C" fn cyberspine_decide_v2(
     id_low: u64,
     id_high: u64,
     operation: u32,
+    window: u64,
     output: *mut u8,
     capacity: u32,
 ) -> i32 {
@@ -103,5 +166,9 @@ pub unsafe extern "C" fn cyberspine_decide_v1(
     };
     let id = (u128::from(id_high) << 64) | u128::from(id_low);
     // SAFETY: same output buffer contract as write_json.
-    unsafe { write_json(output, capacity, |image| decide(image, id, decision)) }
+    unsafe {
+        write_json(output, capacity, |image| {
+            decide(image, id, decision, window)
+        })
+    }
 }

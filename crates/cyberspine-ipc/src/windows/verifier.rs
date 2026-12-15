@@ -69,6 +69,18 @@ fn server_image(pipe: &File) -> io::Result<PathBuf> {
             Ok(())
         })
     })?;
+    let image = process_image(&process)?;
+    // Keep the process handle live through both checks.
+    if server_pid(pipe)? != pid
+        // SAFETY: a live process handle with SYNCHRONIZE access.
+        || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(image)
+}
+
+pub(super) fn process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
     let mut image = vec![0u16; 32_768];
     let mut len = image.len() as u32;
     // SAFETY: the output buffer has len writable UTF-16 code units.
@@ -77,14 +89,6 @@ fn server_image(pipe: &File) -> io::Result<PathBuf> {
     } == 0
     {
         return Err(io::Error::last_os_error());
-    }
-    // Keep the process handle live through both checks, and refuse a process
-    // that has already exited even if an image was still available.
-    if server_pid(pipe)? != pid
-        // SAFETY: a live process handle with SYNCHRONIZE access.
-        || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(PathBuf::from(OsString::from_wide(&image[..len as usize])))
 }
