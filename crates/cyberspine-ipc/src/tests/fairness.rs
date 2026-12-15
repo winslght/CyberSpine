@@ -72,6 +72,7 @@ fn server() -> ReadServer<QueuedPairs> {
         ask: Some(Arc::new(Answer)),
         dismissal: None,
         approval: None,
+        workspace_resume: None,
         control: None,
         review_feed: None,
         daily_focus: None,

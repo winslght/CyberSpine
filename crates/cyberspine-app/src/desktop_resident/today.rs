@@ -9,7 +9,7 @@ use cyberspine_ipc::{
         summary::{DailySummary, MAX_SEGMENTS},
     },
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
 
 const FILE_NAME: &str = "activity.db";
@@ -60,6 +60,13 @@ impl Timeline {
         }
     }
 
+    pub(super) fn latest_lock(&self, now: Clock) -> rusqlite::Result<Option<RecordedLock>> {
+        self.0
+            .try_lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?
+            .latest_lock(now)
+    }
+
     pub(super) fn distribution(&self, now: Clock) -> Option<ActivityDistribution> {
         self.0.try_lock().ok()?.distribution(now).ok()
     }
@@ -72,6 +79,11 @@ impl Timeline {
         };
         Some(DailySummary::from_segments(now.unix_ms, segments))
     }
+}
+
+pub(super) struct RecordedLock {
+    pub end_ms: i64,
+    pub before: Option<ActivitySegment>,
 }
 
 struct Recorder {
@@ -200,6 +212,62 @@ impl Recorder {
     #[cfg(test)]
     fn today(&self, now: Clock) -> rusqlite::Result<cyberspine_ipc::today::TodayActivity> {
         Ok(self.distribution(now)?.activity)
+    }
+
+    fn latest_lock(&self, now: Clock) -> rusqlite::Result<Option<RecordedLock>> {
+        let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
+        let (row, start, end) = match self.active.as_ref().filter(|run| run.app.is_none()) {
+            // The live span may extend past its most recent disk checkpoint.
+            Some(run) if run.keep() => (run.saved.map(|(id, _)| id), run.start, run.end),
+            Some(_) => return Ok(None),
+            None => {
+                let Some((id, start, end)) = self
+                    .db
+                    .query_row(
+                        "SELECT rowid, start_ms, end_ms FROM segments WHERE app IS NULL
+                     ORDER BY rowid DESC LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                (Some(id), start, end)
+            }
+        };
+        if end > now.unix_ms || end <= day {
+            return Ok(None);
+        }
+        // Read the immediately preceding row in recording order. Wall-clock
+        // overlaps are normalized for display but cannot establish adjacency.
+        let before = self
+            .db
+            .query_row(
+                "SELECT app, start_ms, end_ms FROM segments
+             WHERE (?1 IS NULL OR rowid < ?1) ORDER BY rowid DESC LIMIT 1",
+                [row],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .and_then(|(app, began, ended)| {
+                let began = began.max(day);
+                (app.is_some() && ended == start && began < ended).then_some(ActivitySegment {
+                    app,
+                    start_ms: began,
+                    duration_ms: ended.abs_diff(began),
+                })
+            });
+        Ok(Some(RecordedLock {
+            end_ms: end,
+            before,
+        }))
     }
 
     fn visit_today(
