@@ -15,14 +15,20 @@ use cyberspine_ipc::{
         summary::{DailySummary, MAX_SEGMENTS},
     },
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use std::{collections::HashMap, path::Path, sync::Mutex, time::Duration};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::Mutex,
+    time::Duration,
+};
 use wrap_up::EndReason;
 
 pub(super) const FILE_NAME: &str = "activity.db";
 const MIN_APP_MS: i64 = 5_000;
 const MAX_SAMPLE_GAP_MS: i64 = 5_000;
 const CHECKPOINT_MS: i64 = 5_000;
+const MAX_CLOSED_RETRIES: usize = 8;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Reading<'a> {
@@ -104,6 +110,7 @@ impl Timeline {
 
     pub(super) fn interrupt(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
+            recorder.retry_closed(now);
             recorder.close(None);
             recorder.before_idle = None;
             recorder.idle_before_lock = None;
@@ -163,6 +170,7 @@ struct Recorder {
     db: Connection,
     day: i64,
     active: Option<Run>,
+    closed: VecDeque<(Run, Option<EndReason>)>,
     before_idle: Option<PreLockIdle>,
     idle_before_lock: Option<PreLockActivity>,
     failed: bool,
@@ -243,6 +251,7 @@ impl Recorder {
             db,
             day,
             active: None,
+            closed: VecDeque::new(),
             before_idle: None,
             idle_before_lock: None,
             failed: false,
@@ -256,6 +265,7 @@ impl Recorder {
         revision: ControlRevision,
         reading: Option<Reading<'_>>,
     ) {
+        self.retry_closed(now);
         let at = now.unix_ms;
         let sample = SampleTime { at, tick, revision };
         let before_idle = self
@@ -292,7 +302,9 @@ impl Recorder {
         {
             run.last = sample;
             if app == run.app.as_deref() {
-                if at - run.saved.map_or(run.start, |(_, end)| end) >= CHECKPOINT_MS {
+                if self.closed.is_empty()
+                    && at - run.saved.map_or(run.start, |(_, end)| end) >= CHECKPOINT_MS
+                {
                     let result = run.save(&self.db, None);
                     self.report(result);
                 }
@@ -327,8 +339,40 @@ impl Recorder {
     }
 
     fn close(&mut self, end_reason: Option<EndReason>) {
-        if let Some(mut run) = self.active.take() {
+        let Some(mut run) = self.active.take().filter(Run::keep) else {
+            return;
+        };
+        // Keep finalized spans in observation order. A later checkpoint must
+        // not take a row ID ahead of an earlier, still-unwritten span.
+        if self.closed.is_empty() {
             let result = run.save(&self.db, end_reason);
+            let retry = result.as_ref().is_err_and(write_contended);
+            self.report(result);
+            if !retry {
+                return;
+            }
+        }
+        if self.closed.len() < MAX_CLOSED_RETRIES {
+            self.closed.push_back((run, end_reason));
+        }
+    }
+
+    fn retry_closed(&mut self, now: Clock) {
+        if self.closed.is_empty() {
+            return;
+        }
+        let day = day_start(now).unwrap_or(self.day).max(self.day);
+        while let Some((run, end_reason)) = self.closed.front_mut() {
+            if run.last.at <= day {
+                self.closed.pop_front();
+                continue;
+            }
+            let result = run.save(&self.db, *end_reason);
+            if result.as_ref().is_err_and(write_contended) {
+                self.report(result);
+                break;
+            }
+            self.closed.pop_front();
             self.report(result);
         }
     }
@@ -354,6 +398,12 @@ impl Recorder {
                 {
                     run.saved = None;
                 }
+                self.closed.retain_mut(|(run, _)| {
+                    if run.saved.is_some_and(|(_, end)| end <= day) {
+                        run.saved = None;
+                    }
+                    run.last.at > day
+                });
             }
             self.report(result.map(|_| ()));
         }
@@ -363,7 +413,7 @@ impl Recorder {
         if result.is_err() && !self.failed {
             eprintln!("Cannot save desktop activity");
         }
-        self.failed = result.is_err();
+        self.failed = result.is_err() || !self.closed.is_empty();
     }
 
     #[cfg(test)]
@@ -555,6 +605,13 @@ impl Recorder {
     }
 }
 
+fn write_contended(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 impl Run {
     fn keep(&self) -> bool {
         self.last.at > self.start && (self.app.is_none() || self.last.at - self.start >= MIN_APP_MS)
@@ -597,6 +654,115 @@ mod tests {
             unix_ms: 144_000_000 + ms,
             offset_minutes_east: 0,
         }
+    }
+
+    #[test]
+    fn busy_database_does_not_lose_closed_activity_or_its_observed_end() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(FILE_NAME);
+        let revision = ControlRevision::new_instance().unwrap();
+        let mut recorder = Recorder::open(&path, at(0)).unwrap();
+        recorder.db.busy_timeout(Duration::ZERO).unwrap();
+        let mut other = Connection::open(&path).unwrap();
+        for ms in (0..600_000).step_by(1_000) {
+            recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+        }
+        let writer = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        for ms in (600_000..660_000).step_by(1_000) {
+            recorder.observe(at(ms), ms, revision, Some(Reading::App("Browser.exe")));
+        }
+        recorder.observe(at(660_000), 660_000, revision, Some(Reading::Locked));
+        writer.rollback().unwrap();
+
+        recorder.observe(at(661_000), 661_000, revision, Some(Reading::Locked));
+        recorder.observe(at(662_000), 662_000, revision, None);
+        drop(recorder);
+        let reopened = Recorder::open(&path, at(662_000)).unwrap();
+        let mut query = reopened
+            .db
+            .prepare("SELECT app, start_ms, end_ms, end_reason FROM segments ORDER BY rowid")
+            .unwrap();
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    Some("Editor.exe".into()),
+                    at(0).unix_ms,
+                    at(600_000).unix_ms,
+                    Some("switch".to_owned())
+                ),
+                (
+                    Some("Browser.exe".into()),
+                    at(600_000).unix_ms,
+                    at(660_000).unix_ms,
+                    None
+                ),
+                (None, at(660_000).unix_ms, at(661_000).unix_ms, None),
+            ]
+        );
+        let lock = reopened.latest_lock(at(662_000)).unwrap().unwrap();
+        let before = lock.before.unwrap();
+        assert_eq!(before.app.as_deref(), Some("Browser.exe"));
+        assert_eq!(before.duration_ms, 60_000);
+    }
+
+    #[test]
+    fn retry_does_not_write_an_expired_span_back_after_midnight() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(FILE_NAME);
+        let revision = ControlRevision::new_instance().unwrap();
+        let mut recorder = Recorder::open(&path, at(-60_000)).unwrap();
+        recorder.db.busy_timeout(Duration::ZERO).unwrap();
+        let mut other = Connection::open(&path).unwrap();
+        let reader = other.transaction().unwrap();
+        reader
+            .query_row("SELECT COUNT(*) FROM segments", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        for ms in (-10_000..=-5_000).step_by(1_000) {
+            recorder.observe(
+                at(ms),
+                ms + 10_000,
+                revision,
+                Some(Reading::App("Editor.exe")),
+            );
+        }
+        recorder.observe(at(-4_000), 6_000, revision, None);
+        assert_eq!(recorder.closed.len(), 1);
+        reader.rollback().unwrap();
+
+        for ms in (0..=6_000).step_by(1_000) {
+            recorder.observe(
+                at(ms),
+                ms + 10_000,
+                revision,
+                Some(Reading::App("Browser.exe")),
+            );
+        }
+        recorder.observe(at(7_000), 17_000, revision, None);
+        let rows: i64 = recorder
+            .db
+            .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let history = recorder.today(at(7_000)).unwrap();
+        assert_eq!(history.recent[0].app.as_deref(), Some("Browser.exe"));
+        assert_eq!(history.recent[0].duration_ms, 6_000);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use rusqlite::Connection;
 
 pub(super) const MIN_MS: i64 = 10 * 60 * 1_000;
 
+#[derive(Clone, Copy)]
 pub(super) enum EndReason {
     Switch,
     Lock,
