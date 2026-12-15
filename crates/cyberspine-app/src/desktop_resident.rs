@@ -923,16 +923,19 @@ where
                                 screen.tick(now.unix_ms, session, revision);
                             }
                             let signals = CoarseSignals::poll(&permissions);
-                            gate.recent.observe_sensors(tick, cyberspine_ipc::today::LiveSensors {
-                                idle_enabled: host.policy().enabled(SourceId::IdleTime),
-                                wifi_enabled: signals.wifi.is_some(),
-                                wifi_connected: match signals.situation_signals().connectivity {
-                                    Connectivity::Online => Some(true),
-                                    Connectivity::Offline => Some(false),
-                                    Connectivity::Unknown => None,
+                            gate.recent.observe_sensors(
+                                tick,
+                                cyberspine_ipc::today::LiveSensors {
+                                    idle_enabled: host.policy().enabled(SourceId::IdleTime),
+                                    wifi_enabled: signals.wifi.is_some(),
+                                    wifi_connected: match signals.situation_signals().connectivity {
+                                        Connectivity::Online => Some(true),
+                                        Connectivity::Offline => Some(false),
+                                        Connectivity::Unknown => None,
+                                    },
+                                    power_enabled: signals.power.is_some(),
                                 },
-                                power_enabled: signals.power.is_some(),
-                            });
+                            );
                             let poll = if judgement_approval.is_some() {
                                 poll_for_judgement(
                                     host,
@@ -958,17 +961,23 @@ where
                                 .then(|| host.foreground_at(tick))
                                 .flatten();
                             gate.recent.observe(now, tick, foreground);
-                            let situation = (session == Session::Unlocked && host.policy().may_collect(SourceId::IdleTime))
-                                .then(|| poll.assessment.and_then(situation_status)).flatten();
+                            let situation = (session == Session::Unlocked
+                                && host.policy().may_collect(SourceId::IdleTime))
+                            .then(|| poll.assessment.and_then(situation_status))
+                            .flatten();
                             gate.recent.observe_situation(now, situation);
-                            if selected.foreground && let Some(timeline) = &timeline {
+                            if selected.foreground
+                                && let Some(timeline) = &timeline
+                            {
                                 activity_ticked = true;
                                 let reading = match session {
                                     Session::Locked => Some(today::Reading::Locked),
-                                    Session::Unlocked if !selected.idle || matches!(
-                                        poll.telemetry,
-                                        SituationTelemetry::Sample { context, .. } if context.activity == Activity::Active
-                                    ) => foreground.map(today::Reading::App),
+                                    Session::Unlocked if !selected.idle => {
+                                        foreground.map(today::Reading::App)
+                                    }
+                                    Session::Unlocked => {
+                                        today::unlocked_reading(poll.telemetry, foreground)
+                                    }
                                     _ => None,
                                 };
                                 timeline.observe(now, tick, revision, reading);
