@@ -92,6 +92,8 @@ fn receipt_outcome(receipt: ActionReceipt) -> &'static str {
         Err(ExecutionFailure::ApprovalExpired) => "打开失败，批准在执行前已过期。",
         Err(ExecutionFailure::OpenFailed) => "打开失败，Windows 返回了错误。",
         Err(ExecutionFailure::PlatformUnavailable) => "当前平台无法在资源管理器中打开目录。",
+        Err(ExecutionFailure::Ignored) => "已忽略，没有打开文件夹。",
+        Err(ExecutionFailure::TimedOut) => "确认超时，没有打开文件夹。",
     }
 }
 
@@ -345,10 +347,22 @@ pub(crate) fn read_status() -> StatusWindowInput {
     });
     let named_reviews = client.named_pending_reviews();
     let review_target = match named_reviews.as_deref() {
-        Some([item]) => item
-            .target_label
-            .as_ref()
-            .map(|label| (ReviewItemId(item.proposal_id), label.clone())),
+        Some([item]) => {
+            use cyberspine_ui::overview::ReviewTarget;
+            let id = ReviewItemId(item.proposal_id);
+            match &item.trial {
+                Some(trial) => Some(ReviewTarget {
+                    id,
+                    name: trial.path.clone(),
+                    trial_deadline: Some(beijing_time(trial.expires_at_ms)),
+                }),
+                None => item.target_label.as_ref().map(|name| ReviewTarget {
+                    id,
+                    name: name.clone(),
+                    trial_deadline: None,
+                }),
+            }
+        }
         _ => None,
     };
     let reviews = named_reviews

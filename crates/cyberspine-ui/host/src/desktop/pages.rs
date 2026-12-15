@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cyberspine_ipc::{
-    ControlRejectReason, ControlReply, ControlRequest, ControlState, ControlStatus,
+    ControlRejectReason, ControlReply, ControlRequest, ControlState, ControlStatus, TrialReply,
 };
 use cyberspine_tray::windows::{self as tray, StartupClick, StartupState};
 use cyberspine_ui::runtime_log::{Filter, RuntimeLog};
@@ -314,12 +314,58 @@ impl StatusWindow {
             }))
     }
 
+    fn start_confirmation_trial(&mut self, cx: &mut Context<Self>) {
+        if self.trial_work.is_some() {
+            return;
+        }
+        self.trial_notice = None;
+        let work = cx.background_spawn(async {
+            crate::resident::ui_client()
+                .and_then(|client| client.start_confirmation_trial())
+                .unwrap_or(TrialReply::Unavailable)
+        });
+        self.trial_work = Some(cx.spawn(async move |view, cx| {
+            let reply = work.await;
+            let _ = view.update(cx, |view, cx| {
+                use TrialReply::*;
+                view.trial_work = None;
+                view.trial_notice = match reply {
+                    Started => {
+                        if let Some(polling) = &view.polling {
+                            polling.poller.refresh();
+                        }
+                        if view.page == Page::About {
+                            view.select_page(Page::Pending, cx);
+                        }
+                        None
+                    }
+                    WorkspaceUnavailable => Some("找不到已登记且可用的工作区文件夹。"),
+                    Busy => Some("请先处理待确认的卡片，或稍后再试。"),
+                    Unavailable => Some("后台暂时无法弹出确认卡。"),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn render_about(&self, tokens: FluentTokens, cx: &mut Context<Self>) -> Div {
         card_surface(tokens)
             .child(text(
                 tokens.typography.body,
                 concat!("窗口版本 ", env!("CARGO_PKG_VERSION")),
             ))
+            .child(
+                Button::new("start-confirmation-trial")
+                    .label("【试用】试用确认卡")
+                    .disabled(self.trial_work.is_some())
+                    .on_click(cx.listener(|view, _, _, cx| view.start_confirmation_trial(cx))),
+            )
+            .children(self.trial_notice.map(|line| {
+                text(tokens.typography.body, line)
+                    .id("confirmation-trial-status")
+                    .role(Role::Status)
+            }))
             .child(
                 Button::new("open-log-directory")
                     .label("打开日志目录")

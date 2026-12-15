@@ -8,6 +8,23 @@ pub(super) const NAMED_REVIEW_FEED_METHOD: &str = "named_pending_reviews";
 pub(super) const MAX_NAMED_REVIEW_FEED_RESPONSE: usize = 16 * 1024;
 pub const MAX_REVIEW_LABEL_BYTES: usize = 128;
 pub(super) const REVIEW_FEED_METHOD: &str = "pending_reviews";
+pub(super) const START_TRIAL_METHOD: &str = "start_confirmation_trial";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialReply {
+    Started,
+    WorkspaceUnavailable,
+    Busy,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrialTarget {
+    pub path: String,
+    pub expires_at_ms: i64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +48,8 @@ pub struct PendingReviewItem {
     /// User-registered display label. Paths and model-generated text stay in the resident.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<TrialTarget>,
 }
 
 /// Supplies the resident's current, safe-to-display pending reviews. The
@@ -39,9 +58,23 @@ pub struct PendingReviewItem {
 /// an empty vector when the feed is available and has no items.
 pub trait ReviewFeedProvider: Send + Sync {
     fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>>;
+
+    fn start_confirmation_trial(&self) -> TrialReply {
+        TrialReply::Unavailable
+    }
 }
 
 impl<C: Connector> ReadClient<C> {
+    pub fn start_confirmation_trial(&self) -> Option<TrialReply> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request(START_TRIAL_METHOD)? {
+            View::TrialReply(reply) => Some(reply),
+            _ => None,
+        }
+    }
+
     /// Ui-role read. `Some(vec![])` is an available, empty feed. `None` means
     /// the feed is unavailable or no valid feed reply was received.
     pub fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
@@ -51,7 +84,9 @@ impl<C: Connector> ReadClient<C> {
         match self.request_bounded(REVIEW_FEED_METHOD, MAX_REVIEW_FEED_RESPONSE)? {
             View::PendingReviews(items)
                 if items.len() <= MAX_PENDING_REVIEW_ITEMS
-                    && items.iter().all(|item| item.target_label.is_none()) =>
+                    && items
+                        .iter()
+                        .all(|item| item.target_label.is_none() && item.trial.is_none()) =>
             {
                 Some(items)
             }
@@ -72,13 +107,21 @@ impl<C: Connector> ReadClient<C> {
 
 pub(super) fn named_feed_bounded(items: &[PendingReviewItem]) -> bool {
     items.len() <= MAX_PENDING_REVIEW_ITEMS && items.iter().all(|item| {
-        item.target_label.as_ref().is_none_or(|label| {
+        item.trial.as_ref().is_none_or(|trial| valid_trial_path(&trial.path)) && item.target_label.as_ref().is_none_or(|label| {
             !label.is_empty()
                 && label.len() <= MAX_REVIEW_LABEL_BYTES
                 && !label.chars().any(|ch| ch.is_control()
                     || matches!(ch, '/' | '\\' | ':' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         })
     })
+}
+
+pub fn valid_trial_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 pub(super) mod proposal_id {

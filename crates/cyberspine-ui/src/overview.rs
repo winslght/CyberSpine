@@ -6,7 +6,14 @@ use crate::confirmation::card::feed::ReviewItemId;
 pub struct Overview {
     pub activity: Option<Activity>,
     pub judgements: Option<Vec<Change>>,
-    pub review_target: Option<(ReviewItemId, String)>,
+    pub review_target: Option<ReviewTarget>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReviewTarget {
+    pub id: ReviewItemId,
+    pub name: String,
+    pub trial_deadline: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

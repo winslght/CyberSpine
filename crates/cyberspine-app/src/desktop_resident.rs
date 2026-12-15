@@ -35,6 +35,7 @@ use cyberspine_ipc::{
     EscalationDraftReason, EscalationDraftSummary, EscalationDurationBucket, JudgementRound,
     Listener, PendingReviewItem, PerceptionFreshness, PerceptionHeartbeatProvider, ReadServer,
     ReviewExpiryBucket, ReviewFeedProvider, SituationProvider, SituationStatus, StoppableListener,
+    TrialReply,
 };
 use cyberspine_policy::{
     ACTION_OPEN_WORKSPACE,
@@ -444,6 +445,11 @@ impl<F> ReviewFeedProvider for DesktopProviders<F>
 where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
+    fn start_confirmation_trial(&self) -> TrialReply {
+        self.with_live_reviews(|reviews, now| Ok(reviews.start_trial(now)))
+            .unwrap_or(TrialReply::Unavailable)
+    }
+
     fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
         self.with_live_reviews(|reviews, now| {
             let current = reviews
@@ -459,6 +465,7 @@ where
             };
             Ok(vec![PendingReviewItem {
                 proposal_id: review.identity.proposal_id,
+                trial: card.trial.cloned(),
                 target_label: card
                     .confirmation
                     .display_name
@@ -2012,6 +2019,7 @@ mod tests {
                 [PendingReviewItem {
                     proposal_id: desktop.request.proposal_id,
                     target_label: None,
+                    trial: None,
                     action_kind: DismissalActionKind::OpenWorkspace,
                     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
                     approve_enabled: false,
@@ -2594,6 +2602,7 @@ mod tests {
             let expected = Some(vec![PendingReviewItem {
                 proposal_id: desktop.request.proposal_id,
                 target_label: None,
+                trial: None,
                 action_kind: DismissalActionKind::OpenWorkspace,
                 expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
                 approve_enabled: false,
@@ -3268,6 +3277,67 @@ mod tests {
     }
 
     struct TestOpener(Result<(), cyberspine_executor::OpenError>);
+
+    #[test]
+    fn confirmation_trial_executes_only_after_approval_and_keeps_receipts() {
+        use cyberspine_ipc::{ExecutionFailure, TrialReply};
+        use std::path::Path;
+
+        for expected in [
+            Ok(()),
+            Err(ExecutionFailure::Ignored),
+            Err(ExecutionFailure::TimedOut),
+        ] {
+            let scratch = Scratch::new();
+            let entry = scratch.register_directory();
+            let db = scratch.0.join("approvals.db");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let opened = calls.clone();
+            struct RecordingOpener(Arc<Mutex<Vec<PathBuf>>>);
+            impl cyberspine_executor::Opener for RecordingOpener {
+                fn open(&mut self, path: &Path) -> Result<(), cyberspine_executor::OpenError> {
+                    self.0.lock().unwrap().push(path.to_owned());
+                    Ok(())
+                }
+            }
+            let mut reviews = WorkspaceReviews::open_with_opener(
+                &db,
+                std::slice::from_ref(&entry),
+                RecordingOpener(opened),
+            )
+            .unwrap();
+            assert_eq!(reviews.start_trial(1), TrialReply::Started);
+            assert_eq!(reviews.start_trial(2), TrialReply::Busy);
+            let card = reviews.confirmation(2).unwrap().unwrap();
+            let trial = card.trial.unwrap();
+            assert_eq!(trial.path, entry.path.to_str().unwrap());
+            let deadline = trial.expires_at_ms;
+            let id = card.confirmation.review.identity.proposal_id;
+            assert!(calls.lock().unwrap().is_empty());
+            match expected {
+                Ok(()) => {
+                    assert_eq!(reviews.approve(id, 3).unwrap().result, expected);
+                    assert_eq!(*calls.lock().unwrap(), [entry.path.canonicalize().unwrap()]);
+                }
+                Err(ExecutionFailure::Ignored) => assert!(reviews.dismiss(id, 3, 3).unwrap()),
+                Err(ExecutionFailure::TimedOut) => {
+                    assert_eq!(
+                        reviews.approve(id, deadline),
+                        Err(ApprovalFailure::ExpiredProposal)
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(reviews.approve(id, deadline + 1).is_err());
+            assert_eq!(calls.lock().unwrap().len(), usize::from(expected.is_ok()));
+            let receipts = reviews.recent_receipts().unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].result, expected);
+            drop(reviews);
+            let mut restarted = WorkspaceReviews::open(&db, &[entry]).unwrap();
+            assert_eq!(restarted.recent_receipts().unwrap(), receipts);
+        }
+    }
 
     impl cyberspine_executor::Opener for TestOpener {
         fn open(&mut self, _: &std::path::Path) -> Result<(), cyberspine_executor::OpenError> {

@@ -17,6 +17,7 @@ use std::{
 
 const EXECUTED: &str = "action_executed";
 const FAILED: &str = "action_failed";
+const SKIPPED: &str = "action_skipped";
 const ACTOR: &str = "agent";
 const CHECKPOINT: &str = "workspace_receipt_checkpoint_v1";
 
@@ -140,9 +141,13 @@ impl ReceiptAudit {
                 );
             }
             Err(reason) => {
+                let event = match reason {
+                    ExecutionFailure::Ignored | ExecutionFailure::TimedOut => SKIPPED,
+                    _ => FAILED,
+                };
                 let _ = writeln!(
                     log,
-                    "action={FAILED} kind={ACTION_OPEN_WORKSPACE} reason={} receipt={writeback} proposal={id}",
+                    "action={event} kind={ACTION_OPEN_WORKSPACE} reason={} receipt={writeback} proposal={id}",
                     reason.tag()
                 );
             }
@@ -178,11 +183,23 @@ impl ReceiptAudit {
         let subject = id.to_string();
         let (event, reason) = match receipt.result {
             Ok(()) => (EXECUTED, serde_json::Value::Null),
+            Err(reason @ (ExecutionFailure::Ignored | ExecutionFailure::TimedOut)) => {
+                (SKIPPED, serde_json::Value::String(reason.tag().into()))
+            }
             Err(reason) => (FAILED, serde_json::Value::String(reason.tag().into())),
         };
         let detail = serde_json::json!({ "kind": kind, "reason": reason }).to_string();
         if !history.iter().any(|record| {
-            record.id == id && matches!(record.metadata.transition, Transition::Approved)
+            record.id == id
+                && match receipt.result {
+                    Err(ExecutionFailure::Ignored) => {
+                        matches!(record.metadata.transition, Transition::Dismissed { .. })
+                    }
+                    Err(ExecutionFailure::TimedOut) => {
+                        matches!(record.metadata.transition, Transition::Expired)
+                    }
+                    _ => matches!(record.metadata.transition, Transition::Approved),
+                }
         }) {
             return Err(ApprovalFailure::ReceiptUnavailable);
         }
@@ -218,12 +235,12 @@ impl ReceiptAudit {
         let mut query = tx
             .prepare(
                 "SELECT created_at_ms, subject, action, detail_json FROM audit
-             WHERE actor=?1 AND action IN (?2, ?3) ORDER BY id DESC LIMIT ?4",
+             WHERE actor=?1 AND action IN (?2, ?3, ?4) ORDER BY id DESC LIMIT ?5",
             )
             .map_err(unavailable)?;
         let rows = query
             .query_map(
-                params![ACTOR, EXECUTED, FAILED, MAX_ACTION_RECEIPTS as i64],
+                params![ACTOR, EXECUTED, FAILED, SKIPPED, MAX_ACTION_RECEIPTS as i64],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -248,8 +265,8 @@ fn receipt_head(tx: &Transaction<'_>) -> rusqlite::Result<Option<ReceiptHead>> {
     let latest: Option<ReceiptHead> = tx
         .query_row(
             "SELECT created_at_ms, subject, action, detail_json, hash FROM audit
-         WHERE actor=?1 AND action IN (?2, ?3) ORDER BY id DESC LIMIT 1",
-            params![ACTOR, EXECUTED, FAILED],
+         WHERE actor=?1 AND action IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
+            params![ACTOR, EXECUTED, FAILED, SKIPPED],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -315,7 +332,18 @@ fn decode_receipt(at_ms: i64, subject: &str, event: &str, detail: &str) -> Optio
     let reason = fields.get("reason")?;
     let result = match event {
         EXECUTED if reason.is_null() => Ok(()),
-        FAILED => Err(serde_json::from_value::<ExecutionFailure>(reason.clone()).ok()?),
+        FAILED | SKIPPED => {
+            let failure = serde_json::from_value::<ExecutionFailure>(reason.clone()).ok()?;
+            if (event == SKIPPED)
+                != matches!(
+                    failure,
+                    ExecutionFailure::Ignored | ExecutionFailure::TimedOut
+                )
+            {
+                return None;
+            }
+            Err(failure)
+        }
         _ => return None,
     };
     Some(ActionReceipt {
