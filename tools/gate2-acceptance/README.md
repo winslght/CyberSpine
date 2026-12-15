@@ -10,6 +10,8 @@
 
 打开 CyberSpine 窗口 →「关于」→「【试用】试用确认卡」。确认路径后点「批准打开」，应打开文件夹，并在「待确认」看到操作结果。也可以点「忽略」或等 60 秒，两种情况都不会打开文件夹。退出后用同一命令重启，已写入的结果仍可查看。
 
+试用确认卡也可以用下文的日志命令核对。批准前记下 `receipt_count`，实际打开文件夹后用这个数运行 `-BaselineCount` 检查。看到 `delta=1` 后，重启常驻并在窗口中核对同一条回执。
+
 ## 云端判断验收
 
 使用已包含任务 243 的 Windows 构建，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
@@ -49,6 +51,7 @@ cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement obse
 
 - `-LogDir` 默认为 `%LOCALAPPDATA%\CyberSpine\logs`。使用其他验收日志目录时，每次都传入同一个 `-LogDir`。日志若轮转或被截断，需要重新取基线。
 - `receipt_count` 统计整份日志的已入账执行事件。省略 `-BaselineCount` 可取当前计数，计数为 0 时会显示 `FAIL`。提供基线时，`baseline_delta` 检查恰好增加一条。
-- `action_failed` 统计整份日志的失败事件。任务 238 的日志行没有可用于对账的提案标识，因此历史失败也会报 `FAIL`。脚本只显示最新失败的行号、已知原因和回执状态。
+- 脚本能识别末尾带建议编号的当前日志和没有编号的旧日志。资源管理器接受了打开请求、但回执未写入时，`execution_writeback` 会报 `FAIL`，这次请求不会计入 `receipt_count`。
+- `action_failed` 统计整份日志的失败事件，历史失败也会报 `FAIL`。脚本只显示最新失败的行号、已知原因和回执状态。
 - `process_cyberspine-tray` 和 `process_cyberspine` 按进程名报告存活。窗口里的连接状态用于确认常驻可用。`log_last_modified` 显示文件的 UTC 修改时间。
 - 每项输出 `PASS`、`FAIL` 或 `UNKNOWN`。用状态窗口回读第 5 步的回执来验收持久性。脚本只读取日志和进程状态。
