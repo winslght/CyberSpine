@@ -7,7 +7,7 @@
 <h3 align="center">Giving AI agents a spinal cord</h3>
 
 <p align="center">
-  Exploring embodied intelligence on a PC through an architecture inspired by the nervous system
+  An AI that lives on your PC: it watches how you work, remembers, speaks up when help is useful, and gets things done — no prompting skills required
 </p>
 
 <p align="center">

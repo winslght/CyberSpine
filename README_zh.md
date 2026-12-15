@@ -7,7 +7,7 @@
 <h3 align="center">给 AI Agent 一条「脊髓」</h3>
 
 <p align="center">
-  以仿生神经架构为灵感，探索计算机具身智能
+  住在你电脑里的 AI：看着你工作，记下你在干嘛，在该帮忙时主动开口并把事办了——不用会写提示词
 </p>
 
 <p align="center">
