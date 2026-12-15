@@ -126,7 +126,7 @@ fn propose(
         return Ok(AlreadyPending);
     }
     match reviews
-        .offer_resume(now, tick, target)
+        .offer_resume(now, tick, target, cyberspine_ipc::ReviewReason::Unlock)
         .map_err(|_| DismissalFailure::Unavailable)?
     {
         Offer::Pending => {}

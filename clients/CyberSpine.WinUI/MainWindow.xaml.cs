@@ -16,6 +16,7 @@ public sealed partial class MainWindow : Window
     private AppRow[] appRows = [];
     private PeriodRow[] periodRows = [];
     private DecisionRow[] decisionRows = [];
+    private PendingReview? pendingReview;
 
     public MainWindow()
     {
@@ -44,7 +45,25 @@ public sealed partial class MainWindow : Window
     private async void Poll(DispatcherQueueTimer sender, object args) => await RefreshAsync();
     private async void RefreshClicked(object sender, RoutedEventArgs args) => await RefreshAsync();
 
-    private async Task RefreshAsync()
+    private async void ApproveClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Approve);
+    private async void IgnoreClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Ignore);
+    private async void RejectClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Reject);
+
+    private Task SubmitAsync(ReviewDecision decision)
+    {
+        if (pendingReview is not { } review ||
+            (decision == ReviewDecision.Approve && !CanApprove(review)) ||
+            (decision == ReviewDecision.Reject && review.Trial is not null))
+            return Task.CompletedTask;
+        if (review.Details is { } details && details.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+        {
+            ShowReviewFeedback("这条建议已过期。");
+            return RefreshAsync();
+        }
+        return RefreshAsync(review, decision);
+    }
+
+    private async Task RefreshAsync(PendingReview? review = null, ReviewDecision decision = default)
     {
         if (refreshing || closing.IsCancellationRequested)
             return;
@@ -53,8 +72,17 @@ public sealed partial class MainWindow : Window
         timer.Stop();
         refreshing = true;
         RefreshButton.IsEnabled = false;
+        SetReviewButtons(false);
         try
         {
+            if (review is not null)
+            {
+                ShowReviewFeedback("正在提交决定…");
+                var reply = await Task.Run(() => ResidentClient.Decide(review.ProposalId, decision));
+                if (closing.IsCancellationRequested)
+                    return;
+                ShowReviewFeedback(reply);
+            }
             var result = await Task.Run(ResidentClient.Read);
             if (closing.IsCancellationRequested)
                 return;
@@ -68,6 +96,7 @@ public sealed partial class MainWindow : Window
             if (!closing.IsCancellationRequested)
             {
                 RefreshButton.IsEnabled = true;
+                SetReviewButtons(true);
                 timer.Interval = TimeSpan.FromSeconds(failures switch { 0 => 5, 1 => 8, 2 => 16, _ => 30 });
                 timer.Start();
             }
@@ -102,6 +131,7 @@ public sealed partial class MainWindow : Window
 
         RenderHistory(data?.History);
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
+        RenderReviews(data?.Reviews, data?.Receipts);
     }
 
     private void RenderHistory(History? history)
@@ -182,6 +212,56 @@ public sealed partial class MainWindow : Window
         LatestDecision.Visibility = rows.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void RenderReviews(PendingReview[]? reviews, WorkspaceReceipt[]? receipts)
+    {
+        // The resident keeps one current workspace suggestion.
+        pendingReview = reviews is [{ ActionKind: "open_workspace" } item] ? item : null;
+        ReviewCard.Visibility = Show(pendingReview is not null);
+        ReviewNotice.Visibility = Show(pendingReview is null);
+        ReviewNotice.Text = reviews is [] ? "没有待确认的建议" : "暂时无法读取待确认建议";
+        if (pendingReview is { } review)
+        {
+            var target = review.Trial?.Path ?? review.TargetLabel;
+            ReviewTitle.Text = target is null ? "打开工作区" : $"打开工作区「{target}」";
+            ReviewReason.Text = review.Details?.Reason switch
+            {
+                "unlock" => "锁屏前，你在这个工作区关联的应用里连续停留了至少一分钟。",
+                "app_return" => "你刚切回之前用过一段时间的应用，可以接着用这个工作区。",
+                "foreground_activity" => "你刚切换了应用，后台建议打开已登记的工作区。",
+                "model_advice" => "AI 根据刚才的应用切换，建议打开已登记的工作区。",
+                "trial" => "你发起了试用，可以确认资源管理器能否打开这个文件夹。",
+                _ => "暂时无法读取建议原因。",
+            };
+            ReviewDeadline.Text = review.Details is { } details
+                ? $"{Time(details.ExpiresAtMs, true)} 到期（北京时间）" : "暂时无法读取到期时间";
+            ReviewBlocked.Text = target is null ? "无法核对要打开的文件夹。" : "后台暂时不允许打开这个工作区。";
+            ReviewBlocked.Visibility = Show(!CanApprove(review));
+            RejectButton.Visibility = Show(review.Trial is null);
+        }
+
+        var rows = receipts?.Select(item => $"{Time(item.AtMs, true)}（北京时间） · {item.Text}").ToArray() ?? [];
+        if (Receipts.ItemsSource is not string[] previous || !previous.SequenceEqual(rows))
+            Receipts.ItemsSource = rows;
+        ReceiptNotice.Visibility = Show(rows.Length == 0);
+        ReceiptNotice.Text = receipts is null ? "暂时无法读取打开记录" : "还没有打开记录";
+    }
+
+    private static bool CanApprove(PendingReview review) =>
+        review.ApproveEnabled && (review.Trial?.Path ?? review.TargetLabel) is { Length: > 0 }
+        && review.Details is not null;
+
+    private void SetReviewButtons(bool ready)
+    {
+        ApproveButton.IsEnabled = ready && pendingReview is { } review && CanApprove(review);
+        IgnoreButton.IsEnabled = RejectButton.IsEnabled = ready && pendingReview is not null;
+    }
+
+    private void ShowReviewFeedback(string message)
+    {
+        ReviewFeedback.Title = message;
+        ReviewFeedback.IsOpen = true;
+    }
+
     private void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItem is not NavigationViewItem item)
@@ -191,6 +271,7 @@ public sealed partial class MainWindow : Window
         HomePage.Visibility = Show(item.Tag is "home");
         HistoryPage.Visibility = Show(item.Tag is "history");
         JudgementPage.Visibility = Show(item.Tag is "judgements");
+        ReviewPage.Visibility = Show(item.Tag is "reviews");
         Scroll.ChangeView(null, 0, null, true);
     }
 

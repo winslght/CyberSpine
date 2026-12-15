@@ -6,7 +6,13 @@ using System.Text.Json;
 namespace CyberSpine.WinUI;
 
 internal sealed record Snapshot(uint Version, bool Connected, Live? Live, History? History,
-    Judgement[]? Judgements, Rule[] Rules);
+    Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null);
+internal sealed record ReviewDetails(string Reason, long ExpiresAtMs);
+internal sealed record TrialTarget(string Path);
+internal sealed record PendingReview(string ProposalId, string ActionKind, bool ApproveEnabled = false,
+    string? TargetLabel = null, TrialTarget? Trial = null, ReviewDetails? Details = null);
+internal sealed record WorkspaceReceipt(long AtMs, string Text);
+internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
 internal sealed record Live(string Recording, bool Enabled, Foreground? Foreground);
 internal sealed record Foreground(string App, long StartedMs, long ObservedMs, ulong DurationMs);
 internal sealed record History(ulong? TotalMs, AppTotal[] Apps, bool MoreApps, Segment[] Recent,
@@ -42,6 +48,34 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadNative(byte* output, uint capacity);
 
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_decide_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int DecideNative(ulong idLow, ulong idHigh, ReviewDecision decision,
+        byte* output, uint capacity);
+
+    internal static unsafe string Decide(string id, ReviewDecision decision)
+    {
+        if (!UInt128.TryParse(id, out var proposalId))
+            return "无法识别这条建议，请刷新。";
+
+        Span<byte> payload = stackalloc byte[1024];
+        try
+        {
+            int length;
+            fixed (byte* address = payload)
+                length = DecideNative((ulong)proposalId, (ulong)(proposalId >> 64), decision,
+                    address, (uint)payload.Length);
+            if (length > 0 && length <= payload.Length &&
+                JsonSerializer.Deserialize<string>(payload[..length], JsonOptions) is { } reply)
+                return reply;
+        }
+        catch (Exception error) when (BridgeError(error))
+        {
+            return "客户端组件缺失或版本不匹配。请重新构建。";
+        }
+        return "没有收到后台回复，请查看最新建议和打开记录。";
+    }
+
     internal static unsafe ReadResult Read()
     {
         Span<byte> payload = stackalloc byte[64 * 1024];
@@ -61,10 +95,12 @@ internal static partial class ResidentClient
                 ? new(snapshot, null)
                 : new(null, "后台数据显示格式不兼容。");
         }
-        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException
-            or EntryPointNotFoundException or JsonException)
+        catch (Exception error) when (BridgeError(error))
         {
             return new(null, "客户端组件缺失或版本不匹配。请重新构建。");
         }
     }
+
+    private static bool BridgeError(Exception error) =>
+        error is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or JsonException;
 }

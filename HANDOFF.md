@@ -1,22 +1,12 @@
-# Windows handoff
-
-You can ask CyberSpine to suggest reopening a registered workspace after
-unlocking Windows or returning to a registered app. Both triggers can run
-together. The first pending suggestion stays in place until you act on it
-or it expires. WinUI 3 shows the resident's activity and judgments. Review
-workspace suggestions and their receipts in GPUI.
+# 晋宇现在能在基于 d636791 的 WinUI 3「待确认」里查看建议和截止时间，批准打开一次、忽略或拒绝，并回看处理结果。
 
 ## Try the core loop
 
 Exit the running CyberSpine tray and resident before changing launch options.
-Use a single revision for both clients and the resident. In a Windows
-PowerShell terminal at the repo root, build the console resident and the
-GPUI review client into the same directory. The GPUI client verifies the
-resident against its sibling `cyberspine.exe`.
+Use a single revision for WinUI and the resident. In PowerShell at the repo root, build the console resident into the shared Builds cache.
 
 ```powershell
-cargo build --locked --release -p cyberspine-app
-cargo build --locked --release --manifest-path crates/cyberspine-ui/host/Cargo.toml --target-dir ..\Builds\Cache\Cargo
+cargo build --locked --release -p cyberspine-app --target-dir ..\Builds\Cache\Cargo
 $bin = (Resolve-Path ..\Builds\Cache\Cargo\release).Path
 ```
 
@@ -38,12 +28,11 @@ unlock and after returning to Notepad.
    and check that the overview and timeline reflect the observed activity.
 2. Keep one mapped app in the foreground continuously for at least one minute.
    Lock the session briefly so the resident records it, then unlock it.
-   Check the reason in the resident terminal and the pending folder in
-   `../Builds/Cache/Cargo/release/cyberspine-ui-preview.exe`.
-3. Approve once. Check that Explorer opens the mapped folder and that GPUI
-   displays a new receipt. Restart with the same arguments and confirm that
+   In WinUI, open 「待确认」 and check the workspace name, reason and expiry.
+3. Click 「批准打开」 once. Check that Explorer opens the mapped folder and that
+   「最近打开记录」 shows the result. Restart with the same arguments and confirm that
    the same receipt is visible without another request to Explorer.
-4. Repeat and ignore the suggestion or let it expire. Check that the folder
+4. Try 「忽略」, 「拒绝」 and letting a suggestion expire. Check that the folder
    stays closed and no new execution receipt appears. Also try a lock
    preceded by an unmapped app and check that the resident stays quiet.
 5. Close WinUI and check that its process exits while the resident keeps
@@ -52,7 +41,7 @@ unlock and after returning to Notepad.
 6. With the previous card resolved, keep Notepad in the foreground for
    ten minutes, switch to one other app for 5 seconds to 2 minutes, then
    switch back to Notepad for at least 15 seconds. Check the reason in the
-   resident terminal and the Notes folder on the GPUI confirmation card.
+   WinUI window along with the registered workspace name.
    This app-return trigger checks one qualifying return per resident run.
    Restart before repeating the trial.
 
@@ -80,11 +69,11 @@ For an app-return suggestion alone, use
   [CLI help](crates/cyberspine-app/src/main.rs) for arguments. These are
   separate from the WinUI pages and the workspace acceptance path.
 
-Formatting, strict workspace Clippy, and the workspace tests passed on Linux.
-The integration tests verified that the pending proposal and its folder stay
-the same in both trigger orders. The app and its test targets also passed a
-Windows GNU compile check with the SQLite build set to use an external library.
-The interactive Windows workflow, including the Explorer launch and the
-WinUI/GPUI performance comparison, remains to be verified on a Windows PC.
-Record the commit, observed activity and reason, user decision, and result
-from an interactive run. See the [roadmap](docs/roadmap.md).
+## 晋宇电脑上的复验（基于 d636791）
+
+- 用同版 WinUI 和 Rust 后台运行。断连时显示无法读取，处理完建议后显示空状态。真实前台切换产生的建议显示登记名称、触发原因和北京时间截止时刻。
+- 点击一次「批准打开」，后台只记了一条资源管理器接受请求的回执，WinUI 可见。窗口枚举未核对到资源管理器中的目标目录。
+- 重启后台并沿用同一验收数据库，WinUI 仍能读回该回执。分别点击「忽略」和「拒绝」，建议消失，执行回执仍只有原来那一条。
+- 关窗后 WinUI 正常退出，同一个 Rust 后台仍能应答。验收结束后停止了隔离后台。
+
+See the [roadmap](docs/roadmap.md) for the remaining WinUI/GPUI performance comparison.

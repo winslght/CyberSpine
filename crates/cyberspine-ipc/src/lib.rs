@@ -64,8 +64,9 @@ pub use escalation_draft::{
 };
 mod review_feed;
 pub use review_feed::{
-    MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, PendingReviewItem, ReviewExpiryBucket,
-    ReviewFeedProvider, TrialReply, TrialTarget, valid_trial_path,
+    MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, PendingReviewItem, ReviewDetails,
+    ReviewExpiryBucket, ReviewFeedProvider, ReviewReason, TrialReply, TrialTarget,
+    valid_trial_path,
 };
 use review_feed::{MAX_REVIEW_FEED_RESPONSE, REVIEW_FEED_METHOD};
 #[cfg(any(unix, windows))]
@@ -457,7 +458,7 @@ enum Method {
     CoarseResidentStatus { with_control: bool },
     ControlStatus,
     SetControl(ControlRequest),
-    PendingReviews { named: bool },
+    PendingReviews { named: bool, detailed: bool },
     StartConfirmationTrial,
     DailyFocus,
     TodayActivity,
@@ -663,12 +664,24 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, control::UI_STATUS_METHOD) if plain => {
                 Ok(Method::CoarseResidentStatus { with_control: true })
             }
-            (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews { named: false }),
+            (Role::Ui, REVIEW_FEED_METHOD) if plain => Ok(Method::PendingReviews {
+                named: false,
+                detailed: false,
+            }),
             (Role::Ui, review_feed::START_TRIAL_METHOD) if plain => {
                 Ok(Method::StartConfirmationTrial)
             }
+            (Role::Ui, review_feed::DETAILED_REVIEW_FEED_METHOD) if plain => {
+                Ok(Method::PendingReviews {
+                    named: true,
+                    detailed: true,
+                })
+            }
             (Role::Ui, review_feed::NAMED_REVIEW_FEED_METHOD) if plain => {
-                Ok(Method::PendingReviews { named: true })
+                Ok(Method::PendingReviews {
+                    named: true,
+                    detailed: false,
+                })
             }
             (Role::Ui, workspace_resume::METHOD) if plain => Ok(Method::WorkspaceResume),
             (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
@@ -789,8 +802,10 @@ impl<L: Listener> ReadServer<L> {
                 with_control: false,
             } => coarse_status::MAX_RESPONSE,
             Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
-            Method::PendingReviews { named: true } => review_feed::MAX_NAMED_REVIEW_FEED_RESPONSE,
-            Method::PendingReviews { named: false } => MAX_REVIEW_FEED_RESPONSE,
+            Method::PendingReviews { named: true, .. } => {
+                review_feed::MAX_NAMED_REVIEW_FEED_RESPONSE
+            }
+            Method::PendingReviews { named: false, .. } => MAX_REVIEW_FEED_RESPONSE,
             Method::Approve(_) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
             Method::WorkspaceResume => workspace_resume::MAX_REPLY,
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
@@ -898,7 +913,7 @@ impl<L: Listener> ReadServer<L> {
                         provider.start_confirmation_trial()
                     }),
             )),
-            (Method::PendingReviews { named }, _) => self
+            (Method::PendingReviews { named, detailed }, _) => self
                 .review_feed
                 .as_ref()
                 .and_then(|provider| provider.pending_reviews())
@@ -912,6 +927,11 @@ impl<L: Listener> ReadServer<L> {
                         for item in &mut items {
                             item.target_label = None;
                             item.trial = None;
+                        }
+                    }
+                    if !detailed {
+                        for item in &mut items {
+                            item.details = None;
                         }
                     }
                     Some(View::PendingReviews(items))

@@ -591,6 +591,7 @@ where
             Ok(vec![PendingReviewItem {
                 proposal_id: review.identity.proposal_id,
                 trial: card.trial.cloned(),
+                details: Some(card.details),
                 target_label: card
                     .confirmation
                     .display_name
@@ -2344,6 +2345,7 @@ mod tests {
                     proposal_id: desktop.request.proposal_id,
                     target_label: None,
                     trial: None,
+                    details: None,
                     action_kind: DismissalActionKind::OpenWorkspace,
                     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
                     approve_enabled: false,
@@ -3161,6 +3163,7 @@ mod tests {
                 proposal_id: desktop.request.proposal_id,
                 target_label: None,
                 trial: None,
+                details: None,
                 action_kind: DismissalActionKind::OpenWorkspace,
                 expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
                 approve_enabled: false,
@@ -3932,7 +3935,7 @@ mod tests {
         let target = reviews.resume_target("editor.exe").unwrap();
         assert_eq!(reviews.start_trial(1), TrialReply::Started);
         assert!(matches!(
-            reviews.offer_resume(2, 2, target),
+            reviews.offer_resume(2, 2, target, cyberspine_ipc::ReviewReason::Unlock),
             Ok(Offer::Skipped)
         ));
         let trial_id = reviews
@@ -3945,7 +3948,12 @@ mod tests {
             .proposal_id;
         assert_eq!(reviews.approve(trial_id, 3).unwrap().result, Ok(()));
         assert!(matches!(
-            reviews.offer_resume(REVIEW_MS + 4, REVIEW_MS + 4, target),
+            reviews.offer_resume(
+                REVIEW_MS + 4,
+                REVIEW_MS + 4,
+                target,
+                cyberspine_ipc::ReviewReason::Unlock
+            ),
             Ok(Offer::Pending)
         ));
         assert_eq!(reviews.start_trial(REVIEW_MS + 5), TrialReply::Busy);

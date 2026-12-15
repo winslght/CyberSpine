@@ -18,6 +18,7 @@ impl ReviewFeedProvider for Feed {
 }
 
 const ITEM: PendingReviewItem = PendingReviewItem {
+    details: None,
     proposal_id: u128::MAX,
     action_kind: DismissalActionKind::OpenWorkspace,
     expiry_bucket: ReviewExpiryBucket::OneMinuteOrLess,
@@ -168,20 +169,33 @@ fn client_fails_closed_on_invalid_items_or_response_limits() {
 }
 
 #[test]
-fn named_feed_returns_registered_label_only_to_ui_and_preserves_legacy_reply() {
+fn review_details_are_ui_only_and_older_feeds_keep_their_wire_shape() {
     let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
     let provider = agent.provider();
     let named = PendingReviewItem {
         target_label: Some("Project Alpha".into()),
         ..ITEM
     };
+    let detailed = PendingReviewItem {
+        details: Some(crate::ReviewDetails {
+            reason: crate::ReviewReason::Unlock,
+            expires_at_ms: 65_000,
+        }),
+        ..named.clone()
+    };
     for (role, method, expected) in [
+        (
+            Role::Ui,
+            DETAILED_REVIEW_FEED_METHOD,
+            Some(detailed.clone()),
+        ),
+        (Role::Mcp, DETAILED_REVIEW_FEED_METHOD, None),
         (Role::Ui, NAMED_REVIEW_FEED_METHOD, Some(named.clone())),
         (Role::Ui, REVIEW_FEED_METHOD, Some(ITEM)),
         (Role::Mcp, NAMED_REVIEW_FEED_METHOD, None),
     ] {
         let (server, client) = pair(role).unwrap();
-        let server = server.with_review_feed_provider(Arc::new(Feed(Some(vec![named.clone()]))));
+        let server = server.with_review_feed_provider(Arc::new(Feed(Some(vec![detailed.clone()]))));
         std::thread::scope(|scope| {
             scope.spawn(|| server.serve_one(&provider).unwrap());
             let reply = client.request(method);

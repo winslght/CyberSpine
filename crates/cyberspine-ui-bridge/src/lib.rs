@@ -1,6 +1,7 @@
 //! WinUI adapter. Transport framing, discovery and authentication stay in IPC.
 #![cfg(windows)]
 
+mod review;
 mod settings;
 
 use std::fs::File;
@@ -12,8 +13,9 @@ use cyberspine_ipc::today::{
     ActivityChangeKind, ActivitySegment, AppTotal, ForegroundSpan, TodayActivity,
 };
 use cyberspine_ipc::windows::{Client, read_ui_token, resident_image_verifier};
-use cyberspine_ipc::{ControlState, JudgementRound, Role};
+use cyberspine_ipc::{ControlState, JudgementRound, PendingReviewItem, Role};
 use cyberspine_ui::situation::SituationView;
+use review::Receipt;
 use serde::Serialize;
 
 const MAX_OUTPUT: u32 = 64 * 1024;
@@ -27,6 +29,8 @@ struct Snapshot {
     history: Option<History>,
     judgements: Option<Vec<Judgement>>,
     rules: Vec<Rule>,
+    reviews: Option<Vec<PendingReviewItem>>,
+    receipts: Option<Vec<Receipt>>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +134,8 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
         history: None,
         judgements: None,
         rules: Vec::new(),
+        reviews: None,
+        receipts: None,
     };
     let Some(client) = ui_client(image) else {
         return snapshot;
@@ -168,9 +174,15 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
     snapshot.judgements = client
         .recent_judgements()
         .map(|rounds| rounds.into_iter().map(Judgement::from).collect());
+    snapshot.reviews = client.detailed_pending_reviews();
+    snapshot.receipts = client
+        .recent_action_receipts()
+        .map(|items| items.into_iter().map(Receipt::from).collect());
     snapshot.connected = snapshot.connected
         || snapshot.history.is_some()
         || snapshot.judgements.is_some()
+        || snapshot.reviews.is_some()
+        || snapshot.receipts.is_some()
         || client.probe();
     snapshot
 }
@@ -185,6 +197,15 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
 /// exclusive access until this call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cyberspine_read_v1(output: *mut u8, capacity: u32) -> i32 {
+    // SAFETY: same output buffer contract as write_json.
+    unsafe { write_json(output, capacity, read_snapshot) }
+}
+
+unsafe fn write_json<T: Serialize>(
+    output: *mut u8,
+    capacity: u32,
+    build: impl FnOnce(PathBuf) -> T + std::panic::UnwindSafe,
+) -> i32 {
     if output.is_null() || capacity == 0 || capacity > MAX_OUTPUT {
         return -1;
     }
@@ -192,7 +213,7 @@ pub unsafe extern "C" fn cyberspine_read_v1(output: *mut u8, capacity: u32) -> i
         let Ok(image) = resident_image() else {
             return -2;
         };
-        let Ok(bytes) = serde_json::to_vec(&read_snapshot(image)) else {
+        let Ok(bytes) = serde_json::to_vec(&build(image)) else {
             return -3;
         };
         if bytes.len() > capacity as usize {

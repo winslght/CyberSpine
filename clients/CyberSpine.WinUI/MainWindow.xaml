@@ -64,6 +64,7 @@
                 <NavigationViewItem Content="今日概览" Tag="home" Icon="Home"/>
                 <NavigationViewItem Content="活动时间线" Tag="history" Icon="Clock"/>
                 <NavigationViewItem Content="判断" Tag="judgements" Icon="View"/>
+                <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
             </NavigationView.MenuItems>
             <ScrollViewer x:Name="Scroll" HorizontalScrollMode="Disabled">
                 <StackPanel MaxWidth="1000" Padding="28,16,28,32" Spacing="14">
@@ -121,6 +122,37 @@
                     <StackPanel x:Name="JudgementPage" Spacing="6" Visibility="Collapsed">
                         <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}"/>
                         <ItemsControl x:Name="Decisions" ItemTemplate="{StaticResource DecisionRow}" AutomationProperties.Name="最近判断依据"/>
+                    </StackPanel>
+                    <StackPanel x:Name="ReviewPage" Spacing="12" Visibility="Collapsed">
+                        <TextBlock x:Name="ReviewNotice" Text="正在读取待确认建议" Style="{StaticResource Muted}"/>
+                        <InfoBar x:Name="ReviewFeedback" IsClosable="True"/>
+                        <Border x:Name="ReviewCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                            <StackPanel Spacing="8">
+                                <TextBlock x:Name="ReviewTitle" Style="{StaticResource Section}" TextWrapping="Wrap"
+                                           AutomationProperties.HeadingLevel="Level2"/>
+                                <TextBlock x:Name="ReviewReason" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="ReviewDeadline" Style="{StaticResource Muted}"/>
+                                <TextBlock x:Name="ReviewBlocked" Style="{StaticResource Muted}" Visibility="Collapsed"/>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="ApproveButton" Content="批准打开" Style="{StaticResource AccentButtonStyle}" Click="ApproveClicked"/>
+                                    <Button x:Name="IgnoreButton" Content="忽略" Click="IgnoreClicked"/>
+                                    <Button x:Name="RejectButton" Content="拒绝" Click="RejectClicked"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="最近打开记录" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                <TextBlock x:Name="ReceiptNotice" Text="正在读取打开记录" Style="{StaticResource Muted}"/>
+                                <ItemsControl x:Name="Receipts">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </StackPanel>
             </ScrollViewer>

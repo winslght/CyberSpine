@@ -10,7 +10,8 @@ use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
-    JudgementRound, MAX_REVIEW_LABEL_BYTES, TrialReply, TrialTarget, valid_trial_path,
+    JudgementRound, MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason, TrialReply, TrialTarget,
+    valid_trial_path,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -69,12 +70,14 @@ pub struct WorkspaceReviewView<'a> {
     pub confirmation: WorkspaceConfirmation<'a>,
     pub blocked: Option<WorkspaceBlocked>,
     pub trial: Option<&'a TrialTarget>,
+    pub details: ReviewDetails,
 }
 
 struct Pending {
     proposal_id: u128,
     target: usize,
     expires: i64,
+    reason: ReviewReason,
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
     trial: Option<TrialTarget>,
@@ -245,12 +248,27 @@ impl WorkspaceReviews {
     }
 
     pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
-        self.offer(now, tick, edge, None, 0, None).map(|_| ())
+        self.offer(
+            now,
+            tick,
+            edge.then_some(ReviewReason::ForegroundActivity),
+            None,
+            0,
+            None,
+        )
+        .map(|_| ())
     }
 
     pub fn offer_judgement(&mut self, now: i64, tick: i64, id: u128) -> Result<bool, Error> {
-        self.offer(now, tick, true, Some(id), 0, None)
-            .map(|offer| matches!(offer, Offer::Pending))
+        self.offer(
+            now,
+            tick,
+            Some(ReviewReason::ModelAdvice),
+            Some(id),
+            0,
+            None,
+        )
+        .map(|offer| matches!(offer, Offer::Pending))
     }
 
     pub fn start_trial(&mut self, now: i64) -> TrialReply {
@@ -275,7 +293,7 @@ impl WorkspaceReviews {
         if !valid_trial_path(&path) || check_workspace(&target.workspace).is_err() {
             return TrialReply::WorkspaceUnavailable;
         }
-        match self.offer(now, 0, true, None, 0, Some(path)) {
+        match self.offer(now, 0, Some(ReviewReason::Trial), None, 0, Some(path)) {
             Ok(Offer::Pending) => TrialReply::Started,
             Ok(Offer::Skipped) => TrialReply::Busy,
             Ok(Offer::WorkspaceUnavailable) => TrialReply::WorkspaceUnavailable,
@@ -346,15 +364,21 @@ impl WorkspaceReviews {
         })
     }
 
-    pub fn offer_resume(&mut self, now: i64, tick: i64, target: usize) -> Result<Offer, Error> {
-        self.offer(now, tick, true, None, target, None)
+    pub fn offer_resume(
+        &mut self,
+        now: i64,
+        tick: i64,
+        target: usize,
+        reason: ReviewReason,
+    ) -> Result<Offer, Error> {
+        self.offer(now, tick, Some(reason), None, target, None)
     }
 
     fn offer(
         &mut self,
         now: i64,
         tick: i64,
-        edge: bool,
+        reason: Option<ReviewReason>,
         judgement_id: Option<u128>,
         target: usize,
         trial_path: Option<String>,
@@ -362,12 +386,14 @@ impl WorkspaceReviews {
         // A transient audit failure may be recovered without another window request.
         let _ = self.receipt_audit.flush();
         self.expire(now)?;
-        if !edge
-            || (trial_path.is_none()
-                && self
-                    .dismissal
-                    .as_ref()
-                    .is_some_and(|record| record.target == target && tick < record.until_tick))
+        let Some(reason) = reason else {
+            return Ok(Offer::Skipped);
+        };
+        if (trial_path.is_none()
+            && self
+                .dismissal
+                .as_ref()
+                .is_some_and(|record| record.target == target && tick < record.until_tick))
             || self.receipt_audit.legacy_scope_busy(now)
             || self.pending.is_some()
         {
@@ -398,6 +424,7 @@ impl WorkspaceReviews {
                     proposal_id: id.0,
                     target,
                     expires,
+                    reason,
                     challenge,
                     blocked,
                     trial: trial_path.map(|path| TrialTarget {
@@ -442,6 +469,10 @@ impl WorkspaceReviews {
             confirmation,
             blocked: pending.blocked,
             trial: pending.trial.as_ref(),
+            details: ReviewDetails {
+                reason: pending.reason,
+                expires_at_ms: pending.expires,
+            },
         }))
     }
 

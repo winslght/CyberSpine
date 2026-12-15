@@ -151,17 +151,21 @@ fn offer(
     {
         return Ok("已有待确认的建议，这次未再询问。");
     }
-    Ok(match reviews.offer_resume(now, tick, target)? {
-        Offer::Pending
-            if reviews
-                .confirmation(now)?
-                .is_some_and(|view| view.blocked.is_none()) =>
-        {
-            "待确认的建议：打开已登记的工作目录。"
-        }
-        Offer::Pending | Offer::WorkspaceUnavailable => "无法核对已登记的工作目录，暂时无法打开。",
-        Offer::Skipped => "暂时无法提出打开建议。",
-    })
+    Ok(
+        match reviews.offer_resume(now, tick, target, cyberspine_ipc::ReviewReason::AppReturn)? {
+            Offer::Pending
+                if reviews
+                    .confirmation(now)?
+                    .is_some_and(|view| view.blocked.is_none()) =>
+            {
+                "待确认的建议：打开已登记的工作目录。"
+            }
+            Offer::Pending | Offer::WorkspaceUnavailable => {
+                "无法核对已登记的工作目录，暂时无法打开。"
+            }
+            Offer::Skipped => "暂时无法提出打开建议。",
+        },
+    )
 }
 
 #[cfg(test)]
@@ -314,18 +318,22 @@ mod tests {
                 (
                     view.confirmation.review.identity.proposal_id,
                     view.confirmation.display_name.unwrap().to_owned(),
+                    view.details,
                 )
             };
             if unlock_first {
                 assert!(matches!(unlock(), WorkspaceResumeReply::Ready { .. }));
                 let first = card();
                 assert_eq!(first.1, "Workspace");
+                assert_eq!(first.2.reason, cyberspine_ipc::ReviewReason::Unlock);
+                assert_eq!(first.2.expires_at_ms, now.unix_ms + 60_000);
                 app_return();
                 assert_eq!(card(), first);
             } else {
                 app_return();
                 let first = card();
                 assert_eq!(first.1, "Terminal files");
+                assert_eq!(first.2.reason, cyberspine_ipc::ReviewReason::AppReturn);
                 assert_eq!(unlock(), WorkspaceResumeReply::AlreadyPending);
                 assert_eq!(card(), first);
             }
