@@ -5,6 +5,8 @@ pub(crate) mod resume;
 #[cfg(windows)]
 mod screen;
 mod today;
+#[cfg(windows)]
+pub(crate) use today::wrap_up::run as focus_wrap_up;
 mod top_brain;
 mod weekly_counts;
 
