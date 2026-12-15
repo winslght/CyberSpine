@@ -10,10 +10,7 @@ mod host;
 mod lifecycle;
 mod status_window;
 
-/// Open the existing managed resident log without creating or modifying it.
-pub fn open_resident_log() -> std::io::Result<std::fs::File> {
-    diagnostics::open_resident_log()
-}
+pub use crate::open_resident_log;
 
 /// Open the directory used by the tray's diagnostic files in Explorer.
 pub fn open_log_directory() -> std::io::Result<()> {

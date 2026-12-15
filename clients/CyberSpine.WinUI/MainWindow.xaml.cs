@@ -629,7 +629,17 @@ public sealed partial class MainWindow : Window
         ReviewPage.Visibility = Show(item.Tag is "reviews");
         var showSettings = item.Tag is "settings";
         Settings.Visibility = Show(showSettings);
-        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings);
+        var showLogs = item.Tag is "logs";
+        var showAbout = item.Tag is "about";
+        LogPage.Visibility = Show(showLogs);
+        AboutPage.Visibility = Show(showAbout);
+        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings && !showLogs && !showAbout);
+        if (showLogs || showAbout)
+        {
+            Scroll.ChangeView(null, 0, null, true);
+            await Task.WhenAll(Settings.SetActiveAsync(false), showLogs ? RefreshLogAsync() : RefreshAboutAsync());
+            return;
+        }
         if (!isDialogue)
             Scroll.ChangeView(null, 0, null, true);
         await Settings.SetActiveAsync(showSettings);

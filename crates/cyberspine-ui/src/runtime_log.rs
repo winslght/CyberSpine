@@ -2,6 +2,8 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+mod display;
+
 const MAX_LINES: usize = 500;
 const MAX_BYTES: u64 = 512 * 1024;
 
@@ -47,12 +49,21 @@ impl Filter {
             ]
             .into_iter()
             .any(starts),
-            Self::Judgement => {
-                ["Desktop wake ", "Desktop judgement ", "Desktop dispatcher "]
-                    .into_iter()
-                    .any(starts)
-                    || starts("Desktop judgement: ")
-            }
+            Self::Judgement => [
+                "Desktop wake ",
+                "Desktop judgement ",
+                "Desktop judgement: ",
+                "Desktop dispatcher ",
+                "本地判断：",
+                "本地判断暂时无法核对活动记录。",
+                "解锁后建议",
+                "这次解锁没有生成建议",
+                "已有一条待确认的打开建议，这次解锁",
+                "解锁后无法核对",
+                "解锁后暂时无法准备",
+            ]
+            .into_iter()
+            .any(starts),
             Self::Execution => ["action=action_executed ", "action=action_failed "]
                 .into_iter()
                 .any(starts),
@@ -60,6 +71,10 @@ impl Filter {
                 [
                     "Cannot ",
                     "活动记录出错。",
+                    "DeepSeek 密钥（环境变量 DEEPSEEK_API_KEY）：格式无效",
+                    "本地判断暂时无法核对活动记录。",
+                    "解锁后无法核对登记的工作目录。",
+                    "解锁后暂时无法准备打开建议。",
                     "Local agent already running",
                     "Desktop resident stopped after a local error",
                     "Desktop resident did not receive the tray startup signal",
@@ -78,20 +93,25 @@ impl Filter {
                             .split_ascii_whitespace()
                             .any(|word| word.starts_with("error=")))
                     || (starts("Desktop judgement round=") && judgement_error(line))
+                    || (starts("本地判断：")
+                        && (line.ends_with("无法核对已登记的工作目录，暂时无法打开。")
+                            || line.ends_with("暂时无法提出打开建议。")))
             }
         }
     }
 }
 
-fn judgement_error(line: &str) -> bool {
-    let outcome = line
-        .split_once("outcome: ")
+fn judgement_outcome(line: &str) -> Option<&str> {
+    line.split_once("outcome: ")
         .and_then(|(_, rest)| rest.split_once(','))
-        .map(|(value, _)| value);
+        .map(|(value, _)| value)
+}
+
+fn judgement_error(line: &str) -> bool {
     line.ends_with(": history unavailable")
         || line.ends_with(", history: unavailable")
         || matches!(
-            outcome,
+            judgement_outcome(line),
             Some("TimedOut" | "ProviderUnavailable" | "InvalidAdvice" | "CardUnavailable")
         )
 }
@@ -176,6 +196,12 @@ impl RuntimeLog {
             Self::Tail { .. } => None,
         }
     }
+
+    /// The on-disk log can contain older private details. Return only known
+    /// public text, while applying exactly the same filters as the raw log.
+    pub fn display_lines(&self, filter: Filter) -> impl Iterator<Item = &'static str> {
+        self.lines(filter).filter_map(display::line)
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +239,135 @@ mod tests {
         assert_eq!(
             log.lines(Filter::Error).collect::<Vec<_>>(),
             [lines[7], lines[6], lines[5], lines[4], lines[3]]
+        );
+    }
+
+    #[test]
+    fn current_resident_messages_share_the_same_filter_rules() {
+        let cases = [
+            (
+                "活动记录出错。北京时间 08:00:01 发现后台故障，活动停止记录。",
+                &[Filter::Error][..],
+            ),
+            (
+                "活动记录出错。等待补存的记录已满，丢失了一段活动记录。",
+                &[Filter::Error][..],
+            ),
+            (
+                "DeepSeek 密钥（环境变量 DEEPSEEK_API_KEY）：格式无效，不能用于请求。",
+                &[Filter::Error][..],
+            ),
+            (
+                "DeepSeek 密钥（环境变量 DEEPSEEK_API_KEY）：未配置（未设置或为空）。",
+                &[][..],
+            ),
+            (
+                "DeepSeek 密钥（环境变量 DEEPSEEK_API_KEY）：已配置，格式通过（启动时只查格式）。",
+                &[][..],
+            ),
+            (
+                "本地判断暂时无法核对活动记录。",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+            (
+                "本地判断：已登记的应用持续在前台，短暂切走后又回到前台至少 15 秒。",
+                &[Filter::Judgement][..],
+            ),
+            (
+                "本地判断：已登记的应用持续在前台，短暂切走后又回到前台至少 15 秒。无法核对已登记的工作目录，暂时无法打开。",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+            (
+                "本地判断：已登记的应用持续在前台，短暂切走后又回到前台至少 15 秒。暂时无法提出打开建议。",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+            (
+                "解锁后建议打开此前的工作目录，因为为该目录登记的应用在锁屏前连续位于前台至少 1 分钟。",
+                &[Filter::Judgement][..],
+            ),
+            (
+                "这次解锁没有生成建议，因为没有找到已登记应用在锁屏前连续位于前台至少一分钟的记录。",
+                &[Filter::Judgement][..],
+            ),
+            (
+                "已有一条待确认的打开建议，这次解锁没有再生成建议。",
+                &[Filter::Judgement][..],
+            ),
+            (
+                "解锁后无法核对登记的工作目录。",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+            (
+                "解锁后暂时无法准备打开建议。",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+            (
+                "screen_uia observed at_ms=1 app_known=true title_present=true",
+                &[Filter::Seen][..],
+            ),
+            (
+                "screen_uia Unavailable reason=ledger_unavailable",
+                &[Filter::Seen, Filter::Error][..],
+            ),
+            (
+                "screen_uia TemporarilyUnavailable reason=session_locked",
+                &[Filter::Seen, Filter::Error][..],
+            ),
+            (
+                "screen_uia unavailable reason=ledger_unavailable",
+                &[Filter::Seen, Filter::Error][..],
+            ),
+            (
+                "Desktop judgement round=1 at_ms=1 outcome: ContextBlocked, history: recorded",
+                &[Filter::Judgement][..],
+            ),
+            (
+                "Desktop judgement round=1 at_ms=1 outcome: ContextBlocked, history: unavailable",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+            (
+                "Desktop judgement round=1 at_ms=1 outcome: TimedOut, history: recorded",
+                &[Filter::Judgement, Filter::Error][..],
+            ),
+        ];
+        for (line, expected) in cases {
+            let log = RuntimeLog::read(|| Ok(Cursor::new(line)));
+            assert!(log.display_lines(Filter::All).next().is_some(), "{line}");
+            for filter in Filter::OPTIONS.into_iter().filter(|f| *f != Filter::All) {
+                assert_eq!(
+                    log.lines(filter).next().is_some(),
+                    expected.contains(&filter),
+                    "{line}"
+                );
+                assert_eq!(
+                    log.display_lines(filter).next().is_some(),
+                    expected.contains(&filter),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn log_summaries_do_not_copy_private_parts_or_unknown_lines() {
+        let old_log = concat!(
+            "本地判断：private.exe 先连续在前台 47 分钟，切去另一个应用 23 秒。\n",
+            "解锁后建议打开此前的工作目录，private.exe 在前台 47 分钟。\n",
+            "活动记录出错。等待补存的记录已满，丢失了一段活动记录（北京时间 08:00 至 09:00）。\n",
+            "screen_uia observed at_ms=1 private title\n",
+            "Cannot open C:\\private\\folder\n",
+            "Unrecognized line with private text\n",
+        );
+        let log = RuntimeLog::read(|| Ok(Cursor::new(old_log)));
+        assert_eq!(
+            log.display_lines(Filter::All).collect::<Vec<_>>(),
+            [
+                "后台报告了一个错误。",
+                "检测到了屏幕控件状态。",
+                "等待补存的记录已满，丢失了一段活动记录。",
+                "解锁后建议打开此前的工作目录，请查看待确认事项。",
+                "记录了一次回到登记应用后的判断。",
+            ]
         );
     }
 

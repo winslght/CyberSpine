@@ -83,6 +83,8 @@
                 <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
                 <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
+                <NavigationViewItem Content="日志" Tag="logs"/>
+                <NavigationViewItem Content="关于" Tag="about"/>
             </NavigationView.MenuItems>
             <Grid>
                 <Grid.RowDefinitions>
@@ -290,6 +292,35 @@
                             </Border>
                         </StackPanel>
                         <local:SettingsPage x:Name="Settings" Visibility="Collapsed"/>
+                        <StackPanel x:Name="LogPage" Spacing="12" Visibility="Collapsed">
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <ComboBox x:Name="LogFilter" SelectedIndex="0"
+                                          AutomationProperties.Name="日志筛选"
+                                          SelectionChanged="LogFilterChanged">
+                                    <ComboBoxItem Content="全部"/>
+                                    <ComboBoxItem Content="错误"/>
+                                    <ComboBoxItem Content="判断"/>
+                                    <ComboBoxItem Content="看到"/>
+                                </ComboBox>
+                                <Button x:Name="LogRefreshButton" Content="刷新日志" Click="LogRefreshClicked"/>
+                            </StackPanel>
+                            <TextBlock Text="这里只显示日志摘要。旧日志可能含有应用名和使用时长，已有日志文件仍保存在本机。"
+                                       Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="LogStatus" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite"/>
+                            <ItemsControl x:Name="LogLines">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                        <StackPanel x:Name="AboutPage" Spacing="8" Visibility="Collapsed">
+                            <TextBlock x:Name="ClientVersion" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="LogReaderVersion" TextWrapping="Wrap"/>
+                            <TextBlock Text="正在运行的后台版本：无法确认" TextWrapping="Wrap"/>
+                        </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
             </Grid>
