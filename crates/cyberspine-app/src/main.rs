@@ -296,6 +296,7 @@ fn print_help() {
              --sense-screen opts in to local foreground UI Automation summaries\n  \
              --resume-workspace-for APP.exe LABEL ABS_DIR   为一个应用登记工作目录，可重复使用，为多个应用登记不同目录\n  \
              --workspace LABEL ABS_DIR --resume-workspace-after-lock APP.exe   为应用登记一个工作区，解锁后可手动请求打开\n  \
+             --suggest-workspace-on-unlock   主动开启解锁后建议，需先登记工作目录，打开前仍需确认\n  \
          cyberspine --resume-workspace   核对锁屏前的活动，符合条件时提出打开建议（Windows）\n  \
          cyberspine --focus-wrap-up   读取今天已结束的长段前台活动和结束依据（Windows）\n  \
          cyberspine --launch --record-foreground-judgement   试记前台变化是否值得再看一眼（Windows）\n  \

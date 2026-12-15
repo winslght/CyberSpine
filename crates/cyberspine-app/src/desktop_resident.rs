@@ -63,7 +63,7 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--suggest-workspace-on-unlock] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
@@ -78,6 +78,7 @@ pub(super) struct Options {
     pub(super) approvals: Option<PathBuf>,
     pub(super) daily_counts_dir: Option<PathBuf>,
     workspaces: Vec<WorkspaceRegistration>,
+    suggest_workspace_on_unlock: bool,
     resume_workspace_app: Option<String>,
     resume_workspaces: Vec<WorkspaceBinding>,
     deepseek_approval: Option<Availability>,
@@ -133,6 +134,7 @@ impl Options {
             approvals: None,
             daily_counts_dir: None,
             workspaces: Vec::new(),
+            suggest_workspace_on_unlock: false,
             resume_workspace_app: None,
             resume_workspaces: Vec::new(),
             deepseek_approval: None,
@@ -158,6 +160,11 @@ impl Options {
                     display_name: args.next()?.clone(),
                     path: PathBuf::from(args.next()?),
                 }),
+                "--suggest-workspace-on-unlock"
+                    if windows && !options.suggest_workspace_on_unlock =>
+                {
+                    options.suggest_workspace_on_unlock = true;
+                }
                 "--resume-workspace-after-lock"
                     if windows && options.resume_workspace_app.is_none() =>
                 {
@@ -226,6 +233,7 @@ impl Options {
         let mapped_resume = !options.resume_workspaces.is_empty();
         if (options.record_foreground_judgement
             && (options.foreground == Some(false) || options.idle == Some(false)))
+            || (options.suggest_workspace_on_unlock && !(legacy_resume || mapped_resume))
             || (legacy_resume && (mapped_resume || options.workspaces.len() != 1))
             || (mapped_resume && !options.workspaces.is_empty())
             || ((legacy_resume || mapped_resume)
@@ -821,6 +829,7 @@ where
         approvals,
         daily_counts_dir,
         mut workspaces,
+        suggest_workspace_on_unlock,
         resume_workspace_app,
         mut resume_workspaces,
         deepseek_approval,
@@ -853,12 +862,12 @@ where
         let registration = workspaces.pop().ok_or(Error::Unavailable)?;
         resume_workspaces.push(WorkspaceBinding { app, registration });
     }
-    let manual_resume = !resume_workspaces.is_empty();
+    let resume_mapped = !resume_workspaces.is_empty();
     let approvals = approvals.as_deref();
     let reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
         .and_then(|path| {
-            if manual_resume {
+            if resume_mapped {
                 WorkspaceReviews::open_for_resume(path, &resume_workspaces, legacy_resume)
             } else {
                 WorkspaceReviews::open(path, &workspaces)
@@ -918,12 +927,15 @@ where
         reviews: reviews.clone(),
         revision: control.lock()?.1.revision,
     };
-    let automatic_reviews = if manual_resume {
+    let automatic_reviews = if resume_mapped {
         None
     } else {
         reviews.as_deref()
     };
-    let server = if manual_resume {
+    if suggest_workspace_on_unlock && (reviews.is_none() || timeline.is_none()) {
+        eprintln!("无法开启解锁后建议，请检查活动记录和工作目录登记是否可用。");
+    }
+    let server = if resume_mapped {
         server.with_workspace_resume_handler(Arc::new(resume::Request {
             desktop: DesktopProviders {
                 host: host.clone(),
@@ -976,6 +988,7 @@ where
                     #[cfg(windows)]
                     let mut screen_ticked = false;
                     let mut activity_ticked = false;
+                    let mut unlock_reply = None;
                     let tick = runtime.prepare_tick(
                         &control,
                         || elapsed_ms(start),
@@ -1051,7 +1064,22 @@ where
                                     _ => None,
                                 };
                                 let active_app = matches!(reading, Some(today::Reading::App(_)));
-                                timeline.observe(now, tick, revision, reading);
+                                let resume_reviews = reviews.as_deref().filter(|_| {
+                                    suggest_workspace_on_unlock
+                                        && poll.blocked.is_none()
+                                        && host.policy().may_collect(SourceId::ForegroundApp)
+                                        && host.policy().may_collect(SourceId::IdleTime)
+                                });
+                                if let Some(reviews) = resume_reviews {
+                                    let lock = timeline
+                                        .observe_and_match_unlock(now, tick, revision, reading);
+                                    if let Some(lock) = lock {
+                                        unlock_reply =
+                                            Some(resume::on_unlock(reviews, now, tick, lock));
+                                    }
+                                } else {
+                                    timeline.observe(now, tick, revision, reading);
+                                }
                                 if let Some(review) = &mut foreground_review {
                                     if host.policy().enabled(SourceId::ForegroundApp)
                                         && host.policy().enabled(SourceId::IdleTime)
@@ -1080,6 +1108,9 @@ where
                                 .is_some_and(|key| !key.is_empty())
                         },
                     )?;
+                    if let Some(reply) = unlock_reply {
+                        resume::explain_unlock(reply);
+                    }
                     #[cfg(windows)]
                     if !screen_ticked {
                         screen.suspend();
@@ -1400,6 +1431,26 @@ mod tests {
         ]
         .map(str::to_owned);
         let parsed = Options::parse(&args, WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert!(!parsed.suggest_workspace_on_unlock);
+        let mut enabled = args.to_vec();
+        enabled.push("--suggest-workspace-on-unlock".into());
+        assert!(
+            Options::parse(&enabled, WINDOWS_ENDPOINT_FLAG)
+                .unwrap()
+                .suggest_workspace_on_unlock
+        );
+        assert!(
+            Options::parse(
+                &[
+                    WINDOWS_ENDPOINT_FLAG,
+                    "sid",
+                    "--suggest-workspace-on-unlock"
+                ]
+                .map(str::to_owned),
+                WINDOWS_ENDPOINT_FLAG
+            )
+            .is_none()
+        );
         assert_eq!(parsed.resume_workspaces[0].app, "Editor.exe");
         assert_eq!(
             parsed.resume_workspaces[1].registration.path,
@@ -3681,6 +3732,82 @@ mod tests {
     }
 
     struct TestOpener(Result<(), cyberspine_executor::OpenError>);
+
+    #[test]
+    fn unlock_suggestion_uses_the_pre_lock_app_and_requires_approval() {
+        use super::{
+            resume,
+            today::{Reading, Timeline},
+        };
+        use cyberspine_app::workspace_review::WorkspaceBinding;
+        use cyberspine_ipc::{ControlRevision, WorkspaceResumeReply};
+        use std::path::Path;
+
+        let scratch = Scratch::new();
+        let registration = scratch.register_directory();
+        let expected = registration.path.canonicalize().unwrap();
+        let opened = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+        struct RecordingOpener(Arc<Mutex<Vec<PathBuf>>>);
+        impl cyberspine_executor::Opener for RecordingOpener {
+            fn open(&mut self, path: &Path) -> Result<(), cyberspine_executor::OpenError> {
+                self.0.lock().unwrap().push(path.to_owned());
+                Ok(())
+            }
+        }
+
+        let reviews = Mutex::new(
+            WorkspaceReviews::open_for_resume_with_opener(
+                &scratch.0.join("approvals.db"),
+                &[WorkspaceBinding {
+                    app: "Editor.exe".into(),
+                    registration,
+                }],
+                false,
+                || RecordingOpener(opened.clone()),
+            )
+            .unwrap(),
+        );
+        let at = |ms| Clock {
+            unix_ms: 144_000_000 + ms,
+            offset_minutes_east: 0,
+        };
+        let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
+        let revision = ControlRevision::new_instance().unwrap();
+        let observe =
+            |ms, reading| timeline.observe_and_match_unlock(at(ms), ms, revision, Some(reading));
+        for ms in (0..=60_000).step_by(1_000) {
+            assert!(observe(ms, Reading::App("Editor.exe")).is_none());
+        }
+        // Idle before locking can preserve the app without adding foreground time.
+        assert!(observe(61_000, Reading::Idle).is_none());
+        assert!(observe(62_000, Reading::Locked).is_none());
+        assert!(observe(63_000, Reading::Locked).is_none());
+        let lock = observe(64_000, Reading::App("Browser.exe")).unwrap();
+        assert_eq!(
+            resume::on_unlock(&reviews, at(64_000), 64_000, lock),
+            WorkspaceResumeReply::Ready {
+                app: "Editor.exe".into(),
+                foreground_ms: 60_000,
+                workspace: "Workspace".into(),
+            }
+        );
+        assert!(observe(65_000, Reading::App("Browser.exe")).is_none());
+        assert!(opened.lock().unwrap().is_empty());
+        let mut reviews = reviews.into_inner().unwrap();
+        let id = reviews
+            .current_review(at(65_000).unix_ms)
+            .unwrap()
+            .unwrap()
+            .identity
+            .proposal_id;
+        assert!(reviews.approve(id ^ 1, at(66_000).unix_ms).is_err());
+        assert!(opened.lock().unwrap().is_empty());
+        let receipt = reviews.approve(id, at(67_000).unix_ms).unwrap();
+        assert_eq!(receipt.result, Ok(()));
+        assert_eq!(*opened.lock().unwrap(), [expected]);
+        assert_eq!(reviews.recent_receipts().unwrap(), [receipt]);
+    }
 
     #[test]
     fn confirmation_trial_and_resume_share_one_pending_card_for_a_single_mapping() {
