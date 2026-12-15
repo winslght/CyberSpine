@@ -263,6 +263,7 @@ public sealed partial class MainWindow : Window
     }
 
     private void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    private async void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItem is not NavigationViewItem item)
             return;
@@ -272,7 +273,11 @@ public sealed partial class MainWindow : Window
         HistoryPage.Visibility = Show(item.Tag is "history");
         JudgementPage.Visibility = Show(item.Tag is "judgements");
         ReviewPage.Visibility = Show(item.Tag is "reviews");
+        var showSettings = item.Tag is "settings";
+        Settings.Visibility = Show(showSettings);
+        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings);
         Scroll.ChangeView(null, 0, null, true);
+        await Settings.SetActiveAsync(showSettings);
     }
 
     private void AppClicked(object sender, ItemClickEventArgs args)

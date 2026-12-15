@@ -65,6 +65,7 @@
                 <NavigationViewItem Content="活动时间线" Tag="history" Icon="Clock"/>
                 <NavigationViewItem Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
+                <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
             </NavigationView.MenuItems>
             <ScrollViewer x:Name="Scroll" HorizontalScrollMode="Disabled">
                 <StackPanel MaxWidth="1000" Padding="28,16,28,32" Spacing="14">
@@ -154,6 +155,7 @@
                             </StackPanel>
                         </Border>
                     </StackPanel>
+                    <local:SettingsPage x:Name="Settings" Visibility="Collapsed"/>
                 </StackPanel>
             </ScrollViewer>
         </NavigationView>

@@ -1,0 +1,219 @@
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+
+namespace CyberSpine.WinUI;
+
+public sealed partial class SettingsPage : UserControl
+{
+    private readonly DispatcherQueueTimer timer;
+    private bool active;
+    private bool writing;
+    private Task<SettingsSnapshot>? reading;
+    private RecordingCommand? recordingAction;
+    private StartupOperation? startupAction;
+    private string? recordingFailure;
+    private string? startupFailure;
+
+    public SettingsPage()
+    {
+        InitializeComponent();
+        timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromSeconds(5);
+        timer.Tick += async (_, _) => await RefreshAsync();
+        Unloaded += async (_, _) => await SetActiveAsync(false);
+    }
+
+    internal async Task SetActiveAsync(bool value)
+    {
+        if (active == value)
+            return;
+
+        active = value;
+        if (!active)
+        {
+            timer.Stop();
+            return;
+        }
+
+        recordingFailure = startupFailure = null;
+        SettingsConnection.IsOpen = true;
+        SettingsConnection.Title = "正在连接后台";
+        SettingsConnection.Message = "";
+        SettingsConnection.Severity = InfoBarSeverity.Informational;
+        RenderRecording(null);
+        RenderAutostart(null);
+        SetText(RecordingStatus, "正在读取");
+        SetText(AutostartStatus, "正在读取");
+        timer.Start();
+        await RefreshAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (!active || reading is not null || writing)
+            return;
+
+        var pending = Task.Run(() => ReadSettings(null, StartupOperation.Read));
+        reading = pending;
+        var snapshot = await pending;
+        if (reading != pending)
+            return;
+
+        reading = null;
+        if (active && !writing)
+            Render(snapshot);
+    }
+
+    private async void RecordingClicked(object sender, RoutedEventArgs args)
+    {
+        if (recordingAction is { } command)
+            await ApplyAsync(command, StartupOperation.Read);
+    }
+
+    private async void AutostartClicked(object sender, RoutedEventArgs args)
+    {
+        if (startupAction is { } operation)
+            await ApplyAsync(null, operation);
+    }
+
+    private async void RemoveOldStartupClicked(object sender, RoutedEventArgs args)
+    {
+        if (RemoveOldStartupButton.Visibility == Visibility.Visible)
+            await ApplyAsync(null, StartupOperation.Disable);
+    }
+
+    private async Task ApplyAsync(RecordingCommand? command, StartupOperation operation)
+    {
+        if (!active || writing)
+            return;
+
+        writing = true;
+        RecordingButton.IsEnabled = AutostartButton.IsEnabled = RemoveOldStartupButton.IsEnabled = false;
+        if (command is not null)
+        {
+            recordingFailure = null;
+            SetNotice(RecordingNotice, "正在确认记录状态…");
+        }
+        else
+        {
+            startupFailure = null;
+            SetNotice(AutostartNotice, "正在确认自启设置…");
+        }
+
+        // Finish any pending read before the write. RefreshAsync leaves rendering to this operation.
+        if (reading is { } pending)
+        {
+            await pending;
+            reading = null;
+        }
+
+        var snapshot = await Task.Run(() => ReadSettings(command, operation));
+        if (command is not null)
+            recordingFailure = snapshot.Recording.Data?.Notice
+                ?? (snapshot.Recording.Error is null ? null : "没有收到操作确认。" + snapshot.Recording.Error);
+        else
+            startupFailure = snapshot.Autostart?.Error
+                ?? (snapshot.Autostart is null ? "后台未连接，未更改登录自启。" : null);
+
+        writing = false;
+        if (active)
+            Render(snapshot);
+    }
+
+    private static SettingsSnapshot ReadSettings(RecordingCommand? command, StartupOperation operation)
+    {
+        // A startup registration is local to Windows. Confirm the resident is reachable
+        // before offering or applying a change from this page.
+        var recording = ResidentClient.Recording(command);
+        return new(recording, recording.Data?.Control is null ? null : ResidentClient.Autostart(operation));
+    }
+
+    private void Render(SettingsSnapshot snapshot)
+    {
+        var control = snapshot.Recording.Data?.Control;
+        var disconnected = control is null;
+        SettingsConnection.IsOpen = disconnected;
+        if (disconnected)
+        {
+            SettingsConnection.Title = "后台未连接";
+            SettingsConnection.Message = snapshot.Recording.Error ?? "请确认后台正在运行。";
+            SettingsConnection.Severity = InfoBarSeverity.Warning;
+        }
+
+        RenderRecording(control);
+        RenderAutostart(snapshot.Autostart);
+    }
+
+    private void RenderRecording(ControlReading? control)
+    {
+        var (status, action, target) = control?.State switch
+        {
+            "running" => ("记录未暂停", "暂停记录", "pause_full"),
+            "pausing" => ("正在暂停", null, null),
+            "paused" => ("已暂停", "恢复记录", "resume"),
+            _ => ("记录状态不可用", null, null),
+        };
+        recordingAction = target is not null &&
+            control?.Revision is { Instance.Length: 16 } revision &&
+            revision.Instance.All(value => value is >= 0 and <= byte.MaxValue)
+            ? new(target, revision)
+            : null;
+
+        var invalidRevision = target is not null && recordingAction is null;
+        SetText(RecordingStatus, invalidRevision ? "记录状态不可用" : status);
+        SetNotice(RecordingNotice, recordingFailure ?? (invalidRevision ? "无法确认记录状态，请稍后再试。" : null));
+        SetAction(RecordingButton, recordingAction is null ? null : action);
+    }
+
+    private void RenderAutostart(SettingsResult<AutostartReply>? result)
+    {
+        var reply = result?.Data;
+        var (status, operation) = reply?.State switch
+        {
+            "enabled" => ("已登记", (StartupOperation?)StartupOperation.Disable),
+            "disabled" => ("未登记", StartupOperation.Enable),
+            "mismatch" => ("启动项指向其他位置或内容有误", StartupOperation.Repair),
+            _ => ("自启状态不可用", null),
+        };
+        var retry = reply?.Retry;
+        startupAction = retry is StartupOperation.Enable or StartupOperation.Disable or StartupOperation.Repair
+            ? retry
+            : operation;
+
+        SetText(AutostartStatus, status);
+        SetNotice(AutostartNotice, reply?.RetryNotice ?? reply?.Notice ?? result?.Error ?? startupFailure);
+        SetAction(AutostartButton, startupAction switch
+        {
+            StartupOperation.Enable => retry is null ? "开启自启" : "重试开启自启",
+            StartupOperation.Disable => retry is null ? "关闭自启" : "重试关闭自启",
+            StartupOperation.Repair => retry is null ? "修复启动项" : "重试修复启动项",
+            _ => null,
+        });
+        SetAction(RemoveOldStartupButton,
+            reply?.State == "mismatch" && startupAction != StartupOperation.Disable ? "关闭自启" : null);
+    }
+
+    private static void SetAction(Button button, string? label)
+    {
+        if (label is not null && !Equals(button.Content, label))
+            button.Content = label;
+        button.IsEnabled = label is not null;
+        button.Visibility = label is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private static void SetText(TextBlock block, string text)
+    {
+        if (block.Text != text)
+            block.Text = text;
+    }
+
+    private static void SetNotice(TextBlock block, string? text)
+    {
+        SetText(block, text ?? "");
+        block.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private sealed record SettingsSnapshot(SettingsResult<RecordingReply> Recording,
+        SettingsResult<AutostartReply>? Autostart);
+}

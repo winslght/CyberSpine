@@ -1,0 +1,80 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+
+namespace CyberSpine.WinUI;
+
+internal sealed record ControlRevision(int[] Instance, ulong Generation);
+internal sealed record ControlReading(ControlRevision? Revision, string State);
+internal sealed record RecordingCommand(string Target, ControlRevision Revision);
+internal sealed record RecordingReply(uint Version, ControlReading? Control, string? Notice);
+internal sealed record AutostartReply(uint Version, string State, string? Notice,
+    StartupOperation? Retry, string? RetryNotice);
+internal sealed record SettingsResult<T>(T? Data, string? Error) where T : class;
+
+internal enum StartupOperation : uint
+{
+    Read = 0,
+    Enable = 1,
+    Disable = 2,
+    Repair = 3,
+}
+
+internal static partial class ResidentClient
+{
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_control_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int ControlNative(byte* input, uint length, byte* output, uint capacity);
+
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_autostart_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int AutostartNative(uint operation, byte* output, uint capacity);
+
+    private unsafe delegate int SettingsCall(byte* output, uint capacity);
+
+    internal static unsafe SettingsResult<RecordingReply> Recording(RecordingCommand? command = null)
+    {
+        var input = command is null ? null : JsonSerializer.SerializeToUtf8Bytes(command, JsonOptions);
+        return ReadSettings<RecordingReply>((output, capacity) =>
+        {
+            // Pinning a null array passes (null, 0) for a read.
+            fixed (byte* address = input)
+                return ControlNative(address, (uint)(input?.Length ?? 0), output, capacity);
+        }, reply => reply.Version);
+    }
+
+    internal static unsafe SettingsResult<AutostartReply> Autostart(StartupOperation operation) =>
+        ReadSettings<AutostartReply>((output, capacity) =>
+            AutostartNative((uint)operation, output, capacity), reply => reply.Version);
+
+    private static unsafe SettingsResult<T> ReadSettings<T>(SettingsCall call, Func<T, uint> version)
+        where T : class
+    {
+        Span<byte> payload = stackalloc byte[2048];
+        try
+        {
+            int length;
+            fixed (byte* address = payload)
+                length = call(address, (uint)payload.Length);
+
+            if (length == -2)
+                return new(null, "找不到后台路径，请用构建脚本重新指定。");
+            if (length <= 0 || length > payload.Length)
+                return new(null, "没有收到有效回复，请稍后再试。");
+
+            var data = JsonSerializer.Deserialize<T>(payload[..length], JsonOptions);
+            return data is not null && version(data) == 1
+                ? new(data, null)
+                : new(null, "设置组件版本不匹配，请重新构建客户端。");
+        }
+        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException
+            or EntryPointNotFoundException or FileNotFoundException or FileLoadException)
+        {
+            return new(null, "设置组件缺失或版本不匹配，请重新构建客户端。");
+        }
+        catch (JsonException)
+        {
+            return new(null, "无法读懂后台回复，请重新构建客户端。");
+        }
+    }
+}
