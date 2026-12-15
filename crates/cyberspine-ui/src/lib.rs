@@ -9,6 +9,7 @@ pub mod fluent_tokens;
 mod focus_counts;
 pub mod preview;
 pub mod resident_status;
+pub mod runtime_log;
 pub mod settings_confirmation;
 pub mod shell;
 pub mod situation;

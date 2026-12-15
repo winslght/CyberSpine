@@ -5,7 +5,7 @@ use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DailyCount, DailyCountsBucket, DismissalActionKind,
     DismissalRejectReason, DismissalReply, DismissalRequest, EpisodeKind, ExecutionFailure,
     JudgementRound, PendingProposalCountBucket, ResidentState, ReviewExpiryBucket, Role,
-    WeeklyCountsBucket, daily_focus_input,
+    WeeklyCountsBucket,
 };
 use cyberspine_ui::confirmation::ActionKind;
 use cyberspine_ui::confirmation::card::feed::{
@@ -23,7 +23,7 @@ use windows::Win32::{
     System::Time::FileTimeToSystemTime,
 };
 
-fn ui_client() -> Option<Client> {
+pub(crate) fn ui_client() -> Option<Client> {
     // Rediscover for each request so a resident restart can rotate the token.
     let token = read_ui_token().ok()?;
     // The host and resident are installed together in a trusted directory.
@@ -188,18 +188,12 @@ pub(crate) fn read_status() -> StatusWindowInput {
     let today = client
         .today_activity()
         .map(cyberspine_ipc::today::activity_lines);
-    let daily_focus = if today.is_none() {
-        client.daily_focus().map(daily_focus_input)
-    } else {
-        None
-    };
     let screen = client.screen_status();
     let probe_confirmed = status.is_none()
         && reviews.is_none()
         && action_receipts.is_none()
         && judgements.is_none()
         && today.is_none()
-        && daily_focus.is_none()
         && screen.is_none()
         && client.probe();
     StatusWindowInput {
@@ -211,7 +205,7 @@ pub(crate) fn read_status() -> StatusWindowInput {
         action_receipts,
         judgements,
         today,
-        daily_focus,
+        daily_focus: None,
         screen,
     }
 }

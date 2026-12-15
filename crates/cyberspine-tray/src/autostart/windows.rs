@@ -46,7 +46,7 @@ impl Registration for RunEntry<'_> {
             .to_str()
             .zip(self.launcher.to_str())
             .and_then(|(tray, launcher)| startup_command(tray, launcher))
-            .ok_or("程序路径无法用于自启命令或命令超过 260 个 UTF-16 单元")
+            .ok_or("程序路径无法用于自启登记")
     }
 
     fn write(&mut self, command: &str) -> Result<(), &'static str> {

@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 use std::time::Instant;
 
+mod pages;
+use pages::{LogPage, Page, SettingsPage};
+
 use cyberspine_ui::confirmation::card::feed::{ReviewDismissal, ReviewFeedCard, ReviewItemId};
 use cyberspine_ui::fluent_tokens::{FluentTheme, FluentTokens, Rgba, TypeStyle};
-use cyberspine_ui::resident_status::ResidentStatusCard;
 use cyberspine_ui::shell::DismissalStatus;
 use cyberspine_ui::status_poller::StatusPoller;
 use cyberspine_ui::status_window::{ReviewInteraction, StatusWindowSource};
-use gpui_kit::component::{Disableable, button::Button};
+use gpui_kit::component::{Disableable, Selectable, button::Button};
 use gpui_kit::*;
 use windows::UI::ViewManagement::UISettings;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -61,37 +63,6 @@ fn card_surface(tokens: FluentTokens) -> Div {
         .rounded(px(f32::from(tokens.corners.overlay_px)))
         .p(spacing[4])
         .gap(spacing[2])
-}
-
-fn render_resident(
-    card: ResidentStatusCard,
-    situation: &'static str,
-    draft_summary: Option<&'static str>,
-    tokens: FluentTokens,
-) -> Div {
-    let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
-    let typography = tokens.typography;
-    let [status, pending, latest, perception, draft] = card.lines;
-    div()
-        .flex()
-        .flex_col()
-        .gap(spacing[2])
-        .child(text(typography.title, card.title))
-        .child(
-            card_surface(tokens)
-                .id("resident-status")
-                .role(Role::Status)
-                .aria_label(card.title)
-                .child(text(typography.body_strong, status))
-                .child(text(typography.caption, pending).text_color(color(card.colors.muted)))
-                .child(text(typography.caption, latest).text_color(color(card.colors.muted)))
-                .child(text(typography.body, perception))
-                .child(text(typography.body, format!("情况判断 · {situation}")))
-                .child(text(typography.body, draft))
-                .children(draft_summary.map(|line| text(typography.caption, line)))
-                .child(text(typography.body, card.daily_counts_line.text))
-                .child(text(typography.body, card.weekly_counts_line.text)),
-        )
 }
 
 fn render_review(
@@ -207,6 +178,11 @@ struct StatusWindow {
     review_interaction: ReviewInteraction,
     expiry: Option<(Instant, Task<()>)>,
     polling: Option<StatusPolling>,
+    page: Page,
+    show_screen: bool,
+    logs: LogPage,
+    settings: SettingsPage,
+    directory_notice: Option<&'static str>,
 }
 
 impl StatusWindow {
@@ -214,7 +190,7 @@ impl StatusWindow {
         if !self.review_interaction.can_approve(
             id,
             &self.source,
-            window.is_window_active(),
+            self.page == Page::Judgement && window.is_window_active(),
             Instant::now(),
         ) {
             return;
@@ -247,7 +223,7 @@ impl StatusWindow {
 impl Render for StatusWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let focused = window.is_window_active();
+        let focused = self.page == Page::Judgement && window.is_window_active();
         let focus_ready = self
             .review_interaction
             .track_approval_focus(&self.source, focused, now);
@@ -276,7 +252,60 @@ impl Render for StatusWindow {
         };
         let tokens = FluentTokens::for_theme(theme);
         let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
-        let resident = self.source.resident(now, theme);
+        let nav = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(92.))
+            .gap(spacing[2])
+            .p(spacing[3])
+            .border_r_1()
+            .border_color(color(tokens.colors.stroke))
+            .children(Page::ALL.map(|page| {
+                Button::new(page.label())
+                    .label(page.label())
+                    .toggled(page == self.page)
+                    .selected(page == self.page)
+                    .w_full()
+                    .on_click(cx.listener(move |view, _, _, cx| view.select_page(page, cx)))
+            }));
+        let content = match self.page {
+            Page::Today => self.render_today(now, tokens, cx),
+            Page::Judgement => self.render_judgement(now, focused, tokens, cx),
+            Page::Log => self.render_logs(tokens, cx),
+            Page::Settings => self.render_settings(tokens, cx),
+            Page::About => self.render_about(tokens, cx),
+        };
+        let content_area = div().id(self.page.label()).flex_1().min_w_0().p(spacing[4]);
+        let content_area = if self.page == Page::Log {
+            content_area.overflow_hidden()
+        } else {
+            content_area.overflow_y_scroll()
+        };
+        let mut root = div()
+            .id("status-window")
+            .flex()
+            .size_full()
+            .font_family(tokens.typography.font_family)
+            .text_color(color(tokens.colors.text_primary))
+            .child(nav)
+            .child(content_area.child(content));
+        if self.opaque {
+            root = root.bg(color(tokens.mica_solid_fallback()));
+        }
+        root
+    }
+}
+
+impl StatusWindow {
+    fn render_judgement(
+        &self,
+        now: Instant,
+        focused: bool,
+        tokens: FluentTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let spacing = tokens.spacing_px.map(|value| px(f32::from(value)));
         let reviews = self.review_interaction.feed(&self.source, now);
         let cards = reviews.cards().iter().map(|card| {
             let disabled_reason =
@@ -360,32 +389,10 @@ impl Render for StatusWindow {
                 .collect(),
             None => vec![text(tokens.typography.body, "暂时无法读取判断记录。")],
         };
-        let today = self.source.today_lines(now);
-        let mut root = div()
-            .id("status-window")
+        div()
             .flex()
             .flex_col()
-            .size_full()
-            .overflow_y_scroll()
-            .p(spacing[6])
             .gap(spacing[4])
-            .font_family(tokens.typography.font_family)
-            .text_color(color(tokens.colors.text_primary))
-            .child(
-                card_surface(tokens)
-                    .id("today")
-                    .child(text(tokens.typography.subtitle, "今天"))
-                    .children(
-                        today
-                            .iter()
-                            .map(|line| text(tokens.typography.body, line.clone())),
-                    )
-                    .children(
-                        today
-                            .is_empty()
-                            .then(|| text(tokens.typography.body, "暂时无法读取今天的记录。")),
-                    ),
-            )
             .child(
                 div()
                     .flex()
@@ -396,43 +403,12 @@ impl Render for StatusWindow {
                         self.source
                             .judgements(now)
                             .is_some_and(|rounds| !rounds.is_empty())
-                            .then(|| {
-                                text(
-                                    tokens.typography.body,
-                                    "当前的本地判断由 DeepSeek 提供首轮结果。",
-                                )
-                            }),
+                            .then(|| text(tokens.typography.body, "首轮判断由 DeepSeek 提供。")),
                     )
                     .children(
                         judgements
                             .into_iter()
                             .map(|entry| card_surface(tokens).child(entry)),
-                    ),
-            )
-            .child(render_resident(
-                resident,
-                self.source.situation(now).sentence(),
-                self.source.escalation_draft_line(now),
-                tokens,
-            ))
-            .children(today.is_empty().then(|| {
-                card_surface(tokens)
-                    .id("daily-focus")
-                    .role(Role::Status)
-                    .child(text(
-                        tokens.typography.body,
-                        self.source.daily_focus(now).sentence(),
-                    ))
-            }))
-            .child(
-                card_surface(tokens)
-                    .id("screen-summary")
-                    .child(text(tokens.typography.subtitle, "屏幕摘要"))
-                    .children(
-                        self.source
-                            .screen_lines(now)
-                            .into_iter()
-                            .map(|line| text(tokens.typography.body, line)),
                     ),
             )
             .child(confirmation)
@@ -443,11 +419,7 @@ impl Render for StatusWindow {
                     .gap(spacing[2])
                     .child(text(tokens.typography.subtitle, "最近操作结果"))
                     .child(card_surface(tokens).children(receipts)),
-            );
-        if self.opaque {
-            root = root.bg(color(tokens.mica_solid_fallback()));
-        }
-        root
+            )
     }
 }
 
@@ -461,10 +433,10 @@ pub fn run() -> ExitCode {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(520.), px(360.)),
+                size(px(700.), px(480.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(360.), px(340.))),
+            window_min_size: Some(size(px(480.), px(340.))),
             window_background: if opaque {
                 WindowBackgroundAppearance::Opaque
             } else {
@@ -481,7 +453,7 @@ pub fn run() -> ExitCode {
                 cx.observe_window_activation(window, |view: &mut StatusWindow, window, cx| {
                     view.review_interaction.track_approval_focus(
                         &view.source,
-                        window.is_window_active(),
+                        view.page == Page::Judgement && window.is_window_active(),
                         Instant::now(),
                     );
                     cx.notify();
@@ -501,6 +473,11 @@ pub fn run() -> ExitCode {
                     review_interaction: ReviewInteraction::default(),
                     expiry: None,
                     polling,
+                    page: Page::Today,
+                    show_screen: false,
+                    logs: LogPage::default(),
+                    settings: SettingsPage::default(),
+                    directory_notice: None,
                 }
             })
         });
