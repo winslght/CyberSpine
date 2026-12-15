@@ -16,8 +16,8 @@ use cyberspine_ui::confirmation::card::feed::{
 };
 use cyberspine_ui::daily_focus::DailyFocusCountsInput;
 use cyberspine_ui::overview::{
-    Activity, Change, ChangeTone, Distribution, Foreground, Overview, Period, Recording, TimeKind,
-    TimeRow,
+    Activity, Change, ChangeTone, Distribution, Foreground, Overview, Period, Recording, Sensors,
+    TimeKind, TimeRow,
 };
 use cyberspine_ui::resident_status::{
     LastEpisodeKind, PendingProposalBucket, ResidentState as UiResidentState, ResidentStatusInput,
@@ -210,6 +210,12 @@ fn project_activity(data: OverviewActivity) -> Activity {
             ControlState::Unavailable => Recording::Unavailable,
         },
         foreground_enabled: data.foreground_enabled,
+        sensors: data.sensors.map(|sensors| Sensors {
+            idle_enabled: sensors.idle_enabled,
+            wifi_enabled: sensors.wifi_enabled,
+            wifi_connected: sensors.wifi_connected,
+            power_enabled: sensors.power_enabled,
+        }),
         foreground: data.foreground.map(|span| Foreground {
             app: span.app,
             started_ms: span.started_ms,

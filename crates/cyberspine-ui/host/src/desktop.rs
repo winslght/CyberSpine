@@ -188,7 +188,6 @@ struct StatusWindow {
     summary: SummaryPage,
     detail: Option<Detail>,
     show_all_apps: bool,
-    show_all_changes: bool,
     logs: LogPage,
     settings: SettingsPage,
     directory_notice: Option<&'static str>,
@@ -200,25 +199,20 @@ impl StatusWindow {
         (*target_id == id).then_some(target.as_str())
     }
 
-    fn approval_focused(&self, window: &Window, now: Instant) -> bool {
+    fn approval_focused(&self, window: &Window) -> bool {
         if !window.is_window_active() {
             return false;
         }
-        match (self.page, &self.detail) {
-            (Page::Judgement, _) => true,
-            (Page::Overview, Some(Detail::Review(id))) => self.review_target(*id, now).is_some(),
-            _ => false,
-        }
+        self.page == Page::Pending
     }
 
     fn approve(&mut self, id: ReviewItemId, window: &Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.review_target(id, now).is_none()
-            || (self.page == Page::Overview && self.detail != Some(Detail::Review(id)))
             || !self.review_interaction.can_approve(
                 id,
                 &self.source,
-                self.approval_focused(window, now),
+                self.approval_focused(window),
                 now,
             )
         {
@@ -252,7 +246,7 @@ impl StatusWindow {
 impl Render for StatusWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let focused = self.approval_focused(window, now);
+        let focused = self.approval_focused(window);
         let focus_ready = self
             .review_interaction
             .track_approval_focus(&self.source, focused, now);
@@ -287,10 +281,10 @@ impl Render for StatusWindow {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(if compact { 124. } else { 208. }))
+            .w(px(if compact { 136. } else { 192. }))
             .gap_2()
-            .px(px(14.))
-            .py(px(24.))
+            .px(px(10.))
+            .py(px(16.))
             .bg(rgb(colors.nav))
             .border_r_1()
             .border_color(rgb(colors.line))
@@ -300,49 +294,64 @@ impl Render for StatusWindow {
                     .mb_3()
                     .text_color(rgb(colors.ink)),
             )
-            .children(Page::ALL.map(|page| {
-                let current = page == self.page;
-                Button::new(page.label())
-                    .ghost()
-                    .toggled(current)
-                    .accessibility_label(page.label())
-                    .w_full()
-                    .h(px(38.))
-                    .justify_start()
+            .children(Page::GROUPS.into_iter().map(|(group, pages)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .rounded(px(7.))
-                            .border_l_2()
-                            .border_color(if current {
-                                rgb(colors.green).into()
-                            } else {
-                                transparent_black()
-                            })
+                        text(tokens.typography.caption, group)
                             .px_2()
-                            .py_1()
-                            .bg(if current {
-                                rgb(colors.paper).into()
-                            } else {
-                                transparent_black()
-                            })
-                            .child(
-                                text(tokens.typography.body_strong, page.label()).text_color(rgb(
-                                    if current { colors.green } else { colors.sub },
-                                )),
-                            ),
+                            .text_color(rgb(colors.sub)),
                     )
-                    .on_click(cx.listener(move |view, _, _, cx| view.select_page(page, cx)))
+                    .children(pages.iter().copied().map(|page| {
+                        let current = page == self.page;
+                        Button::new(page.label())
+                            .ghost()
+                            .toggled(current)
+                            .accessibility_label(page.label())
+                            .w_full()
+                            .h(px(34.))
+                            .justify_start()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .rounded(px(7.))
+                                    .border_l_2()
+                                    .border_color(if current {
+                                        rgb(colors.green).into()
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .px_2()
+                                    .py_1()
+                                    .bg(if current {
+                                        rgb(colors.paper).into()
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .child(
+                                        text(tokens.typography.body_strong, page.label())
+                                            .text_color(rgb(if current {
+                                                colors.green
+                                            } else {
+                                                colors.sub
+                                            })),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |view, _, _, cx| view.select_page(page, cx)))
+                    }))
             }));
         let details = self.page == Page::Today && self.show_summary_details();
         let content = match self.page {
             Page::Today if details => self.render_summary_details(tokens, cx),
             Page::Overview => self.render_overview(now, colors, tokens, window, cx),
-            Page::Today => self.render_today(now, tokens, cx),
-            Page::Judgement => self.render_judgement(now, focused, colors, tokens, cx),
+            Page::Today => self.render_today(now, colors, tokens, cx),
+            Page::Judgement => self.render_judgement(now, colors, tokens),
+            Page::Pending => self.render_pending(now, focused, colors, tokens, cx),
             Page::Log => self.render_logs(tokens, cx),
             Page::Settings => self.render_settings(tokens, cx),
             Page::About => self.render_about(tokens, cx),
@@ -442,7 +451,7 @@ impl StatusWindow {
         )
     }
 
-    fn render_judgement(
+    fn render_pending(
         &self,
         now: Instant,
         focused: bool,
@@ -460,7 +469,6 @@ impl StatusWindow {
             .flex()
             .flex_col()
             .gap(spacing[2])
-            .child(text(tokens.typography.subtitle, "待确认动作"))
             .children(self.review_interaction.feedback().map(|line| {
                 text(tokens.typography.body, line)
                     .id("review-status")
@@ -499,6 +507,16 @@ impl StatusWindow {
                 .collect(),
             None => vec![text(tokens.typography.body, "暂时无法读取操作结果。")],
         };
+        div()
+            .flex()
+            .flex_col()
+            .gap(spacing[3])
+            .child(confirmation)
+            .child(text(tokens.typography.subtitle, "最近操作结果"))
+            .child(card_surface(tokens).children(receipts))
+    }
+
+    fn render_judgement(&self, now: Instant, colors: Astra, tokens: FluentTokens) -> Div {
         let overview = self.source.overview(now);
         let mut judgements: Vec<_> = overview
             .map_or_else(Vec::new, |overview| overview.recent_changes())
@@ -516,31 +534,7 @@ impl StatusWindow {
             };
             judgements.push(text(tokens.typography.body, message));
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(spacing[4])
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(spacing[2])
-                    .child(text(tokens.typography.subtitle, "最近判断"))
-                    .children(
-                        judgements
-                            .into_iter()
-                            .map(|entry| card_surface(tokens).child(entry)),
-                    ),
-            )
-            .child(confirmation)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(spacing[2])
-                    .child(text(tokens.typography.subtitle, "最近操作结果"))
-                    .child(card_surface(tokens).children(receipts)),
-            )
+        div().flex().flex_col().gap_2().children(judgements)
     }
 }
 
@@ -579,7 +573,7 @@ pub fn run() -> ExitCode {
                     let now = Instant::now();
                     view.review_interaction.track_approval_focus(
                         &view.source,
-                        view.approval_focused(window, now),
+                        view.approval_focused(window),
                         now,
                     );
                     cx.notify();
@@ -602,7 +596,6 @@ pub fn run() -> ExitCode {
                     page: Page::Overview,
                     detail: None,
                     show_all_apps: false,
-                    show_all_changes: false,
                     summary: SummaryPage::default(),
                     logs: LogPage::default(),
                     settings: SettingsPage::default(),

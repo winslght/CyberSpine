@@ -24,7 +24,7 @@ use cyberspine_app::workspace_review::{WorkspaceRegistration, WorkspaceReviews};
 use cyberspine_cognition::wake_gate::situation::{
     SituationAssessment, SituationDecision, SituationReason, SituationTelemetry, SustainedDuration,
 };
-use cyberspine_cognition::wake_gate::{Activity, CoarseContext, SessionLock};
+use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::{
@@ -876,6 +876,16 @@ where
                                 screen.tick(now.unix_ms, session, revision);
                             }
                             let signals = CoarseSignals::poll(&permissions);
+                            gate.recent.observe_sensors(tick, cyberspine_ipc::today::LiveSensors {
+                                idle_enabled: host.policy().enabled(SourceId::IdleTime),
+                                wifi_enabled: signals.wifi.is_some(),
+                                wifi_connected: match signals.situation_signals().connectivity {
+                                    Connectivity::Online => Some(true),
+                                    Connectivity::Offline => Some(false),
+                                    Connectivity::Unknown => None,
+                                },
+                                power_enabled: signals.power.is_some(),
+                            });
                             let poll = if judgement_approval.is_some() {
                                 poll_for_judgement(
                                     host,

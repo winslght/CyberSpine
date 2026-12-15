@@ -9,7 +9,7 @@ use crate::confirmation::card::feed::{ReviewDismissal, ReviewItemId};
 use crate::shell::DismissalStatus;
 use crate::status_window::{StatusHistory, StatusWindowInput, StatusWindowSource};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 enum Command {
     Stop,
@@ -30,7 +30,7 @@ pub struct StatusPoller {
 }
 
 impl StatusPoller {
-    /// Starts an immediate read, then waits five seconds after each completion.
+    /// Starts an immediate read, then waits one second after each completion.
     /// Dismissals wake the worker for a call followed by an immediate read.
     /// Bound the IPC calls and publish without waiting for the UI so shutdown can join.
     pub fn start(

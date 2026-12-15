@@ -68,9 +68,20 @@ pub struct TodayStatus {
 pub struct OverviewActivity {
     pub recording: crate::ControlState,
     pub foreground_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<LiveSensors>,
     pub foreground: Option<ForegroundSpan>,
     pub distribution: Option<ActivityDistribution>,
     pub changes: Vec<ActivityChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveSensors {
+    pub idle_enabled: bool,
+    pub wifi_enabled: bool,
+    pub wifi_connected: Option<bool>,
+    pub power_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +275,7 @@ mod tests {
             Some(OverviewActivity {
                 recording: crate::ControlState::Running,
                 foreground_enabled: false,
+                sensors: None,
                 foreground: None,
                 distribution: None,
                 changes: vec![
