@@ -13,9 +13,18 @@ pub struct Overview {
 pub struct Activity {
     pub recording: Recording,
     pub foreground_enabled: bool,
+    pub sensors: Option<Sensors>,
     pub foreground: Option<Foreground>,
     pub distribution: Option<Distribution>,
     pub changes: Vec<Change>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sensors {
+    pub idle_enabled: bool,
+    pub wifi_enabled: bool,
+    pub wifi_connected: Option<bool>,
+    pub power_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

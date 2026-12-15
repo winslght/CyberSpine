@@ -106,7 +106,10 @@ $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     # Link the C runtime into the package. The PC that opens it needs no build environment.
     $env:CARGO_ENCODED_RUSTFLAGS = "-C$([char]31)target-feature=+crt-static"
+    $step = 0
     foreach ($artifact in $artifacts) {
+        $step++
+        Write-Host "[${step}/4] Building $($artifact.Package) ($target, release)"
         $manifest = Join-Path $root $artifact.Manifest
         $features = $artifact.Features
         $buildArgs = @(
@@ -124,6 +127,7 @@ if ($LASTEXITCODE -ne 0 -or $afterBuild -cne $revision) { throw 'HEAD changed du
 $status = git -C $root status --porcelain --untracked-files=no
 if ($LASTEXITCODE -ne 0 -or $status) { throw 'Tracked files changed during the build.' }
 
+Write-Host "[4/4] Staging and verifying binaries for $commit"
 $now = [DateTime]::UtcNow
 $stamp = $now.ToString('yyyyMMddTHHmmssfffffffZ', [Globalization.CultureInfo]::InvariantCulture)
 $distRoot = Join-Path $root 'dist'
@@ -148,4 +152,5 @@ try {
         Remove-Item -LiteralPath $stage -Recurse -Force
     }
 }
+Write-Host "Packaging complete."
 Write-Output $dist

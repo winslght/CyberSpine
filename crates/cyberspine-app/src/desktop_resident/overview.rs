@@ -4,8 +4,8 @@ use super::{Clock, clock, control::Control, elapsed_ms, today::Timeline};
 use cyberspine_agent::resident::SourceId;
 use cyberspine_ipc::SituationStatus;
 use cyberspine_ipc::today::{
-    ActivityChange, ActivityChangeKind, ForegroundSpan, MAX_OVERVIEW_CHANGES, OverviewActivity,
-    TodayActivity, TodayActivityProvider, summary::DailySummary,
+    ActivityChange, ActivityChangeKind, ForegroundSpan, LiveSensors, MAX_OVERVIEW_CHANGES,
+    OverviewActivity, TodayActivity, TodayActivityProvider, summary::DailySummary,
 };
 use std::{collections::VecDeque, sync::Arc};
 
@@ -17,12 +17,18 @@ pub(super) struct RecentActivity {
     foreground: Option<(ForegroundSpan, i64)>,
     changes: VecDeque<ActivityChange>,
     situation: Option<SituationStatus>,
+    live: Option<(i64, LiveSensors)>,
 }
 
 impl RecentActivity {
     pub(super) fn reset(&mut self) {
         self.foreground = None;
         self.situation = None;
+        self.live = None;
+    }
+
+    pub(super) fn observe_sensors(&mut self, tick: i64, sensors: LiveSensors) {
+        self.live = Some((tick, sensors));
     }
 
     pub(super) fn observe_situation(&mut self, now: Clock, situation: Option<SituationStatus>) {
@@ -114,6 +120,13 @@ impl TodayActivityProvider for Reads {
             let overview = OverviewActivity {
                 recording: gate.state(),
                 foreground_enabled: host.policy().enabled(SourceId::ForegroundApp),
+                sensors: gate
+                    .recent
+                    .live
+                    .filter(|(last, _)| {
+                        gate.running() && (0..FRESH_MS).contains(&tick.saturating_sub(*last))
+                    })
+                    .map(|(_, sensors)| sensors),
                 foreground: foreground.map(|(span, _)| span.clone()),
                 distribution: None,
                 changes: gate.recent.changes.iter().rev().cloned().collect(),

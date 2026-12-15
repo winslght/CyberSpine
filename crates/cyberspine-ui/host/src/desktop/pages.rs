@@ -14,26 +14,25 @@ pub(super) enum Page {
     Overview,
     Today,
     Judgement,
+    Pending,
     Log,
     Settings,
     About,
 }
 
 impl Page {
-    pub(super) const ALL: [Self; 6] = [
-        Self::Overview,
-        Self::Today,
-        Self::Judgement,
-        Self::Log,
-        Self::Settings,
-        Self::About,
+    pub(super) const GROUPS: [(&str, &[Self]); 3] = [
+        ("工作台", &[Self::Overview, Self::Today]),
+        ("智能协助", &[Self::Judgement, Self::Pending]),
+        ("管理", &[Self::Log, Self::Settings, Self::About]),
     ];
 
     pub(super) const fn label(self) -> &'static str {
         match self {
-            Self::Overview => "概览",
-            Self::Today => "今天",
+            Self::Overview => "今日概览",
+            Self::Today => "活动时间线",
             Self::Judgement => "判断",
+            Self::Pending => "待确认",
             Self::Log => "日志",
             Self::Settings => "设置",
             Self::About => "关于",
@@ -180,58 +179,20 @@ impl StatusWindow {
     pub(super) fn render_today(
         &self,
         now: Instant,
+        colors: Astra,
         tokens: FluentTokens,
         cx: &mut Context<Self>,
     ) -> Div {
-        let today = self
+        let activity = self
             .source
             .overview(now)
-            .and_then(|overview| overview.activity.as_ref())
-            .and_then(|activity| activity.distribution.as_ref());
-        let lines = match today {
-            Some(data) if data.recent.is_empty() => vec!["今天还没有时段记录。".into()],
-            Some(data) => std::iter::once("最近记录的时段（北京时间）".into())
-                .chain(
-                    data.recent
-                        .iter()
-                        .map(|period| overview::period_line(period, true)),
-                )
-                .collect(),
-            None => {
-                let fallback = self.source.today_lines(now);
-                if fallback.is_empty() {
-                    vec!["暂时读不到今天的记录。".into()]
-                } else {
-                    fallback.to_vec()
-                }
-            }
-        };
-        let activity = card_surface(tokens)
-            .children(
-                lines
-                    .into_iter()
-                    .map(|line| text(tokens.typography.body, line)),
-            )
-            .children(
-                (!self
-                    .review_interaction
-                    .feed(&self.source, now)
-                    .cards()
-                    .is_empty())
-                .then(|| {
-                    Button::new("open-pending-review")
-                        .label("查看待确认动作")
-                        .on_click(
-                            cx.listener(|view, _, _, cx| view.select_page(Page::Judgement, cx)),
-                        )
-                }),
-            );
+            .and_then(|overview| overview.activity.as_ref());
         div()
             .flex()
             .flex_col()
-            .gap(px(f32::from(tokens.spacing_px[3])))
+            .gap_3()
+            .child(self.render_activity_chart(activity, false, colors, tokens, cx))
             .child(self.render_summary(tokens, cx))
-            .child(activity)
     }
 
     pub(super) fn render_logs(&self, tokens: FluentTokens, cx: &mut Context<Self>) -> Div {
@@ -307,8 +268,22 @@ impl StatusWindow {
                 || ("重读开机自启状态".into(), None),
                 |(label, click)| (label, Some(click)),
             );
-        card_surface(tokens)
-            .child(
+        let row = |title, button: Button| {
+            card_surface(tokens)
+                .p_3()
+                .flex_row()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .child(text(tokens.typography.body_strong, title))
+                .child(button)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(row(
+                "活动记录",
                 Button::new("recording-control")
                     .label(label)
                     .disabled(busy)
@@ -318,8 +293,9 @@ impl StatusWindow {
                             cx,
                         )
                     })),
-            )
-            .child(
+            ))
+            .child(row(
+                "登录 Windows 时启动",
                 Button::new("startup-control")
                     .label(startup_label)
                     .disabled(busy)
@@ -330,7 +306,7 @@ impl StatusWindow {
                             cx,
                         )
                     })),
-            )
+            ))
             .children(self.settings.notice.map(|line| {
                 text(tokens.typography.body, line)
                     .id("control-status")
