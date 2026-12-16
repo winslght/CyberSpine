@@ -1,13 +1,19 @@
 name: Windows package
 
-# Every dev push builds the downloadable CyberSpine package on a clean
-# Windows runner, so a runnable build never depends on the user's PC
-# compiling. The zip root holds only CyberSpine.exe, VERSION.txt and
-# runtime/ (enforced by tools/Package-CyberSpine.ps1); unzip and
-# double-click CyberSpine.exe.
+# Every push to a long-lived branch builds the downloadable CyberSpine
+# package on a clean Windows runner, so a runnable build never depends
+# on the user's PC compiling. The zip root holds only CyberSpine.exe,
+# VERSION.txt and runtime/ (enforced by tools/Package-CyberSpine.ps1);
+# unzip and double-click CyberSpine.exe.
+#
+# Pinned environment (user direction 2026-12-16), matching the real
+# machines: windows-2025 runner (Windows SDK 10.0.26100.0, the csproj
+# TFM), Rust 1.100.1, .NET SDK 10.0.405 via global.json. The verify
+# step fails loudly on drift instead of building with whatever the
+# image happens to carry that week.
 on:
   push:
-    branches: [dev]
+    branches: [dev, beta, main]
   workflow_dispatch:
 
 permissions:
@@ -19,16 +25,32 @@ concurrency:
 
 jobs:
   package:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # Master-history SHA + explicit toolchain: the stable-branch SHA
+      # is outside master history and can be garbage-collected.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
-          dotnet-version: 10.0.x
+          global-json-file: global.json
+      - name: Verify pinned toolchain
+        shell: pwsh
+        run: |
+          if ((rustc --version) -ne 'rustc 1.100.1 (20ddd0171 2026-11-25)') {
+            throw "rustc drift: $(rustc --version)"
+          }
+          if ((dotnet --version) -ne '10.0.405') {
+            throw "dotnet drift: $(dotnet --version)"
+          }
+          $sdk = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0'
+          if (-not (Test-Path -LiteralPath $sdk -PathType Container)) {
+            throw "Windows SDK 10.0.26100.0 not present on this runner"
+          }
       - name: Build and verify package
         id: package
         shell: pwsh

@@ -73,7 +73,11 @@ impl Store {
 
     fn open_file(path: &Path, exclusive: bool) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
-        connection.busy_timeout(std::time::Duration::from_millis(250))?;
+        // Exclusive opens fail fast when another resident holds the
+        // store. Shared opens (approval ledger) may race one writer,
+        // where waiting for the local lock beats a spurious busy error.
+        let busy = if exclusive { 250 } else { 5_000 };
+        connection.busy_timeout(std::time::Duration::from_millis(busy))?;
         if exclusive {
             connection.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")?;
         }
