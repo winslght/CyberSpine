@@ -1,0 +1,53 @@
+name: Windows package
+
+# Every dev push builds the downloadable CyberSpine package on a clean
+# Windows runner, so a runnable build never depends on the user's PC
+# compiling. The zip root holds only CyberSpine.exe, VERSION.txt and
+# runtime/ (enforced by tools/Package-CyberSpine.ps1); unzip and
+# double-click CyberSpine.exe.
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 10.0.x
+      - name: Build and verify package
+        id: package
+        shell: pwsh
+        run: |
+          $zip = ./tools/Package-CyberSpine.ps1 | Select-Object -Last 1
+          if (-not $zip -or -not (Test-Path -LiteralPath $zip -PathType Leaf)) {
+            throw "Packaging did not produce a zip: $zip"
+          }
+          $verifyDir = Join-Path $env:RUNNER_TEMP 'cyberspine-verify'
+          Expand-Archive -LiteralPath $zip -DestinationPath $verifyDir
+          ./tools/Package-CyberSpine.ps1 -VerifyDirectory $verifyDir
+          $name = [IO.Path]::GetFileNameWithoutExtension($zip)
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "Package: $name (commit ${{ github.sha }})" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
