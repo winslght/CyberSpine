@@ -1,12 +1,16 @@
 //! Translate resident-owned decisions and receipts for the WinUI page.
 use crate::{resident_image, ui_client, write_json};
 use cyberspine_ipc::{
-    ActionReceipt, ApprovalFailure, ControlState, DismissalActionKind, DismissalReply,
-    DismissalRequest, ExecutionFailure, TrialReply,
+    ApprovalFailure, ControlState, DismissalActionKind, DismissalReply, DismissalRequest,
+    TrialReply,
 };
-use serde::Serialize;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod presentation;
+
+use presentation::DecisionReply;
+pub(crate) use presentation::Receipt;
 
 /// Asks the resident to create one trial confirmation, with no workspace selector.
 /// 1: started; -1: no UI client; -2: invalid resident configuration; -3: caught panic;
@@ -38,53 +42,11 @@ pub extern "C" fn cyberspine_start_confirmation_trial_v1() -> i32 {
     .unwrap_or(-3)
 }
 
-#[derive(Serialize)]
-pub(crate) struct Receipt {
-    at_ms: i64,
-    text: &'static str,
-}
-
-impl From<ActionReceipt> for Receipt {
-    fn from(receipt: ActionReceipt) -> Self {
-        let text = match receipt.result {
-            Ok(()) => "资源管理器已接受打开请求。",
-            Err(ExecutionFailure::DirectoryMissing) => "打开失败，文件夹已不存在。",
-            Err(ExecutionFailure::IdentityChanged) => "打开失败，登记的文件夹已被替换。",
-            Err(ExecutionFailure::DirectoryUnavailable) => "打开失败，无法核对登记的文件夹。",
-            Err(ExecutionFailure::AuthorizationFailed) => "后台未允许打开文件夹。",
-            Err(ExecutionFailure::ApprovalExpired) => "批准在打开前已失效。",
-            Err(ExecutionFailure::OpenFailed) => "打开失败，资源管理器返回了错误。",
-            Err(ExecutionFailure::PlatformUnavailable) => "系统暂时无法打开文件夹。",
-            Err(ExecutionFailure::Ignored) => "这条建议已跳过，未打开文件夹。",
-            Err(ExecutionFailure::TimedOut) => "等待时间已到，未打开文件夹。",
-        };
-        Self {
-            at_ms: receipt.at_ms,
-            text,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Decision {
     Approve,
     Ignore,
     Reject,
-}
-
-#[derive(Serialize)]
-struct DecisionReply {
-    message: &'static str,
-    basis: Option<&'static str>,
-}
-
-impl From<&'static str> for DecisionReply {
-    fn from(message: &'static str) -> Self {
-        Self {
-            message,
-            basis: None,
-        }
-    }
 }
 
 fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
@@ -149,7 +111,7 @@ fn decide(image: PathBuf, id: u128, decision: Decision, window: u64) -> Decision
     let client = client.with_frame_timeout(Duration::from_secs(1));
     if matches!(decision, Decision::Approve) {
         return match client.approve_winui(id, window) {
-            Some(Ok(receipt)) => Receipt::from(receipt).text.into(),
+            Some(Ok(receipt)) => receipt.into(),
             Some(Err(reason)) => approval_refusal(reason),
             None => NO_REPLY.into(),
         };
