@@ -21,7 +21,9 @@ internal sealed record PendingReview(string ProposalId, string ActionKind, bool 
 internal sealed record WorkspaceReceipt(long AtMs, string Text);
 internal sealed record ReviewDecisionReply(string Message, string? Basis = null);
 internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
-internal sealed record Live(string Recording, bool Enabled, Foreground? Foreground);
+internal sealed record LiveSensors(bool IdleEnabled, bool WifiEnabled, bool? WifiConnected, bool PowerEnabled,
+    bool? ScreenEnabled = null, long? ObservedMs = null);
+internal sealed record Live(string Recording, bool Enabled, Foreground? Foreground, LiveSensors? Sensors = null);
 internal sealed record Foreground(string App, long StartedMs, long ObservedMs, ulong DurationMs);
 internal sealed record AppTotal(string App, ulong DurationMs);
 internal sealed record Segment(string? App, long StartMs, ulong DurationMs);
@@ -74,6 +76,10 @@ internal static partial class ResidentClient
     [LibraryImport(Bridge, EntryPoint = "cyberspine_read_v2")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadV2Native(byte* output, uint capacity);
+
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_read_v3")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int ReadV3Native(byte* output, uint capacity);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_startup_status_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -129,17 +135,25 @@ internal static partial class ResidentClient
         try
         {
             int length;
-            uint expectedVersion = 2;
+            uint expectedVersion = 3;
             fixed (byte* address = payload)
             {
                 try
                 {
-                    length = ReadV2Native(address, (uint)payload.Length);
+                    length = ReadV3Native(address, (uint)payload.Length);
                 }
                 catch (EntryPointNotFoundException)
                 {
-                    expectedVersion = 1;
-                    length = ReadV1Native(address, (uint)payload.Length);
+                    try
+                    {
+                        expectedVersion = 2;
+                        length = ReadV2Native(address, (uint)payload.Length);
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        expectedVersion = 1;
+                        length = ReadV1Native(address, (uint)payload.Length);
+                    }
                 }
             }
 

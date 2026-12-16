@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use cyberspine_ipc::ControlState;
+use cyberspine_ipc::today::{ForegroundSpan, LiveSensors};
 use cyberspine_ipc::{DailyCount, EpisodeKind, PendingProposalCountBucket, UiResidentStatus};
 use cyberspine_ipc::{ResidentState as IpcResidentState, WeeklyCountsBucket, WeeklyDayCounts};
 use cyberspine_ui::daily_focus::{DailyFocusCountsInput, daily_focus_counts_line};
@@ -13,6 +15,16 @@ use cyberspine_ui::weekly_focus::{
     FocusCountBucket, FocusCountsKind, RecordedDays, WeeklyFocusCountsInput,
 };
 use serde::Serialize;
+
+#[derive(Serialize)]
+pub(super) struct Live {
+    pub(super) recording: ControlState,
+    pub(super) enabled: bool,
+    pub(super) foreground: Option<ForegroundSpan>,
+    // Earlier snapshots omit this field, while a v3 read without a fresh sample sends null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sensors: Option<Option<LiveSensors>>,
+}
 
 #[derive(Serialize)]
 pub(super) struct OverviewCards {

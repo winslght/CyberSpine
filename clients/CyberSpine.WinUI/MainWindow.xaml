@@ -192,6 +192,8 @@
                                     <TextBlock x:Name="CurrentApp" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap"
                                                AutomationProperties.AutomationId="CurrentApp"/>
                                     <TextBlock x:Name="CurrentDetail" Style="{StaticResource Muted}"/>
+                                    <TextBlock x:Name="SensorNote" Text="正在读取感知状态…" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="SensorSwitches" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                             <Border Style="{StaticResource Card}">

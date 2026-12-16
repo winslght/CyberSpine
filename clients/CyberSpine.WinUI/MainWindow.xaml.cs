@@ -49,6 +49,9 @@ public sealed partial class MainWindow : Window
         timer = DispatcherQueue.CreateTimer();
         timer.IsRepeating = false;
         timer.Tick += Poll;
+        liveExpiryTimer = DispatcherQueue.CreateTimer();
+        liveExpiryTimer.IsRepeating = false;
+        liveExpiryTimer.Tick += (_, _) => RenderLive();
         dialogueTimer = DispatcherQueue.CreateTimer();
         dialogueTimer.IsRepeating = false;
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(350);
@@ -56,6 +59,7 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             timer.Stop();
+            liveExpiryTimer.Stop();
             dialogueTimer.Stop();
             lifetime.Cancel();
             lifetime.Dispose();
@@ -208,18 +212,7 @@ public sealed partial class MainWindow : Window
             Connection.Message = message;
         Connection.Severity = connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
 
-        var live = data?.Live;
-        var foreground = live is { Recording: "running", Enabled: true } ? live.Foreground : null;
-        CurrentApp.Text = foreground?.App ?? (live switch
-        {
-            { Recording: "pausing" } => "正在暂停",
-            { Recording: "paused" } => "记录已暂停",
-            { Recording: "running", Enabled: false } => "前台记录未开启",
-            { Recording: "running" } => "暂未读到前台应用",
-            _ => "前台状态不可用",
-        });
-        CurrentDetail.Text = foreground is null ? "" :
-            $"已记录 {Duration(foreground.DurationMs)} · 自 {Time(foreground.StartedMs)} 起 · 更新于 {Time(foreground.ObservedMs)}（北京时间）";
+        UpdateLive(connected ? data?.Live : null);
         RenderOverviewCards(data?.OverviewCards, data?.Rules is { Length: > 0 });
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);

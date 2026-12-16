@@ -1166,6 +1166,8 @@ where
                                         Connectivity::Unknown => None,
                                     },
                                     power_enabled: signals.power.is_some(),
+                                    screen_enabled: cfg!(windows).then_some(sense_screen),
+                                    observed_ms: Some(now.unix_ms),
                                 },
                             );
                             let poll = if judgement_mode {

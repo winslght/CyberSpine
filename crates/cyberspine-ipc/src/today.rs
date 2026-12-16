@@ -83,6 +83,12 @@ pub struct LiveSensors {
     pub wifi_enabled: bool,
     pub wifi_connected: Option<bool>,
     pub power_enabled: bool,
+    /// The Windows resident's screen-summary switch, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_enabled: Option<bool>,
+    /// Wall time of the existing sensor tick so clients can also expire a delayed reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

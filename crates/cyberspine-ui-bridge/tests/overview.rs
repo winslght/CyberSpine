@@ -1,8 +1,9 @@
 #[path = "../src/overview.rs"]
 mod overview;
 
+use cyberspine_ipc::today::LiveSensors;
 use cyberspine_ipc::{
-    DailyCount, DraftAbsenceReason, EscalationDraftCategory, EscalationDraftReason,
+    ControlState, DailyCount, DraftAbsenceReason, EscalationDraftCategory, EscalationDraftReason,
     EscalationDraftSummary, EscalationDurationBucket, PendingProposalCountBucket,
     PerceptionFreshness, ResidentState, SituationStatus, SituationView, UiResidentStatus,
     WeeklyCountsBucket, WeeklyDayCounts,
@@ -10,7 +11,7 @@ use cyberspine_ipc::{
 use cyberspine_ui::weekly_focus::{
     FocusCountBucket, RecordedDays, WeeklyFocusCountsInput, weekly_focus_counts_line,
 };
-use overview::OverviewCards;
+use overview::{Live, OverviewCards};
 use serde_json::{Value, json};
 
 fn snapshot_cards(status: UiResidentStatus) -> Value {
@@ -30,6 +31,47 @@ fn status() -> UiResidentStatus {
         daily_counts: Default::default(),
         weekly_counts: Default::default(),
     }
+}
+
+#[test]
+fn live_json_preserves_switches_unknown_and_negative_observations_within_budget() {
+    let mut live = Live {
+        recording: ControlState::Running,
+        enabled: true,
+        foreground: None,
+        sensors: None,
+    };
+    let without_field = r#"{"recording":"running","enabled":true,"foreground":null}"#;
+    assert_eq!(serde_json::to_string(&live).unwrap(), without_field);
+    live.sensors = Some(None);
+    assert_eq!(
+        serde_json::to_string(&live).unwrap(),
+        r#"{"recording":"running","enabled":true,"foreground":null,"sensors":null}"#
+    );
+    for wifi_connected in [None, Some(false), Some(true)] {
+        live.sensors = Some(Some(LiveSensors {
+            idle_enabled: false,
+            wifi_enabled: true,
+            wifi_connected,
+            power_enabled: false,
+            screen_enabled: Some(false),
+            observed_ms: Some(i64::MIN),
+        }));
+        let bytes = serde_json::to_vec(&live).unwrap();
+        assert!(bytes.len() - without_field.len() <= 157);
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["sensors"]["wifi_connected"], json!(wifi_connected));
+        assert_eq!(json["sensors"]["screen_enabled"], false);
+        assert_eq!(json["sensors"]["power_enabled"], false);
+        assert_eq!(json["sensors"]["observed_ms"], i64::MIN);
+    }
+    let sensors = live.sensors.as_mut().unwrap().as_mut().unwrap();
+    sensors.wifi_enabled = false;
+    sensors.wifi_connected = Some(false);
+    assert_eq!(
+        serde_json::to_vec(&live).unwrap().len() - without_field.len(),
+        157
+    );
 }
 
 #[test]

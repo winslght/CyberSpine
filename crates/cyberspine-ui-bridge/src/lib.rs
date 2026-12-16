@@ -15,15 +15,13 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cyberspine_ipc::today::{
-    ActivityChangeKind, ActivitySegment, AppTotal, ForegroundSpan, TodayActivity,
-};
+use cyberspine_ipc::today::{ActivityChangeKind, ActivitySegment, AppTotal, TodayActivity};
 use cyberspine_ipc::windows::{
     Client, read_ui_token, resident_image_verifier, ui_publication_in_use,
 };
-use cyberspine_ipc::{ControlState, JudgementRound, PendingReviewItem, Role};
+use cyberspine_ipc::{JudgementRound, PendingReviewItem, Role};
 use cyberspine_ui::situation::SituationView;
-use overview::OverviewCards;
+use overview::{Live, OverviewCards};
 use review::Receipt;
 use serde::Serialize;
 
@@ -42,13 +40,6 @@ struct Snapshot {
     reviews: Option<Vec<PendingReviewItem>>,
     receipts: Option<Vec<Receipt>>,
     overview_cards: Option<OverviewCards>,
-}
-
-#[derive(Serialize)]
-struct Live {
-    recording: ControlState,
-    enabled: bool,
-    foreground: Option<ForegroundSpan>,
 }
 
 #[derive(Serialize)]
@@ -208,6 +199,8 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
             recording: overview.recording,
             enabled: overview.foreground_enabled,
             foreground: overview.foreground,
+            sensors: (version == overview_reads::SENSOR_SNAPSHOT_VERSION)
+                .then_some(overview.sensors),
         });
         snapshot.activity_preview = overview.distribution.map(|distribution| ActivityPreview {
             locked_ms: Some(distribution.locked_ms),

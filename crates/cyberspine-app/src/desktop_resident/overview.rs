@@ -33,6 +33,13 @@ impl RecentActivity {
         self.live = Some((tick, sensors));
     }
 
+    fn live_sensors(&self, now: Clock, tick: i64) -> Option<LiveSensors> {
+        let (last, sensors) = self.live?;
+        let wall_age = now.unix_ms.saturating_sub(sensors.observed_ms?);
+        let tick_age = tick.saturating_sub(last);
+        ((0..FRESH_MS).contains(&tick_age) && (0..FRESH_MS).contains(&wall_age)).then_some(sensors)
+    }
+
     pub(super) fn observe_situation(&mut self, now: Clock, situation: Option<SituationStatus>) {
         if self.situation != situation {
             self.situation = situation;
@@ -126,13 +133,11 @@ impl TodayActivityProvider for Reads {
             let overview = OverviewActivity {
                 recording: gate.state(),
                 foreground_enabled: host.policy().enabled(SourceId::ForegroundApp),
-                sensors: gate
-                    .recent
-                    .live
-                    .filter(|(last, _)| {
-                        gate.running() && (0..FRESH_MS).contains(&tick.saturating_sub(*last))
-                    })
-                    .map(|(_, sensors)| sensors),
+                sensors: if gate.running() {
+                    gate.recent.live_sensors(now, tick)
+                } else {
+                    None
+                },
                 foreground: foreground.map(|(span, _)| span.clone()),
                 distribution: None,
                 changes: gate.recent.changes.iter().rev().cloned().collect(),
@@ -150,6 +155,32 @@ impl TodayActivityProvider for Reads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_sensors_require_a_recent_sample_and_disappear_on_reset() {
+        let mut recent = RecentActivity::default();
+        let base = 20_000;
+        let clock = |age| Clock {
+            unix_ms: base + age,
+            offset_minutes_east: 0,
+        };
+        assert_eq!(recent.live_sensors(clock(0), 10), None);
+        let sensors = LiveSensors {
+            idle_enabled: true,
+            wifi_enabled: true,
+            wifi_connected: None,
+            power_enabled: false,
+            screen_enabled: Some(false),
+            observed_ms: Some(base),
+        };
+        recent.observe_sensors(10, sensors);
+        assert_eq!(recent.live_sensors(clock(4_999), 5_009), Some(sensors));
+        for (wall_age, tick) in [(5_000, 5_009), (4_999, 5_010), (-1, 11), (1, 9)] {
+            assert_eq!(recent.live_sensors(clock(wall_age), tick), None);
+        }
+        recent.reset();
+        assert_eq!(recent.live_sensors(clock(5), 15), None);
+    }
 
     #[test]
     fn reports_observed_switches_and_breaks_continuity_without_a_sample() {

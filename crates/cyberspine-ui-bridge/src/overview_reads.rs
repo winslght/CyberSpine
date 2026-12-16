@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::time::Duration;
 
 const MAX_QUERY: u32 = 1024;
+pub(super) const SENSOR_SNAPSHOT_VERSION: u32 = 3;
 
 fn client() -> Result<Option<Client>, i32> {
     let image = resident_image().map_err(|_| -2)?;
@@ -27,6 +28,19 @@ enum HistoryRead {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cyberspine_read_v2(output: *mut u8, capacity: u32) -> i32 {
     unsafe { write_json(output, capacity, |image| read_snapshot(image, 2)) }
+}
+
+/// Overview snapshot with fresh sensor status. Return codes match cyberspine_read_v1.
+///
+/// # Safety
+/// Supply a writable, exclusive output buffer of at least capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_read_v3(output: *mut u8, capacity: u32) -> i32 {
+    unsafe {
+        write_json(output, capacity, |image| {
+            read_snapshot(image, SENSOR_SNAPSHOT_VERSION)
+        })
+    }
 }
 
 /// Reads a history summary or page from a UTF-8 HistoryQuery document.
