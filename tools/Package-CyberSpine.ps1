@@ -33,6 +33,7 @@ $requiredFiles = $guiExecutables + @(
     'runtime/Microsoft.UI.Xaml.Controls.pri'
     'runtime/Microsoft.WindowsAppRuntime.dll'
     'runtime/MainWindow.xbf'
+    'runtime/CyberSpine.pri'
 )
 
 function Assert-GuiExecutable([string] $Path) {
