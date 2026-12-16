@@ -1,6 +1,7 @@
 //! Event-driven UI Automation capture. The resident thread pumps metadata-only
 //! WinEvents. A windowless COM MTA reads the tree without blocking resident IPC.
 
+use crate::screen_exclusion::is_own_screen_app;
 use cyberspine_sensing::{
     desktop::{ForegroundWindow, SessionLock, poll_session_lock},
     screen::{ControlKind, MAX_NODES, ScreenReason, ScreenSummary, ScreenThrottle},
@@ -333,16 +334,7 @@ impl Uia {
         let window = ForegroundWindow::current().ok_or(ScreenReason::NoForeground)?;
         let app = window.process_basename();
         // The viewing surface keeps the preceding observation when opened.
-        if app.as_ref().is_some_and(|app| {
-            [
-                "CyberSpineResident.exe",
-                "cyberspine-ui-preview.exe",
-                "cyberspine-ui-win.exe",
-            ]
-            .iter()
-            .any(|own| app.eq_ignore_ascii_case(own))
-        }) || cancelled.load(Relaxed)
-        {
+        if app.as_deref().is_some_and(is_own_screen_app) || cancelled.load(Relaxed) {
             return Ok(None);
         }
         let deadline = Instant::now() + SCAN_BUDGET;

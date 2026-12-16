@@ -10,6 +10,8 @@ use std::sync::{
 
 #[cfg(windows)]
 pub mod screen;
+#[cfg(any(windows, test))]
+mod screen_exclusion;
 
 mod connectivity_power;
 pub use connectivity_power::{
