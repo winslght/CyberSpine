@@ -1,5 +1,4 @@
-//! Adapter for the two bundled Windows plugins while the shared host is landing.
-//! The desktop loop owns delivery. The adapter only resolves control and status.
+//! Desktop sensor registrations and one-time migration from the legacy controls.
 
 mod foreground;
 #[cfg(windows)]
@@ -8,7 +7,8 @@ pub(super) use foreground::apply as apply_foreground;
 #[cfg(windows)]
 pub(super) mod window;
 
-use cyberspine_ipc::today::{PerceptionPlugin, PluginState};
+use super::plugin_host::ordinary;
+use cyberspine_ipc::today::PluginState;
 use std::{
     fs::File,
     io::{ErrorKind, Read},
@@ -42,41 +42,47 @@ impl Selection {
         }
     }
 
+    pub(super) fn registered(self) -> [super::plugin_host::AdapterRegistration; 2] {
+        use super::plugin_host::AdapterRegistration;
+        [
+            AdapterRegistration {
+                id: FOREGROUND,
+                name: "前台应用",
+                description: "记录当前使用的应用",
+                icon: "apps",
+                initial: self.foreground,
+            },
+            AdapterRegistration {
+                id: WINDOW,
+                name: "窗口摘要",
+                description: "读取当前窗口的摘要",
+                icon: "window",
+                initial: self.window,
+            },
+        ]
+    }
+
+    pub(super) fn for_host(host: &super::plugin_host::PluginHost, unix_ms: i64) -> Self {
+        let state = |id| host.applied_state(id, &host.control(id, unix_ms)?);
+        Self {
+            foreground: state(FOREGROUND),
+            window: state(WINDOW),
+        }
+    }
+
+    pub(super) fn state(self, id: &str) -> Option<PluginState> {
+        match id {
+            FOREGROUND => self.foreground,
+            WINDOW => self.window,
+            _ => None,
+        }
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn poll_window(self, collect: impl FnOnce()) {
         if PluginState::enabled(self.window) {
             collect();
         }
-    }
-
-    pub(super) fn inventory(self) -> Vec<PerceptionPlugin> {
-        [
-            self.window
-                .map(|state| plugin(WINDOW, "窗口摘要", "读取当前窗口的摘要", "window", state)),
-            self.foreground
-                .map(|state| plugin(FOREGROUND, "前台应用", "记录当前使用的应用", "apps", state)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-}
-
-fn plugin(
-    id: &str,
-    name: &str,
-    description: &str,
-    icon: &str,
-    state: PluginState,
-) -> PerceptionPlugin {
-    PerceptionPlugin {
-        id: id.into(),
-        name: name.into(),
-        description: description.into(),
-        icon: icon.into(),
-        version: "0.0.1.1".into(),
-        category: "perception".into(),
-        state,
     }
 }
 
@@ -136,27 +142,15 @@ impl Adapter {
     }
 }
 
-fn ordinary(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-    }
-    #[cfg(not(windows))]
-    {
-        !meta.file_type().is_symlink()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_resident::plugin_host::PluginHost;
     use crate::desktop_resident::{Clock, Control, Host, PollSelection, Session, tests::Scratch};
     use cyberspine_agent::resident::desktop::{PollSource, PollUnavailable};
+    use cyberspine_ipc::plugins::{Command, Operation};
     use std::{
         cell::Cell,
-        fs,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -179,9 +173,21 @@ mod tests {
         }
 
         let scratch = Scratch::new();
-        let root = scratch.0.join("perception-plugins");
-        fs::create_dir(&root).unwrap();
-        let adapter = Adapter::new(Some(&scratch.0), Selection::for_platform(true, true, true));
+        let plugins = std::cell::RefCell::new(
+            PluginHost::open(
+                &scratch.0,
+                &Selection::for_platform(true, true, true).registered(),
+            )
+            .unwrap(),
+        );
+        let change = |plugins: &mut PluginHost, id: &str, operation| {
+            plugins
+                .change(Command {
+                    id: id.into(),
+                    operation,
+                })
+                .unwrap();
+        };
         let at = |tick| Clock {
             unix_ms: 50_000 + tick,
             offset_minutes_east: 480,
@@ -198,12 +204,12 @@ mod tests {
         )
         .unwrap();
         let control = Control::new(Arc::new(Mutex::new(host)), Instant::now()).unwrap();
-        control.lock().unwrap().1.plugins = adapter.controls();
+        control.lock().unwrap().1.plugins = Selection::for_host(&plugins.borrow(), 50_000);
         let window_reads = Cell::new(0);
         let window_signals = Cell::new(0);
         let tick = |tick| {
             let (mut host, mut gate) = control.lock().unwrap();
-            let mut selection = adapter.controls();
+            let mut selection = Selection::for_host(&plugins.borrow(), 50_000);
             selection.foreground =
                 apply_foreground(&mut host, &gate, at(tick), selection.foreground).unwrap();
             gate.update_plugins(selection);
@@ -218,26 +224,34 @@ mod tests {
         };
         assert_eq!(tick(0), (0, true));
 
-        fs::write(root.join(WINDOW), "installed_disabled").unwrap();
+        change(&mut plugins.borrow_mut(), WINDOW, Operation::Disable);
         assert_eq!(tick(1_000), (1, true));
         assert_eq!(window_reads.get(), 1);
         assert_eq!(window_signals.get(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-        fs::write(root.join(FOREGROUND), "not_installed").unwrap();
-        fs::write(root.join(WINDOW), "installed_enabled").unwrap();
+        change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Uninstall);
+        change(&mut plugins.borrow_mut(), WINDOW, Operation::Enable);
         assert_eq!(tick(2_000), (0, false));
         assert_eq!(tick(3_000), (0, false));
         assert_eq!(window_reads.get(), 3);
         assert_eq!(window_signals.get(), 3);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-        fs::write(root.join(FOREGROUND), "installed_enabled").unwrap();
+        change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Install);
+        change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Enable);
         assert_eq!(tick(4_000), (0, true));
         assert_eq!(tick(5_000), (1, true));
         assert_eq!(calls.load(Ordering::Relaxed), 4);
         assert_eq!(window_reads.get(), 5);
         assert_eq!(window_signals.get(), 5);
-        assert_eq!(control.lock().unwrap().1.plugins.inventory().len(), 2);
+        assert_eq!(
+            plugins
+                .borrow()
+                .inventory(|id| { control.lock().unwrap().1.plugins.state(id) }, true)
+                .plugins
+                .len(),
+            2
+        );
     }
 }

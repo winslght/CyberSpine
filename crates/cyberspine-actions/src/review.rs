@@ -75,6 +75,7 @@ impl ApprovalBook {
             Source::LocalMind => Requester::LocalMind,
             Source::McpClient => Requester::McpClient,
             Source::TopBrain => Requester::TopBrain,
+            Source::PluginReflex => Requester::PluginReflex,
         };
         let mut proposal_hash = [0; 32];
         for (byte, pair) in proposal_hash

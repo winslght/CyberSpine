@@ -181,7 +181,7 @@ impl Reads {
             OverviewActivity {
                 recording: gate.state(),
                 foreground_enabled: host.policy().enabled(SourceId::ForegroundApp),
-                plugins: Some(gate.plugins.inventory()),
+                plugins: gate.plugin_inventory.clone(),
                 sensor_switches: gate.sensor_switches.map(|mut switches| {
                     switches.idle =
                         cfg!(windows).then(|| host.policy().enabled(SourceId::IdleTime));

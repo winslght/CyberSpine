@@ -142,6 +142,7 @@ impl Server {
             dialogue: None,
             dismissal: None,
             approval: None,
+            plugins: None,
             workspace_resume: None,
             control: None,
             review_feed: None,
@@ -174,6 +175,7 @@ impl Server {
             dialogue: None,
             dismissal: None,
             approval: None,
+            plugins: None,
             workspace_resume: None,
             control: None,
             review_feed: None,
@@ -333,48 +335,127 @@ pub mod test_support {
         }
     }
 
+    const MCP_FIXTURE_TOKEN: Token = [1; 32];
+    const UI_FIXTURE_TOKEN: Token = [2; 32];
+
+    fn server<L>(listener: L) -> io::Result<ReadServer<L>> {
+        Ok(ReadServer {
+            listener,
+            token: MCP_FIXTURE_TOKEN,
+            ui_token: Some(UI_FIXTURE_TOKEN),
+            timeout: FRAME_TIMEOUT,
+            audit: Mutex::new(Store::open_in_memory().map_err(io::Error::other)?),
+            ask: None,
+            dialogue: None,
+            dismissal: None,
+            approval: None,
+            plugins: None,
+            workspace_resume: None,
+            control: None,
+            review_feed: None,
+            daily_focus: None,
+            today_activity: None,
+            screen_status: None,
+            situation: None,
+            escalation_draft: None,
+            perception_heartbeat: None,
+            draft_absence_reason: None,
+            daily_counts: None,
+            weekly_counts: None,
+            seen_asks: Mutex::new(Default::default()),
+            shed: Default::default(),
+        })
+    }
+
+    fn client<C>(endpoint: C, role: Role) -> ReadClient<C> {
+        ReadClient {
+            endpoint,
+            role,
+            timeout: FRAME_TIMEOUT,
+            token: match role {
+                Role::Mcp => MCP_FIXTURE_TOKEN,
+                Role::Ui => UI_FIXTURE_TOKEN,
+            },
+        }
+    }
+
     /// Exercise one framed exchange over two real anonymous Unix pipes.
     /// Filesystem endpoint and token provisioning are outside this fixture.
     pub fn pair(role: Role) -> io::Result<(ReadServer<PairedStream>, ReadClient<PairedStream>)> {
-        let (server, client) = streams()?;
+        let (incoming, outgoing) = streams()?;
         let endpoint = |stream| PairedStream(role, Mutex::new(Some(stream)));
-        let mcp_token = [1; 32];
-        let ui_token = [2; 32];
         Ok((
-            ReadServer {
-                listener: endpoint(server),
-                token: mcp_token,
-                ui_token: Some(ui_token),
-                timeout: FRAME_TIMEOUT,
-                audit: Mutex::new(Store::open_in_memory().map_err(io::Error::other)?),
-                ask: None,
-                dialogue: None,
-                dismissal: None,
-                approval: None,
-                workspace_resume: None,
-                control: None,
-                review_feed: None,
-                daily_focus: None,
-                today_activity: None,
-                screen_status: None,
-                situation: None,
-                escalation_draft: None,
-                perception_heartbeat: None,
-                draft_absence_reason: None,
-                daily_counts: None,
-                weekly_counts: None,
-                seen_asks: Mutex::new(Default::default()),
-                shed: Default::default(),
-            },
-            ReadClient {
-                endpoint: endpoint(client),
-                role,
-                timeout: FRAME_TIMEOUT,
-                token: match role {
-                    Role::Mcp => mcp_token,
-                    Role::Ui => ui_token,
-                },
-            },
+            server(endpoint(incoming))?,
+            client(endpoint(outgoing), role),
+        ))
+    }
+
+    type Incoming = (Role, PipeStream);
+
+    pub struct PipeListener(Mutex<std::sync::mpsc::Receiver<Incoming>>);
+    pub struct PipeConnector(Role, std::sync::mpsc::Sender<Incoming>);
+
+    impl Listener for PipeListener {
+        type Stream = PipeStream;
+
+        fn accept(&self) -> io::Result<Incoming> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("Pipe listener lock unavailable"))?
+                .recv()
+                .map_err(io::Error::other)
+        }
+
+        fn identity(&self, _: &PipeStream) -> PeerIdentity {
+            PeerIdentity {
+                boundary: admission::Boundary::UnixSocket,
+                ..PeerIdentity::default()
+            }
+        }
+    }
+
+    impl StoppableListener for PipeListener {
+        fn accept_until(
+            &self,
+            _preferred: Role,
+            stopping: &dyn Fn() -> bool,
+        ) -> io::Result<Option<Incoming>> {
+            use std::sync::mpsc::RecvTimeoutError;
+            let incoming = self
+                .0
+                .lock()
+                .map_err(|_| io::Error::other("Pipe listener lock unavailable"))?;
+            while !stopping() {
+                match incoming.recv_timeout(Duration::from_millis(10)) {
+                    Ok(connection) => return Ok(Some(connection)),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    impl Connector for PipeConnector {
+        type Stream = PipeStream;
+
+        fn connect(&self) -> io::Result<PipeStream> {
+            let (incoming, outgoing) = streams()?;
+            self.1
+                .send((self.0, incoming))
+                .map_err(|_| io::ErrorKind::NotConnected)?;
+            Ok(outgoing)
+        }
+    }
+
+    /// Exercise a running server with a pair of anonymous Unix pipes per exchange.
+    pub fn connected(
+        role: Role,
+    ) -> io::Result<(ReadServer<PipeListener>, ReadClient<PipeConnector>)> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Ok((
+            server(PipeListener(Mutex::new(receiver)))?,
+            client(PipeConnector(role, sender), role),
         ))
     }
 }

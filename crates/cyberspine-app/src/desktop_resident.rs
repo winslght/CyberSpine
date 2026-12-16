@@ -3,6 +3,7 @@ mod control;
 mod dialogue;
 mod judgement;
 mod overview;
+mod plugin_host;
 mod plugins;
 pub(crate) mod resume;
 #[cfg(windows)]
@@ -972,9 +973,23 @@ where
         foreground.unwrap_or_default(),
     );
     let plugin_adapter = plugins::Adapter::new(data_root.as_deref(), legacy_plugins);
-    let initial_plugins = plugin_adapter.controls();
+    #[cfg(windows)]
+    let plugin_root = data_root.as_deref();
+    #[cfg(unix)]
+    let plugin_root = Some(std::path::Path::new(&options.endpoint));
+    let mut plugin_host = plugin_root.and_then(|root| {
+        let adapters = plugin_adapter.controls().registered();
+        plugin_host::PluginHost::open(root, &adapters)
+            .inspect_err(|error| eprintln!("plugin_host unavailable: {error:?}"))
+            .ok()
+    });
+    let initial_plugins = plugin_host
+        .as_ref()
+        .map(|host| plugins::Selection::for_host(host, initial_clock.unix_ms))
+        .unwrap_or_default();
+    let (plugin_service, plugin_requests) = plugin_host::PluginService::channel();
     let selected = PollSelection {
-        foreground: PluginState::enabled(initial_plugins.foreground),
+        foreground: cfg!(windows) && PluginState::enabled(initial_plugins.foreground),
         idle: idle.unwrap_or_default(),
     };
     let mut permissions = SensorPermissionRegistry::default();
@@ -1078,6 +1093,10 @@ where
     {
         let (_host, mut gate) = control.lock()?;
         gate.plugins = initial_plugins;
+        gate.plugin_inventory = plugin_host.as_ref().map(|host| {
+            host.inventory(|id| initial_plugins.state(id), false)
+                .plugins
+        });
         gate.sensor_switches = Some(SensorSwitches {
             idle: None,
             wifi: cfg!(windows).then(|| permissions.is_enabled(WIFI)),
@@ -1154,6 +1173,7 @@ where
         move || elapsed_ms(start),
         weekly_counts.clone(),
     )
+    .with_plugin_handler(Arc::new(plugin_service))
     .with_control_handler(control.clone())
     .with_dialogue_handler(dialogue.clone())
     .with_today_activity_provider(overview_reads);
@@ -1200,12 +1220,27 @@ where
                         let worker = provider_work.take().expect("finished provider worker");
                         runtime.complete_provider(worker, &control, start)?;
                     }
-                    let plugin_state = plugin_adapter.controls();
-                    {
+                    use cyberspine_ipc::plugins::{Failure, Reply};
+                    let request = plugin_requests
+                        .try_recv()
+                        .ok()
+                        .filter(|request| Instant::now() < request.deadline);
+                    let (command, reply_to) = request.map_or((None, None), |request| {
+                        (request.command, Some(request.reply))
+                    });
+                    let now = clock().ok_or(Error::Unavailable)?;
+                    let request_error = command.and_then(|command| match plugin_host.as_mut() {
+                        Some(host) => host.change(command).err(),
+                        None => Some(Failure::Unavailable),
+                    });
+                    let plugin_state = plugin_host
+                        .as_ref()
+                        .map(|host| plugins::Selection::for_host(host, now.unix_ms))
+                        .unwrap_or_default();
+                    let applied = {
                         let (mut host, mut gate) = control.lock()?;
                         let mut applied = plugin_state;
                         if cfg!(windows) && plugin_state.foreground != gate.plugins.foreground {
-                            let now = clock().ok_or(Error::Unavailable)?;
                             host.refresh_policy(now);
                             applied.foreground = plugins::apply_foreground(
                                 &mut host,
@@ -1232,7 +1267,21 @@ where
                                 }
                             }
                         }
+                        if applied != gate.plugins || reply_to.is_some() {
+                            gate.plugin_inventory = plugin_host
+                                .as_ref()
+                                .map(|host| host.inventory(|id| applied.state(id), false).plugins);
+                        }
                         gate.update_plugins(applied);
+                        applied
+                    };
+                    if let Some(reply_to) = reply_to {
+                        let mut reply = plugin_host.as_ref().map_or_else(
+                            || Reply::failed(Failure::Unavailable),
+                            |host| host.inventory(|id| applied.state(id), true),
+                        );
+                        reply.error = request_error.or(reply.error);
+                        let _ = reply_to.send(reply);
                     }
                     #[cfg(windows)]
                     if let Some(watch) = &session_watch {
@@ -1308,6 +1357,28 @@ where
                             let foreground = (session == Session::Unlocked)
                                 .then(|| host.foreground_at(tick))
                                 .flatten();
+                            if let Some(plugin_host) = &mut plugin_host {
+                                if session == Session::Unlocked {
+                                    #[cfg(windows)]
+                                    if window_enabled && let Some(available) = screen.availability()
+                                    {
+                                        plugin_host.observe(
+                                            plugins::WINDOW,
+                                            now.unix_ms,
+                                            available,
+                                        );
+                                    }
+                                    if foreground_enabled {
+                                        plugin_host.observe(
+                                            plugins::FOREGROUND,
+                                            now.unix_ms,
+                                            foreground.is_some(),
+                                        );
+                                    }
+                                } else {
+                                    plugin_host.clear_live();
+                                }
+                            }
                             gate.recent.observe(now, tick, foreground);
                             let situation = (session == Session::Unlocked
                                 && host.policy().may_collect(SourceId::IdleTime))
@@ -1395,6 +1466,13 @@ where
                     #[cfg(windows)]
                     if !screen_ticked {
                         screen.suspend();
+                    }
+                    if !activity_ticked && let Some(plugin_host) = &mut plugin_host {
+                        // prepare_tick skips its closure while the resident is paused.
+                        // Do not retain live signals after a global stop.
+                        if !control.lock()?.1.running() {
+                            plugin_host.clear_live();
+                        }
                     }
                     if !activity_ticked && let (Some(timeline), Some(now)) = (&timeline, clock()) {
                         timeline.interrupt(now);

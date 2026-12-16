@@ -9,6 +9,7 @@ pub(super) const ACTION: &str = "workspace_approval_v1";
 pub enum Source {
     LocalMind,
     TopBrain,
+    PluginReflex,
     McpClient,
 }
 
@@ -17,6 +18,7 @@ impl Source {
         match self {
             Self::LocalMind => "local_mind",
             Self::TopBrain => "top_brain",
+            Self::PluginReflex => "plugin_reflex",
             Self::McpClient => "mcp_client",
         }
     }

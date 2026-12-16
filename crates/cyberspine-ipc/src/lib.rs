@@ -19,6 +19,7 @@ use std::{
 mod admission;
 pub use admission::PeerIdentity;
 mod approval;
+pub mod plugins;
 pub use approval::{
     ActionReceipt, ApprovalCheck, ApprovalClient, ApprovalFailure, ApprovalHandler,
     ExecutionFailure, JudgementBlock, JudgementObservations, JudgementOutcome, JudgementRound,
@@ -161,6 +162,7 @@ enum IncomingRequest {
     Control(ControlFrame),
     WorkspaceSuggestions(suggestions::SuggestionFrame),
     History(history::HistoryFrame),
+    Plugins(plugins::Frame),
     Dialogue(DialogueFrame),
     Existing(Request),
 }
@@ -181,6 +183,7 @@ enum View {
     ControlStatus(ControlStatus),
     ControlReply(ControlReply),
     WorkspaceSuggestions(SuggestionStatus),
+    Plugins(plugins::Reply),
     PendingReviews(Vec<PendingReviewItem>),
     TrialReply(TrialReply),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
@@ -465,6 +468,7 @@ pub struct ReadServer<L> {
     approval: Option<Arc<dyn ApprovalHandler>>,
     workspace_resume: Option<Arc<dyn WorkspaceResumeHandler>>,
     control: Option<Arc<dyn ControlHandler>>,
+    plugins: Option<Arc<dyn plugins::Handler>>,
     review_feed: Option<Arc<dyn ReviewFeedProvider>>,
     daily_focus: Option<Arc<dyn DailyFocusProvider>>,
     today_activity: Option<Arc<dyn TodayActivityProvider>>,
@@ -494,6 +498,7 @@ enum Method {
     DailyActivitySummary,
     OverviewActivity,
     OverviewLive,
+    Plugins(Option<plugins::Command>),
     ActivityHistory(history::HistoryQuery),
     TodayStatus,
     ScreenStatus,
@@ -521,6 +526,11 @@ impl<L: Listener> ReadServer<L> {
     /// Cumulative unread closes at worker admission, scoped to this server.
     pub fn shed_connections(&self, role: Role) -> u64 {
         self.shed[role as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn with_plugin_handler(mut self, handler: Arc<dyn plugins::Handler>) -> Self {
+        self.plugins = Some(handler);
+        self
     }
 
     pub fn with_screen_status_provider(mut self, provider: Arc<dyn ScreenStatusProvider>) -> Self {
@@ -675,6 +685,7 @@ impl<L: Listener> ReadServer<L> {
             IncomingRequest::Control(frame) => (frame.version, &frame.token),
             IncomingRequest::WorkspaceSuggestions(frame) => (frame.version, &frame.token),
             IncomingRequest::History(frame) => (frame.version, &frame.token),
+            IncomingRequest::Plugins(frame) => (frame.version, &frame.token),
             IncomingRequest::Dialogue(frame) => (frame.version, &frame.token),
             IncomingRequest::Existing(request) => (request.version, &request.token),
         };
@@ -719,6 +730,10 @@ impl<L: Listener> ReadServer<L> {
             IncomingRequest::WorkspaceSuggestions(_) => {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
+            IncomingRequest::Plugins(frame) if role == Role::Ui => {
+                return Ok(Method::Plugins(Some(frame.plugin_change)));
+            }
+            IncomingRequest::Plugins(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             IncomingRequest::History(frame) if role == Role::Ui => {
                 return frame
                     .history
@@ -783,6 +798,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, today::summary::METHOD) if plain => Ok(Method::DailyActivitySummary),
             (Role::Ui, today::OVERVIEW_METHOD) if plain => Ok(Method::OverviewActivity),
             (Role::Ui, today::LIVE_METHOD) if plain => Ok(Method::OverviewLive),
+            (Role::Ui, plugins::LIST) if plain => Ok(Method::Plugins(None)),
             (Role::Ui, today::STATUS_METHOD) if plain => Ok(Method::TodayStatus),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
@@ -894,6 +910,7 @@ impl<L: Listener> ReadServer<L> {
             Method::DailyActivitySummary => today::summary::MAX_REPLY,
             Method::OverviewActivity => today::MAX_OVERVIEW_REPLY,
             Method::OverviewLive => today::MAX_LIVE_REPLY,
+            Method::Plugins(_) => plugins::MAX_REPLY,
             Method::ActivityHistory(ref query) => query.reply_limit(),
             Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
@@ -1042,6 +1059,10 @@ impl<L: Listener> ReadServer<L> {
                 .and_then(|provider| provider.overview_activity())
                 .filter(OverviewActivity::bounded)
                 .map(View::OverviewActivity),
+            (Method::Plugins(command), _) => self
+                .plugins
+                .as_ref()
+                .map(|handler| View::Plugins(handler.plugins(command))),
             (Method::OverviewLive, _) => self
                 .today_activity
                 .as_ref()

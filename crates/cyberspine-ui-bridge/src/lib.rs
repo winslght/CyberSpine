@@ -6,6 +6,7 @@ mod diagnostics;
 mod dialogue;
 mod overview;
 mod overview_reads;
+mod plugins;
 mod review;
 mod settings;
 mod workspace_registrations;

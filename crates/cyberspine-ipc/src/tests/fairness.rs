@@ -73,6 +73,7 @@ fn server() -> ReadServer<QueuedPairs> {
         dialogue: None,
         dismissal: None,
         approval: None,
+        plugins: None,
         workspace_resume: None,
         control: None,
         review_feed: None,

@@ -133,7 +133,9 @@ dependencies = [
  "cyberspine-topbrain",
  "cyberspine-ui",
  "getrandom",
+ "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "windows-sys",
 ]

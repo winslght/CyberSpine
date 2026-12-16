@@ -42,6 +42,7 @@ impl Control {
                 recent: RecentActivity::default(),
                 suggestions: None,
                 plugins: Selection::default(),
+                plugin_inventory: None,
                 sensor_switches: None,
             }),
             start,
@@ -128,6 +129,7 @@ pub(super) struct Gate {
     pub(super) recent: RecentActivity,
     pub(super) suggestions: Option<Suggestions>,
     pub(super) plugins: Selection,
+    pub(super) plugin_inventory: Option<Vec<cyberspine_ipc::today::PerceptionPlugin>>,
     pub(super) sensor_switches: Option<cyberspine_ipc::today::SensorSwitches>,
 }
 

@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod plugin;
 pub mod review;
 
 pub type TimestampMs = i64;

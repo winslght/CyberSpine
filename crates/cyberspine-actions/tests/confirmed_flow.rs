@@ -259,6 +259,59 @@ fn approved_once_even_across_reopen() {
     run(Scenario::ApproveAndReplay);
 }
 #[test]
+fn reflex_proposal_cannot_open_on_rejection_and_cooldown_survives_restart() {
+    let base = std::env::temp_dir().join(format!("plugin-reflex-approval-{}", std::process::id()));
+    std::fs::create_dir(&base).unwrap();
+    let scratch = Scratch(base);
+    let ledger = scratch.0.join("book.db");
+    let pair = OpenWorkspace::new("registered-workspace", "registered-opener").unwrap();
+    let open = || {
+        let mut registry = Registry::new(1);
+        registry
+            .register(
+                pair.clone(),
+                IdentityDigests {
+                    target: [1; 32],
+                    opener: [2; 32],
+                },
+            )
+            .unwrap();
+        ApprovalBook::open(&ledger, registry, 1_000).unwrap()
+    };
+    let policy = Policy {
+        approved_workspaces: [pair.workspace_id.as_str().to_owned()].into(),
+        ..Policy::default()
+    };
+    let mut book = open();
+    book.port(&policy, Source::PluginReflex, ID, 0, DEADLINE)
+        .propose(pair.clone())
+        .unwrap();
+    let pending = book.request_confirmation(ID, NONCE, 100).unwrap();
+    assert_eq!(
+        book.workspace_review(&pending, 100)
+            .unwrap()
+            .identity
+            .requested_by,
+        cyberspine_core::review::Requester::PluginReflex
+    );
+    book.reject(&pending, 200).unwrap();
+    assert!(book.approve(&pending, 201).is_err());
+    drop(book);
+    assert_eq!(
+        open()
+            .port(
+                &policy,
+                Source::PluginReflex,
+                ProposalId(ID.0 + 1),
+                300,
+                DEADLINE
+            )
+            .propose(pair),
+        Err(Error::CoolingDown)
+    );
+}
+
+#[test]
 fn rejected() {
     run(Scenario::Reject);
 }

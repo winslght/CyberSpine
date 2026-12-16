@@ -1,0 +1,108 @@
+//! Versioned plugin management on the authenticated UI channel.
+use super::{Connector, ReadClient, Role, Token, VERSION, View, today::PerceptionPlugin};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_REPLY: usize = 16 * 1024;
+pub const LIST: &str = "plugin_list";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Install,
+    Uninstall,
+    Enable,
+    Disable,
+    Upgrade,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command {
+    pub id: String,
+    pub operation: Operation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Unavailable,
+    Busy,
+    UnknownPlugin,
+    InvalidPackage,
+    NotInstalled,
+    AlreadyInstalled,
+    NoUpgrade,
+    Storage,
+}
+
+impl Failure {
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::Unavailable => "读不到后台的插件状态。",
+            Self::Busy => "后台正在切换插件，请稍后查看。",
+            Self::UnknownPlugin => "找不到这个插件。",
+            Self::InvalidPackage => "本地插件包无法读取或格式不对。",
+            Self::NotInstalled => "请先安装这个插件。",
+            Self::AlreadyInstalled => "这个插件已经安装。",
+            Self::NoUpgrade => "本地没有更新的版本。",
+            Self::Storage => "保存插件设置失败。",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub plugins: Vec<PerceptionPlugin>,
+    /// Effective switches, including when a card's state is UpgradeAvailable.
+    pub enabled: Vec<String>,
+    pub error: Option<Failure>,
+}
+
+impl Reply {
+    pub fn failed(error: Failure) -> Self {
+        Self {
+            plugins: vec![],
+            enabled: vec![],
+            error: Some(error),
+        }
+    }
+}
+
+pub trait Handler: Send + Sync {
+    fn plugins(&self, command: Option<Command>) -> Reply;
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Frame {
+    pub(super) version: u8,
+    pub(super) token: Token,
+    pub(super) plugin_change: Command,
+}
+
+impl<C: Connector> ReadClient<C> {
+    pub fn plugins(&self, command: Option<Command>) -> Option<Reply> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        let view = match command {
+            None => self.request_bounded(LIST, MAX_REPLY)?,
+            Some(plugin_change) => self
+                .exchange(
+                    Frame {
+                        version: VERSION,
+                        token: self.token,
+                        plugin_change,
+                    },
+                    self.timeout,
+                    MAX_REPLY,
+                )
+                .ok()?,
+        };
+        match view {
+            View::Plugins(reply) => Some(reply),
+            _ => None,
+        }
+    }
+}

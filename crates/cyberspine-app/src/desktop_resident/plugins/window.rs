@@ -79,6 +79,14 @@ impl ScreenRuntime {
         quiescent
     }
 
+    pub(in super::super) fn availability(&self) -> Option<bool> {
+        match *self.cache.lock().ok()? {
+            ScreenStatus::Observed { .. } => Some(true),
+            ScreenStatus::Unavailable { .. } => Some(false),
+            ScreenStatus::Disabled | ScreenStatus::Waiting => None,
+        }
+    }
+
     pub(in super::super) fn suspend(&mut self) {
         self.sensor.suspend();
         if let Ok(mut cache) = self.cache.lock()

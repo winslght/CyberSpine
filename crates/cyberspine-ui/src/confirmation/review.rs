@@ -22,6 +22,7 @@ impl ReviewView {
             Requester::LocalMind => "local_mind",
             Requester::McpClient => "mcp",
             Requester::TopBrain => "top_brain",
+            Requester::PluginReflex => "plugin_reflex",
         }
     }
 

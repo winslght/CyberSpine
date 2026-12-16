@@ -156,6 +156,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         dialogue: None,
         dismissal: None,
         approval: None,
+        plugins: None,
         workspace_resume: None,
         control: None,
         review_feed: None,
@@ -455,6 +456,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         dialogue: None,
         dismissal: None,
         approval: None,
+        plugins: None,
         workspace_resume: None,
         control: None,
         review_feed: None,
@@ -714,6 +716,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         dialogue: None,
         dismissal: None,
         approval: None,
+        plugins: None,
         workspace_resume: None,
         control: None,
         review_feed: None,
@@ -911,4 +914,69 @@ fn control_and_suggestion_frames_require_the_authenticated_ui_role_and_bounded_s
         server.audit.lock().unwrap().verify_audit_chain().unwrap(),
         11
     );
+}
+
+#[test]
+fn plugin_management_reaches_only_the_authenticated_ui_handler() {
+    use plugins::{Command, Failure, Handler, Reply};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct PluginHandler(AtomicUsize);
+    impl Handler for PluginHandler {
+        fn plugins(&self, command: Option<Command>) -> Reply {
+            assert_eq!(command.unwrap().operation, plugins::Operation::Disable);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Reply::failed(Failure::NotInstalled)
+        }
+    }
+
+    let (server, _) = concurrent_server();
+    let handler = Arc::new(PluginHandler::default());
+    let server = server.with_plugin_handler(handler.clone());
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let (events, replies) = mpsc::channel();
+    for (role, token, extra, allowed) in [
+        (Role::Mcp, [1u8; 32], false, false),
+        (Role::Ui, [1; 32], false, false),
+        (Role::Ui, [2; 32], true, false),
+        (Role::Ui, [2; 32], false, true),
+    ] {
+        let mut body = serde_json::json!({
+            "version": VERSION, "token": token,
+            "plugin_change": {"id": "foreground-perception", "operation": "disable"}
+        });
+        if extra {
+            body["plugin_change"]["path"] = serde_json::json!("synthetic canary");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &body, MAX_REQUEST).unwrap();
+        server
+            .handle(
+                role,
+                Connection::with_input(Some(frame), &events),
+                PeerIdentity {
+                    boundary: admission::Boundary::UnixSocket,
+                    ..PeerIdentity::default()
+                },
+                Reads::Agent(&provider),
+                FRAME_TIMEOUT,
+                Instant::now,
+            )
+            .unwrap();
+        let event = replies.recv().unwrap();
+        if allowed {
+            assert!(matches!(
+                connection_reply(event),
+                View::Plugins(Reply {
+                    error: Some(Failure::NotInstalled),
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(event, ConnectionEvent::Closed(bytes) if bytes.is_empty()));
+        }
+    }
+    assert_eq!(handler.0.load(Ordering::Relaxed), 1);
 }

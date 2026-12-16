@@ -6,6 +6,7 @@ pub enum Requester {
     LocalMind,
     McpClient,
     TopBrain,
+    PluginReflex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
