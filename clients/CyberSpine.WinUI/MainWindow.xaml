@@ -22,24 +22,17 @@
                     <Setter Property="Foreground" Value="{ThemeResource AppSecondaryBrush}" />
                     <Setter Property="TextWrapping" Value="Wrap" />
                 </Style>
-                <DataTemplate x:Key="FilterOption" x:DataType="local:FilterOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
                 <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
-                <DataTemplate x:Key="AppRow" x:DataType="local:AppRow">
-                    <Grid Padding="0,6" RowSpacing="5" ColumnSpacing="12">
-                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                        <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Grid.Column="1" Text="{x:Bind Duration}" />
-                        <ProgressBar Grid.Row="1" Grid.ColumnSpan="2" Value="{x:Bind Percent}"
-                                     Foreground="{ThemeResource ActivityAccentBrush}" IsHitTestVisible="False"
-                                     AutomationProperties.Name="{x:Bind Share}" />
-                    </Grid>
+                <DataTemplate x:Key="ActivityBasis" x:DataType="local:ActivityBasis">
+                    <HyperlinkButton Click="ActivityBasisClicked" HorizontalAlignment="Stretch">
+                        <TextBlock Text="{x:Bind Label}" TextWrapping="Wrap"/>
+                    </HyperlinkButton>
                 </DataTemplate>
                 <DataTemplate x:Key="PeriodRow" x:DataType="local:PeriodRow">
                     <Grid Padding="0,10" ColumnSpacing="12">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <StackPanel Spacing="3">
-                            <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextWrapping="Wrap"/>
                             <TextBlock Text="{x:Bind Range}" Style="{StaticResource Muted}"/>
                         </StackPanel>
                         <TextBlock Grid.Column="1" Text="{x:Bind Duration}" VerticalAlignment="Center"/>
@@ -79,7 +72,7 @@
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="对话" Tag="dialogue" Icon="Message"/>
                 <NavigationViewItem Content="今日概览" Tag="home" Icon="Home"/>
-                <NavigationViewItem x:Name="HistoryNavItem" Content="活动时间线" Tag="history" Icon="Clock"/>
+                <NavigationViewItem x:Name="HistoryNavItem" Content="今天" Tag="history" Icon="Clock"/>
                 <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
                 <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
@@ -229,30 +222,29 @@
                                 <ContentControl x:Name="LatestDecision" ContentTemplate="{StaticResource DecisionRow}"
                                                 HorizontalContentAlignment="Stretch"/>
                             </StackPanel>
-                            <Border Style="{StaticResource Card}">
-                                <StackPanel Spacing="8">
-                                    <TextBlock Text="今天的应用用时" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="TodayTotal" Style="{StaticResource Muted}" AutomationProperties.AutomationId="TodayTotal"/>
-                                    <ListView x:Name="Apps" ItemTemplate="{StaticResource AppRow}" SelectionMode="None"
-                                              IsItemClickEnabled="True" ItemClick="AppClicked"
-                                              AutomationProperties.Name="应用用时，选择应用查看时段">
-                                        <ListView.ItemContainerStyle>
-                                            <Style TargetType="ListViewItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
-                                        </ListView.ItemContainerStyle>
-                                    </ListView>
-                                </StackPanel>
-                            </Border>
+                            <HyperlinkButton Content="查看今天的活动明细" Click="OpenTodayClicked"/>
                         </StackPanel>
                         <StackPanel x:Name="HistoryPage" Spacing="12" Visibility="Collapsed">
-                            <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" />
-                            <ComboBox x:Name="Filter" Header="查看应用" SelectionChanged="FilterChanged"
-                                      MinWidth="200" ItemTemplate="{StaticResource FilterOption}" AutomationProperties.Name="筛选活动时段"/>
-                            <Border Style="{StaticResource Card}">
+                            <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                            <Border x:Name="HistorySummary" Style="{StaticResource Card}" Visibility="Collapsed">
                                 <StackPanel Spacing="4">
-                                    <TextBlock Text="最近时段" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock Text="北京时间（UTC+8）· 未记录的间隔为未知" Style="{StaticResource Muted}"/>
-                                    <TextBlock x:Name="PeriodEmpty" Style="{StaticResource Muted}"/>
-                                    <ItemsControl x:Name="Periods" ItemTemplate="{StaticResource PeriodRow}" AutomationProperties.Name="最近活动时段"/>
+                                    <TextBlock Text="用时（点数字看时段）" Style="{StaticResource Section}"
+                                               AutomationProperties.HeadingLevel="Level2"/>
+                                    <ItemsControl x:Name="ActivityTotals" ItemTemplate="{StaticResource ActivityBasis}"/>
+                                    <TextBlock x:Name="ActivityMoreApps" Style="{StaticResource Muted}" Visibility="Collapsed"
+                                               Text="这里只列用时最长的 5 个应用。完整名单可在全部记录里核对。"/>
+                                </StackPanel>
+                            </Border>
+                            <Border x:Name="HistoryPeriods" Style="{StaticResource Card}" Visibility="Collapsed">
+                                <StackPanel Spacing="4">
+                                    <TextBlock x:Name="PeriodHeading" Style="{StaticResource Section}" TextWrapping="Wrap"
+                                               AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="PeriodNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="ActivityPrevious" Content="上一页" Click="ActivityPreviousClicked"/>
+                                        <Button x:Name="ActivityNext" Content="下一页" Click="ActivityNextClicked"/>
+                                    </StackPanel>
+                                    <ItemsControl x:Name="Periods" ItemTemplate="{StaticResource PeriodRow}" AutomationProperties.Name="活动时段"/>
                                 </StackPanel>
                             </Border>
                         </StackPanel>

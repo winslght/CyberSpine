@@ -5,7 +5,9 @@ use cyberspine_agent::resident::SourceId;
 use cyberspine_ipc::SituationStatus;
 use cyberspine_ipc::today::{
     ActivityChange, ActivityChangeKind, ForegroundSpan, LiveSensors, MAX_OVERVIEW_CHANGES,
-    OverviewActivity, TodayActivity, TodayActivityProvider, summary::DailySummary,
+    OverviewActivity, TodayActivity, TodayActivityProvider,
+    history::{HistoryQuery, HistoryReply},
+    summary::DailySummary,
 };
 use std::{collections::VecDeque, sync::Arc};
 
@@ -103,6 +105,10 @@ impl TodayActivityProvider for Reads {
 
     fn daily_activity_summary(&self) -> Option<DailySummary> {
         self.timeline.as_ref()?.daily_activity_summary()
+    }
+
+    fn activity_history(&self, query: &HistoryQuery) -> Option<HistoryReply> {
+        self.timeline.as_ref()?.activity_history(query)
     }
 
     fn overview_activity(&self) -> Option<OverviewActivity> {

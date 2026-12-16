@@ -4,6 +4,7 @@
 mod diagnostics;
 mod dialogue;
 mod overview;
+mod overview_reads;
 mod review;
 mod settings;
 
@@ -32,7 +33,8 @@ struct Snapshot {
     version: u32,
     connected: bool,
     live: Option<Live>,
-    history: Option<History>,
+    #[serde(rename = "history")]
+    activity_preview: Option<ActivityPreview>,
     judgements: Option<Vec<Judgement>>,
     rules: Vec<Rule>,
     reviews: Option<Vec<PendingReviewItem>>,
@@ -48,7 +50,7 @@ struct Live {
 }
 
 #[derive(Serialize)]
-struct History {
+struct ActivityPreview {
     total_ms: Option<u64>,
     apps: Vec<AppTotal>,
     more_apps: bool,
@@ -58,7 +60,7 @@ struct History {
     recent_unassigned: Vec<ActivitySegment>,
 }
 
-impl From<TodayActivity> for History {
+impl From<TodayActivity> for ActivityPreview {
     fn from(today: TodayActivity) -> Self {
         Self {
             total_ms: today.focus.map(|focus| focus.total_ms),
@@ -74,15 +76,18 @@ impl From<TodayActivity> for History {
 
 #[derive(Serialize)]
 struct Judgement {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     at_ms: i64,
     observed: String,
     assessment: String,
     suggestion: Option<&'static str>,
 }
 
-impl From<JudgementRound> for Judgement {
-    fn from(round: JudgementRound) -> Self {
+impl Judgement {
+    fn from_round(round: JudgementRound, version: u32) -> Self {
         Self {
+            id: (version >= 2).then(|| round.id.to_string()),
             at_ms: round.at_ms,
             observed: round.observed_text(),
             assessment: round.assessment_text(),
@@ -173,18 +178,24 @@ pub extern "C" fn cyberspine_startup_status_v1(check_owner: u32) -> i32 {
     .unwrap_or(-1)
 }
 
-fn read_snapshot(image: PathBuf) -> Snapshot {
-    let mut snapshot = Snapshot {
-        version: 1,
-        connected: false,
-        live: None,
-        history: None,
-        judgements: None,
-        rules: Vec::new(),
-        reviews: None,
-        receipts: None,
-        overview_cards: None,
-    };
+impl Snapshot {
+    fn disconnected(version: u32) -> Self {
+        Self {
+            version,
+            connected: false,
+            live: None,
+            activity_preview: None,
+            judgements: None,
+            rules: Vec::new(),
+            reviews: None,
+            receipts: None,
+            overview_cards: None,
+        }
+    }
+}
+
+fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
+    let mut snapshot = Snapshot::disconnected(version);
     let Some(client) = ui_client(image) else {
         return snapshot;
     };
@@ -196,11 +207,11 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
             enabled: overview.foreground_enabled,
             foreground: overview.foreground,
         });
-        snapshot.history = overview.distribution.map(|distribution| History {
+        snapshot.activity_preview = overview.distribution.map(|distribution| ActivityPreview {
             locked_ms: Some(distribution.locked_ms),
             unassigned_ms: Some(distribution.unassigned_ms),
             recent_unassigned: distribution.recent_unassigned,
-            ..History::from(distribution.activity)
+            ..ActivityPreview::from(distribution.activity)
         });
         snapshot.rules = overview
             .changes
@@ -217,18 +228,21 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
             .collect();
     } else {
         // Match the GPUI fallback. An unavailable distribution is not an empty day.
-        snapshot.history = client.today_activity().map(History::from);
+        snapshot.activity_preview = client.today_activity().map(ActivityPreview::from);
     }
-    snapshot.judgements = client
-        .recent_judgements()
-        .map(|rounds| rounds.into_iter().map(Judgement::from).collect());
+    snapshot.judgements = client.recent_judgements().map(|rounds| {
+        rounds
+            .into_iter()
+            .map(|round| Judgement::from_round(round, version))
+            .collect()
+    });
     snapshot.reviews = client.detailed_pending_reviews();
     snapshot.receipts = client
         .recent_action_receipts()
         .map(|items| items.into_iter().map(Receipt::from).collect());
     snapshot.overview_cards = client.ui_resident_status().map(OverviewCards::from);
     snapshot.connected = snapshot.connected
-        || snapshot.history.is_some()
+        || snapshot.activity_preview.is_some()
         || snapshot.judgements.is_some()
         || snapshot.reviews.is_some()
         || snapshot.receipts.is_some()
@@ -248,7 +262,7 @@ fn read_snapshot(image: PathBuf) -> Snapshot {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cyberspine_read_v1(output: *mut u8, capacity: u32) -> i32 {
     // SAFETY: same output buffer contract as write_json.
-    unsafe { write_json(output, capacity, read_snapshot) }
+    unsafe { write_json(output, capacity, |image| read_snapshot(image, 1)) }
 }
 
 unsafe fn write_json<T: Serialize>(
@@ -256,14 +270,29 @@ unsafe fn write_json<T: Serialize>(
     capacity: u32,
     build: impl FnOnce(PathBuf) -> T + std::panic::UnwindSafe,
 ) -> i32 {
-    if output.is_null() || capacity == 0 || capacity > MAX_OUTPUT {
+    // SAFETY: the caller supplies the same exclusive output buffer.
+    unsafe {
+        write_json_bounded(output, capacity, MAX_OUTPUT, || {
+            Ok(build(resident_image().map_err(|_| -2)?))
+        })
+    }
+}
+
+unsafe fn write_json_bounded<T: Serialize>(
+    output: *mut u8,
+    capacity: u32,
+    max_capacity: u32,
+    build: impl FnOnce() -> Result<T, i32> + std::panic::UnwindSafe,
+) -> i32 {
+    if output.is_null() || capacity == 0 || capacity > max_capacity {
         return -1;
     }
     std::panic::catch_unwind(|| {
-        let Ok(image) = resident_image() else {
-            return -2;
+        let value = match build() {
+            Ok(value) => value,
+            Err(code) => return code,
         };
-        let Ok(bytes) = serde_json::to_vec(&build(image)) else {
+        let Ok(bytes) = serde_json::to_vec(&value) else {
             return -3;
         };
         if bytes.len() > capacity as usize {

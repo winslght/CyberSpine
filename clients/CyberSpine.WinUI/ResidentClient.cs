@@ -7,7 +7,8 @@ using System.Text.Json.Serialization;
 
 namespace CyberSpine.WinUI;
 
-internal sealed record Snapshot(uint Version, bool Connected, Live? Live, History? History,
+internal sealed record Snapshot(uint Version, bool Connected, Live? Live,
+    [property: JsonPropertyName("history")] JsonElement? ActivityPreview,
     Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null,
     OverviewCards? OverviewCards = null);
 internal sealed record OverviewCards(OverviewCardLine Situation, OverviewCardLine Draft,
@@ -22,11 +23,9 @@ internal sealed record ReviewDecisionReply(string Message, string? Basis = null)
 internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
 internal sealed record Live(string Recording, bool Enabled, Foreground? Foreground);
 internal sealed record Foreground(string App, long StartedMs, long ObservedMs, ulong DurationMs);
-internal sealed record History(ulong? TotalMs, AppTotal[] Apps, bool MoreApps, Segment[] Recent,
-    ulong? LockedMs, ulong? UnassignedMs, Segment[] RecentUnassigned);
 internal sealed record AppTotal(string App, ulong DurationMs);
 internal sealed record Segment(string? App, long StartMs, ulong DurationMs);
-internal sealed record Judgement(long AtMs, string Observed, string Assessment, string? Suggestion);
+internal sealed record Judgement(long AtMs, string Observed, string Assessment, string? Suggestion, string? Id = null);
 internal sealed record Rule(long AtMs, string Assessment);
 internal sealed record ReadResult(Snapshot? Data, string? Error);
 
@@ -70,7 +69,11 @@ internal static partial class ResidentClient
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_read_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe partial int ReadNative(byte* output, uint capacity);
+    private static unsafe partial int ReadV1Native(byte* output, uint capacity);
+
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_read_v2")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int ReadV2Native(byte* output, uint capacity);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_startup_status_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -126,8 +129,19 @@ internal static partial class ResidentClient
         try
         {
             int length;
+            uint expectedVersion = 2;
             fixed (byte* address = payload)
-                length = ReadNative(address, (uint)payload.Length);
+            {
+                try
+                {
+                    length = ReadV2Native(address, (uint)payload.Length);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    expectedVersion = 1;
+                    length = ReadV1Native(address, (uint)payload.Length);
+                }
+            }
 
             if (length == -2)
                 return new(null, "找不到配套后台的位置。请把整套程序放在本机磁盘后重开。");
@@ -135,9 +149,9 @@ internal static partial class ResidentClient
                 return new(null, "暂时无法读取后台数据。");
 
             var snapshot = JsonSerializer.Deserialize<Snapshot>(payload[..length], JsonOptions);
-            return snapshot is { Version: 1 }
+            return snapshot?.Version == expectedVersion
                 ? new(snapshot, null)
-                : new(null, "后台数据显示格式不兼容。");
+                : new(null, "客户端组件版本不一致。请重新构建客户端。");
         }
         catch (Exception error) when (BridgeError(error))
         {

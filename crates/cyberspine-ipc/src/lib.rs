@@ -55,7 +55,7 @@ use daily_focus::{DAILY_FOCUS_METHOD, MAX_DAILY_FOCUS_RESPONSE};
 pub use daily_focus::{
     DailyFocusProvider, DailyFocusSummary, DurationBucket, InterruptionBucket, daily_focus_input,
 };
-use today::{OverviewActivity, TodayActivity, TodayActivityProvider, TodayStatus};
+use today::{OverviewActivity, TodayActivity, TodayActivityProvider, TodayStatus, history};
 mod dismissal;
 pub use dismissal::{
     DismissalActionKind, DismissalFailure, DismissalHandler, DismissalRejectReason, DismissalReply,
@@ -157,6 +157,7 @@ enum IncomingRequest {
     Approval(ApprovalFrame),
     Dismissal(DismissalFrame),
     Control(ControlFrame),
+    History(history::HistoryFrame),
     Dialogue(DialogueFrame),
     Existing(Request),
 }
@@ -183,6 +184,7 @@ enum View {
     TodayActivity(TodayActivity),
     DailyActivitySummary(today::summary::DailySummary),
     OverviewActivity(OverviewActivity),
+    ActivityHistory(history::HistoryReply),
     TodayStatus(TodayStatus),
     ScreenStatus(ScreenStatus),
     Ready,
@@ -486,6 +488,7 @@ enum Method {
     TodayActivity,
     DailyActivitySummary,
     OverviewActivity,
+    ActivityHistory(history::HistoryQuery),
     TodayStatus,
     ScreenStatus,
     Ask(AskRequest),
@@ -664,6 +667,7 @@ impl<L: Listener> ReadServer<L> {
             IncomingRequest::Approval(frame) => (frame.version, &frame.token),
             IncomingRequest::Dismissal(frame) => (frame.version, &frame.token),
             IncomingRequest::Control(frame) => (frame.version, &frame.token),
+            IncomingRequest::History(frame) => (frame.version, &frame.token),
             IncomingRequest::Dialogue(frame) => (frame.version, &frame.token),
             IncomingRequest::Existing(request) => (request.version, &request.token),
         };
@@ -702,6 +706,14 @@ impl<L: Listener> ReadServer<L> {
                 return Ok(Method::SetControl(frame.into_request()));
             }
             IncomingRequest::Control(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            IncomingRequest::History(frame) if role == Role::Ui => {
+                return frame
+                    .history
+                    .valid()
+                    .then_some(Method::ActivityHistory(frame.history))
+                    .ok_or_else(|| io::ErrorKind::InvalidData.into());
+            }
+            IncomingRequest::History(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             IncomingRequest::Dialogue(frame) if role == Role::Ui => {
                 let command = frame
                     .into_command()
@@ -866,6 +878,7 @@ impl<L: Listener> ReadServer<L> {
             Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
             Method::DailyActivitySummary => today::summary::MAX_REPLY,
             Method::OverviewActivity => today::MAX_OVERVIEW_REPLY,
+            Method::ActivityHistory(ref query) => query.reply_limit(),
             Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
             Method::Dialogue(_) => MAX_DIALOGUE_REPLY,
@@ -1008,6 +1021,12 @@ impl<L: Listener> ReadServer<L> {
                 .and_then(|provider| provider.overview_activity())
                 .filter(OverviewActivity::bounded)
                 .map(View::OverviewActivity),
+            (Method::ActivityHistory(query), _) => self
+                .today_activity
+                .as_ref()
+                .and_then(|provider| provider.activity_history(&query))
+                .filter(|reply| query.accepts(reply))
+                .map(View::ActivityHistory),
             (Method::TodayStatus, _) => Some(View::TodayStatus(TodayStatus {
                 focus: self.today_activity().and_then(|activity| activity.focus),
                 latest_judgement: self

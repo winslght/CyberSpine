@@ -3,6 +3,7 @@
 use crate::{Connector, ReadClient, Role, View, approval::JudgementSummary};
 use serde::{Deserialize, Serialize};
 
+pub mod history;
 pub mod summary;
 
 pub(super) const ACTIVITY_METHOD: &str = "today_activity";
@@ -141,6 +142,10 @@ pub trait TodayActivityProvider: Send + Sync {
     }
 
     fn overview_activity(&self) -> Option<OverviewActivity> {
+        None
+    }
+
+    fn activity_history(&self, _query: &history::HistoryQuery) -> Option<history::HistoryReply> {
         None
     }
 }
