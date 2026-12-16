@@ -4,6 +4,9 @@ param(
     [Parameter(ParameterSetName = 'Verify', Mandatory)]
     [string] $VerifyDirectory,
 
+    [Parameter(ParameterSetName = 'VerifyZip', Mandatory)]
+    [string] $VerifyZip,
+
     [Parameter(ParameterSetName = 'Build')]
     [string] $DotNet = 'dotnet'
 )
@@ -66,6 +69,12 @@ function Assert-GuiExecutable([string] $Path) {
     }
 }
 
+function Assert-PackageEntryExtension([string] $RelativePath) {
+    $extension = [IO.Path]::GetExtension($RelativePath.TrimEnd('/'))
+    if ($extension -ieq '.pdb') { throw "Package contains a PDB: $RelativePath" }
+    if ($extension -ieq '.zip') { throw "Package contains a nested ZIP: $RelativePath" }
+}
+
 function Get-PackageChecksums([string] $Directory) {
     $entries = Get-ChildItem -LiteralPath $Directory -Force -Recurse
     foreach ($entry in ($entries | Sort-Object FullName -CaseSensitive)) {
@@ -73,7 +82,7 @@ function Get-PackageChecksums([string] $Directory) {
         if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Package contains a link or reparse point: $relative"
         }
-        if ($entry.Extension -ieq '.pdb') { throw "Package contains a PDB: $relative" }
+        Assert-PackageEntryExtension $relative
         if ($entry.Name -ieq 'resident-image.txt') { throw "Package contains a resident override: $relative" }
         if (-not $entry.PSIsContainer -and $relative -cne $manifestPath) {
             $hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
@@ -96,7 +105,8 @@ function Assert-Package([string] $Directory) {
     $expected = @('CyberSpine.exe', 'VERSION.txt', 'runtime')
     if ($entries.Count -ne $expected.Count -or (Compare-Object $expected $entries.Name -CaseSensitive) -or
         -not (Test-Path -LiteralPath (Join-Path $Directory 'runtime') -PathType Container)) {
-        throw "Package root must contain only CyberSpine.exe, VERSION.txt and the runtime directory."
+        $actual = $entries.Name -join ', '
+        throw "Package root must contain only CyberSpine.exe, VERSION.txt and runtime/. Found: [$actual]"
     }
     foreach ($file in $requiredFiles) {
         $path = Join-Path $Directory $file
@@ -124,6 +134,32 @@ function Assert-Package([string] $Directory) {
     foreach ($exe in $guiExecutables) {
         Assert-GuiExecutable (Join-Path $Directory $exe)
     }
+}
+
+function Assert-PackageZip([string] $Path) {
+    $directory = Join-Path ([IO.Path]::GetTempPath()) "cyberspine-verify-$([Guid]::NewGuid().ToString('N'))"
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName
+            if ($name -match '^/|//|[\\:]|[. ](/|$)') {
+                throw "ZIP entry must use a plain path relative to the package root: $name"
+            }
+            Assert-PackageEntryExtension $name
+        }
+        [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive, $directory)
+        Assert-Package $directory
+    } finally {
+        $archive.Dispose()
+        if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
+    }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'VerifyZip') {
+    $zip = (Get-Item -LiteralPath $VerifyZip -Force).FullName
+    Assert-PackageZip $zip
+    Write-Output "Package ZIP verified: $zip"
+    return
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Verify') {
@@ -199,11 +235,11 @@ try {
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Encoding utf8NoBOM `
         -Value "commit=$revision", "built_bjt=$built", "version=$productVersion"
     Set-Content -LiteralPath (Join-Path $stage $manifestPath) -Value @(Get-PackageChecksums $stage) -Encoding utf8NoBOM
-    Assert-Package $stage
 
     $stamp = $now.ToString('yyyyMMdd-HHmm', $invariantCulture)
     $zip = Join-Path $dist "CyberSpine-$stamp.zip"
     Write-PackageZip $stage $temporaryZip $now
+    Assert-PackageZip $temporaryZip
     [IO.File]::Move($temporaryZip, $zip, $true)
     Get-ChildItem -LiteralPath $dist -File -Force |
         Where-Object { $_.Name -cmatch '^CyberSpine-[0-9]{8}-[0-9]{4}\.zip$' } |
