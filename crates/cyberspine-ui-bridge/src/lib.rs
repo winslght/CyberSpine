@@ -8,6 +8,8 @@ mod overview_reads;
 mod review;
 mod settings;
 
+mod daily_summary;
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -263,6 +265,27 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
 pub unsafe extern "C" fn cyberspine_read_v1(output: *mut u8, capacity: u32) -> i32 {
     // SAFETY: same output buffer contract as write_json.
     unsafe { write_json(output, capacity, |image| read_snapshot(image, 1)) }
+}
+
+/// Reads one on-demand daily summary into a caller-owned buffer.
+/// See `cyberspine_read_v1` for return codes and the buffer contract.
+///
+/// # Safety
+/// The caller must supply a writable buffer of at least capacity bytes, with
+/// exclusive access until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_daily_summary_v1(output: *mut u8, capacity: u32) -> i32 {
+    // SAFETY: same output buffer contract as write_json.
+    unsafe {
+        write_json(output, capacity, |image| {
+            let summary = ui_client(image).and_then(|client| {
+                client
+                    .with_frame_timeout(Duration::from_secs(1))
+                    .daily_activity_summary()
+            });
+            daily_summary::Reply::new(summary, capacity as usize)
+        })
+    }
 }
 
 unsafe fn write_json<T: Serialize>(

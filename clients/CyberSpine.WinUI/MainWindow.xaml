@@ -74,6 +74,7 @@
                 <NavigationViewItem Content="今日概览" Tag="home" Icon="Home"/>
                 <NavigationViewItem x:Name="HistoryNavItem" Content="今天" Tag="history" Icon="Clock"/>
                 <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
+                <NavigationViewItem Content="本日小结" Tag="daily-summary" Icon="Document"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
                 <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
                 <NavigationViewItem Content="日志" Tag="logs"/>
@@ -283,6 +284,7 @@
                                 </StackPanel>
                             </Border>
                         </StackPanel>
+                        <local:DailySummaryPage x:Name="DailySummary" Visibility="Collapsed"/>
                         <local:SettingsPage x:Name="Settings" Visibility="Collapsed"/>
                         <StackPanel x:Name="LogPage" Spacing="12" Visibility="Collapsed">
                             <StackPanel Orientation="Horizontal" Spacing="12">

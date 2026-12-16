@@ -603,12 +603,15 @@ public sealed partial class MainWindow : Window
         JudgementPage.Visibility = Show(item.Tag is "judgements");
         ReviewPage.Visibility = Show(item.Tag is "reviews");
         var showSettings = item.Tag is "settings";
+        var showSummary = item.Tag is "daily-summary";
         Settings.Visibility = Show(showSettings);
         var showLogs = item.Tag is "logs";
         var showAbout = item.Tag is "about";
         LogPage.Visibility = Show(showLogs);
         AboutPage.Visibility = Show(showAbout);
-        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings && !showLogs && !showAbout);
+        DailySummary.Visibility = Show(showSummary);
+        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings && !showSummary && !showLogs && !showAbout);
+        DailySummary.SetActive(showSummary);
         if (showLogs || showAbout)
         {
             Scroll.ChangeView(null, 0, null, true);
@@ -631,7 +634,7 @@ public sealed partial class MainWindow : Window
             .ToString(includeDate ? "MM-dd HH:mm:ss" : "HH:mm:ss", CultureInfo.InvariantCulture);
     }
 
-    private static string Duration(ulong milliseconds)
+    internal static string Duration(ulong milliseconds)
     {
         var seconds = milliseconds / 1000;
         return seconds switch

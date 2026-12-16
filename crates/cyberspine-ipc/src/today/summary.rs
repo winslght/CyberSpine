@@ -95,6 +95,10 @@ impl DailySummary {
         }
     }
 
+    pub fn captured_at_ms(&self) -> i64 {
+        self.captured_at_ms
+    }
+
     pub fn captured_time(&self) -> String {
         minute_of_day(self.captured_at_ms)
     }

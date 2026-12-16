@@ -1,0 +1,10 @@
+<UserControl
+    x:Class="CyberSpine.WinUI.DailySummaryPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Spacing="12">
+        <Button x:Name="Reload" Content="刷新小结" Click="ReloadClicked"/>
+        <TextBlock x:Name="SummaryStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+        <StackPanel x:Name="Conclusions" Spacing="8"/>
+    </StackPanel>
+</UserControl>
