@@ -92,7 +92,7 @@ internal sealed record DialogueState(string Preference, string? ActiveBackend, b
     };
 }
 internal sealed record DialogueDetails(string? Backend, string Delivery, string? Activity,
-    int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages);
+    int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages, string? SourceNotice = null);
 internal sealed record DialogueReply(uint Version, bool Connected, JsonElement? SendReply,
     DialogueState? State, string? Notice, DialogueDetails? Details = null);
 internal sealed record DialogueReadResult(DialogueReply? Data, string? Error);

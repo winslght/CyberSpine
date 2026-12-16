@@ -54,7 +54,6 @@ const MAX_GROUNDED_SEGMENTS: usize = 8;
 const MAX_GROUNDED_JUDGEMENTS: usize = 5;
 const MAX_GROUNDED_RULES: usize = 5;
 const MAX_GROUNDED_RECEIPTS: usize = 3;
-const NO_ACTIVITY: &str = "【此刻真实观测数据暂不可用】";
 const BACKEND_ENV: &str = "CYBERSPINE_CHAT_BACKEND";
 
 const SYSTEM_PROMPT: &str = "\
@@ -72,9 +71,13 @@ const SYSTEM_PROMPT: &str = "\
 4. 使用日常大白话，不要使用内部技术词汇。";
 
 const CHAT_ONLY_PROMPT: &str = "你是 CyberSpine。用自然、简洁的中文对话。你无法查询这台电脑的本地记录。用户询问电脑使用情况或时长时，请说明这次没查本机记录，不要猜测。时间用北京时间。";
-const DEEPSEEK_FALLBACK_NOTICE: &str = "已改用 DeepSeek 聊天，只发对话内容。";
+const DEEPSEEK_FALLBACK_NOTICE: &str =
+    "已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。";
 const DEEPSEEK_NO_LOOKUP: &str = "这次没查本机记录。";
-const DEEPSEEK_SUMMARY_NOTICE: &str = "DeepSeek 只能参考随消息发送的摘要和对话内容。";
+const DEEPSEEK_SUMMARY_NOTICE: &str =
+    "这次参考了随消息发送的当日活动小结，没有按你的问题逐条查询本机记录。";
+const DEEPSEEK_ACTIVITY_NOTICE: &str =
+    "这次参考了随消息发送的本机状态，没有按你的问题逐条查询本机记录。";
 
 const RECORDS_PROMPT: &str = "\
 你是 CyberSpine，用自然中文回答。用户问某个应用用了多久时，先调用 query_app_usage。\
@@ -157,7 +160,7 @@ impl Default for CodexState {
 impl CodexState {
     fn deepseek_fallback_notice(&self) -> String {
         let reason = self.notice.as_deref().unwrap_or("没有可用的 Codex。");
-        format!("{reason} {DEEPSEEK_FALLBACK_NOTICE}")
+        format!("{reason}{DEEPSEEK_FALLBACK_NOTICE}")
     }
 }
 
@@ -969,7 +972,7 @@ impl DialogueHandler for Service {
                 });
                 details.filtered_lines = activity.filtered_lines;
                 details.limited = activity.limited;
-                details.activity = Some(activity.text);
+                details.activity = activity.context_used.then_some(activity.text);
             }
         }
         if details
@@ -1059,7 +1062,11 @@ impl DialogueHandler for Service {
             (GroundedActivity::default(), trimmed.to_owned())
         } else {
             let activity = self.gather_context(now, |text| ticket.allows_text(text));
-            let prompt = format!("{}\n\n用户说：{trimmed}", activity.text);
+            let prompt = if activity.context_used {
+                format!("{}\n\n用户说：{trimmed}", activity.text)
+            } else {
+                trimmed.to_owned()
+            };
             (activity, prompt)
         };
 
@@ -1323,7 +1330,7 @@ fn run_worker_turn(
         &job.cancel,
         codex_session,
         TurnAccess {
-            chat_only: job.fallback_notice.is_some(),
+            chat_only: !activity.context_used,
             codex_source: job.codex_source,
             on_attempt: &mut |included| included_history = Some(included),
             can_send: &|| {
@@ -1429,15 +1436,29 @@ fn run_worker_turn(
     let Ok(mut state) = inner.lock() else {
         return;
     };
+    let delivery = match (included_history, &sanitized) {
+        (None, _) => DialogueDelivery::NotSent,
+        (Some(_), _) if !finish_ok || tainted || job.cancel.is_cancelled() => {
+            DialogueDelivery::Withheld
+        }
+        (Some(_), Ok(_) | Err(ChatError::ProviderRefusal(_))) => DialogueDelivery::Answered,
+        (Some(_), Err(_)) => DialogueDelivery::Unconfirmed,
+    };
+    let source_notice = (job.backend == DialogueBackendKind::DeepSeek
+        && matches!(
+            delivery,
+            DialogueDelivery::Answered | DialogueDelivery::Unconfirmed
+        ))
+    .then(|| {
+        let notice = activity.deepseek_source_notice(sanitized.is_ok());
+        match &job.fallback_notice {
+            Some(fallback) => format!("{notice}{fallback}"),
+            None => notice.to_owned(),
+        }
+    });
     if let Some(details) = state.details.get_mut(&job.message_id) {
-        details.delivery = match (included_history, &sanitized) {
-            (None, _) => DialogueDelivery::NotSent,
-            (Some(_), _) if !finish_ok || tainted || job.cancel.is_cancelled() => {
-                DialogueDelivery::Withheld
-            }
-            (Some(_), Ok(_) | Err(ChatError::ProviderRefusal(_))) => DialogueDelivery::Answered,
-            (Some(_), Err(_)) => DialogueDelivery::Unconfirmed,
-        };
+        details.delivery = delivery;
+        details.source_notice.clone_from(&source_notice);
         if let Some(included) = included_history
             && finish_ok
             && !tainted
@@ -1511,14 +1532,9 @@ fn run_worker_turn(
         Ok(text) => {
             state.status_notice = None;
             let id = state.alloc_id();
-            let display_text = if job.backend == DialogueBackendKind::DeepSeek {
-                let scope = job
-                    .fallback_notice
-                    .as_deref()
-                    .unwrap_or(DEEPSEEK_SUMMARY_NOTICE);
-                format!("{DEEPSEEK_NO_LOOKUP}{scope}\n\n{text}")
-            } else {
-                text.clone()
+            let display_text = match source_notice {
+                Some(notice) => format!("{notice}\n\n{text}"),
+                None => text.clone(),
             };
             state.push_message(DialogueMessage {
                 id,
@@ -1712,6 +1728,7 @@ fn empty_details(
         backend,
         delivery,
         activity: None,
+        source_notice: None,
         filtered_lines: 0,
         limited: false,
         history_messages: 0,
@@ -1723,8 +1740,21 @@ fn empty_details(
 struct GroundedActivity {
     text: String,
     context_used: bool,
+    daily_summary: bool,
     filtered_lines: usize,
     limited: bool,
+}
+
+impl GroundedActivity {
+    fn deepseek_source_notice(&self, replied: bool) -> &'static str {
+        match (self.daily_summary, self.context_used, replied) {
+            (true, _, true) => DEEPSEEK_SUMMARY_NOTICE,
+            (true, _, false) => "这轮请求附带了当日活动小结。",
+            (false, true, true) => DEEPSEEK_ACTIVITY_NOTICE,
+            (false, true, false) => "这轮请求附带了本机状态。",
+            (false, false, _) => DEEPSEEK_NO_LOOKUP,
+        }
+    }
 }
 
 fn record_label(tool: &RecordTool) -> &'static str {
@@ -1902,10 +1932,9 @@ fn format_grounded_context(
         time_of_day(now.unix_ms)
     ));
 
-    let mut has_real_source = false;
+    let mut daily_lines = 0..0;
     let mut limited = false;
     if let Some(overview) = overview {
-        has_real_source = true;
         let rec = match overview.recording {
             ControlState::Running => "正在记录",
             ControlState::Pausing => "正在暂停",
@@ -1954,6 +1983,7 @@ fn format_grounded_context(
         }
 
         if let Some(dist) = &overview.distribution {
+            let start = lines.len();
             let total = dist
                 .activity
                 .focus
@@ -2004,6 +2034,7 @@ fn format_grounded_context(
                     ));
                 }
             }
+            daily_lines = start..lines.len();
         } else {
             lines.push("今日前台应用与时长：今日统计暂不可用。".into());
         }
@@ -2028,8 +2059,8 @@ fn format_grounded_context(
         lines.push("实时活动与今日统计：暂不可用。".into());
     }
 
+    let judgement_start = lines.len();
     if let Some(rounds) = judgements {
-        has_real_source = true;
         limited |= rounds.len() > MAX_GROUNDED_JUDGEMENTS;
         if rounds.is_empty() {
             lines.push("最近应用切换判断：暂无记录。".into());
@@ -2046,6 +2077,7 @@ fn format_grounded_context(
         lines.push("最近应用切换判断：暂无记录或暂不可用。".into());
     }
 
+    let receipt_start = lines.len();
     if let Some(receipts) = receipts
         && !receipts.is_empty()
     {
@@ -2064,7 +2096,8 @@ fn format_grounded_context(
     }
 
     let mut out = String::new();
-    let mut kept_data_lines = 0usize;
+    let mut context_used = false;
+    let mut daily_summary = false;
     let mut filtered_lines = 0;
     for (idx, line) in lines.into_iter().enumerate() {
         let allowed = gate.check_text(&line) == Verdict::Allow && allows_text(&line);
@@ -2081,19 +2114,19 @@ fn format_grounded_context(
             out.push('\n');
         }
         out.push_str(&line);
-        if idx > 0 {
-            kept_data_lines += 1;
+        // Section titles alone do not establish that a record was attached.
+        if !line.ends_with('：') {
+            daily_summary |= daily_lines.contains(&idx);
+            context_used |= (overview.is_some() && (1..judgement_start).contains(&idx))
+                || (judgements.is_some() && (judgement_start..receipt_start).contains(&idx))
+                || (idx > receipt_start && (overview.is_some() || judgements.is_some()));
         }
     }
 
-    let context_used = has_real_source && kept_data_lines > 0;
     GroundedActivity {
-        text: if context_used {
-            out
-        } else {
-            NO_ACTIVITY.to_owned()
-        },
+        text: if context_used { out } else { String::new() },
         context_used,
+        daily_summary,
         filtered_lines,
         limited,
     }
@@ -2255,6 +2288,12 @@ mod tests {
             _codex_session: &mut Option<CodexSession>,
             access: TurnAccess<'_>,
         ) -> Result<String, ChatError> {
+            if backend == DialogueBackendKind::DeepSeek {
+                assert_eq!(
+                    access.chat_only,
+                    !grounded_prompt.starts_with("【此刻真实观测数据")
+                );
+            }
             (access.on_attempt)(history.len());
             self.calls
                 .lock()
@@ -2897,7 +2936,9 @@ for line in sys.stdin:
                         assert!(state.codex_bundled_needs_login);
                         let notice = state.status_notice.unwrap();
                         assert!(notice.contains("集成 Codex 还没登录"));
-                        assert!(notice.contains("已改用 DeepSeek 聊天，只发对话内容。"));
+                        assert!(notice.contains(
+                            "已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。"
+                        ));
                         let preview = service.details(None).unwrap();
                         assert_eq!(preview.backend, Some(DialogueBackendKind::DeepSeek));
                         assert!(preview.activity.is_none());
@@ -3395,7 +3436,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn dialogue_grounds_real_activity_and_switches_backends() {
+    fn deepseek_reuses_sent_activity_in_reply_and_details_after_preview_changes() {
         let now = test_clock();
         let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
         host.start(now);
@@ -3465,6 +3506,7 @@ for line in sys.stdin:
         assert_eq!(preview.delivery, DialogueDelivery::Preview);
         assert_eq!(preview.backend, Some(DialogueBackendKind::DeepSeek));
         assert_eq!(preview.filtered_lines, 1);
+        assert!(preview.source_notice.is_none());
         assert!(
             !preview
                 .activity
@@ -3490,6 +3532,11 @@ for line in sys.stdin:
         assert!(service.state().unwrap().messages.is_empty());
         assert!(exec.calls.lock().unwrap().is_empty());
 
+        {
+            let mut overview = overview.0.lock().unwrap();
+            let foreground = overview.as_mut().unwrap().foreground.as_mut().unwrap();
+            foreground.app = "SendTime.exe".into();
+        }
         assert_eq!(
             service.send("我今天用了什么应用？".into()),
             DialogueSendReply::Accepted { message_id: 1 }
@@ -3507,7 +3554,7 @@ for line in sys.stdin:
         assert!(st.messages[0].context_used);
         assert_eq!(
             st.messages[1].text,
-            "这次没查本机记录。DeepSeek 只能参考随消息发送的摘要和对话内容。\n\n收到（DeepSeek）"
+            "这次参考了随消息发送的当日活动小结，没有按你的问题逐条查询本机记录。\n\n收到（DeepSeek）"
         );
 
         let calls = exec.calls.lock().unwrap();
@@ -3515,10 +3562,19 @@ for line in sys.stdin:
         assert_eq!(calls[0].0, DialogueBackendKind::DeepSeek);
         assert!(calls[0].2.contains("Code.exe"));
         assert!(calls[0].2.contains("10分"));
+        assert!(calls[0].2.contains("今日累计"));
+        assert!(calls[0].2.contains("最近活动时段"));
+        assert!(calls[0].2.contains("SendTime.exe"));
+        assert!(!calls[0].2.contains("sk-test-fixture"));
+        *overview.0.lock().unwrap() = None;
         let detail = service.details(Some(1)).unwrap();
         assert_eq!(detail.delivery, DialogueDelivery::Answered);
-        assert_eq!(detail.activity, preview.activity);
-        assert_eq!(detail.filtered_lines, preview.filtered_lines);
+        assert_ne!(detail.activity, preview.activity);
+        assert_eq!(detail.filtered_lines, 1);
+        assert_eq!(
+            detail.source_notice.as_deref(),
+            st.messages[1].text.split("\n\n").next()
+        );
         assert_eq!(
             calls[0].2,
             format!(
@@ -3535,7 +3591,6 @@ for line in sys.stdin:
         let codex_preview = service.details(None).unwrap();
         assert_eq!(codex_preview.backend, Some(DialogueBackendKind::Codex));
         assert_eq!(codex_preview.history_messages, 0);
-        *overview.0.lock().unwrap() = None;
         assert_eq!(
             service.send("再问一次".into()),
             DialogueSendReply::Accepted { message_id: 3 }
@@ -3572,7 +3627,7 @@ for line in sys.stdin:
             &self,
             backend: DialogueBackendKind,
             _: &[ChatTurn],
-            _: &str,
+            prompt: &str,
             _: Duration,
             _: &Cancellation,
             _: &mut Option<CodexSession>,
@@ -3581,7 +3636,11 @@ for line in sys.stdin:
             assert!((access.can_send)());
             (access.on_attempt)(0);
             let label = match (backend, access.codex_source) {
-                (DialogueBackendKind::DeepSeek, None) => return Ok("DeepSeek 回复".into()),
+                (DialogueBackendKind::DeepSeek, None) => {
+                    assert!(access.chat_only);
+                    assert_eq!(prompt, "今天 Chrome 用了多久");
+                    return Ok("DeepSeek 回复".into());
+                }
                 (DialogueBackendKind::Codex, Some(codex::Source::Installed)) => "已安装 Codex",
                 (DialogueBackendKind::Codex, Some(codex::Source::Bundled)) => "集成 Codex",
                 _ => panic!("unexpected route"),
@@ -3623,7 +3682,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn manual_providers_keep_exact_route_and_both_codex_sources_read_chrome_usage() {
+    fn manual_deepseek_without_local_data_and_both_codex_sources_report_actual_access() {
         let now = test_clock();
         let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
         host.start(now);
@@ -3649,7 +3708,7 @@ for line in sys.stdin:
                 DialogueBackendPreference::DeepSeek,
                 DialogueBackendKind::DeepSeek,
                 CodexSource::Installed,
-                "这次没查本机记录。DeepSeek 只能参考随消息发送的摘要和对话内容。\n\nDeepSeek 回复",
+                "这次没查本机记录。\n\nDeepSeek 回复",
             ),
             (
                 DialogueBackendPreference::InstalledCodex,
@@ -3690,6 +3749,12 @@ for line in sys.stdin:
                 );
                 let details = service.details(Some(message_id)).unwrap();
                 assert!(details.activity.unwrap().contains("1分15秒"));
+            } else {
+                let details = service.details(Some(message_id)).unwrap();
+                assert_eq!(details.delivery, DialogueDelivery::Answered);
+                assert!(details.activity.is_none());
+                assert!(!reply.context_used);
+                assert_eq!(details.source_notice.as_deref(), Some("这次没查本机记录。"));
             }
         }
     }
@@ -3795,17 +3860,23 @@ for line in sys.stdin:
                 .expect("expected a DeepSeek reply");
             assert_eq!(
                 state.status_notice.as_deref(),
-                Some("没有可用的 Codex。 已改用 DeepSeek 聊天，只发对话内容。")
+                Some(
+                    "没有可用的 Codex。已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。"
+                )
             );
             let reply = state.messages.last().unwrap();
             assert_eq!(reply.backend, Some(DialogueBackendKind::DeepSeek));
             assert_eq!(
                 reply.text,
-                "这次没查本机记录。没有可用的 Codex。 已改用 DeepSeek 聊天，只发对话内容。\n\n收到（DeepSeek）"
+                "这次没查本机记录。没有可用的 Codex。已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。\n\n收到（DeepSeek）"
             );
             let details = service.details(Some(message_id)).unwrap();
             assert_eq!(details.delivery, DialogueDelivery::Answered);
             assert!(details.activity.is_none());
+            assert_eq!(
+                details.source_notice.as_deref(),
+                reply.text.split("\n\n").next()
+            );
         }
 
         assert_eq!(
@@ -3846,10 +3917,23 @@ for line in sys.stdin:
         };
         let empty = format_grounded_context(test_clock(), Some(&overview), None, None, |_| true);
         assert!(empty.text.contains("今天还没有可统计的前台应用时段"));
+        assert!(empty.daily_summary);
+        let filtered = format_grounded_context(test_clock(), Some(&overview), None, None, |line| {
+            line.starts_with("记录状态：")
+        });
+        assert!(filtered.context_used);
+        assert!(!filtered.daily_summary);
+        assert_eq!(
+            filtered.deepseek_source_notice(true),
+            "这次参考了随消息发送的本机状态，没有按你的问题逐条查询本机记录。"
+        );
         overview.distribution = None;
         let unavailable =
             format_grounded_context(test_clock(), Some(&overview), None, None, |_| true);
         assert!(unavailable.text.contains("今日统计暂不可用"));
+        assert!(!unavailable.daily_summary);
+        let no_data = format_grounded_context(test_clock(), None, None, None, |_| true);
+        assert!(no_data.text.is_empty());
     }
 
     #[test]
@@ -3925,6 +4009,7 @@ for line in sys.stdin:
         let detail = service.details(Some(1)).unwrap();
         assert_eq!(detail.delivery, DialogueDelivery::Withheld);
         assert!(detail.activity.is_none());
+        assert!(detail.source_notice.is_none());
         assert_eq!(
             host.lock().unwrap().verify_empty_audit_details().unwrap(),
             1

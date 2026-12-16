@@ -207,6 +207,9 @@ pub struct DialogueDetails {
     pub backend: Option<DialogueBackendKind>,
     pub delivery: DialogueDelivery,
     pub activity: Option<String>,
+    /// Resident-authored explanation of the content in this send attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_notice: Option<String>,
     pub filtered_lines: usize,
     pub limited: bool,
     pub history_messages: usize,
@@ -218,6 +221,10 @@ impl DialogueDetails {
         self.activity
             .as_ref()
             .is_none_or(|text| text.len() <= MAX_DIALOGUE_CONTEXT_BYTES)
+            && self
+                .source_notice
+                .as_ref()
+                .is_none_or(|text| text.len() <= MAX_DIALOGUE_NOTICE_BYTES)
     }
 }
 
@@ -440,11 +447,17 @@ mod tests {
             Some(self.0.lock().unwrap().clone())
         }
 
-        fn details(&self, _message_id: Option<u64>) -> Option<DialogueDetails> {
+        fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails> {
+            let sent = message_id == Some(1);
             Some(DialogueDetails {
                 backend: Some(DialogueBackendKind::DeepSeek),
-                delivery: DialogueDelivery::Preview,
+                delivery: if sent {
+                    DialogueDelivery::Answered
+                } else {
+                    DialogueDelivery::Preview
+                },
                 activity: Some("今天还没有记录".into()),
+                source_notice: sent.then(|| "这轮附带了当日活动小结。".into()),
                 filtered_lines: 0,
                 limited: false,
                 history_messages: 0,
@@ -600,6 +613,12 @@ mod tests {
         assert_eq!(
             exchange!(dialogue_details, None).unwrap().delivery,
             DialogueDelivery::Preview
+        );
+        let sent = exchange!(dialogue_details, Some(1)).unwrap();
+        assert_eq!(sent.delivery, DialogueDelivery::Answered);
+        assert_eq!(
+            sent.source_notice.as_deref(),
+            Some("这轮附带了当日活动小结。")
         );
         let st = exchange!(dialogue_state).unwrap();
         assert_eq!(st.deepseek_key_status, Some(DeepSeekKeyStatus::Environment));
