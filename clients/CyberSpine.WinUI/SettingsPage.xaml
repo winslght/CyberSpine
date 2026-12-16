@@ -40,13 +40,7 @@
                 <TextBlock x:Name="TrayWindowStatus" Style="{StaticResource SettingsStatus}" Text="正在读取" />
                 <ToggleSwitch x:Name="TrayOpenToggle" Header="允许从托盘打开窗口"
                               Toggled="TrayOpenToggled" IsEnabled="False" Visibility="Collapsed" />
-                <ComboBox x:Name="TrayWindowChoice" Header="从托盘打开哪套界面"
-                          SelectionChanged="TrayChoiceChanged" IsEnabled="False" Visibility="Collapsed">
-                    <ComboBoxItem Content="沿用托盘原设置" />
-                    <ComboBoxItem Content="优先用新版（WinUI）" />
-                    <ComboBoxItem x:Name="TrayOldWindowChoice" Content="用旧版（GPUI）" />
-                </ComboBox>
-                <TextBlock x:Name="TrayChoiceNotice" Style="{StaticResource SettingsStatus}" Visibility="Collapsed" />
+                <TextBlock x:Name="TraySettingsNotice" Style="{StaticResource SettingsStatus}" Visibility="Collapsed" />
                 <TextBlock x:Name="TraySaveNotice" Style="{StaticResource SettingsStatus}" Visibility="Collapsed" />
             </StackPanel>
         </Border>

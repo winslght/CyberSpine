@@ -10,7 +10,7 @@ mod reading;
 #[cfg(all(windows, feature = "native-tray"))]
 pub(crate) use reading::{PublishedStatus, create_settings_event};
 #[cfg(windows)]
-pub use reading::{gpui_available, read_status_window, settings_event};
+pub use reading::{read_status_window, settings_event};
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
@@ -37,12 +37,17 @@ pub enum StatusWindowReading {
     InvalidSettingGpuiMissing = 6,
     DefaultWinUi = 7,
     InvalidSettingWinUi = 8,
+    #[cfg(windows)]
     ExplicitGpui = 9,
+    #[cfg(windows)]
     ExplicitGpuiMissing = 10,
+    #[cfg(windows)]
     WinUiMissingUseGpui = 11,
+    #[cfg(windows)]
     WinUiFailedUseGpui = 12,
-    WinUiMissingNoGpui = 13,
-    WinUiFailedNoGpui = 14,
+    WinUiUnavailable = 13,
+    WinUiFailed = 14,
+    #[cfg(windows)]
     ExplicitGpuiFailed = 15,
     #[cfg(any(windows, test))]
     OpeningDisabled = 16,
@@ -55,7 +60,6 @@ pub enum StatusWindowReading {
 pub(crate) enum WindowPreference {
     Default,
     WinUi,
-    Gpui,
     Invalid,
     Disabled,
     Unreadable,
@@ -66,8 +70,7 @@ impl WindowPreference {
     pub(crate) fn from_setting(setting: Option<&OsStr>) -> Self {
         match setting {
             None => Self::Default,
-            Some(value) if value == "winui" => Self::WinUi,
-            Some(value) if value == "gpui" => Self::Gpui,
+            Some(value) if value == "winui" || value == "gpui" => Self::WinUi,
             Some(_) => Self::Invalid,
         }
     }
@@ -76,77 +79,73 @@ impl WindowPreference {
         match settings {
             Some((false, _)) => Self::Disabled,
             Some((true, 0)) => self,
-            Some((true, 1)) => Self::WinUi,
-            Some((true, 2)) => Self::Gpui,
+            Some((true, 1 | 2)) => Self::WinUi,
             _ => Self::Unreadable,
         }
     }
 
-    pub(crate) fn resolve(
-        self,
-        winui_present: bool,
-        gpui_present: bool,
-        winui_failed: bool,
-        gpui_failed: bool,
-    ) -> StatusWindowReading {
+    pub(crate) fn allows_opening(self) -> bool {
+        !matches!(self, Self::Disabled | Self::Unreadable)
+    }
+
+    pub(crate) fn reading(self, failure: Option<WindowFailure>) -> StatusWindowReading {
         use StatusWindowReading::*;
 
-        let winui_choice = match self {
+        let ready = match self {
             Self::Default => DefaultWinUi,
             Self::WinUi => ExplicitWinUi,
             Self::Invalid => InvalidSettingWinUi,
             Self::Disabled => return OpeningDisabled,
             Self::Unreadable => return SettingsUnreadable,
-            Self::Gpui => {
-                return match (gpui_present, gpui_failed) {
-                    (false, _) => ExplicitGpuiMissing,
-                    (true, true) => ExplicitGpuiFailed,
-                    (true, false) => ExplicitGpui,
-                };
-            }
         };
-        match (winui_present, winui_failed, gpui_present && !gpui_failed) {
-            (false, _, true) => WinUiMissingUseGpui,
-            (false, _, false) => WinUiMissingNoGpui,
-            (true, true, true) => WinUiFailedUseGpui,
-            (true, true, false) => WinUiFailedNoGpui,
-            (true, false, _) => winui_choice,
-        }
-    }
-}
-
-#[cfg(any(feature = "native-tray", test))]
-impl StatusWindowReading {
-    pub(crate) fn target(self) -> Option<StatusWindow> {
-        use StatusWindowReading::*;
-
-        match self {
-            DefaultWinUi | ExplicitWinUi | InvalidSettingWinUi => Some(StatusWindow::WinUi),
-            ExplicitGpui | WinUiMissingUseGpui | WinUiFailedUseGpui => Some(StatusWindow::Gpui),
-            _ => None,
+        match failure {
+            Some(WindowFailure::Missing | WindowFailure::Unreadable) => WinUiUnavailable,
+            Some(WindowFailure::Start | WindowFailure::Exited) => WinUiFailed,
+            None => ready,
         }
     }
 }
 
 #[cfg(any(feature = "native-tray", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StatusWindow {
-    Gpui,
-    WinUi,
+pub(crate) enum WindowFailure {
+    Missing,
+    Unreadable,
+    Start,
+    Exited,
 }
 
 #[cfg(any(feature = "native-tray", test))]
-impl StatusWindow {
-    pub(crate) fn executable(self) -> &'static str {
+impl WindowFailure {
+    pub(crate) fn menu_label(self) -> &'static str {
         match self {
-            Self::Gpui => "cyberspine-ui-preview.exe",
-            Self::WinUi => "CyberSpine.exe",
+            Self::Missing => "重试打开窗口（缺少窗口程序）",
+            Self::Unreadable => "重试打开窗口（无法读取窗口程序）",
+            Self::Start => "重试打开窗口（启动失败）",
+            Self::Exited => "重试打开窗口（窗口意外关闭）",
         }
     }
 
-    pub(crate) fn sibling_of(self, tray_image: &Path) -> PathBuf {
-        tray_image.with_file_name(self.executable())
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Missing => {
+                "找不到窗口程序。请把 CyberSpine 的压缩包完整解压到一个文件夹，再从那里打开。"
+            }
+            Self::Unreadable => {
+                "无法读取窗口程序。请确认你能打开 CyberSpine 所在的文件夹，或把压缩包完整解压到可访问的文件夹后再打开。"
+            }
+            Self::Start => "窗口程序启动失败。请从托盘重试。如果还是打不开，请查看下面的日志。",
+            Self::Exited => "窗口意外关闭了。请从托盘重新打开。如果再次关闭，请查看下面的日志。",
+        }
     }
+}
+
+#[cfg(any(feature = "native-tray", test))]
+pub(crate) const WINDOW_EXECUTABLE: &str = "CyberSpine.exe";
+
+#[cfg(any(feature = "native-tray", test))]
+pub(crate) fn window_image(tray_image: &Path) -> PathBuf {
+    tray_image.with_file_name(WINDOW_EXECUTABLE)
 }
 
 #[cfg(any(feature = "native-tray", test))]
@@ -170,106 +169,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_and_settings_share_the_preference_and_availability_matrix() {
-        use StatusWindow::{Gpui, WinUi};
+    fn legacy_saved_choice_and_environment_open_winui() {
         use StatusWindowReading::*;
 
-        for (setting, winui, gpui, reading, target) in [
-            (None, true, true, DefaultWinUi, Some(WinUi)),
-            (Some("winui"), true, true, ExplicitWinUi, Some(WinUi)),
-            (Some("gpui"), true, true, ExplicitGpui, Some(Gpui)),
-            (None, false, true, WinUiMissingUseGpui, Some(Gpui)),
-            (Some("winui"), false, true, WinUiMissingUseGpui, Some(Gpui)),
-            (Some("gpui"), false, true, ExplicitGpui, Some(Gpui)),
-            (Some("gpui"), true, false, ExplicitGpuiMissing, None),
-            (Some("WinUI"), true, true, InvalidSettingWinUi, Some(WinUi)),
-            (None, false, false, WinUiMissingNoGpui, None),
+        for (setting, choice, expected) in [
+            (None, 0, DefaultWinUi),
+            (Some("winui"), 1, ExplicitWinUi),
+            (Some("gpui"), 0, ExplicitWinUi),
+            (None, 2, ExplicitWinUi),
+            (Some("invalid"), 2, ExplicitWinUi),
+            (Some("invalid"), 0, InvalidSettingWinUi),
         ] {
-            let preference = WindowPreference::from_setting(setting.map(OsStr::new));
-            let decision = preference.resolve(winui, gpui, false, false);
-            assert_eq!(decision, reading, "{setting:?}");
-            assert_eq!(decision.target(), target, "{setting:?}");
+            let preference = WindowPreference::from_setting(setting.map(OsStr::new))
+                .with_settings(Some((true, choice)));
+            assert!(preference.allows_opening());
+            assert_eq!(preference.reading(None), expected, "{setting:?}, {choice}");
         }
     }
 
     #[test]
-    fn saved_choice_overrides_the_environment_and_disabling_blocks_every_launch() {
-        use StatusWindowReading::*;
-        use WindowPreference::Gpui;
-
-        let inherited = Gpui;
+    fn disabled_or_unreadable_settings_block_opening() {
+        let inherited = WindowPreference::from_setting(Some(OsStr::new("gpui")));
         for (settings, expected) in [
-            (Some((true, 0)), ExplicitGpui),
-            (Some((true, 1)), ExplicitWinUi),
-            (Some((true, 2)), ExplicitGpui),
-            (Some((false, 0)), OpeningDisabled),
-            (Some((false, 1)), OpeningDisabled),
-            (Some((false, 2)), OpeningDisabled),
-            (None, SettingsUnreadable),
+            (Some((false, 0)), StatusWindowReading::OpeningDisabled),
+            (Some((false, 1)), StatusWindowReading::OpeningDisabled),
+            (Some((false, 2)), StatusWindowReading::OpeningDisabled),
+            (Some((true, 3)), StatusWindowReading::SettingsUnreadable),
+            (None, StatusWindowReading::SettingsUnreadable),
         ] {
             let preference = inherited.with_settings(settings);
-            assert_eq!(preference.resolve(true, true, false, false), expected);
-            if matches!(expected, OpeningDisabled | SettingsUnreadable) {
-                assert_eq!(preference.resolve(true, true, true, false), expected);
-                assert!(expected.target().is_none());
-            }
+            assert!(!preference.allows_opening());
+            assert_eq!(preference.reading(None), expected);
+            assert_eq!(preference.reading(Some(WindowFailure::Start)), expected);
         }
-
-        let prefer_winui = inherited.with_settings(Some((true, 1)));
-        assert_eq!(
-            prefer_winui.resolve(false, true, false, false),
-            WinUiMissingUseGpui
-        );
-        let use_gpui = prefer_winui.with_settings(Some((true, 2)));
-        assert_eq!(
-            use_gpui.resolve(true, false, false, false),
-            ExplicitGpuiMissing
-        );
     }
 
     #[test]
-    fn launch_failure_falls_back_without_changing_the_preference() {
+    fn failures_tell_the_user_what_happened_and_how_to_retry() {
         use StatusWindowReading::*;
 
-        let preference = WindowPreference::from_setting(Some(OsStr::new("winui")));
-        let failed = preference.resolve(true, true, true, false);
-        assert_eq!(failed, WinUiFailedUseGpui);
-        assert_eq!(failed.target(), Some(StatusWindow::Gpui));
-        assert_eq!(
-            preference.resolve(true, false, true, false),
-            WinUiFailedNoGpui
-        );
-        assert_eq!(
-            preference.resolve(true, true, true, true),
-            WinUiFailedNoGpui
-        );
-        assert_eq!(
-            preference.resolve(false, true, false, true),
-            WinUiMissingNoGpui
-        );
-        assert_eq!(preference.resolve(true, true, false, false), ExplicitWinUi);
-
         let preference = WindowPreference::from_setting(Some(OsStr::new("gpui")));
-        let failed = preference.resolve(true, true, false, true);
-        assert_eq!(failed, ExplicitGpuiFailed);
-        assert_eq!(failed.target(), None);
+        for (failure, reading, menu, message) in [
+            (
+                WindowFailure::Missing,
+                WinUiUnavailable,
+                "缺少窗口程序",
+                "完整解压",
+            ),
+            (
+                WindowFailure::Unreadable,
+                WinUiUnavailable,
+                "无法读取窗口程序",
+                "可访问的文件夹",
+            ),
+            (
+                WindowFailure::Start,
+                WinUiFailed,
+                "启动失败",
+                "请从托盘重试",
+            ),
+            (
+                WindowFailure::Exited,
+                WinUiFailed,
+                "窗口意外关闭",
+                "请从托盘重新打开",
+            ),
+        ] {
+            assert_eq!(preference.reading(Some(failure)), reading);
+            assert!(failure.menu_label().contains(menu));
+            assert!(failure.message().contains(message));
+        }
+        assert!(preference.allows_opening());
+        assert_eq!(preference.reading(None), ExplicitWinUi);
     }
 
     #[test]
-    fn launch_targets_only_the_selected_sibling_without_arguments() {
+    fn launch_targets_only_the_winui_sibling_without_arguments() {
         let tray = std::env::temp_dir()
             .join("CyberSpine with spaces")
             .join("cyberspine-tray.exe");
-        for (window, executable) in [
-            (StatusWindow::Gpui, "cyberspine-ui-preview.exe"),
-            (StatusWindow::WinUi, "CyberSpine.exe"),
-        ] {
-            let image = window.sibling_of(&tray);
-            let command = launch_command(&image);
-            assert_eq!(command.get_program(), tray.with_file_name(executable));
-            assert_eq!(command.get_current_dir(), tray.parent());
-            assert_eq!(command.get_args().len(), 0);
-            assert_eq!(command.get_envs().len(), 0);
-        }
+        let image = window_image(&tray);
+        let command = launch_command(&image);
+        assert_eq!(command.get_program(), tray.with_file_name("CyberSpine.exe"));
+        assert_eq!(command.get_current_dir(), tray.parent());
+        assert_eq!(command.get_args().len(), 0);
+        assert_eq!(command.get_envs().len(), 0);
     }
 }

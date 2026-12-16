@@ -25,13 +25,13 @@ struct TrayWindowReply {
     version: u32,
     reading: i32,
     configurable: bool,
-    gpui_available: bool,
+    gpui_available: bool, // v1 reply field for older clients.
     open: Option<bool>,
     choice: Option<u32>,
     notice: Option<&'static str>,
 }
 
-/// Read (0), enable/disable opening (1/2), or select inherited/WinUI/GPUI (3/4/5).
+/// Read (0) or enable/disable opening (1/2). The old choice operations (3–5) are retired.
 ///
 /// # Safety
 /// The caller must provide an exclusive writable buffer of capacity bytes.
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn cyberspine_tray_window_settings_v1(
                     .err()
                     .map(|error| match error.kind() {
                         ErrorKind::NotConnected => "托盘未运行或版本较旧，无法保存。",
-                        ErrorKind::NotFound => "找不到旧版界面，无法切换。",
+                        ErrorKind::InvalidInput => "这项设置已取消，请打开 CyberSpine 的设置页。",
                         _ => "无法保存托盘设置，请重试。",
                     })
             };
@@ -62,9 +62,9 @@ pub unsafe extern "C" fn cyberspine_tray_window_settings_v1(
                 version: 1,
                 reading: cyberspine_tray_status_window_v1(),
                 configurable: cyberspine_tray::settings_event().is_some(),
-                gpui_available: cyberspine_tray::gpui_available(),
+                gpui_available: false,
                 open: settings.map(|settings| settings.open),
-                choice: settings.map(|settings| settings.choice),
+                choice: settings.map(|settings| settings.choice.min(1)),
                 notice,
             })
         })

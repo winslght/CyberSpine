@@ -1,5 +1,4 @@
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
 
 namespace CyberSpine.WinUI;
 
@@ -13,50 +12,38 @@ public sealed partial class SettingsPage
     {
         trayWindow = result;
         var reply = result?.Data;
-        var canChange = reply is { Configurable: true, Open: not null, Choice: >= 0 and <= 2 };
+        var canChange = reply is { Configurable: true, Open: not null };
         renderingTray = true;
-        TrayOpenToggle.Visibility = TrayWindowChoice.Visibility =
-            canChange ? Visibility.Visible : Visibility.Collapsed;
-        TrayOpenToggle.IsEnabled = TrayWindowChoice.IsEnabled = canChange && !writing;
+        TrayOpenToggle.Visibility = canChange ? Visibility.Visible : Visibility.Collapsed;
+        TrayOpenToggle.IsEnabled = canChange && !writing;
         TrayOpenToggle.IsOn = reply?.Open == true;
-        TrayOldWindowChoice.IsEnabled = reply?.GpuiAvailable == true;
-        TrayWindowChoice.SelectedIndex = reply?.Choice ?? -1;
         renderingTray = false;
 
         SetText(TrayWindowStatus, reply?.Reading switch
         {
-            TrayWindowReading.DefaultGpui or TrayWindowReading.InvalidSettingGpui
-                => "托盘沿用旧版界面（GPUI）。",
-            TrayWindowReading.DefaultGpuiMissing or TrayWindowReading.InvalidSettingGpuiMissing
-                => "托盘沿用旧版界面（GPUI），但找不到程序或无法访问。",
-            TrayWindowReading.ExplicitWinUiMissing => "找不到新版界面（WinUI）或无法访问。",
-            TrayWindowReading.DefaultWinUi => "托盘默认打开新版界面（WinUI）。",
-            TrayWindowReading.ExplicitWinUi => "托盘按选择打开新版界面（WinUI）。",
-            TrayWindowReading.InvalidSettingWinUi
-                => "原设置无法识别，托盘会打开新版界面（WinUI）。",
-            TrayWindowReading.ExplicitGpui => "托盘按选择打开旧版界面（GPUI）。",
-            TrayWindowReading.ExplicitGpuiMissing
-                => "托盘选了旧版界面（GPUI），但找不到程序或无法访问。",
-            TrayWindowReading.ExplicitGpuiFailed => "上次打开旧版界面（GPUI）失败，可以从托盘重试。",
-            TrayWindowReading.WinUiMissingUseGpui
-                => "找不到新版界面或无法访问，托盘会打开旧版界面（GPUI）。",
-            TrayWindowReading.WinUiFailedUseGpui
-                => "上次新版界面启动失败或异常退出，托盘改用旧版（GPUI）。下次会再试新版。",
-            TrayWindowReading.WinUiMissingNoGpui
-                => "找不到新版界面或无法访问，旧版也打不开。",
-            TrayWindowReading.WinUiFailedNoGpui
-                => "上次新版界面启动失败或异常退出，旧版也打不开。下次会再试新版。",
+            TrayWindowReading.DefaultWinUi or TrayWindowReading.ExplicitWinUi
+                or TrayWindowReading.InvalidSettingWinUi => "可以从托盘菜单或双击托盘图标打开窗口。",
+            TrayWindowReading.WinUiUnavailable or TrayWindowReading.ExplicitWinUiMissing
+                => "窗口程序缺失或无法读取。请把 CyberSpine 的压缩包完整解压后再打开。",
+            TrayWindowReading.WinUiFailed
+                => "上次打开失败或窗口意外关闭。请从托盘重试，查看具体提示。",
             TrayWindowReading.OpeningDisabled
-                => "已关闭从托盘打开窗口。要重新开启，请直接打开 CyberSpine，进入设置。",
-            TrayWindowReading.SettingsUnreadable => "托盘读不到设置，暂时无法打开窗口。",
+                => "已关闭从托盘打开窗口。可以在这里重新开启。",
+            TrayWindowReading.SettingsUnreadable
+                => "托盘读不到设置。请重启 CyberSpine 后再试。",
+            TrayWindowReading.DefaultGpui or TrayWindowReading.InvalidSettingGpui
+                or TrayWindowReading.DefaultGpuiMissing or TrayWindowReading.InvalidSettingGpuiMissing
+                or TrayWindowReading.ExplicitGpui or TrayWindowReading.ExplicitGpuiMissing
+                or TrayWindowReading.ExplicitGpuiFailed or TrayWindowReading.WinUiMissingUseGpui
+                or TrayWindowReading.WinUiFailedUseGpui
+                => "托盘还在运行旧版本。请退出托盘，再从当前文件夹打开 CyberSpine。",
             _ => "暂时读不到托盘状态。",
         });
-        SetNotice(TrayChoiceNotice, reply switch
+        SetNotice(TraySettingsNotice, reply switch
         {
             null => result?.Error,
             { Configurable: false } => "托盘未运行或版本较旧，暂时无法在这里修改。",
-            { Open: null } or { Choice: null } => "读不到已保存的设置，请稍后再试。",
-            { GpuiAvailable: false } => "找不到旧版界面或无法访问，暂时不能选旧版。",
+            { Open: null } => "读不到已保存的设置，请稍后再试。",
             _ => null,
         });
         SetNotice(TraySaveNotice, traySaveNotice);
@@ -71,22 +58,6 @@ public sealed partial class SettingsPage
             ? TrayWindowOperation.EnableOpening : TrayWindowOperation.DisableOpening);
     }
 
-    private async void TrayChoiceChanged(object sender, SelectionChangedEventArgs args)
-    {
-        if (renderingTray || trayWindow?.Data?.Choice == TrayWindowChoice.SelectedIndex)
-            return;
-
-        var operation = TrayWindowChoice.SelectedIndex switch
-        {
-            0 => TrayWindowOperation.UseOriginalSetting,
-            1 => TrayWindowOperation.PreferWinUi,
-            2 => TrayWindowOperation.UseGpui,
-            _ => TrayWindowOperation.Read,
-        };
-        if (operation != TrayWindowOperation.Read)
-            await SaveTrayWindowAsync(operation);
-    }
-
     private async Task SaveTrayWindowAsync(TrayWindowOperation operation)
     {
         if (!active || writing || trayWindow?.Data?.Configurable != true)
@@ -97,7 +68,7 @@ public sealed partial class SettingsPage
         }
 
         writing = true;
-        TrayOpenToggle.IsEnabled = TrayWindowChoice.IsEnabled = false;
+        TrayOpenToggle.IsEnabled = false;
         SetNotice(TraySaveNotice, "正在保存…");
         if (reading is { } pending)
         {
@@ -108,10 +79,9 @@ public sealed partial class SettingsPage
         var result = await Task.Run(() => ResidentClient.TrayWindow(operation));
         traySaveNotice = result.Data?.Notice ?? result.Error ?? (result.Data switch
         {
-            { Open: null } or { Choice: null } or null => "已保存，暂时读不到保存后的设置。",
+            { Open: null } or null => "已保存，暂时读不到保存后的设置。",
             _ when operation == TrayWindowOperation.DisableOpening => "已保存。托盘菜单和双击都不会打开窗口。",
-            _ when operation == TrayWindowOperation.EnableOpening => "已保存。可以从托盘打开窗口。",
-            _ => "已保存。关掉当前窗口后，下次从托盘打开时会采用新设置。",
+            _ => "已保存。已允许从托盘打开窗口。",
         });
         writing = false;
         if (active)

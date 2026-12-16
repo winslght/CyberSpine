@@ -36,7 +36,8 @@ use windows_sys::{
 use crate::{
     MenuEntry, open_status_window_entry,
     status_window::{
-        StatusWindow, StatusWindowReading, WindowPreference, WindowSettings, launch_command,
+        StatusWindowReading, WINDOW_EXECUTABLE, WindowFailure, WindowPreference, WindowSettings,
+        launch_command, window_image,
     },
 };
 
@@ -46,10 +47,8 @@ pub(super) struct WindowLauncher {
     inherited_preference: WindowPreference,
     preference: WindowPreference,
     winui: PathBuf,
-    gpui: PathBuf,
-    child: Option<(StatusWindow, WindowPreference, Child)>,
-    winui_failed: bool,
-    gpui_failure: Option<&'static str>,
+    child: Option<Child>,
+    failure: Option<WindowFailure>,
 }
 
 impl WindowLauncher {
@@ -57,11 +56,9 @@ impl WindowLauncher {
         let mut launcher = Self {
             inherited_preference: preference,
             preference,
-            winui: StatusWindow::WinUi.sibling_of(tray),
-            gpui: StatusWindow::Gpui.sibling_of(tray),
+            winui: window_image(tray),
             child: None,
-            winui_failed: false,
-            gpui_failure: None,
+            failure: None,
         };
         launcher.refresh_settings();
         launcher
@@ -74,137 +71,97 @@ impl WindowLauncher {
         let preference = self.inherited_preference.with_settings(settings);
         if self.preference != preference {
             self.preference = preference;
-            self.winui_failed = false;
-            self.gpui_failure = None;
+            self.failure = None;
         }
     }
 
-    pub(super) fn gpui_available(&self) -> bool {
-        self.gpui.is_file()
-    }
-
-    pub(super) fn status(&self) -> (StatusWindowReading, MenuEntry) {
+    pub(super) fn status(&self) -> (StatusWindowReading, MenuEntry, Option<WindowFailure>) {
         use StatusWindowReading::*;
 
-        let (winui, gpui) = (self.winui.is_file(), self.gpui_available());
-        let reading =
-            self.preference
-                .resolve(winui, gpui, self.winui_failed, self.gpui_failure.is_some());
-        // A failed launch can be retried as long as a candidate is present.
-        let retryable = self
-            .preference
-            .resolve(winui, gpui, false, false)
-            .target()
-            .is_some();
-        let mut entry = open_status_window_entry(retryable);
-        entry.label = match reading {
-            WinUiMissingUseGpui => "打开旧界面（找不到新版界面程序）",
-            WinUiFailedUseGpui => "打开状态窗口（上次改用旧界面）",
-            WinUiMissingNoGpui => "无法打开界面（新版程序缺失，旧界面也打不开）",
-            WinUiFailedNoGpui => "重试打开状态窗口（两套界面都打不开）",
-            ExplicitGpuiFailed => self.gpui_failure.unwrap_or(entry.label),
-            OpeningDisabled => "已关闭从托盘打开状态窗口",
-            SettingsUnreadable => "无法读取托盘窗口设置",
-            _ => entry.label,
+        let allowed = self.preference.allows_opening();
+        let failure = if allowed {
+            self.failure.or_else(|| {
+                check_window_image(&self.winui)
+                    .err()
+                    .map(|error| image_failure(&error))
+            })
+        } else {
+            None
         };
-        (reading, entry)
+        let reading = self.preference.reading(failure);
+        let mut entry = open_status_window_entry(allowed);
+        entry.label = match reading {
+            OpeningDisabled => "已关闭从托盘打开窗口",
+            SettingsUnreadable => "读不到托盘设置，请重启 CyberSpine",
+            _ => failure.map_or(entry.label, WindowFailure::menu_label),
+        };
+        (reading, entry, failure)
     }
 
     pub(super) fn child(&self) -> Option<&Child> {
-        self.child.as_ref().map(|(_, _, child)| child)
+        self.child.as_ref()
     }
 
     pub(super) fn open_requested(&mut self, job: &ProcessJob, log: &File) -> bool {
-        if self.child.is_some()
-            || matches!(
-                self.preference,
-                WindowPreference::Disabled | WindowPreference::Unreadable
-            )
-        {
+        if self.child.is_some() || !self.preference.allows_opening() {
             return false;
         }
-        self.winui_failed = false;
-        self.gpui_failure = None;
-        self.open_selected(job, log);
+        self.failure = None;
+        let result = check_window_image(&self.winui)
+            .map_err(|error| (image_failure(&error), error))
+            .and_then(|()| {
+                diagnostics::record(
+                    log,
+                    format_args!("Opening status window: {WINDOW_EXECUTABLE}"),
+                );
+                open(&self.winui, job).map_err(|error| (WindowFailure::Start, error))
+            });
+        match result {
+            Ok(child) => self.child = child,
+            Err((failure, error)) => {
+                diagnostics::record(
+                    log,
+                    format_args!(
+                        "Cannot open sibling {WINDOW_EXECUTABLE} ({}, OS error {:?})",
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                self.failure = Some(failure);
+            }
+        }
         true
     }
 
-    pub(super) fn child_exited(&mut self, job: &ProcessJob, log: &File) -> bool {
-        let (window, selected_preference, mut child) =
-            self.child.take().expect("waited status window");
+    pub(super) fn child_exited(&mut self, log: &File) -> bool {
+        let mut child = self.child.take().expect("waited status window");
         let code = child.wait().ok().and_then(|status| status.code());
         if code == Some(0) {
             return false;
         }
         diagnostics::record(
             log,
-            format_args!("Status window stopped: {} ({code:?})", window.executable()),
+            format_args!("Status window stopped: {WINDOW_EXECUTABLE} ({code:?})"),
         );
-        // A preference change applies to the next click. Do not start a fallback
-        // when the failed child belongs to an older choice or opening is disabled.
-        if selected_preference != self.preference {
-            return false;
-        }
-        match window {
-            StatusWindow::WinUi => {
-                self.winui_failed = true;
-                self.open_selected(job, log);
-            }
-            StatusWindow::Gpui => {
-                self.gpui_failure = Some(match code {
-                    Some(20) => "重试打开状态窗口（窗口创建失败）",
-                    Some(21) => "重试打开状态窗口（状态读取线程启动失败）",
-                    _ => "重试打开状态窗口（进程异常退出）",
-                });
-            }
+        if self.preference.allows_opening() {
+            self.failure = Some(WindowFailure::Exited);
         }
         true
     }
+}
 
-    fn open_selected(&mut self, job: &ProcessJob, log: &File) {
-        if let Some(window) = self.status().0.target()
-            && !self.try_open(window, job, log)
-            && window == StatusWindow::WinUi
-            // Reuse the same decision for the fallback and the settings reading.
-            && let Some(fallback) = self.status().0.target()
-        {
-            self.try_open(fallback, job, log);
-        }
+fn check_window_image(image: &Path) -> io::Result<()> {
+    if !image.metadata()?.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
     }
+    Ok(())
+}
 
-    fn try_open(&mut self, window: StatusWindow, job: &ProcessJob, log: &File) -> bool {
-        let image = match window {
-            StatusWindow::WinUi => &self.winui,
-            StatusWindow::Gpui => &self.gpui,
-        };
-        diagnostics::record(
-            log,
-            format_args!("Opening status window: {}", window.executable()),
-        );
-        match open(image, job) {
-            Ok(child) => {
-                self.child = child.map(|child| (window, self.preference, child));
-                true
-            }
-            Err(error) => {
-                diagnostics::record(
-                    log,
-                    format_args!(
-                        "Cannot open sibling {} ({}, OS error {:?})",
-                        window.executable(),
-                        error.kind(),
-                        error.raw_os_error()
-                    ),
-                );
-                match window {
-                    StatusWindow::WinUi => self.winui_failed = true,
-                    StatusWindow::Gpui => {
-                        self.gpui_failure = Some("重试打开状态窗口（无法启动旧界面）")
-                    }
-                }
-                false
-            }
-        }
+fn image_failure(error: &io::Error) -> WindowFailure {
+    if error.kind() == io::ErrorKind::NotFound {
+        WindowFailure::Missing
+    } else {
+        WindowFailure::Unreadable
     }
 }
 

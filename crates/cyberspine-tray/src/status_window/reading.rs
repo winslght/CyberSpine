@@ -22,7 +22,6 @@ use windows_sys::Win32::{
 use super::StatusWindowReading;
 
 const SETTINGS_CHANGED: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.SettingsChanged");
-const GPUI_AVAILABLE: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.GpuiAvailable");
 
 const EVENTS: [(StatusWindowReading, PCWSTR); 17] = {
     use StatusWindowReading::*;
@@ -76,11 +75,11 @@ const EVENTS: [(StatusWindowReading, PCWSTR); 17] = {
             w!(r"Local\CyberSpine.TrayWindow.v1.WinUiFailedUseGpui"),
         ),
         (
-            WinUiMissingNoGpui,
+            WinUiUnavailable,
             w!(r"Local\CyberSpine.TrayWindow.v1.WinUiMissingNoGpui"),
         ),
         (
-            WinUiFailedNoGpui,
+            WinUiFailed,
             w!(r"Local\CyberSpine.TrayWindow.v1.WinUiFailedNoGpui"),
         ),
         (
@@ -119,10 +118,6 @@ pub(crate) fn create_settings_event() -> io::Result<OwnedHandle> {
     }
     // SAFETY: transfer ownership of a successful create exactly once.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-}
-
-pub fn gpui_available() -> bool {
-    is_published(GPUI_AVAILABLE).unwrap_or(false)
 }
 
 /// Read the single tray's published choice in this Windows session.
@@ -166,11 +161,6 @@ impl PublishedStatus {
     pub(crate) fn new(state: StatusWindowReading) -> io::Result<Self> {
         let name = EVENTS.iter().find(|(value, _)| *value == state).unwrap().1;
         Self::create(name)
-    }
-
-    #[cfg(feature = "native-tray")]
-    pub(crate) fn gpui_available() -> io::Result<Self> {
-        Self::create(GPUI_AVAILABLE)
     }
 
     fn create(name: PCWSTR) -> io::Result<Self> {

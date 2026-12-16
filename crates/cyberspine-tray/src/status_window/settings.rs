@@ -10,7 +10,7 @@ use windows_sys::{
     core::{PCWSTR, w},
 };
 
-use super::reading::{gpui_available, settings_event, signal_settings_changed};
+use super::reading::{settings_event, signal_settings_changed};
 
 const KEY: PCWSTR = w!(r"Software\CyberSpine\Tray");
 const OPEN: PCWSTR = w!("OpenStatusWindow");
@@ -19,7 +19,7 @@ const CHOICE: PCWSTR = w!("StatusWindowChoice");
 #[derive(Clone, Copy)]
 pub struct WindowSettings {
     pub open: bool,
-    // 0 keeps the tray's startup environment choice; 1 and 2 override it.
+    // 0 uses the environment setting. Both saved choices (1 and 2) open WinUI.
     pub choice: u32,
 }
 
@@ -38,22 +38,18 @@ impl WindowSettings {
 }
 
 pub fn update_window_settings(operation: u32) -> io::Result<()> {
-    let event = settings_event().ok_or(io::ErrorKind::NotConnected)?;
-    let (name, value) = match operation {
-        1 => (OPEN, 1u32),
-        2 => (OPEN, 0),
-        3 => (CHOICE, 0),
-        4 => (CHOICE, 1),
-        5 if gpui_available() => (CHOICE, 2),
-        5 => return Err(io::ErrorKind::NotFound.into()),
+    let value = match operation {
+        1 => 1u32,
+        2 => 0,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
+    let event = settings_event().ok_or(io::ErrorKind::NotConnected)?;
     // SAFETY: the names are NUL-terminated and value is a DWORD of the stated size.
     check(unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             KEY,
-            name,
+            OPEN,
             REG_DWORD,
             (&raw const value).cast(),
             size_of::<u32>() as u32,

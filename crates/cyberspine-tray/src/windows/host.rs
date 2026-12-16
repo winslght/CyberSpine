@@ -112,7 +112,7 @@ pub(super) fn run(
     let initial = initial_read.view_at(now);
     let (control_label, request) = initial_read.control_entry(now);
     let displayed_request = Arc::new(Mutex::new(request));
-    let (mut window_reading, open) = window.status();
+    let (mut window_reading, open, _) = window.status();
     let [_, _, quit] = initial.entries(open.enabled());
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
@@ -160,10 +160,6 @@ pub(super) fn run(
         format_args!("Tray window preference: {preference:?}; choice: {window_reading:?}"),
     );
     let mut published_window = publish_window(window_reading, true);
-    let mut published_gpui = window
-        .gpui_available()
-        .then(PublishedStatus::gpui_available)
-        .and_then(std::result::Result::ok);
     let window_settings = create_settings_event()
         .inspect_err(|error| {
             diagnostics::record(
@@ -453,7 +449,7 @@ pub(super) fn run(
             if update_window {
                 window.refresh_settings();
             }
-            let window_failed = ui_exited && window.child_exited(&job, &log);
+            let window_failed = ui_exited && window.child_exited(&log);
             let next_autostart = if status_refreshed {
                 AutostartMenu::read(&registration, Some(autostart))
             } else if wake == WAIT_OBJECT_0 + 4
@@ -475,12 +471,7 @@ pub(super) fn run(
             }
             let open_attempted = opening && window.open_requested(&job, &log);
             if update_window {
-                match (window.gpui_available(), published_gpui.is_some()) {
-                    (true, false) => published_gpui = PublishedStatus::gpui_available().ok(),
-                    (false, true) => published_gpui = None,
-                    _ => {}
-                }
-                let (reading, entry) = window.status();
+                let (reading, entry, failure) = window.status();
                 if entry != shown_open {
                     open_item.set_text(entry.label);
                     open_item.set_enabled(entry.enabled());
@@ -495,10 +486,12 @@ pub(super) fn run(
                 if published_window.is_none() {
                     published_window = publish_window(reading, changed);
                 }
-                if (open_attempted || window_failed) && reading.target().is_none() {
+                if (open_attempted || window_failed)
+                    && let Some(failure) = failure
+                {
                     diagnostics::show_window_error(&format!(
-                        "{}。\n日志 %LOCALAPPDATA%\\CyberSpine\\logs\\tray.log",
-                        entry.label
+                        "{}\n日志：%LOCALAPPDATA%\\CyberSpine\\logs\\tray.log",
+                        failure.message()
                     ));
                 }
             }
