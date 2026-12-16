@@ -39,7 +39,7 @@ public sealed partial class MainWindow
                 Connection.Title = "后台未连接";
                 Connection.Message = "客户端会自动重连。";
                 Connection.Severity = InfoBarSeverity.Warning;
-                RenderOverviewCards(null, false);
+                RenderOverviewCards(null);
                 RenderJudgements(null, []);
                 RenderReviews(null, null);
             }
@@ -71,28 +71,32 @@ public sealed partial class MainWindow
             ? live.Foreground : null;
         var sensors = live is { Recording: "running" } && remaining > 0 ? live.Sensors : null;
 
-        CurrentApp.Text = foreground?.App ?? (live switch
-        {
-            _ when liveConnected == false => "后台未连接",
-            { Recording: "pausing" } => "正在暂停",
-            { Recording: "paused" } => "记录已暂停",
-            _ when foregroundState == "not_installed" => "前台记录未安装",
-            _ when foregroundState == "installed_disabled" => "前台记录已关闭",
-            { Recording: "running" } when foregroundState == "installed_enabled" => "暂未读到前台应用",
-            _ => "读不到前台记录状态",
-        });
-        CurrentDetail.Text = foreground is null ? "" :
-            $"已记录 {Duration(foreground.DurationMs)} · 自 {Time(foreground.StartedMs)} 起 · 观测于 {Time(foreground.ObservedMs)}（北京时间）";
+        CurrentApp.Text = foreground is not null
+            ? $"{foreground.App} · 已记录 {ActivityDuration(foreground.DurationMs)}"
+            : live switch
+            {
+                _ when liveConnected == false => "后台未连接",
+                { Recording: "pausing" } => "正在暂停记录",
+                { Recording: "paused" } => "记录已暂停",
+                _ when foregroundState == "not_installed" => "还没安装记录前台应用的插件",
+                _ when foregroundState == "installed_disabled" => "前台应用记录已关闭",
+                { Recording: "running" } when foregroundState == "installed_enabled" => "还没读到当前使用的应用",
+                _ => "读不到前台应用的记录状态",
+            };
+        CurrentDetail.Text = foreground is null
+            ? CurrentApp.Text
+            : $"从 {ActivityTime(foreground.StartedMs, includeDate: true)} 开始，最后记录于 {ActivityTime(foreground.ObservedMs, includeDate: true)}（北京时间）。";
+        UpdateOverviewActivityNotice();
 
         SensorNote.Text = live switch
         {
-            { Recording: "pausing" } => "正在暂停，暂无新观测。",
-            { Recording: "paused" } => "记录已暂停，暂无新观测。",
+            { Recording: "pausing" } => "正在暂停，暂时不会添加新记录。",
+            { Recording: "paused" } => "记录已暂停，暂时不会添加新记录。",
             { Recording: "running" } => WifiStatus(live.SensorSwitches?.Wifi, sensors?.WifiConnected),
             _ => "",
         };
         SensorSwitches.Text = live is null ? "" :
-            $"前台 {PluginStateText(foregroundState)} · 窗口摘要 {PluginStateText(windowState)}" +
+            $"前台 {PluginStateText(foregroundState)} · 窗口记录 {PluginStateText(windowState)}" +
             $" · 空闲 {SwitchText(live.SensorSwitches?.Idle)} · Wi-Fi {SwitchText(live.SensorSwitches?.Wifi)}" +
             $" · 电源 {SwitchText(live.SensorSwitches?.Power)}";
 
@@ -117,7 +121,7 @@ public sealed partial class MainWindow
 
     internal static string WifiStatus(bool? enabled, bool? connected) => (enabled, connected) switch
     {
-        (false, _) => "Wi-Fi 感知未开启。",
+        (false, _) => "Wi-Fi 状态记录已关闭。",
         (true, true) => "Wi-Fi 已连接。",
         (true, false) => "Wi-Fi 未连接。",
         _ => "暂未读到 Wi-Fi 连接状态。",

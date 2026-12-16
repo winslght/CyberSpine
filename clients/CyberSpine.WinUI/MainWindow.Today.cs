@@ -166,8 +166,8 @@ public sealed partial class MainWindow
             $"{ActivityTime(item.StartMs)} – {ActivityTime(item.StartMs + (long)item.DurationMs)}",
             ActivityDuration(item.DurationMs));
 
-    private static string ActivityTime(long milliseconds) =>
-        $"{Time(milliseconds)}.{milliseconds % 1000:000}";
+    private static string ActivityTime(long milliseconds, bool includeDate = false) =>
+        $"{Time(milliseconds, includeDate)}.{milliseconds % 1000:000}";
 
     private static string ActivityDuration(ulong milliseconds)
     {

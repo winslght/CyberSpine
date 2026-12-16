@@ -225,7 +225,7 @@ public sealed partial class MainWindow : Window
             Connection.Message = message;
         Connection.Severity = connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
 
-        RenderOverviewCards(data?.OverviewCards, data?.Rules is { Length: > 0 });
+        RenderOverviewCards(data);
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
         RenderReviews(data?.Reviews, data?.Receipts);
@@ -579,22 +579,6 @@ public sealed partial class MainWindow : Window
     private void DialogueInputTextChanged(object sender, TextChangedEventArgs args) =>
         UpdateDialogueControls();
 
-    private void RenderOverviewCards(OverviewCards? cards, bool hasRules)
-    {
-        const string unavailable = "暂时读不到后台记录。";
-        SituationLine.Text = cards?.Situation.Text ?? unavailable;
-        DraftLine.Text = cards?.Draft.Text ?? unavailable;
-        WeeklyLine.Text = cards?.Weekly.Text ?? unavailable;
-        SituationRecords.Visibility = Show(hasRules);
-
-        var days = cards?.Days ?? [];
-        WeeklyDays.Text = string.Join("\n", days);
-        WeeklyBreakdown.Visibility = Show(days.Length > 0);
-    }
-
-    private void SituationRecordsClicked(object sender, RoutedEventArgs args) =>
-        Navigation.SelectedItem = JudgementNavItem;
-
     private void RenderJudgements(Judgement[]? judgements, Rule[] rules)
     {
         var rows = (judgements ?? []).Select(item => new DecisionRow(item.AtMs, "应用切换判断",
@@ -606,13 +590,11 @@ public sealed partial class MainWindow : Window
         {
             decisionRows = rows;
             Decisions.ItemsSource = rows;
-            LatestDecision.Content = rows.FirstOrDefault();
+            RenderLatestOverviewJudgement(rows.FirstOrDefault());
         }
         JudgementNotice.Text = judgements is null ? "应用切换判断暂不可用" :
             rows.Length == 0 ? "后台还没有提供判断记录" : "最近的判断 · 北京时间";
-        LatestEmpty.Text = rows.Length == 0 ? JudgementNotice.Text : "";
-        LatestEmpty.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        LatestDecision.Visibility = rows.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateLatestOverviewJudgementNotice(rows.Length, judgements is not null);
     }
 
     private void RenderReviews(PendingReview[]? reviews, WorkspaceReceipt[]? receipts)
