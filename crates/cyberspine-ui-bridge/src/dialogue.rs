@@ -188,7 +188,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dialogue_bridge_keeps_legacy_source_unknown() {
+    fn dialogue_bridge_defaults_fields_for_legacy_residents() {
         let state = serde_json::from_value(serde_json::json!({
             "preference": "codex",
             "active_backend": "codex",
@@ -204,29 +204,38 @@ mod tests {
         assert_eq!(json["version"], 1);
         assert_eq!(json["connected"], true);
         assert_eq!(json["state"]["codex_ready"], true);
-        assert!(json["state"]["codex_source"].is_null());
+        assert_eq!(json["state"]["codex_source"], "none");
         assert!(json["state"]["codex_version"].is_null());
+        assert!(json["state"].get("codex_status").is_none());
+        assert!(json["state"].get("codex_quota").is_none());
     }
 
     #[test]
-    fn dialogue_bridge_keeps_resident_transcript_order() {
+    fn dialogue_bridge_keeps_resident_events_and_transcript_order() {
         let messages = serde_json::json!([
             {"id": 3, "at_ms": 100, "role": "user", "text": "今天用了什么？",
              "backend": "codex", "context_used": false},
             {"id": 4, "at_ms": 101, "role": "system_notice", "text": "这轮查了今天的应用活动。",
              "backend": "codex", "context_used": false},
-            {"id": 5, "at_ms": 101, "role": "assistant", "text": "这是你的活动记录。",
-             "backend": "codex", "context_used": true}
+            {"id": 5, "at_ms": 102, "role": "system_notice", "kind": "codex_process",
+             "text": "正在做：核对活动。", "backend": "codex", "context_used": false},
+            {"id": 6, "at_ms": 103, "role": "system_notice", "kind": "codex_error",
+             "text": "当前网络似乎连不上。", "backend": "codex", "context_used": false}
         ]);
-        let state = DialogueState {
-            messages: serde_json::from_value(messages.clone()).expect("legacy messages are valid"),
-            ..DialogueState::default()
-        };
+        let mut wire_state = serde_json::to_value(DialogueState::default()).unwrap();
+        wire_state["messages"] = messages;
+        wire_state["codex_status"] = serde_json::json!("active");
+        wire_state["codex_quota"] = serde_json::json!({
+            "primary": {"remaining_percent": 22, "duration_minutes": 300, "resets_at_unix_seconds": 1765800000i64},
+            "secondary": null
+        });
+        let state: DialogueState = serde_json::from_value(wire_state.clone()).unwrap();
+        assert!(state.bounded());
         let reply = dialogue_reply(None, || Some(state), |_| None, |_| None, || None, |_| None);
         let json = serde_json::to_value(reply).unwrap();
         assert_eq!(json["version"], 1);
         assert_eq!(json["connected"], true);
-        assert_eq!(json["state"]["messages"], messages);
+        assert_eq!(json["state"], wire_state);
     }
 
     #[test]

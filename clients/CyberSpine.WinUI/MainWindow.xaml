@@ -145,6 +145,8 @@
                         <StackPanel x:Name="DialogueCodexStatus" Spacing="6" Visibility="Collapsed">
                             <TextBlock x:Name="DialogueCodexSourceText" Style="{StaticResource Muted}"
                                        TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                            <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
+                                       TextWrapping="Wrap" Visibility="Collapsed"/>
                             <Button x:Name="UseDeepSeekButton" Content="改用 DeepSeek"
                                     Click="UseDeepSeekClicked" Visibility="Collapsed"/>
                         </StackPanel>

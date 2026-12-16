@@ -44,6 +44,8 @@ pub enum ChatError {
     TooLarge,
     Timeout,
     Offline,
+    RateLimited,
+    UsageLimitExceeded,
     Unavailable,
     HttpStatus,
     ProviderRefusal(RefusalReason),

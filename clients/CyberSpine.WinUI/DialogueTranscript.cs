@@ -9,8 +9,24 @@ internal static class DialogueTranscript
     private const string OpenedPrefix = "已在资源管理器打开";
     private const string ConfirmationInstruction = "请到「待确认」批准。";
 
-    internal static string? Progress(bool busy, bool waitingForConfirmation) =>
-        !busy ? null : waitingForConfirmation ? "等你确认…" : "正在想…";
+    internal static string? Progress(DialogueState state, bool waitingForConfirmation)
+    {
+        if (waitingForConfirmation)
+            return "等你确认…";
+        if (state.Preference != "codex")
+            return state.Busy ? "正在想…" : null;
+
+        return state.CodexStatus switch
+        {
+            "active" => "Codex 正在处理…",
+            "waiting_on_approval" => "Codex 在等批准…",
+            "waiting_on_user_input" => "Codex 在等输入…",
+            "idle" => state.Busy ? "等 Codex 回报状态…" : "Codex 空闲",
+            "unavailable" => "Codex 对话暂不可用",
+            "disconnected" => "Codex 已断开，再发消息会重新连接",
+            _ => state.Busy ? "等 Codex 回报状态…" : null,
+        };
+    }
 
     internal static DialogueMessageRow[] Rows(DialogueState state, out bool waitingForConfirmation)
     {
@@ -23,6 +39,12 @@ internal static class DialogueTranscript
             {
                 switch (message.Kind)
                 {
+                    case "codex_process" when !string.IsNullOrWhiteSpace(message.Text):
+                        rows.Add(ProcessRow(message, message.Text));
+                        break;
+                    case "codex_error" when !string.IsNullOrWhiteSpace(message.Text):
+                        rows.Add(new(message.Id, message.AtMs, message.Role, message.Text, message.Backend));
+                        break;
                     case "tool_proposed" when !string.IsNullOrWhiteSpace(message.Text):
                         pendingProposalRow = rows.Count;
                         var proposalText = message.Text.EndsWith(ConfirmationInstruction, StringComparison.Ordinal)

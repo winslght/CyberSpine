@@ -207,8 +207,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             dialogueRefreshing = false;
-            if (!closing.IsCancellationRequested && dialogueBusy)
-                dialogueTimer.Start();
+            ScheduleDialogueRead();
         }
     }
 
@@ -281,7 +280,7 @@ public sealed partial class MainWindow : Window
         if (state is null)
         {
             dialogueBusy = false;
-            dialogueTimer.Stop();
+            ScheduleDialogueRead();
             SetDialogueProgress(null);
             DialogueBackendInfo.Text = "发往哪里：暂时无法确认";
             DialoguePreview.IsExpanded = false;
@@ -317,7 +316,7 @@ public sealed partial class MainWindow : Window
             DialogueMessages.ItemsSource = rows;
         }
         DialogueEmptyState.Visibility = Show(rows.Length == 0);
-        var progressChanged = SetDialogueProgress(DialogueTranscript.Progress(state.Busy, waitingForConfirmation));
+        var progressChanged = SetDialogueProgress(DialogueTranscript.Progress(state, waitingForConfirmation));
         if ((rows.Length > 0 && rows[^1] != previousLastRow) || (state.Busy && progressChanged))
         {
             DispatcherQueue.TryEnqueue(() =>
@@ -331,15 +330,7 @@ public sealed partial class MainWindow : Window
         }
 
         dialogueBusy = state.Busy;
-        if (dialogueBusy)
-        {
-            if (!dialogueTimer.IsRunning)
-                dialogueTimer.Start();
-        }
-        else
-        {
-            dialogueTimer.Stop();
-        }
+        ScheduleDialogueRead();
 
         var notice = (needsDeepSeekKey ? state.StatusNotice : null)
             ?? localDialogueError ?? reply?.Notice ?? state.StatusNotice;
@@ -347,6 +338,17 @@ public sealed partial class MainWindow : Window
         ShowDialogueNotice(notice);
 
         UpdateDialogueControls();
+    }
+
+    private void ScheduleDialogueRead()
+    {
+        dialogueTimer.Stop();
+        if (closing.IsCancellationRequested || DialoguePage.Visibility != Visibility.Visible)
+            return;
+        if (!dialogueBusy && dialogueConnected && BackendSelector.SelectedItem is not DialogueBackendOption { Value: "codex" })
+            return;
+        dialogueTimer.Interval = TimeSpan.FromMilliseconds(dialogueBusy ? 350 : 1500);
+        dialogueTimer.Start();
     }
 
     private bool SetDialogueProgress(string? text)
@@ -368,8 +370,28 @@ public sealed partial class MainWindow : Window
         var sourceText = state?.CodexSourceText ?? DialogueState.UnknownCodexSource;
         if (DialogueCodexSourceText.Text != sourceText)
             DialogueCodexSourceText.Text = sourceText;
+        var windows = new[] { state?.CodexQuota?.Primary, state?.CodexQuota?.Secondary };
+        var quotaText = string.Join("；", windows.Select((window, index) =>
+            window is null ? null : FormatCodexQuota(window, index)).OfType<string>());
+        if (DialogueCodexQuotaText.Text != quotaText)
+            DialogueCodexQuotaText.Text = quotaText;
+        DialogueCodexQuotaText.Visibility = Show(quotaText.Length != 0);
         UseDeepSeekButton.Visibility = Show(state is not null
             && (state.CodexSource == "none" || !string.IsNullOrWhiteSpace(notice)));
+    }
+
+    private static string FormatCodexQuota(CodexQuotaWindow window, int index)
+    {
+        var label = window.DurationMinutes switch
+        {
+            long minutes when minutes > 0 && minutes % 1440 == 0 => $"{minutes / 1440} 天额度",
+            long minutes when minutes > 0 && minutes % 60 == 0 => $"{minutes / 60} 小时额度",
+            long minutes when minutes > 0 => $"{minutes} 分钟额度",
+            _ => index == 0 ? "主要额度" : "另一档额度",
+        };
+        var reset = window.ResetsAtUnixSeconds is long seconds && seconds is >= 0 and <= 253402271999
+            ? $"（{Time(seconds * 1000, includeDate: true)} 重置）" : "";
+        return $"{label}剩 {window.RemainingPercent}%{reset}";
     }
 
     private void ShowDialogueNotice(string? notice, string? progress = null)
@@ -665,6 +687,7 @@ public sealed partial class MainWindow : Window
         Heading.Text = (string)item.Content;
         var isDialogue = item.Tag is "dialogue";
         DialoguePage.Visibility = Show(isDialogue);
+        ScheduleDialogueRead();
         Scroll.Visibility = Show(!isDialogue);
         HomePage.Visibility = Show(item.Tag is "home");
         HistoryPage.Visibility = Show(item.Tag is "history");
@@ -692,6 +715,8 @@ public sealed partial class MainWindow : Window
         if (!isDialogue)
             Scroll.ChangeView(null, 0, null, true);
         await Settings.SetActiveAsync(showSettings);
+        if (isDialogue)
+            await RefreshDialogueAsync();
         if (item.Tag is "history" && HistoryPage.Visibility == Visibility.Visible)
             await ReadTodayAsync();
     }

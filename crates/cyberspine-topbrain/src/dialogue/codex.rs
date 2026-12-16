@@ -4,17 +4,20 @@ use super::{ChatError, MAX_CHAT_REPLY_BYTES, RefusalReason, validate_reply_text}
 use crate::{Cancellation, wire::valid_brief_model};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     env,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 
 mod discovery;
+mod events;
+use events::TurnProgress;
+pub use events::{Event, RateLimitWindow, RateLimits, ThreadStatus};
 mod session_temp;
 pub use discovery::Source;
 use discovery::{Candidate, child_command};
@@ -380,6 +383,9 @@ pub struct CodexSession {
     stdout_rx: Option<Receiver<io::Result<String>>>,
     thread_id: String,
     next_rpc_id: u64,
+    status: ThreadStatus,
+    rate_limits_request: Option<u64>,
+    rate_limits_requested: bool,
     healthy: bool,
     scratch: Option<SessionTemp>,
     source: Source,
@@ -595,6 +601,9 @@ impl CodexSession {
             stdout_rx: Some(stdout_rx),
             thread_id: String::new(),
             next_rpc_id: 1,
+            status: ThreadStatus::Unknown,
+            rate_limits_request: None,
+            rate_limits_requested: false,
             healthy: false,
             scratch,
             source: Source::Bundled,
@@ -679,6 +688,7 @@ impl CodexSession {
             .ok_or(ChatError::InvalidReply)?
             .to_owned();
         session.thread_id = thread_id;
+        session.status = ThreadStatus::from_wire(&thread_result["thread"]["status"]);
         session.healthy = true;
         Ok(session)
     }
@@ -710,9 +720,30 @@ impl CodexSession {
         read_record: &mut ReadRecord<'_>,
         open_workspace: &mut OpenRegisteredWorkspace<'_>,
     ) -> Result<String, ChatError> {
-        if !self.is_healthy() {
-            return Err(ChatError::Unavailable);
-        }
+        self.ask_turn_observed(
+            user_message,
+            timeout,
+            cancel,
+            on_attempt,
+            read_record,
+            open_workspace,
+            &mut |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_turn_observed(
+        &mut self,
+        user_message: &str,
+        timeout: Duration,
+        cancel: &Cancellation,
+        on_attempt: impl FnOnce() -> Result<(), ChatError>,
+        read_record: &mut ReadRecord<'_>,
+        open_workspace: &mut OpenRegisteredWorkspace<'_>,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<String, ChatError> {
+        self.poll_events(emit)?;
+        emit(Event::Status(self.status));
         if cancel.is_cancelled() {
             return Err(ChatError::Cancelled);
         }
@@ -720,8 +751,14 @@ impl CodexSession {
             return Err(ChatError::InvalidInput);
         }
         let mut deadline = Instant::now() + timeout;
-        let turn_rpc_id = self.alloc_id();
         on_attempt()?;
+        if !self.rate_limits_requested {
+            let id = self.alloc_id();
+            self.send_json(&json!({"id": id, "method": "account/rateLimits/read"}))?;
+            self.rate_limits_request = Some(id);
+            self.rate_limits_requested = true;
+        }
+        let turn_rpc_id = self.alloc_id();
         if let Err(err) = self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": turn_rpc_id,
@@ -747,12 +784,20 @@ impl CodexSession {
         let mut completed_item_text: Option<String> = None;
 
         let mut calls = TurnCalls::default();
+        let mut progress = TurnProgress::default();
+        let mut before_ack = VecDeque::new();
         loop {
-            let msg = match self.read_message(deadline, cancel) {
+            let message = if turn_id.is_some() && !before_ack.is_empty() {
+                Ok(before_ack.pop_front().expect("queued notification"))
+            } else {
+                self.read_message(deadline, cancel)
+            };
+            let msg = match message {
                 Ok(msg) => msg,
                 Err(err) => {
+                    emit_unacknowledged_errors(&before_ack, emit);
                     self.abort_turn(turn_id.as_deref());
-                    return Err(err);
+                    return Err(progress.terminal_error.unwrap_or(err));
                 }
             };
             if msg.get("id").and_then(Value::as_u64) == Some(turn_rpc_id)
@@ -760,16 +805,18 @@ impl CodexSession {
                 && turn_id.is_none()
             {
                 if msg.get("error").is_some() {
+                    emit_unacknowledged_errors(&before_ack, emit);
                     self.healthy = false;
                     return Err(map_rpc_error(&msg["error"]));
                 }
-                let id = msg["result"]["turn"]["id"]
+                let Some(id) = msg["result"]["turn"]["id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        self.healthy = false;
-                        ChatError::InvalidReply
-                    })?;
+                else {
+                    emit_unacknowledged_errors(&before_ack, emit);
+                    self.healthy = false;
+                    return Err(ChatError::InvalidReply);
+                };
                 turn_id = Some(id.to_owned());
                 continue;
             }
@@ -788,17 +835,136 @@ impl CodexSession {
                 }
                 continue;
             }
-            if let Some(id) = turn_id.as_deref()
-                && let Some(done) =
-                    self.handle_incoming(&msg, Some(id), &mut delta_buf, &mut completed_item_text)
-            {
-                let result = done.and_then(|text| validate_reply_text(&text));
-                if result.is_err() {
-                    self.healthy = false;
+            if self.observe_session_message(&msg, emit) {
+                if !self.healthy {
+                    emit_unacknowledged_errors(&before_ack, emit);
+                    return Err(progress.terminal_error.unwrap_or(ChatError::Unavailable));
                 }
-                return result;
+                continue;
+            }
+            let params = &msg["params"];
+            if params["threadId"].as_str() != Some(&self.thread_id) {
+                continue;
+            }
+            match turn_id.as_deref() {
+                Some(id) => {
+                    let method = msg["method"].as_str().unwrap_or_default();
+                    let incoming_turn = match method {
+                        "turn/completed" | "turn/started" => &params["turn"]["id"],
+                        _ => &params["turnId"],
+                    };
+                    if incoming_turn.as_str() != Some(id) {
+                        continue;
+                    }
+                    progress.observe(method, params, emit);
+                    if let Some(done) = Self::handle_turn_reply(
+                        method,
+                        params,
+                        &mut delta_buf,
+                        &mut completed_item_text,
+                    ) {
+                        let result = match progress.terminal_error {
+                            Some(error) => Err(error),
+                            None => done.and_then(|text| validate_reply_text(&text)),
+                        };
+                        if result.is_err() {
+                            self.healthy = false;
+                        }
+                        return result;
+                    }
+                }
+                // Some notifications can precede the turn/start response. Replay
+                // them only once the server has identified the accepted turn.
+                None if before_ack.len() < 64 => before_ack.push_back(msg),
+                None => {
+                    emit_unacknowledged_errors(&before_ack, emit);
+                    if msg["method"] == "error" {
+                        emit(events::error_event(params));
+                    }
+                    self.abort_turn(None);
+                    return Err(ChatError::InvalidReply);
+                }
             }
         }
+    }
+
+    /// Drain post-turn and account notifications even when the user hasn't sent
+    /// another message. Read to EOF before declaring the stream disconnected.
+    pub fn poll_events(&mut self, emit: &mut dyn FnMut(Event)) -> Result<(), ChatError> {
+        if !self.healthy {
+            return Err(ChatError::Unavailable);
+        }
+        for _ in 0..64 {
+            let frame = self
+                .stdout_rx
+                .as_ref()
+                .ok_or(ChatError::Unavailable)?
+                .try_recv();
+            let line = match frame {
+                Ok(Ok(line)) => line,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    self.healthy = false;
+                    return Err(ChatError::Unavailable);
+                }
+            };
+            let msg = self.parse_message(&line)?;
+            if msg.get("id").is_some() && msg.get("method").is_some() {
+                self.decline_server_request(&msg)?;
+            } else if !self.observe_session_message(&msg, emit)
+                && msg["method"] == "error"
+                && msg["params"]["threadId"].as_str() == Some(&self.thread_id)
+            {
+                emit(events::error_event(&msg["params"]));
+            }
+            if !self.healthy {
+                return Err(ChatError::Unavailable);
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_session_message(&mut self, msg: &Value, emit: &mut dyn FnMut(Event)) -> bool {
+        let params = &msg["params"];
+        match msg["method"].as_str() {
+            Some("account/rateLimits/updated") => {
+                if let Some(limits) = RateLimits::from_wire(&params["rateLimits"]) {
+                    // A live snapshot supersedes any request still in flight.
+                    self.rate_limits_request = None;
+                    emit(Event::RateLimits(limits));
+                }
+            }
+            Some("account/updated") => {
+                self.rate_limits_request = None;
+                self.rate_limits_requested = false;
+                emit(Event::RateLimits(RateLimits::default()));
+            }
+            Some("thread/status/changed")
+                if params["threadId"].as_str() == Some(&self.thread_id) =>
+            {
+                self.status = ThreadStatus::from_wire(&params["status"]);
+                emit(Event::Status(self.status));
+            }
+            Some("thread/closed") if params["threadId"].as_str() == Some(&self.thread_id) => {
+                self.healthy = false;
+            }
+            None if self.rate_limits_request.is_some()
+                && msg["id"].as_u64() == self.rate_limits_request =>
+            {
+                self.rate_limits_request = None;
+                let result = &msg["result"];
+                let snapshot = result["rateLimitsByLimitId"]
+                    .get("codex")
+                    .unwrap_or(&result["rateLimits"]);
+                if let Some(limits) = RateLimits::from_wire(snapshot) {
+                    emit(Event::RateLimits(limits));
+                } else {
+                    self.rate_limits_requested = false;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn answer_request(
@@ -912,10 +1078,7 @@ impl CodexSession {
                 .recv_timeout(remaining.min(POLL))
             {
                 Ok(Ok(line)) => {
-                    return serde_json::from_str(&line).map_err(|_| {
-                        self.healthy = false;
-                        ChatError::InvalidReply
-                    });
+                    return self.parse_message(&line);
                 }
                 Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                     self.healthy = false;
@@ -924,6 +1087,13 @@ impl CodexSession {
                 Err(RecvTimeoutError::Timeout) => continue,
             }
         }
+    }
+
+    fn parse_message(&mut self, line: &str) -> Result<Value, ChatError> {
+        serde_json::from_str(line).map_err(|_| {
+            self.healthy = false;
+            ChatError::InvalidReply
+        })
     }
 
     fn wait_response(
@@ -949,20 +1119,15 @@ impl CodexSession {
         }
     }
 
-    fn handle_incoming(
-        &mut self,
-        msg: &Value,
-        turn_id: Option<&str>,
+    fn handle_turn_reply(
+        method: &str,
+        params: &Value,
         delta_buf: &mut String,
         completed_item_text: &mut Option<String>,
     ) -> Option<Result<String, ChatError>> {
-        let method = msg.get("method").and_then(Value::as_str)?;
-        let params = &msg["params"];
         match method {
             "item/agentMessage/delta" => {
-                if params["threadId"].as_str() == Some(self.thread_id.as_str())
-                    && turn_id.is_none_or(|id| params["turnId"].as_str() == Some(id))
-                    && let Some(delta) = params["delta"].as_str()
+                if let Some(delta) = params["delta"].as_str()
                     && delta_buf.len().saturating_add(delta.len()) <= MAX_CHAT_REPLY_BYTES * 2
                 {
                     delta_buf.push_str(delta);
@@ -970,35 +1135,36 @@ impl CodexSession {
                 None
             }
             "item/completed" => {
-                if params["threadId"].as_str() == Some(self.thread_id.as_str())
-                    && turn_id.is_none_or(|id| params["turnId"].as_str() == Some(id))
-                    && params["item"]["type"].as_str() == Some("agentMessage")
-                    && let Some(text) = params["item"]["text"].as_str()
-                {
-                    *completed_item_text = Some(text.to_owned());
+                let item = &params["item"];
+                if item["type"] == "agentMessage" {
+                    if item["phase"] == "commentary" {
+                        delta_buf.clear();
+                    } else if let Some(text) = item["text"].as_str() {
+                        *completed_item_text = Some(text.to_owned());
+                    }
                 }
                 None
             }
             "turn/completed" => {
-                if params["threadId"].as_str() != Some(self.thread_id.as_str()) {
-                    return None;
-                }
-                if let Some(id) = turn_id
-                    && params["turn"]["id"].as_str() != Some(id)
-                {
-                    return None;
-                }
-                let status = params["turn"]["status"].as_str().unwrap_or("failed");
-                Some(match status {
-                    "completed" => {
-                        let text = completed_item_text
-                            .take()
+                let turn = &params["turn"];
+                Some(match turn["status"].as_str() {
+                    Some("completed") => {
+                        let final_item = turn["items"].as_array().and_then(|items| {
+                            items.iter().rev().find_map(|item| {
+                                (item["type"] == "agentMessage" && item["phase"] != "commentary")
+                                    .then(|| item["text"].as_str())
+                                    .flatten()
+                            })
+                        });
+                        let text = final_item
+                            .map(str::to_owned)
+                            .or_else(|| completed_item_text.take())
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| std::mem::take(delta_buf));
                         Ok(text)
                     }
-                    "interrupted" => Err(ChatError::Cancelled),
-                    _ => Err(map_turn_error(&params["turn"]["error"])),
+                    Some("interrupted") => Err(ChatError::Cancelled),
+                    _ => Err(map_turn_error(&turn["error"])),
                 })
             }
             _ => None,
@@ -1068,6 +1234,14 @@ impl Drop for CodexSession {
     }
 }
 
+// A failed start cannot establish a turn ID. The notifications were scoped
+// to our thread and are safe to show as errors without claiming any outcome.
+fn emit_unacknowledged_errors(frames: &VecDeque<Value>, emit: &mut dyn FnMut(Event)) {
+    for msg in frames.iter().filter(|msg| msg["method"] == "error") {
+        emit(events::error_event(&msg["params"]));
+    }
+}
+
 fn is_empty_array(value: &Value) -> bool {
     value.as_array().is_some_and(Vec::is_empty)
 }
@@ -1094,10 +1268,27 @@ fn map_turn_error(error: &Value) -> ChatError {
     match info.as_str() {
         Some("Unauthorized" | "unauthorized") => ChatError::InvalidCredential,
         Some("HttpConnectionFailed") => ChatError::Offline,
+        Some(
+            "usageLimitExceeded"
+            | "sessionBudgetExceeded"
+            | "apiKeySpendLimitExceeded"
+            | "projectSpendLimitExceeded"
+            | "organizationSpendLimitExceeded",
+        ) => ChatError::UsageLimitExceeded,
+        Some("rateLimitExceeded") => ChatError::RateLimited,
         Some("cyberPolicy" | "bioPolicy" | "misalignmentPolicyViolation") => {
             ChatError::ProviderRefusal(RefusalReason::SafetyPolicy)
         }
-        _ if info.get("httpConnectionFailed").is_some() => ChatError::Offline,
+        _ if [
+            "httpConnectionFailed",
+            "responseStreamConnectionFailed",
+            "responseStreamDisconnected",
+        ]
+        .iter()
+        .any(|variant| info.get(variant).is_some()) =>
+        {
+            ChatError::Offline
+        }
         _ => ChatError::Unavailable,
     }
 }
@@ -1339,6 +1530,12 @@ for line in sys.stdin:
                 "tool": "read_recent_judgements", "arguments": {},
             }}), flush=True)
             assert not json.loads(sys.stdin.readline())["result"]["success"]
+        if text == "答复前断线":
+            print(json.dumps({"method": "error", "params": {
+                "threadId": thread_id, "turnId": tid, "willRetry": False,
+                "error": {"codexErrorInfo": "unauthorized", "message": "private provider message"}
+            }}), flush=True)
+            sys.exit(0)
         print(json.dumps({"id": msg["id"], "result": {"turn": {"id": tid, "items": [], "status": "inProgress"}}}), flush=True)
         if turn_n == 1 and text == "第一句":
             # Simulate an unapproved command request and require the client to decline it.
@@ -1467,6 +1664,25 @@ for line in sys.stdin:
             );
             assert!(!session.is_healthy());
         }
+
+        let mut unacknowledged = launch();
+        let mut events = Vec::new();
+        assert_eq!(
+            unacknowledged.ask_turn_observed(
+                "答复前断线",
+                Duration::from_secs(5),
+                &cancel,
+                || Ok(()),
+                &mut |_, _| unreachable!(),
+                &mut || unreachable!(),
+                &mut |event| events.push(event),
+            ),
+            Err(ChatError::Unavailable)
+        );
+        assert!(events.contains(&Event::Error {
+            error: ChatError::InvalidCredential,
+            will_retry: false,
+        }));
 
         let mut exited = launch();
         exited.child.kill().unwrap();

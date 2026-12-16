@@ -6,8 +6,9 @@ use cyberspine_ipc::{
     ActionReceipt, ControlState, DialogueBackendKind, DialogueBackendPreference, DialogueHandler,
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
     dialogue::{
-        CodexSource, DeepSeekKeyStatus, DialogueDelivery, DialogueDetails,
-        MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
+        CodexQuota, CodexQuotaWindow, CodexSource, CodexThreadStatus, DeepSeekKeyStatus,
+        DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES,
+        MAX_DIALOGUE_TEXT_BYTES,
     },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider,
@@ -19,7 +20,10 @@ use cyberspine_topbrain::{
     Cancellation,
     dialogue::{
         ChatError, ChatRole, ChatTurn, RefusalReason,
-        codex::{self, CodexSession, OpenRegisteredWorkspace, ReadRecord, RecordTool},
+        codex::{
+            self, CodexSession, Event, OpenRegisteredWorkspace, ReadRecord, RecordTool,
+            ThreadStatus,
+        },
         deepseek_chat, validate_reply_text,
     },
 };
@@ -27,7 +31,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
-        mpsc::{self, Sender},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -40,6 +44,8 @@ use workspace::WorkspaceTurn;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_HISTORY_TURNS: usize = 8;
+// Leave room for state, quota and the IPC/bridge envelopes in the 64 KiB reply.
+const MAX_TRANSCRIPT_JSON_BYTES: usize = 60 * 1024;
 const MAX_GROUNDED_APPS: usize = 12;
 const MAX_GROUNDED_SEGMENTS: usize = 8;
 const MAX_GROUNDED_JUDGEMENTS: usize = 5;
@@ -74,6 +80,7 @@ pub(super) struct TurnAccess<'a> {
     can_send: &'a dyn Fn() -> bool,
     read_record: &'a mut ReadRecord<'a>,
     open_workspace: &'a mut OpenRegisteredWorkspace<'a>,
+    on_codex_event: &'a mut dyn FnMut(Event),
 }
 
 pub(super) trait TurnExecutor: Send + Sync + 'static {
@@ -209,11 +216,7 @@ impl TurnExecutor for RealTurnExecutor {
                 access.on_attempt,
             ),
             DialogueBackendKind::Codex => {
-                let needs_start = codex_session
-                    .as_mut()
-                    .is_none_or(|session| !session.is_healthy());
-                if needs_start {
-                    *codex_session = None;
+                if codex_session.is_none() {
                     let init_budget = timeout.min(Duration::from_secs(20));
                     *codex_session = Some(self.select_codex(
                         codex::dialogue_model()?.as_deref(),
@@ -222,7 +225,7 @@ impl TurnExecutor for RealTurnExecutor {
                     )?);
                 }
                 let session = codex_session.as_mut().expect("codex session initialized");
-                let result = session.ask_turn_with_workspace(
+                session.ask_turn_observed(
                     grounded_prompt,
                     timeout,
                     cancel,
@@ -235,11 +238,8 @@ impl TurnExecutor for RealTurnExecutor {
                     },
                     access.read_record,
                     access.open_workspace,
-                );
-                if !session.is_healthy() {
-                    *codex_session = None;
-                }
-                result
+                    access.on_codex_event,
+                )
             }
         }
     }
@@ -264,9 +264,12 @@ impl SessionTracker {
     }
 }
 
+#[derive(Default)]
 struct DialogueInner {
     preference: DialogueBackendPreference,
-    busy: bool,
+    request_pending: bool,
+    codex_status: CodexThreadStatus,
+    codex_quota: Option<CodexQuota>,
     generation: u64,
     next_id: u64,
     status_notice: Option<String>,
@@ -280,15 +283,66 @@ impl DialogueInner {
     fn new(preference: DialogueBackendPreference) -> Self {
         Self {
             preference,
-            busy: false,
             generation: 1,
             next_id: 1,
-            status_notice: None,
-            messages: VecDeque::new(),
-            details: BTreeMap::new(),
-            history: VecDeque::new(),
-            active_cancel: None,
+            ..Self::default()
         }
+    }
+
+    fn busy(&self) -> bool {
+        self.request_pending
+            || matches!(
+                self.codex_status,
+                CodexThreadStatus::Active
+                    | CodexThreadStatus::WaitingOnApproval
+                    | CodexThreadStatus::WaitingOnUserInput
+            )
+    }
+
+    fn apply_codex_event(&mut self, event: Event, at_ms: i64) {
+        let (kind, text) = match event {
+            Event::Status(status) => {
+                self.codex_status = match status {
+                    ThreadStatus::Unknown => CodexThreadStatus::Unknown,
+                    ThreadStatus::Idle => CodexThreadStatus::Idle,
+                    ThreadStatus::Active => CodexThreadStatus::Active,
+                    ThreadStatus::WaitingOnApproval => CodexThreadStatus::WaitingOnApproval,
+                    ThreadStatus::WaitingOnUserInput => CodexThreadStatus::WaitingOnUserInput,
+                    ThreadStatus::Unavailable => CodexThreadStatus::Unavailable,
+                    ThreadStatus::Disconnected => CodexThreadStatus::Disconnected,
+                };
+                if status == ThreadStatus::Disconnected {
+                    self.codex_quota = None;
+                }
+                return;
+            }
+            Event::RateLimits(limits) => {
+                let project = |window: codex::RateLimitWindow| CodexQuotaWindow {
+                    remaining_percent: 100 - window.used_percent,
+                    duration_minutes: window.window_duration_mins,
+                    resets_at_unix_seconds: window.resets_at,
+                };
+                self.codex_quota = (limits != codex::RateLimits::default()).then_some(CodexQuota {
+                    primary: limits.primary.map(project),
+                    secondary: limits.secondary.map(project),
+                });
+                return;
+            }
+            Event::Process(text) => ("codex_process", text),
+            Event::Error { error, will_retry } => {
+                ("codex_error", codex_event_error(error, will_retry))
+            }
+        };
+        let id = self.alloc_id();
+        self.push_message(DialogueMessage {
+            id,
+            at_ms,
+            role: DialogueRole::SystemNotice,
+            kind: Some(kind.into()),
+            text,
+            backend: Some(DialogueBackendKind::Codex),
+            context_used: false,
+        });
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -305,12 +359,19 @@ impl DialogueInner {
             }
             message.text.truncate(end);
         }
-        while self.messages.len() >= MAX_DIALOGUE_MESSAGES {
-            if let Some(removed) = self.messages.pop_front() {
+        self.messages.push_back(message);
+        while self.messages.len() > MAX_DIALOGUE_MESSAGES
+            || serde_json::to_vec(&self.messages)
+                .is_ok_and(|json| json.len() > MAX_TRANSCRIPT_JSON_BYTES)
+        {
+            let oldest_process = self
+                .messages
+                .iter()
+                .position(|message| message.kind.as_deref() == Some("codex_process"));
+            if let Some(removed) = self.messages.remove(oldest_process.unwrap_or(0)) {
                 self.details.remove(&removed.id);
             }
         }
-        self.messages.push_back(message);
     }
 
     fn push_history(&mut self, user_query: String, assistant_reply: String) {
@@ -330,7 +391,7 @@ impl DialogueInner {
 
 enum WorkerCmd {
     Turn(Box<TurnJob>),
-    ResetCodex { refresh: bool },
+    ResetCodex { generation: u64, refresh: bool },
     Shutdown,
 }
 
@@ -423,11 +484,54 @@ impl Service {
         let probe_handle = thread::spawn(move || initial_executor.refresh_codex(&initial_cancel));
         let handle = thread::spawn(move || {
             let mut codex_session: Option<CodexSession> = None;
-            let mut codex_scope = None;
-            while let Ok(cmd) = rx.recv() {
+            let mut codex_identity = None;
+            loop {
+                let cmd = if let (Some(session), Some((_, generation))) =
+                    (codex_session.as_mut(), &codex_identity)
+                {
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(cmd) => cmd,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {
+                            let mut publish = |event| {
+                                if let Ok(mut state) = worker_inner.lock()
+                                    && state.generation == *generation
+                                {
+                                    state.apply_codex_event(
+                                        event,
+                                        worker_clock().map_or(0, |clock| clock.unix_ms),
+                                    );
+                                }
+                            };
+                            if session.poll_events(&mut publish).is_err() {
+                                publish(Event::Status(ThreadStatus::Disconnected));
+                                codex_session = None;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    let Ok(cmd) = rx.recv() else { break };
+                    cmd
+                };
                 match cmd {
-                    WorkerCmd::ResetCodex { refresh } => {
-                        codex_session = None;
+                    WorkerCmd::ResetCodex {
+                        generation,
+                        refresh,
+                    } => {
+                        if !worker_inner
+                            .lock()
+                            .is_ok_and(|state| state.generation == generation)
+                        {
+                            continue;
+                        }
+                        if codex_identity
+                            .as_ref()
+                            .is_some_and(|(_, current)| *current != generation)
+                        {
+                            codex_session = None;
+                            codex_identity = None;
+                        }
                         if refresh {
                             worker_executor.refresh_codex(&worker_probe_cancel);
                         }
@@ -438,10 +542,16 @@ impl Service {
                     }
                     WorkerCmd::Turn(job) => {
                         if job.backend == DialogueBackendKind::Codex {
-                            let scope = job.ticket.scope();
-                            if codex_scope.as_ref() != Some(&scope) {
+                            let identity = (job.ticket.scope(), job.generation);
+                            if codex_identity.as_ref() != Some(&identity) {
                                 codex_session = None;
-                                codex_scope = Some(scope);
+                                codex_identity = Some(identity);
+                                if let Ok(mut state) = worker_inner.lock()
+                                    && state.generation == job.generation
+                                {
+                                    state.codex_status = CodexThreadStatus::Unknown;
+                                    state.codex_quota = None;
+                                }
                             }
                         }
                         let observe_deepseek =
@@ -544,7 +654,9 @@ impl Service {
             codex_ready: codex.configuration.is_ok(),
             codex_source: codex.source,
             codex_version: codex.version,
-            busy: inner.busy,
+            busy: inner.busy(),
+            codex_status: (preferred == DialogueBackendKind::Codex).then_some(inner.codex_status),
+            codex_quota: inner.codex_quota,
             status_notice,
             messages: inner.messages.iter().cloned().collect(),
         }
@@ -669,7 +781,7 @@ impl DialogueHandler for Service {
             let Ok(inner) = self.inner.lock() else {
                 return DialogueSendReply::Unavailable;
             };
-            (inner.preference, inner.busy, inner.generation)
+            (inner.preference, inner.busy(), inner.generation)
         };
         if busy {
             return DialogueSendReply::Busy;
@@ -747,14 +859,17 @@ impl DialogueHandler for Service {
                 }
                 return DialogueSendReply::Unavailable;
             }
-            if inner.busy {
+            if inner.busy() {
                 if let Ok(mut host) = self.host.lock() {
                     let _ = host.finish_ask(now, session_ctx, ticket, "busy");
                 }
                 return DialogueSendReply::Busy;
             }
             let message_id = inner.alloc_id();
-            inner.busy = true;
+            inner.request_pending = true;
+            if inner.codex_status == CodexThreadStatus::Disconnected {
+                inner.codex_status = CodexThreadStatus::Unknown;
+            }
             inner.status_notice = None;
             inner.push_message(DialogueMessage {
                 id: message_id,
@@ -798,8 +913,10 @@ impl DialogueHandler for Service {
             .is_some_and(|res| res.is_ok());
 
         if !sent {
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.busy = false;
+            if let Ok(mut inner) = self.inner.lock()
+                && inner.generation == generation
+            {
+                inner.request_pending = false;
                 inner.active_cancel = None;
                 inner.status_notice = Some("对话后台工作线程不可用。".into());
                 if let Some(details) = inner.details.get_mut(&message_id) {
@@ -813,48 +930,59 @@ impl DialogueHandler for Service {
     }
 
     fn reset(&self) -> Option<DialogueState> {
-        let state = {
+        let (state, generation) = {
             let mut inner = self.inner.lock().ok()?;
             inner.generation = inner.generation.wrapping_add(1);
-            inner.busy = false;
+            inner.request_pending = false;
             inner.status_notice = None;
+            inner.codex_status = CodexThreadStatus::Unknown;
+            inner.codex_quota = None;
             inner.messages.clear();
             inner.details.clear();
             inner.history.clear();
             if let Some(cancel) = inner.active_cancel.take() {
                 cancel.cancel();
             }
-            self.build_state(&inner)
-        };
-        if let Ok(tx_guard) = self.worker_tx.lock()
-            && let Some(tx) = tx_guard.as_ref()
-        {
-            let _ = tx.send(WorkerCmd::ResetCodex { refresh: false });
-        }
-        Some(state)
-    }
-
-    fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState> {
-        let state = {
-            let mut inner = self.inner.lock().ok()?;
-            if inner.preference != backend {
-                inner.preference = backend;
-                inner.generation = inner.generation.wrapping_add(1);
-                inner.busy = false;
-                inner.status_notice = None;
-                if let Some(cancel) = inner.active_cancel.take() {
-                    cancel.cancel();
-                }
-            }
-            self.build_state(&inner)
+            (self.build_state(&inner), inner.generation)
         };
         if let Ok(tx_guard) = self.worker_tx.lock()
             && let Some(tx) = tx_guard.as_ref()
         {
             let _ = tx.send(WorkerCmd::ResetCodex {
-                refresh: backend == DialogueBackendPreference::Codex
-                    && !state.codex_ready
-                    && !self.executor.codex_state().checking,
+                generation,
+                refresh: false,
+            });
+        }
+        Some(state)
+    }
+
+    fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState> {
+        let (state, generation, changed) = {
+            let mut inner = self.inner.lock().ok()?;
+            let changed = inner.preference != backend;
+            if changed {
+                inner.preference = backend;
+                inner.generation = inner.generation.wrapping_add(1);
+                inner.request_pending = false;
+                inner.status_notice = None;
+                inner.codex_status = CodexThreadStatus::Unknown;
+                inner.codex_quota = None;
+                if let Some(cancel) = inner.active_cancel.take() {
+                    cancel.cancel();
+                }
+            }
+            (self.build_state(&inner), inner.generation, changed)
+        };
+        let refresh = backend == DialogueBackendPreference::Codex
+            && !state.codex_ready
+            && !self.executor.codex_state().checking;
+        if (changed || refresh)
+            && let Ok(tx_guard) = self.worker_tx.lock()
+            && let Some(tx) = tx_guard.as_ref()
+        {
+            let _ = tx.send(WorkerCmd::ResetCodex {
+                generation,
+                refresh,
             });
         }
         Some(state)
@@ -894,6 +1022,7 @@ fn run_worker_turn(
     let mut activity = job.activity;
     let mut read_labels = Vec::new();
     let mut read_denied = false;
+    let mut codex_terminal_error = None;
     let workspace = WorkspaceTurn {
         host,
         observe,
@@ -942,6 +1071,41 @@ fn run_worker_turn(
                 Ok(result)
             },
             open_workspace: &mut || workspace.open(),
+            on_codex_event: &mut |event| {
+                if job.cancel.is_cancelled() {
+                    return;
+                }
+                let at_ms = if let Event::Process(text) = &event {
+                    let Some((now, context)) = sample_session_context(observe, tracker) else {
+                        return;
+                    };
+                    if validate_reply_text(text).is_err()
+                        || !job.ticket.allows_text(text)
+                        || job.ticket.answer_tainted(text)
+                        || !host
+                            .lock()
+                            .ok()
+                            .is_some_and(|host| host.recheck_ask(now, context, &job.ticket))
+                    {
+                        return;
+                    }
+                    now.unix_ms
+                } else {
+                    clock().map_or(0, |clock| clock.unix_ms)
+                };
+                if let Ok(mut state) = inner.lock()
+                    && state.generation == job.generation
+                {
+                    if let Event::Error {
+                        error,
+                        will_retry: false,
+                    } = &event
+                    {
+                        codex_terminal_error = Some(*error);
+                    }
+                    state.apply_codex_event(event, at_ms);
+                }
+            },
         },
     );
 
@@ -975,11 +1139,9 @@ fn run_worker_turn(
             .is_ok()
     });
 
-    if job.backend == DialogueBackendKind::Codex
+    let dropped_codex = job.backend == DialogueBackendKind::Codex
         && (sanitized.is_err() || !finish_ok || tainted || job.cancel.is_cancelled())
-    {
-        *codex_session = None;
-    }
+        && codex_session.take().is_some();
 
     let Ok(mut state) = inner.lock() else {
         return;
@@ -1008,8 +1170,14 @@ fn run_worker_turn(
     if state.generation != job.generation {
         return;
     }
-    state.busy = false;
+    state.request_pending = false;
     state.active_cancel = None;
+    if dropped_codex {
+        state.apply_codex_event(
+            Event::Status(ThreadStatus::Disconnected),
+            finish_clock.unix_ms,
+        );
+    }
 
     if job.cancel.is_cancelled() {
         return;
@@ -1073,7 +1241,18 @@ fn run_worker_turn(
             }
         }
         Err(err) => {
-            if let Some(notice) = error_notice(job.backend, err) {
+            if job.backend == DialogueBackendKind::Codex && codex_terminal_error == Some(err) {
+                return;
+            }
+            let notice = if job.backend == DialogueBackendKind::Codex && err == ChatError::Cancelled
+            {
+                Some("Codex 停止了这次回复。")
+            } else if dropped_codex && err == ChatError::Unavailable {
+                Some("这次没有收到 Codex 的完整回复。再发一条消息会重新连接。")
+            } else {
+                error_notice(job.backend, err)
+            };
+            if let Some(notice) = notice {
                 state.status_notice = Some(notice.to_owned());
                 let id = state.alloc_id();
                 state.push_message(DialogueMessage {
@@ -1118,6 +1297,20 @@ fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) 
     }
 }
 
+fn codex_event_error(error: ChatError, will_retry: bool) -> String {
+    let notice = match (error, will_retry) {
+        (ChatError::Unavailable, true) => "Codex 刚才遇到了问题。",
+        (ChatError::Unavailable, false) => "Codex 处理这条消息时出了错。",
+        _ => error_notice(DialogueBackendKind::Codex, error)
+            .unwrap_or("Codex 处理这条消息时出了错。"),
+    };
+    if will_retry {
+        format!("{notice} Codex 会再试一次。")
+    } else {
+        notice.to_owned()
+    }
+}
+
 fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static str> {
     Some(match err {
         ChatError::Cancelled => return None,
@@ -1139,6 +1332,8 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
             DialogueBackendKind::DeepSeek => "DeepSeek 响应超时了，请再试一次。",
             DialogueBackendKind::Codex => "Codex 响应超时了，请再试一次。",
         },
+        ChatError::RateLimited => "Codex 暂时限制了请求速度，等一会儿再试。",
+        ChatError::UsageLimitExceeded => "Codex 额度暂时用完了，等额度恢复后再试。",
         ChatError::Offline => "当前网络似乎连不上，暂时无法获取回复。",
         ChatError::ProviderRefusal(RefusalReason::ModelDeclined) => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 拒绝了这次回答请求。",
@@ -1752,13 +1947,22 @@ mod tests {
 
     #[cfg(unix)]
     const FAKE_DIALOGUE_APP_SERVER: &str = r#"#!/usr/bin/python3
-import json, os, sys
+import json, os, sys, time
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.178.0")
     sys.exit(0)
 thread = str(os.getpid())
 def send(msg):
     print(json.dumps(msg), flush=True)
+def event(method, **params):
+    send({"method": method, "params": params})
+def status(kind, **flags):
+    event("thread/status/changed", threadId=thread, status={"type": kind, **flags})
+def gate(name):
+    deadline = time.monotonic() + 6
+    while not os.path.exists(name) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert os.path.exists(name), name
 for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
@@ -1767,14 +1971,55 @@ for line in sys.stdin:
               "codexHome": os.environ["CODEX_HOME"], "platformOs": sys.platform}})
     elif method == "thread/start":
         send({"id": msg["id"], "result": {"thread": {"id": thread, "ephemeral": True,
-              "environments": [], "cliVersion": "0.178.0"},
+              "environments": [], "cliVersion": "0.178.0", "status": {"type": "idle"}},
               "isolatedDynamicTools": True, "approvalsReviewer": "user",
               "approvalPolicy": "on-request", "modelProvider": "openai", "cwd": os.getcwd(),
               "sandbox": {"type": "readOnly", "networkAccess": False}, "instructionSources": []}})
+    elif method == "account/rateLimits/read":
+        rate_request = msg["id"]
     elif method == "turn/start":
         assert msg["params"]["threadId"] == thread
-        send({"id": msg["id"], "result": {"turn": {"id": "turn"}}})
         query = msg["params"]["input"][0]["text"]
+        scope = {"threadId": thread, "turnId": "turn"}
+        if query == "events-disconnect":
+            gate("start-events")
+            status("active", activeFlags=[])
+            event("turn/plan/updated", **scope, explanation=None,
+                  plan=[{"step": "准备第一步", "status": "inProgress"}])
+            event("turn/plan/updated", **{**scope, "turnId": "stale"}, explanation=None,
+                  plan=[{"step": "旧轮次", "status": "completed"}])
+        send({"id": msg["id"], "result": {"turn": {"id": "turn"}}})
+        if query == "events-disconnect":
+            statuses = [{"step": "准备第一步", "status": "inProgress"},
+                        {"step": "准备第二步", "status": "pending"}]
+            event("turn/plan/updated", **scope, explanation=None, plan=statuses)
+            event("turn/plan/updated", **scope, explanation=None, plan=statuses)
+            event("item/plan/delta", **scope, itemId="plan", delta="逐")
+            event("item/plan/delta", **scope, itemId="plan", delta="行一\n逐行")
+            event("item/completed", **scope, item={"id": "plan", "type": "plan", "text": "逐行一\n逐行二"})
+            event("error", **scope, willRetry=True,
+                  error={"codexErrorInfo": {"responseStreamDisconnected": {}}, "message": "secret_fixture"})
+            event("account/rateLimits/updated", rateLimits={"limitId": "other", "primary": {"usedPercent": 2}})
+            event("account/rateLimits/updated", rateLimits={"limitId": "codex", "primary": {
+                  "usedPercent": 37, "windowDurationMins": 300, "resetsAt": 1765800000}})
+            send({"id": rate_request, "result": {"rateLimits": {"primary": {"usedPercent": 0}}}})
+            status("active", activeFlags=["waitingOnApproval"])
+            for method in ["commandExecution", "fileChange"]:
+                send({"id": method, "method": f"item/{method}/requestApproval", "params": scope})
+                assert json.loads(sys.stdin.readline())["result"]["decision"] == "decline"
+            gate("drop-events")
+            event("item/agentMessage/delta", **scope, itemId="partial", delta="未完成的回复")
+            sys.exit(0)
+        if query == "events-reconnect":
+            send({"id": rate_request, "result": {"rateLimits": {"primary": {"usedPercent": 12}}}})
+            status("active", activeFlags=[])
+        if query == "events-error":
+            status("active", activeFlags=[])
+            event("error", **scope, willRetry=False,
+                  error={"codexErrorInfo": "usageLimitExceeded", "message": "secret_fixture"})
+            event("turn/completed", threadId=thread,
+                  turn={"id": "turn", "status": "failed", "error": {"message": "secret_fixture"}})
+            continue
         if query == "policy":
             send({"method": "turn/completed", "params": {"threadId": thread, "turn": {
                   "id": "turn", "status": "failed", "error": {
@@ -1806,6 +2051,12 @@ for line in sys.stdin:
               "item": {"type": "agentMessage", "text": text}}})
         send({"method": "turn/completed", "params": {"threadId": thread,
               "turn": {"id": "turn", "status": "completed"}}})
+        if query == "events-reconnect":
+            gate("idle-events")
+            event("thread/status/changed", threadId="foreign-thread", status={"type": "systemError"})
+            status("idle")
+            event("account/rateLimits/updated", rateLimits={"primary": {"usedPercent": 13},
+                  "secondary": {"usedPercent": 100, "windowDurationMins": 10080}})
 "#;
 
     #[cfg(unix)]
@@ -2147,7 +2398,7 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn record_dialogue_replaces_thread_after_interturn_lock_or_invalid_reply() {
-        use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::atomic::AtomicU64};
+        use std::sync::atomic::AtomicU64;
 
         const FIXTURE_MODE: &str = "CYBERSPINE_TEST_TASK295";
         if let Ok(mode) = std::env::var(FIXTURE_MODE) {
@@ -2169,9 +2420,8 @@ for line in sys.stdin:
             );
             let state = (0..500)
                 .find_map(|_| {
-                    let state = service.state().unwrap();
                     if !service.executor.codex_state().checking {
-                        return Some(state);
+                        return service.state();
                     }
                     thread::sleep(Duration::from_millis(10));
                     None
@@ -2202,6 +2452,11 @@ for line in sys.stdin:
                 }
             );
             assert_eq!(state.codex_version.as_deref(), Some("0.178.0"));
+            if mode == "events" {
+                let root = std::env::var_os(codex::HARNESS_DIR_ENV).unwrap();
+                check_event_projection(&service, std::path::Path::new(&root));
+                return;
+            }
             let send = |query: &str| {
                 let DialogueSendReply::Accepted { message_id } = service.send(query.into()) else {
                     panic!("fixture request was rejected");
@@ -2261,9 +2516,30 @@ for line in sys.stdin:
             return;
         }
 
-        let dir =
-            std::env::temp_dir().join(format!("cyberspine-dialogue-test-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        run_record_dialogue_fixture(&[
+            "installed",
+            "none",
+            "lock",
+            "invalid",
+            "invalid-model",
+            "provider-policy",
+            "config",
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_server_events_reconcile_after_disconnect() {
+        run_record_dialogue_fixture(&["events"]);
+    }
+
+    #[cfg(unix)]
+    fn run_record_dialogue_fixture(modes: &[&str]) {
+        use super::super::tests::Scratch;
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
         fs::create_dir(dir.join("home")).unwrap();
         fs::write(
             dir.join("home/config.toml"),
@@ -2282,16 +2558,7 @@ for line in sys.stdin:
         let installed = dir.join("installed");
         fs::create_dir(&installed).unwrap();
         fs::copy(&bin, installed.join("codex")).unwrap();
-        let modes = [
-            "installed",
-            "none",
-            "lock",
-            "invalid",
-            "invalid-model",
-            "provider-policy",
-            "config",
-        ];
-        let statuses = modes.map(|mode| {
+        let statuses = modes.iter().map(|&mode| {
             if mode == "config" {
                 use std::io::Write;
                 let mut config = fs::OpenOptions::new()
@@ -2303,18 +2570,11 @@ for line in sys.stdin:
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args(["--exact", test])
-                .env(codex::HARNESS_DIR_ENV, &dir)
+                .env(codex::HARNESS_DIR_ENV, dir)
                 .env_remove(codex::MODEL_ENV)
                 .env("CODEX_HOME", dir.join("home"))
-                .env(
-                    "PATH",
-                    if mode == "installed" {
-                        &installed
-                    } else {
-                        &dir
-                    },
-                )
-                .env(FIXTURE_MODE, mode);
+                .env("PATH", if mode == "installed" { &installed } else { dir })
+                .env("CYBERSPINE_TEST_TASK295", mode);
             if mode == "invalid-model" {
                 command.env(codex::MODEL_ENV, "not a valid model");
             }
@@ -2323,9 +2583,8 @@ for line in sys.stdin:
             }
             command.output().unwrap()
         });
-        fs::remove_dir_all(dir).unwrap();
         let mut failed = false;
-        for (mode, output) in modes.into_iter().zip(statuses) {
+        for (mode, output) in modes.iter().zip(statuses) {
             if !output.status.success()
                 || !String::from_utf8_lossy(&output.stdout).contains("1 passed")
             {
@@ -2334,6 +2593,136 @@ for line in sys.stdin:
             }
         }
         assert!(!failed);
+    }
+
+    #[cfg(unix)]
+    fn check_event_projection(service: &Service, fixture: &std::path::Path) {
+        let wait = |ready: &dyn Fn(&DialogueState) -> bool| {
+            for _ in 0..500 {
+                let state = service.state().unwrap();
+                if ready(&state) {
+                    return state;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("fixture timed out: {:?}", service.state());
+        };
+        let send = |query: &str| {
+            let DialogueSendReply::Accepted { message_id } = service.send(query.into()) else {
+                panic!("fixture request rejected: {query}");
+            };
+            message_id
+        };
+
+        let interrupted = send("events-disconnect");
+        let queued = service.state().unwrap();
+        assert!(queued.busy);
+        assert_ne!(queued.codex_status, Some(CodexThreadStatus::Active));
+        std::fs::write(fixture.join("start-events"), "").unwrap();
+
+        let active =
+            wait(&|state| state.codex_status == Some(CodexThreadStatus::WaitingOnApproval));
+        assert!(active.busy);
+        let quota = active.codex_quota.unwrap().primary.unwrap();
+        assert_eq!(quota.remaining_percent, 63);
+        assert_eq!(quota.duration_minutes, Some(300));
+        assert_eq!(quota.resets_at_unix_seconds, Some(1765800000));
+        let rows: Vec<_> = active
+            .messages
+            .iter()
+            .filter_map(|m| (m.kind.as_deref() == Some("codex_process")).then_some(m.text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "正在做：准备第一步",
+                "计划：准备第二步",
+                "计划：逐行一",
+                "计划：逐行二"
+            ]
+        );
+        assert!(
+            active
+                .messages
+                .iter()
+                .any(|m| m.kind.as_deref() == Some("codex_error")
+                    && m.text.contains("再试一次")
+                    && !m.text.contains("secret_fixture"))
+        );
+
+        std::fs::write(fixture.join("drop-events"), "").unwrap();
+        let dropped = wait(&|state| !state.busy);
+        assert_eq!(dropped.codex_status, Some(CodexThreadStatus::Disconnected));
+        assert_eq!(dropped.codex_quota, None);
+        assert!(
+            dropped
+                .messages
+                .iter()
+                .all(|m| m.role != DialogueRole::Assistant)
+        );
+        assert_eq!(
+            service.details(Some(interrupted)).unwrap().delivery,
+            DialogueDelivery::Unconfirmed
+        );
+
+        let fresh = send("events-reconnect");
+        let answered = wait(&|state| {
+            state
+                .messages
+                .iter()
+                .any(|m| m.role == DialogueRole::Assistant)
+        });
+        assert_eq!(answered.codex_status, Some(CodexThreadStatus::Active));
+        assert!(
+            answered.busy,
+            "the turn outcome cannot replace the thread's runtime status"
+        );
+        assert_eq!(
+            answered
+                .codex_quota
+                .unwrap()
+                .primary
+                .unwrap()
+                .remaining_percent,
+            88
+        );
+        assert_eq!(
+            service.details(Some(fresh)).unwrap().delivery,
+            DialogueDelivery::Answered
+        );
+        std::fs::write(fixture.join("idle-events"), "").unwrap();
+        let idle = wait(&|state| {
+            !state.busy
+                && state
+                    .codex_quota
+                    .and_then(|quota| quota.secondary)
+                    .is_some()
+        });
+        assert_eq!(idle.codex_status, Some(CodexThreadStatus::Idle));
+        assert_eq!(
+            idle.codex_quota.unwrap().primary.unwrap().remaining_percent,
+            87
+        );
+        assert_eq!(
+            idle.codex_quota
+                .unwrap()
+                .secondary
+                .unwrap()
+                .remaining_percent,
+            0
+        );
+
+        let failed = send("events-error");
+        let error = wait(&|state| !state.busy);
+        assert_eq!(
+            error.messages.last().unwrap().kind.as_deref(),
+            Some("codex_error")
+        );
+        assert!(error.messages.last().unwrap().text.contains("额度暂时用完"));
+        assert_eq!(
+            service.details(Some(failed)).unwrap().delivery,
+            DialogueDelivery::Unconfirmed
+        );
     }
 
     #[test]
