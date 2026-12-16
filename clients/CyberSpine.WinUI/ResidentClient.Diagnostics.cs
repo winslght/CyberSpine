@@ -14,7 +14,7 @@ internal enum RuntimeLogFilter : uint
 }
 
 internal sealed record RuntimeLogReply(uint Version, string[] Lines, bool Limited, string? EmptyMessage);
-internal sealed record AboutReply(uint Version, string BridgeVersion);
+internal sealed record AboutReply(uint Version, bool? Connected = null, string? ResidentVersion = null);
 
 internal static partial class ResidentClient
 {
@@ -38,12 +38,14 @@ internal static partial class ResidentClient
         return reply is { Version: 1, Lines: not null } ? reply : null;
     }
 
-    internal static unsafe string? ReadLogReaderVersion()
+    internal static unsafe AboutReply ReadAbout()
     {
         var reply = ReadDiagnostic<AboutReply>(ReadAboutNative, AboutOutputCapacity);
-        return reply is { Version: 1 } && !string.IsNullOrWhiteSpace(reply.BridgeVersion)
-            ? reply.BridgeVersion
-            : null;
+        if (reply is { Version: 1, Connected: not null })
+            return reply;
+
+        // Older bridge DLLs can still check connectivity without reporting the version.
+        return new AboutReply(1, StartupStatus(checkOwner: false) == ResidentStartupStatus.Ready);
     }
 
     private static unsafe T? ReadDiagnostic<T>(DiagnosticRead read, int capacity) where T : class

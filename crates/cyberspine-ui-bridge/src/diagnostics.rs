@@ -1,5 +1,6 @@
-//! Read-only WinUI pages that work without an IPC connection.
+//! Read-only WinUI diagnostics.
 
+use cyberspine_ipc::ResidentBuild;
 #[cfg(windows)]
 use cyberspine_tray::open_resident_log;
 use cyberspine_ui::runtime_log::{Filter, RuntimeLog};
@@ -36,6 +37,8 @@ fn present(log: &RuntimeLog, filter: Filter) -> LogPage {
 struct AboutPage {
     version: u32,
     bridge_version: &'static str,
+    connected: bool,
+    resident_version: Option<String>,
 }
 
 /// Reads the latest resident log summaries. IDs 0–4 select 全部、看到、判断、
@@ -67,17 +70,38 @@ pub unsafe extern "C" fn cyberspine_read_log_v1(
     }
 }
 
-/// Reads the build version of this DLL. Uses the same return contract as the log export.
+/// Reads the DLL build version and probes the running resident for its build version.
+/// Uses the same return contract as the log export.
 ///
 /// # Safety
 /// The caller must supply at least capacity writable bytes exclusively for this call.
 #[unsafe(no_mangle)]
+#[cfg(windows)]
 pub unsafe extern "C" fn cyberspine_read_about_v1(output: *mut u8, capacity: u32) -> i32 {
+    let read = || {
+        crate::ui_client(crate::resident_image().ok()?)?
+            .with_frame_timeout(std::time::Duration::from_secs(1))
+            .probe_version()
+    };
     // SAFETY: forwards this export's buffer contract.
+    unsafe { write_about(output, capacity, read) }
+}
+
+unsafe fn write_about(
+    output: *mut u8,
+    capacity: u32,
+    read: impl FnOnce() -> Option<ResidentBuild> + std::panic::UnwindSafe,
+) -> i32 {
+    // SAFETY: forwards the caller's buffer contract.
     unsafe {
-        write_json(output, capacity, MAX_ABOUT_OUTPUT, || AboutPage {
-            version: 1,
-            bridge_version: env!("CARGO_PKG_VERSION"),
+        write_json(output, capacity, MAX_ABOUT_OUTPUT, || {
+            let build = read();
+            AboutPage {
+                version: 1,
+                bridge_version: env!("CARGO_PKG_VERSION"),
+                connected: build.is_some(),
+                resident_version: build.and_then(|build| build.resident_version),
+            }
         })
     }
 }
@@ -134,24 +158,42 @@ mod tests {
     }
 
     #[test]
-    fn about_reports_the_dll_build_and_preserves_short_buffer() {
+    fn about_reports_live_build_or_missing_version_and_preserves_short_buffer() {
         let mut short = [42];
         // SAFETY: the slices have the advertised capacities.
-        assert_eq!(
-            unsafe { cyberspine_read_about_v1(short.as_mut_ptr(), 1) },
-            -1
-        );
+        assert_eq!(unsafe { write_about(short.as_mut_ptr(), 1, || None) }, -1);
         assert_eq!(short, [42]);
-        let mut output = [0; MAX_ABOUT_OUTPUT as usize];
-        let len = unsafe { cyberspine_read_about_v1(output.as_mut_ptr(), MAX_ABOUT_OUTPUT) };
-        let reply: serde_json::Value = serde_json::from_slice(&output[..len as usize]).unwrap();
-        assert_eq!(
-            reply,
-            serde_json::json!({
-                "version": 1,
-                "bridge_version": env!("CARGO_PKG_VERSION")
-            })
-        );
+        for (build, connected, expected_version) in [
+            (None, false, None),
+            (
+                Some(ResidentBuild {
+                    resident_version: None,
+                }),
+                true,
+                None,
+            ),
+            (
+                Some(ResidentBuild {
+                    resident_version: Some("0.0.1+7".into()),
+                }),
+                true,
+                Some("0.0.1+7"),
+            ),
+        ] {
+            let mut output = [0; MAX_ABOUT_OUTPUT as usize];
+            // SAFETY: output has the advertised capacity.
+            let len = unsafe { write_about(output.as_mut_ptr(), MAX_ABOUT_OUTPUT, || build) };
+            let reply: serde_json::Value = serde_json::from_slice(&output[..len as usize]).unwrap();
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "version": 1,
+                    "bridge_version": env!("CARGO_PKG_VERSION"),
+                    "connected": connected,
+                    "resident_version": expected_version,
+                })
+            );
+        }
     }
 
     #[test]

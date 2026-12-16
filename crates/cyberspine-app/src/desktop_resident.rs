@@ -1173,6 +1173,7 @@ where
         move || elapsed_ms(start),
         weekly_counts.clone(),
     )
+    .with_resident_version(env!("CARGO_PKG_VERSION"))
     .with_plugin_handler(Arc::new(plugin_service))
     .with_control_handler(control.clone())
     .with_dialogue_handler(dialogue.clone())

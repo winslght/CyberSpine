@@ -187,7 +187,7 @@ fn resident(args: &[String]) -> ExitCode {
         cyberspine_ipc::Server::bind
     };
     let server = match bind(dir.as_ref()) {
-        Ok(server) => server,
+        Ok(server) => server.with_resident_version(env!("CARGO_PKG_VERSION")),
         Err(err) => {
             if err.kind() == std::io::ErrorKind::AddrInUse {
                 eprintln!("Local agent already running");

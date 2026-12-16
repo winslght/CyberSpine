@@ -169,6 +169,7 @@ fn concurrent_server() -> (ReadServer<Connections>, mpsc::Sender<(Role, Connecti
         draft_absence_reason: None,
         daily_counts: None,
         weekly_counts: None,
+        resident_version: None,
         seen_asks: Mutex::default(),
         shed: Default::default(),
     };
@@ -199,6 +200,62 @@ fn connection_reply(event: ConnectionEvent) -> View {
     let response: Response = serde_json::from_slice(payload).unwrap();
     assert_eq!(response.version, VERSION);
     response.result
+}
+
+#[cfg(unix)]
+#[test]
+fn version_probe_round_trips_over_authenticated_ui_frames() {
+    let (server, mut ui) = unix::test_support::connected(Role::Ui).unwrap();
+    let server = server.with_resident_version("0.0.1+7");
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..4 {
+                server.serve_one(&provider).unwrap();
+            }
+        });
+        assert_eq!(
+            ui.probe_version().unwrap().resident_version.as_deref(),
+            Some("0.0.1+7")
+        );
+        assert!(ui.probe());
+        ui.token = [1; 32];
+        assert!(ui.probe_version().is_none());
+    });
+    drop(server);
+    assert!(ui.probe_version().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn version_probe_falls_back_to_legacy_readiness() {
+    let (server, ui) = unix::test_support::connected(Role::Ui).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for method in [PROBE_VERSION_METHOD, "probe"] {
+                let (_, mut stream) = server.listener.accept().unwrap();
+                let bytes =
+                    read_frame(&mut stream, MAX_REQUEST, FRAME_TIMEOUT, Instant::now).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Request>(&bytes).unwrap().method,
+                    method
+                );
+                if method == "probe" {
+                    write_frame(
+                        &mut stream,
+                        &Response {
+                            version: VERSION,
+                            result: View::Ready,
+                        },
+                        MAX_PROBE_VERSION_REPLY,
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        assert!(ui.probe_version().unwrap().resident_version.is_none());
+    });
 }
 
 #[test]
@@ -469,6 +526,7 @@ fn trickle_drops_at_total_budget_and_next_peer_succeeds() {
         draft_absence_reason: None,
         daily_counts: None,
         weekly_counts: None,
+        resident_version: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };
@@ -729,6 +787,7 @@ fn ask_is_ui_only_capped_and_panic_safe() {
         draft_absence_reason: None,
         daily_counts: None,
         weekly_counts: None,
+        resident_version: None,
         seen_asks: Mutex::new(std::collections::VecDeque::new()),
         shed: Default::default(),
     };

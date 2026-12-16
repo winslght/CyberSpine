@@ -57,13 +57,49 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void AboutRefreshClicked(object sender, RoutedEventArgs args) => await RefreshAboutAsync();
+
     private async Task RefreshAboutAsync()
     {
-        var version = typeof(MainWindow).Assembly.GetName().Version?.ToString() ?? "无法确认";
-        ClientVersion.Text = $"客户端版本：{version}";
-        LogReaderVersion.Text = "正在读取日志组件版本…";
-        var readerVersion = await Task.Run(ResidentClient.ReadLogReaderVersion);
-        if (!closing.IsCancellationRequested)
-            LogReaderVersion.Text = $"日志组件版本：{readerVersion ?? "无法确认"}";
+        if (closing.IsCancellationRequested || !AboutRefreshButton.IsEnabled)
+            return;
+
+        var version = typeof(MainWindow).Assembly.GetName().Version?.ToString();
+        ClientVersion.Text = $"客户端版本：{version ?? "无法确认"}";
+        AboutRefreshButton.IsEnabled = false;
+        ResidentVersion.Text = "正在读取后台版本…";
+        try
+        {
+            var reply = await Task.Run(ResidentClient.ReadAbout);
+            if (!closing.IsCancellationRequested)
+                ResidentVersion.Text = DescribeResidentVersion(version, reply);
+        }
+        finally
+        {
+            if (!closing.IsCancellationRequested)
+                AboutRefreshButton.IsEnabled = true;
+        }
+    }
+
+    private static string DescribeResidentVersion(string? clientVersion, AboutReply reply)
+    {
+        if (reply.Connected != true)
+            return "后台未连接";
+        if (string.IsNullOrWhiteSpace(reply.ResidentVersion))
+            return "已连接，后台版本未知";
+
+        var version = FormatResidentVersion(reply.ResidentVersion);
+        var mismatch = clientVersion is not null && clientVersion != version ? "（与客户端版本不同）" : "";
+        return $"后台版本：{version}{mismatch}";
+    }
+
+    private static string FormatResidentVersion(string cargoVersion)
+    {
+        // Cargo uses three SemVer numbers. A numeric build suffix is the fourth product component.
+        var parts = cargoVersion.Split('+', 2);
+        var numericVersion = parts.Length == 1 ? $"{parts[0]}.0" : $"{parts[0]}.{parts[1]}";
+        return Version.TryParse(numericVersion, out var version) && version.Revision >= 0
+            ? version.ToString()
+            : cargoVersion;
     }
 }

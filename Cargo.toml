@@ -37,7 +37,7 @@ exclude = ["crates/cyberspine-tray"]
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
-license = "MIT"
+license = "AGPL-3.0-only OR LicenseRef-Commercial"
 repository = "https://github.com/winslght/CyberSpine"
 
 [workspace.dependencies]

@@ -105,6 +105,8 @@ pub const MAX_ASK_QUERY_BYTES: usize = 1024;
 pub const MAX_ASK_DEADLINE_MS: u64 = 30_000;
 const DEFAULT_ASK_DEADLINE_MS: u64 = 10_000;
 const MAX_RESPONSE: usize = 1024 * 1024;
+const PROBE_VERSION_METHOD: &str = "probe_version";
+const MAX_PROBE_VERSION_REPLY: usize = 512;
 const SCREEN_STATUS_METHOD: &str = "screen_status";
 const MAX_SCREEN_STATUS_REPLY: usize = 4096;
 type Token = [u8; 32];
@@ -195,6 +197,7 @@ enum View {
     TodayStatus(TodayStatus),
     ScreenStatus(ScreenStatus),
     Ready,
+    ResidentBuild(ResidentBuild),
     Unavailable,
     AskAnswered {
         text: String,
@@ -213,6 +216,12 @@ enum View {
     DialogueState(DialogueState),
     DialogueDetails(dialogue::DialogueDetails),
     DialogueSendReply(DialogueSendReply),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentBuild {
+    pub resident_version: Option<String>,
 }
 
 /// One explicit user Ask over the Ui role. The handler owns gating,
@@ -460,6 +469,7 @@ pub struct ReadServer<L> {
     listener: L,
     token: Token,
     ui_token: Option<Token>,
+    resident_version: Option<&'static str>,
     timeout: Duration,
     audit: Mutex<Store>,
     ask: Option<Arc<dyn AskHandler>>,
@@ -487,6 +497,7 @@ enum Method {
     Snapshot,
     Sensors,
     Probe,
+    ProbeVersion,
     CoarseResidentStatus { with_control: bool },
     ControlStatus,
     SetControl(ControlRequest),
@@ -518,6 +529,12 @@ enum Reads<'a> {
 }
 
 impl<L: Listener> ReadServer<L> {
+    /// Attach the version of the executable hosting this IPC server.
+    pub fn with_resident_version(mut self, version: &'static str) -> Self {
+        self.resident_version = Some(version);
+        self
+    }
+
     pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -765,6 +782,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Mcp, "context_snapshot") if plain => Ok(Method::Snapshot),
             (Role::Mcp, "sensor_status") if plain => Ok(Method::Sensors),
             (Role::Ui, "probe") if plain => Ok(Method::Probe),
+            (Role::Ui, PROBE_VERSION_METHOD) if plain => Ok(Method::ProbeVersion),
             (Role::Ui, control::STATUS_METHOD) if plain => Ok(Method::ControlStatus),
             (Role::Ui, coarse_status::METHOD) if plain => Ok(Method::CoarseResidentStatus {
                 with_control: false,
@@ -892,6 +910,7 @@ impl<L: Listener> ReadServer<L> {
         };
         self.record(role, &peer, "ipc_accepted", "request")?;
         let response_limit = match method {
+            Method::ProbeVersion => MAX_PROBE_VERSION_REPLY,
             Method::CoarseResidentStatus { with_control: true } => control::MAX_UI_STATUS_REPLY,
             Method::CoarseResidentStatus {
                 with_control: false,
@@ -1089,6 +1108,9 @@ impl<L: Listener> ReadServer<L> {
                 .filter(bounded_screen_status)
                 .map(View::ScreenStatus),
             (Method::Probe, _) => Some(View::Ready),
+            (Method::ProbeVersion, _) => Some(View::ResidentBuild(ResidentBuild {
+                resident_version: self.resident_version.map(str::to_owned),
+            })),
             (Method::Approve(id, client), _) => {
                 let reply = (|| {
                     let handler = self.approval.as_ref().ok_or(ApprovalFailure::Unavailable)?;
@@ -1353,6 +1375,20 @@ impl<C: Connector> ReadClient<C> {
 
     pub fn probe(&self) -> bool {
         matches!(self.request("probe"), Some(View::Ready))
+    }
+
+    /// Ui-role read of the running resident build. A reply without a version
+    /// still confirms connectivity, including to older residents.
+    pub fn probe_version(&self) -> Option<ResidentBuild> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(PROBE_VERSION_METHOD, MAX_PROBE_VERSION_REPLY) {
+            Some(View::ResidentBuild(build)) => Some(build),
+            _ => self.probe().then_some(ResidentBuild {
+                resident_version: None,
+            }),
+        }
     }
 
     /// Ui-role read. None means the resident supplied no valid coarse status.
