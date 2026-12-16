@@ -493,6 +493,8 @@
                             <TextBlock x:Name="ClientVersion" TextWrapping="Wrap"/>
                             <TextBlock x:Name="ResidentVersion" TextWrapping="Wrap"
                                        AutomationProperties.LiveSetting="Polite"/>
+                            <TextBlock Text="许可证：AGPL-3.0 或商业许可" TextWrapping="Wrap"/>
+                            <TextBlock Text="默认数据目录：%LOCALAPPDATA%\CyberSpine" TextWrapping="Wrap"/>
                             <Button x:Name="AboutRefreshButton" Content="刷新版本" Click="AboutRefreshClicked"/>
                             <Button Content="打开日志目录" Click="OpenLogDirectoryClicked"/>
                             <TextBlock x:Name="AboutLogDirectoryStatus" TextWrapping="Wrap" Visibility="Collapsed"
