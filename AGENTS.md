@@ -55,7 +55,7 @@ Fact -> Hypothesis -> Proposal -> Approval -> ActionResult
 - Keep Windows packages and build caches in `Builds` beside the repository.
 
 - All human and automated contributors must follow the [Git development policy](docs/git-workflow.md). Read it before creating a branch, integrating work, or pushing.
-- `develop` is the development mainline. Keep its new history linear. Start tasks from `origin/develop`, use separate worktrees for parallel tasks, and designate one integrator for shared updates. Sync the mainline with fast-forward only and squash each feature into one commit by default.
+- `dev` is the development mainline. Keep its new history linear. Start tasks from `origin/dev`, use separate worktrees for parallel tasks, and designate one integrator for shared updates. Sync the mainline with fast-forward only and squash each feature into one commit by default.
 - Research before choosing a protocol, dependency, Windows API, or storage
   format. Prefer a small spike with evidence over a large speculative design.
 - Each change needs tests proportional to risk. Privacy, approval binding,
@@ -73,7 +73,7 @@ The old project's blanket "wait for the word 同意" rule does not bind this
 reboot. Development proceeds by risk tier:
 
 - **Autonomous:** research, local implementation, tests, bounded feature
-  branches, merging verified local development increments into `develop`,
+  branches, merging verified local development increments into `dev`,
   documentation, and reversible local configuration for the project.
 - **Notify, then proceed when safe:** milestones, meaningful architecture
   choices with a reversible path, and quota/resource allocation among already

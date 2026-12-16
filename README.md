@@ -74,7 +74,7 @@ New UI work targets **C# and WinUI 3**. Its process exits when you close the win
 
 ## Contributing
 
-Create a feature branch from `develop`. If you're new to the codebase, pick a question and follow the relevant code path.
+Create a feature branch from `dev`. If you're new to the codebase, pick a question and follow the relevant code path.
 
 | Question | Where to start |
 | :--- | :--- |
