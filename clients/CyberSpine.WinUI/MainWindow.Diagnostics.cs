@@ -10,6 +10,7 @@ public sealed partial class MainWindow : Window
         RuntimeLogFilter.All,
         RuntimeLogFilter.Error,
         RuntimeLogFilter.Judgement,
+        RuntimeLogFilter.Execution,
         RuntimeLogFilter.Seen,
     ];
 

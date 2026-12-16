@@ -10,6 +10,7 @@ internal enum RuntimeLogFilter : uint
     All = 0,
     Seen = 1,
     Judgement = 2,
+    Execution = 3,
     Error = 4,
 }
 

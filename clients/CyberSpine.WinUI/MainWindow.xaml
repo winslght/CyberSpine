@@ -451,6 +451,7 @@
                                     <ComboBoxItem Content="全部"/>
                                     <ComboBoxItem Content="错误"/>
                                     <ComboBoxItem Content="判断"/>
+                                    <ComboBoxItem Content="执行"/>
                                     <ComboBoxItem Content="看到"/>
                                 </ComboBox>
                                 <Button x:Name="LogRefreshButton" Content="刷新日志" Click="LogRefreshClicked"/>
