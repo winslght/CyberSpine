@@ -1,5 +1,6 @@
 //! Short-lived local history of existing foreground samples and observed locks.
 
+mod app_usage;
 pub(crate) mod foreground_review;
 mod history;
 pub(in crate::desktop_resident) mod workspace_return;
@@ -533,12 +534,12 @@ impl Recorder {
         visit: impl FnMut(ActivitySegment) -> rusqlite::Result<()>,
     ) -> rusqlite::Result<()> {
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
-        self.visit_day(day, now.unix_ms, visit)
+        self.visit_range(day, now.unix_ms, visit)
     }
 
-    fn visit_day(
+    fn visit_range(
         &self,
-        day: i64,
+        start_ms: i64,
         end_ms: i64,
         mut visit: impl FnMut(ActivitySegment) -> rusqlite::Result<()>,
     ) -> rusqlite::Result<()> {
@@ -552,17 +553,17 @@ impl Recorder {
              ORDER BY 2, 3",
         )?;
         let mut rows = query.query(params![
-            day,
+            start_ms,
             end_ms,
             saved_id,
             active.and_then(|run| run.app.as_deref()),
             active.map(|run| run.start),
             active.map(|run| run.last.at),
         ])?;
-        let mut prior_end = day;
+        let mut prior_end = start_ms;
         while let Some(row) = rows.next()? {
             let app: Option<String> = row.get(0)?;
-            let start = row.get::<_, i64>(1)?.max(day);
+            let start = row.get::<_, i64>(1)?.max(start_ms);
             let end = row.get::<_, i64>(2)?.min(end_ms);
             // Clock corrections can produce overlapping wall-clock ranges.
             // Keep a millisecond in only one span, in timeline order.

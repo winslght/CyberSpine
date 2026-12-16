@@ -62,7 +62,7 @@ impl Recorder {
         let mut summary = Totals::default();
         let (mut total, mut segments) = (0, Vec::new());
 
-        self.visit_day(day, as_of_ms, |segment| {
+        self.visit_range(day, as_of_ms, |segment| {
             count += 1;
             if count > MAX_SEGMENTS || !segment.app.as_deref().is_none_or(valid_app) {
                 return Err(rusqlite::Error::InvalidQuery);

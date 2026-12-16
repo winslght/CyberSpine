@@ -35,11 +35,20 @@ const HARNESS_FILE: &str = if cfg!(windows) {
     "cyberspine-codex-app-server"
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const QUERY_APP_USAGE_TOOL: &str = "query_app_usage";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUsageQuery {
+    pub app: String,
+    pub range: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordTool {
     TodayActivity,
     AfternoonActivity,
     RecentJudgements,
+    AppUsage(AppUsageQuery),
 }
 
 impl RecordTool {
@@ -55,6 +64,26 @@ impl RecordTool {
                 _ => None,
             },
             ("read_recent_judgements", 0) => Some(Self::RecentJudgements),
+            (QUERY_APP_USAGE_TOOL, len @ (1 | 3)) => {
+                let app = arguments.get("app")?.as_str()?;
+                if app.trim().is_empty() || app.len() > 128 {
+                    return None;
+                }
+                let range = if len == 3 {
+                    let start = arguments.get("start")?.as_str()?;
+                    let end = arguments.get("end")?.as_str()?;
+                    if start.len() > 19 || end.len() > 19 {
+                        return None;
+                    }
+                    Some((start.to_owned(), end.to_owned()))
+                } else {
+                    None
+                };
+                Some(Self::AppUsage(AppUsageQuery {
+                    app: app.to_owned(),
+                    range,
+                }))
+            }
             _ => None,
         }
     }
@@ -360,6 +389,21 @@ fn dynamic_tools() -> Value {
             "name": "read_recent_judgements",
             "description": "读取 CyberSpine 最近的判断及原因。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "type": "function",
+            "name": QUERY_APP_USAGE_TOOL,
+            "description": "查指定应用的前台用时和段数。省略起止时间则查北京时间今天零点至今。指定时段时同时传 start 和 end，使用北京时间，含起点、不含终点。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "应用名或进程名，例如 Chrome 或 chrome.exe。", "maxLength": 128 },
+                    "start": { "type": "string", "description": "北京时间 YYYY-MM-DDTHH:MM:SS，不带时区。" },
+                    "end": { "type": "string", "description": "北京时间 YYYY-MM-DDTHH:MM:SS，不带时区。" }
+                },
+                "required": ["app"],
+                "additionalProperties": false
+            }
         },
         {
             "type": "function",
@@ -1496,6 +1540,25 @@ print(json.dumps(sorted(os.environ)))
     }
 
     #[test]
+    fn app_usage_tool_accepts_explicit_range() {
+        let params = json!({
+            "tool": QUERY_APP_USAGE_TOOL,
+            "arguments": {
+                "app": "chrome.exe",
+                "start": "2026-12-16T13:00:00",
+                "end": "2026-12-16T14:00:00"
+            }
+        });
+        assert_eq!(
+            RecordTool::from_call(&params),
+            Some(RecordTool::AppUsage(AppUsageQuery {
+                app: "chrome.exe".into(),
+                range: Some(("2026-12-16T13:00:00".into(), "2026-12-16T14:00:00".into())),
+            }))
+        );
+    }
+
+    #[test]
     fn persistent_codex_session_reuses_thread_and_declines_approvals() {
         let script = r#"
 import sys, json
@@ -1513,7 +1576,7 @@ for line in sys.stdin:
         assert msg["params"]["approvalsReviewer"] == "user"
         assert msg["params"]["environments"] == []
         assert msg["params"]["isolatedDynamicTools"] is True
-        assert [t["name"] for t in msg["params"]["dynamicTools"]] == ["read_today_activity", "read_recent_judgements", "open_registered_workspace"]
+        assert [t["name"] for t in msg["params"]["dynamicTools"]] == ["read_today_activity", "read_recent_judgements", "query_app_usage", "open_registered_workspace"]
         print(json.dumps({"method": "configWarning", "params": {"summary": "ok"}}), flush=True)
         print(json.dumps({"id": msg["id"], "result": {"thread": {"id": thread_id}, "isolatedDynamicTools": True, "approvalPolicy": "on-request", "approvalsReviewer": "user", "cwd": "/tmp", "model": "gpt", "modelProvider": "openai", "sandbox": "read-only"}}), flush=True)
     elif m == "turn/start":
@@ -1542,6 +1605,9 @@ for line in sys.stdin:
             print(json.dumps({"id": 99, "method": "item/commandExecution/requestApproval", "params": {"threadId": thread_id, "turnId": tid, "itemId": "cmd1"}}), flush=True)
             resp = json.loads(sys.stdin.readline())
             assert resp["id"] == 99 and resp["result"]["decision"] == "decline", resp
+            print(json.dumps({"id": 100, "method": "item/fileChange/requestApproval", "params": {"threadId": thread_id, "turnId": tid, "itemId": "file1"}}), flush=True)
+            resp = json.loads(sys.stdin.readline())
+            assert resp["id"] == 100 and resp["result"]["decision"] == "decline", resp
             def call(id, cid, tool, args, thread=thread_id, turn=tid, namespace=None):
                 print(json.dumps({"id": id, "method": "item/tool/call", "params": {
                     "threadId": thread, "turnId": turn, "callId": cid, "tool": tool,
@@ -1560,6 +1626,15 @@ for line in sys.stdin:
             }
             assert not call("duplicate", "1", "read_recent_judgements", {})["success"]
             assert not call("blocked", "2", "read_recent_judgements", {})["success"]
+            assert not call("partial-range", "3", "query_app_usage", {"app": "Chrome", "start": "2026-12-16T13:00:00"})["success"]
+            assert not call("extra-argument", "3", "query_app_usage", {"app": "Chrome", "path": "outside"})["success"]
+            assert not call("bad-type", "3", "query_app_usage", {"app": 123})["success"]
+            print(json.dumps({"method": "item/started", "params": {"threadId": thread_id, "turnId": tid, "item": {
+                "id": "3", "type": "dynamicToolCall", "tool": "query_app_usage", "status": "inProgress"
+            }}}), flush=True)
+            assert call("usage", "3", "query_app_usage", {"app": "Chrome"}) == {
+                "success": True, "contentItems": [{"type":"inputText", "text": "Chrome · 7 分钟"}]
+            }
         assert text in ["第一句", "第二句", "坏回复", "失败", "超时"]
         if text == "超时":
             continue
@@ -1599,27 +1674,42 @@ for line in sys.stdin:
         assert_eq!(session.thread_id(), "thread-fixture-1");
 
         let mut reads = Vec::new();
+        let mut events = Vec::new();
         let r1 = session
-            .ask_turn(
+            .ask_turn_observed(
                 "第一句",
                 Duration::from_secs(5),
                 &cancel,
                 || Ok(()),
                 &mut |tool, deliver| {
+                    let text = match &tool {
+                        RecordTool::AfternoonActivity => Some("13:05–13:12 · Editor.exe"),
+                        RecordTool::AppUsage(_) => Some("Chrome · 7 分钟"),
+                        _ => None,
+                    };
                     reads.push(tool);
-                    if tool == RecordTool::AfternoonActivity {
-                        deliver("13:05–13:12 · Editor.exe")?;
-                        return Ok(true);
+                    if let Some(text) = text {
+                        deliver(text)?;
                     }
-                    Ok(false)
+                    Ok(text.is_some())
                 },
+                &mut || unreachable!(),
+                &mut |event| events.push(event),
             )
             .unwrap();
         assert_eq!(r1, "第1轮回应：第一句");
         assert_eq!(
             reads,
-            [RecordTool::AfternoonActivity, RecordTool::RecentJudgements]
+            [
+                RecordTool::AfternoonActivity,
+                RecordTool::RecentJudgements,
+                RecordTool::AppUsage(AppUsageQuery {
+                    app: "Chrome".into(),
+                    range: None
+                }),
+            ]
         );
+        assert!(events.contains(&Event::Process("正在查应用用了多久。".into())));
         let r2 = session
             .ask_turn(
                 "第二句",

@@ -187,8 +187,27 @@ impl OverviewActivity {
     }
 }
 
+/// Aggregate from the resident's recorded foreground spans. The retention
+/// boundary is included so a clipped range cannot be presented as complete.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordedAppUsage {
+    pub retained_from_ms: i64,
+    pub duration_ms: u64,
+    pub segments: usize,
+}
+
 pub trait TodayActivityProvider: Send + Sync {
     fn today_activity(&self) -> Option<TodayActivity>;
+
+    /// Resident-only read. Bounds are UTC Unix milliseconds, start inclusive
+    /// and end exclusive, resolved from Beijing time by the caller.
+    fn recorded_app_usage(
+        &self,
+        _app: &str,
+        _range: std::ops::Range<i64>,
+    ) -> Option<RecordedAppUsage> {
+        None
+    }
 
     fn daily_activity_summary(&self) -> Option<summary::DailySummary> {
         None

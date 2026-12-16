@@ -5,7 +5,7 @@ use cyberspine_agent::resident::SourceId;
 use cyberspine_ipc::SituationStatus;
 use cyberspine_ipc::today::{
     ActivityChange, ActivityChangeKind, ForegroundSpan, LiveSensors, MAX_OVERVIEW_CHANGES,
-    OverviewActivity, TodayActivity, TodayActivityProvider,
+    OverviewActivity, RecordedAppUsage, TodayActivity, TodayActivityProvider,
     history::{HistoryQuery, HistoryReply},
     summary::DailySummary,
 };
@@ -117,6 +117,14 @@ pub(super) struct Reads {
 impl TodayActivityProvider for Reads {
     fn today_activity(&self) -> Option<TodayActivity> {
         Some(self.timeline.as_ref()?.distribution(clock()?)?.activity)
+    }
+
+    fn recorded_app_usage(
+        &self,
+        app: &str,
+        range: std::ops::Range<i64>,
+    ) -> Option<RecordedAppUsage> {
+        self.timeline.as_ref()?.recorded_app_usage(app, range)
     }
 
     fn daily_activity_summary(&self) -> Option<DailySummary> {
