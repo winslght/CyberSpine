@@ -1,6 +1,7 @@
 //! Versioned plugin management on the authenticated UI channel.
 use super::{Connector, ReadClient, Role, Token, VERSION, View, today::PerceptionPlugin};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MAX_REPLY: usize = 16 * 1024;
 pub const LIST: &str = "plugin_list";
@@ -50,6 +51,32 @@ impl Failure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPermissions {
+    pub foreground_app: bool,
+    pub window_title: bool,
+    pub network: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginProcess {
+    pub entry: String,
+    pub permissions: PluginPermissions,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Details {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<PluginProcess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_process: Option<PluginProcess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
@@ -57,6 +84,8 @@ pub struct Reply {
     /// Effective switches, including when a card's state is UpgradeAvailable.
     pub enabled: Vec<String>,
     pub error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, Details>,
 }
 
 impl Reply {
@@ -65,6 +94,7 @@ impl Reply {
             plugins: vec![],
             enabled: vec![],
             error: Some(error),
+            details: BTreeMap::new(),
         }
     }
 }

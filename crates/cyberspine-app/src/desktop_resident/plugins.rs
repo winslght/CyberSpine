@@ -1,8 +1,9 @@
 //! Desktop sensor registrations and one-time migration from the legacy controls.
 
 mod foreground;
-#[cfg(windows)]
-pub(super) use foreground::WindowsSource;
+pub(super) use foreground::Input as ForegroundInput;
+#[cfg(any(windows, test))]
+pub(super) use foreground::Source as ForegroundSource;
 pub(super) use foreground::apply as apply_foreground;
 #[cfg(windows)]
 pub(super) mod window;
@@ -48,8 +49,8 @@ impl Selection {
         [
             AdapterRegistration {
                 id: FOREGROUND,
-                name: "前台应用",
-                description: "记录当前使用的应用",
+                name: "应用及窗口感知",
+                description: "从前台窗口识别正在使用的应用，写入活动记录。",
                 icon: "apps",
                 initial: self.foreground,
             },

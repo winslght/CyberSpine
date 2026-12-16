@@ -123,6 +123,10 @@ impl SessionWatch {
         }
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        GENERATION.get()
+    }
+
     fn drain_notifications(&self) {
         // SAFETY: pump only this thread's hidden window, including sent messages.
         unsafe {

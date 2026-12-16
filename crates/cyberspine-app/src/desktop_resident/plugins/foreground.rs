@@ -23,18 +23,52 @@ pub(in super::super) fn apply(
     Ok(requested)
 }
 
-// Only the executable basename crosses the sensor interface. The HWND and
-// PID stay local to the existing Windows foreground lookup.
-#[cfg(windows)]
-pub(in super::super) struct WindowsSource;
+// Each poll can consume at most one reading from the current process.
+#[derive(Default)]
+pub(in super::super) enum Input {
+    #[default]
+    Native,
+    #[cfg(any(windows, test))]
+    Process(Option<String>),
+}
 
-#[cfg(windows)]
-impl cyberspine_sensing::desktop::PollSource for WindowsSource {
+impl Input {
+    pub(in super::super) fn process(app: Option<String>) -> Self {
+        #[cfg(any(windows, test))]
+        {
+            Self::Process(app)
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            drop(app);
+            Self::Native
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(in super::super) struct Source<S> {
+    pub native: S,
+    pub input: std::sync::Arc<std::sync::Mutex<Input>>,
+}
+
+#[cfg(any(windows, test))]
+impl<S: cyberspine_sensing::desktop::PollSource> cyberspine_sensing::desktop::PollSource
+    for Source<S>
+{
     fn foreground_app(&mut self) -> Result<String, cyberspine_sensing::desktop::PollUnavailable> {
-        cyberspine_sensing::desktop::WindowsPollSource.foreground_app()
+        use cyberspine_sensing::desktop::PollUnavailable;
+        match &mut *self
+            .input
+            .lock()
+            .map_err(|_| PollUnavailable::TemporarilyUnavailable)?
+        {
+            Input::Native => self.native.foreground_app(),
+            Input::Process(app) => app.take().ok_or(PollUnavailable::TemporarilyUnavailable),
+        }
     }
 
     fn idle_seconds(&mut self) -> Result<u32, cyberspine_sensing::desktop::PollUnavailable> {
-        cyberspine_sensing::desktop::WindowsPollSource.idle_seconds()
+        self.native.idle_seconds()
     }
 }

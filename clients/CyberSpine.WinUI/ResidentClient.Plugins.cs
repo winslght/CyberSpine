@@ -4,10 +4,26 @@ using System.Text.Json;
 
 namespace CyberSpine.WinUI;
 
-internal sealed record PluginInventory(PerceptionPlugin[]? Items, string[]? Enabled, string? Notice = null)
+internal sealed record PluginInventory(PluginCard[]? Items, string[]? Enabled, string? Notice = null)
 {
     internal bool CanManage => Items is not null && Notice is null;
 }
+
+internal sealed record PluginCard(PerceptionPlugin Plugin, PluginDetails? Details = null)
+{
+    internal string Id => Plugin.Id;
+    internal string Name => Plugin.Name;
+    internal string Description => Plugin.Description;
+    internal string Icon => Plugin.Icon;
+    internal string Version => Plugin.Version;
+    internal string Category => Plugin.Category;
+    internal string State => Plugin.State;
+}
+
+internal sealed record PluginDetails(PluginProcess? Process = null, PluginProcess? UpgradeProcess = null,
+    string? Notice = null);
+internal sealed record PluginProcess(string Entry, PluginPermissions Permissions);
+internal sealed record PluginPermissions(bool ForegroundApp, bool WindowTitle, bool Network);
 
 internal sealed record PluginCommand(string Id, string Operation);
 
@@ -17,7 +33,8 @@ internal static partial class ResidentClient
     private const string PluginsReadOnly = "当前后台只能查看插件。请更新整套程序后再操作。";
 
     private sealed record PluginReply(uint Version, bool Connected, PerceptionPlugin[]? Plugins = null,
-        string[]? Enabled = null, string? Error = null, string? Notice = null);
+        string[]? Enabled = null, string? Error = null, string? Notice = null,
+        Dictionary<string, PluginDetails>? Details = null);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_plugin_list_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -38,7 +55,8 @@ internal static partial class ResidentClient
                 return new(null, null, PluginFailure(reply));
 
             var items = reply.Plugins?.Where(item => item is not null && !string.IsNullOrWhiteSpace(item.Id))
-                .DistinctBy(item => item.Id).ToArray();
+                .DistinctBy(item => item.Id)
+                .Select(item => new PluginCard(item, reply.Details?.GetValueOrDefault(item.Id))).ToArray();
             return items is null
                 ? new(null, null, "后台没有返回插件清单。")
                 : new(items, reply.Enabled);
@@ -84,7 +102,7 @@ internal static partial class ResidentClient
     {
         var reply = ReadLive();
         if (reply is { Connected: true, Live.Plugins: { } plugins })
-            return new(plugins, null, PluginsReadOnly);
+            return new(plugins.Select(plugin => new PluginCard(plugin)).ToArray(), null, PluginsReadOnly);
 
         // A newer bridge paired with an older resident may have no plugin RPC.
         // A connected snapshot distinguishes that from a resident that is down.

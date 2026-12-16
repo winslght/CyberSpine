@@ -67,7 +67,7 @@ public sealed partial class PluginStorePage : UserControl
         }
     }
 
-    private async Task ChangeAsync(PerceptionPlugin plugin, string operation, string label)
+    private async Task ChangeAsync(PluginCard plugin, string operation, string label)
     {
         if (!active || changing || inventory?.CanManage != true)
             return;
@@ -111,7 +111,7 @@ public sealed partial class PluginStorePage : UserControl
         }
     }
 
-    private void ShowFailure(string label, PerceptionPlugin plugin, string reason)
+    private void ShowFailure(string label, PluginCard plugin, string reason)
     {
         OperationFeedback.Title = $"{label}「{NameOf(plugin)}」时遇到问题";
         OperationFeedback.Message = reason;
@@ -135,7 +135,7 @@ public sealed partial class PluginStorePage : UserControl
             UnknownCards.Children.Clear();
             cardButtons.Clear();
 
-            foreach (var plugin in items)
+            foreach (var plugin in items.Where(item => item.Id != "window-perception"))
             {
                 var target = plugin.State switch
                 {
@@ -173,7 +173,7 @@ public sealed partial class PluginStorePage : UserControl
         PluginProgress.Visibility = Show(changing);
     }
 
-    private Border CreateCard(PerceptionPlugin plugin, PluginInventory current)
+    private Border CreateCard(PluginCard plugin, PluginInventory current)
     {
         var (state, operation, label) = plugin.State switch
         {
@@ -207,6 +207,12 @@ public sealed partial class PluginStorePage : UserControl
             details.Children.Add(new TextBlock { Text = plugin.Description, TextWrapping = TextWrapping.Wrap });
         if (metadata.Length > 0)
             details.Children.Add(new TextBlock { Text = metadata, Style = (Style)Resources["PluginSecondary"] });
+        if (plugin.Details?.Process is { } process)
+            details.Children.Add(ProcessDetails(process));
+        if (plugin.Details?.UpgradeProcess is { } upgrade)
+            details.Children.Add(ProcessDetails(upgrade, "升级后 "));
+        if (plugin.Details?.Notice is { } notice)
+            details.Children.Add(new TextBlock { Text = notice, TextWrapping = TextWrapping.Wrap });
         content.Children.Add(details);
 
         var footer = new Grid { ColumnSpacing = 8, Margin = new(0, 4, 0, 0) };
@@ -223,6 +229,22 @@ public sealed partial class PluginStorePage : UserControl
                 menu.Items.Add(CreateMenuItem(plugin, on ? "disable" : "enable", on ? "关闭" : "开启"));
             }
 
+            if (plugin.Id == "foreground-perception" && plugin.Details?.Process is null &&
+                current.Items?.FirstOrDefault(item => item.Id == "window-perception") is { } legacy)
+            {
+                var legacyMenu = new MenuFlyoutSubItem { Text = "旧版窗口摘要" };
+                if (legacy.State == "not_installed")
+                    legacyMenu.Items.Add(CreateMenuItem(legacy, "install", "安装"));
+                else
+                {
+                    var on = current.Enabled?.Contains(legacy.Id) == true;
+                    legacyMenu.Items.Add(CreateMenuItem(legacy, on ? "disable" : "enable", on ? "关闭" : "开启"));
+                    if (legacy.State == "upgrade_available")
+                        legacyMenu.Items.Add(CreateMenuItem(legacy, "upgrade", "升级"));
+                    legacyMenu.Items.Add(CreateMenuItem(legacy, "uninstall", "卸载"));
+                }
+                menu.Items.Add(legacyMenu);
+            }
             menu.Items.Add(CreateMenuItem(plugin, "uninstall", "卸载"));
             var badge = new DropDownButton { Content = state, Flyout = menu,
                 HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
@@ -251,7 +273,20 @@ public sealed partial class PluginStorePage : UserControl
         return new Border { Child = content, Style = (Style)Resources["PluginCard"] };
     }
 
-    private MenuFlyoutItem CreateMenuItem(PerceptionPlugin plugin, string operation, string label)
+    private static TextBlock ProcessDetails(PluginProcess process, string prefix = "")
+    {
+        var permissions = process.Permissions;
+        var disclosure = permissions.ForegroundApp ? "读取前台应用" : "不读取前台应用";
+        disclosure += permissions.WindowTitle ? "，读取窗口标题" : "，不读取窗口标题";
+        disclosure += permissions.Network ? "，使用网络" : "，声明不使用网络";
+        return new TextBlock
+        {
+            Text = $"{prefix}{process.Entry} · {disclosure}。本地程序会以你的账户运行。",
+            TextWrapping = TextWrapping.Wrap,
+        };
+    }
+
+    private MenuFlyoutItem CreateMenuItem(PluginCard plugin, string operation, string label)
     {
         var item = new MenuFlyoutItem { Text = label };
         AutomationProperties.SetName(item, $"{label}{NameOf(plugin)}");
@@ -288,7 +323,8 @@ public sealed partial class PluginStorePage : UserControl
         }
     }
 
-    private static string NameOf(PerceptionPlugin plugin) =>
+    private static string NameOf(PluginCard plugin) =>
+        plugin.Id == "foreground-perception" && plugin.Name == "前台应用" ? "应用及窗口感知" :
         string.IsNullOrWhiteSpace(plugin.Name) ? plugin.Id : plugin.Name;
 
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;

@@ -1,14 +1,20 @@
-//! Local plugin packages are declarative. Only registered adapters can execute.
+//! Local perception packages and their persisted lifecycle.
+mod process;
+
+use super::plugins::{FOREGROUND, WINDOW};
 use cyberspine_core::plugin::{Body, PROTOCOL, Priority, Signal, valid_id};
 use cyberspine_ipc::{
-    plugins::{Command, Failure, Handler, Operation, Reply},
+    plugins::{
+        Command, Details, Failure, Handler, Operation, PluginPermissions, PluginProcess, Reply,
+    },
     today::{PerceptionPlugin, PluginState},
 };
+use process::{Entry, Reading, Reason, Supervisor};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, SyncSender},
@@ -37,6 +43,10 @@ struct Manifest {
     category: String,
     #[serde(default)]
     report_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry: Option<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permissions: Option<PluginPermissions>,
 }
 
 impl Manifest {
@@ -50,6 +60,8 @@ impl Manifest {
             version: "0.0.1.1".into(),
             category: "perception".into(),
             report_unavailable: false,
+            entry: None,
+            permissions: None,
         }
     }
 
@@ -63,7 +75,18 @@ impl Manifest {
         let display_text = |text: &str, limit| {
             !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
         };
-        self.protocol == PROTOCOL
+        let shape = match (self.protocol, &self.entry, &self.permissions) {
+            (PROTOCOL, None, None) => true,
+            (2, Some(entry), Some(permissions)) => {
+                id == FOREGROUND
+                    && entry.valid()
+                    && permissions.foreground_app
+                    && !permissions.window_title
+                    && !permissions.network
+            }
+            _ => false,
+        };
+        shape
             && valid_id(&self.id)
             && self.id == id
             && self.release().is_some()
@@ -71,6 +94,23 @@ impl Manifest {
             && display_text(&self.name, 120)
             && display_text(&self.description, 240)
             && valid_id(&self.icon)
+    }
+
+    fn process_info(&self) -> Option<PluginProcess> {
+        let entry = self.entry.as_ref()?;
+        let mut text = String::new();
+        if entry.interpreter.is_some() {
+            text.push_str("Python 3 · ");
+        }
+        text.push_str(&entry.command);
+        for arg in &entry.args {
+            text.push(' ');
+            text.push_str(&serde_json::Value::String(arg.clone()).to_string());
+        }
+        Some(PluginProcess {
+            entry: text,
+            permissions: self.permissions.clone()?,
+        })
     }
 
     fn view(&self, state: PluginState) -> PerceptionPlugin {
@@ -91,6 +131,8 @@ impl Manifest {
 struct Installed {
     manifest: Manifest,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped: Option<Reason>,
 }
 
 struct Slot {
@@ -103,6 +145,9 @@ struct Slot {
 
 pub(super) struct PluginHost {
     catalog: PathBuf,
+    packages: PathBuf,
+    process: Supervisor,
+    process_revision: Option<(cyberspine_ipc::ControlRevision, u64)>,
     db: Connection,
     slots: BTreeMap<&'static str, Slot>,
 }
@@ -158,6 +203,7 @@ impl PluginHost {
                             Some(Installed {
                                 manifest: bundled.clone(),
                                 enabled: PluginState::enabled(initial),
+                                stopped: None,
                             })
                         }
                         _ => None,
@@ -182,6 +228,9 @@ impl PluginHost {
         tx.commit().map_err(|_| Failure::Storage)?;
         Ok(Self {
             catalog: root.join("plugin-catalog"),
+            packages: root.join("plugin-installed"),
+            process: Supervisor::default(),
+            process_revision: None,
             db,
             slots,
         })
@@ -224,10 +273,15 @@ impl PluginHost {
         }
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidPackage)?;
-        manifest
-            .validate(id)
-            .then_some(Some(manifest))
-            .ok_or(Failure::InvalidPackage)
+        if !manifest.validate(id) {
+            return Err(Failure::InvalidPackage);
+        }
+        if let Some(entry) = &manifest.entry {
+            entry
+                .program(&self.catalog.join(id))
+                .map_err(|_| Failure::InvalidPackage)?;
+        }
+        Ok(Some(manifest))
     }
 
     pub(super) fn change(&mut self, command: Command) -> Result<(), Failure> {
@@ -244,6 +298,7 @@ impl PluginHost {
                     .local_package(id)?
                     .unwrap_or_else(|| slot.bundled.clone()),
                 enabled: false,
+                stopped: None,
             }),
             Operation::Uninstall => {
                 installed.ok_or(Failure::NotInstalled)?;
@@ -256,30 +311,50 @@ impl PluginHost {
                     return Ok(());
                 }
                 next.enabled = enabled;
+                next.stopped = None;
                 Some(next)
             }
             Operation::Upgrade => {
                 let current = installed.ok_or(Failure::NotInstalled)?;
                 let manifest = self
                     .local_package(id)?
-                    .filter(|manifest| manifest.release() > current.manifest.release())
+                    .filter(|manifest| is_upgrade(&current.manifest, manifest))
                     .ok_or(Failure::NoUpgrade)?;
                 Some(Installed {
                     manifest,
                     enabled: false,
+                    stopped: None,
                 })
             }
         };
         let generation = slot.generation.checked_add(1).ok_or(Failure::Storage)?;
-        let written = self
-            .db
-            .execute(
-                "UPDATE plugin_v1 SET installed = ?2 WHERE id = ?1",
-                params![id, encode(next.as_ref())?],
-            )
-            .map_err(|_| Failure::Storage)?;
-        if written != 1 {
-            return Err(Failure::Storage);
+        let replaces_package = matches!(
+            command.operation,
+            Operation::Install | Operation::Upgrade | Operation::Uninstall
+        );
+        let previous_dir = installed
+            .filter(|item| item.manifest.entry.is_some())
+            .map(|item| self.package_path(&item.manifest));
+        let new_dir = if replaces_package {
+            next.as_ref()
+                .filter(|item| item.manifest.entry.is_some())
+                .map(|item| self.stage(&item.manifest))
+                .transpose()?
+        } else {
+            None
+        };
+        if let Err(error) = self.save(id, next.as_ref()) {
+            if let Some(path) = new_dir {
+                let _ = fs::remove_dir_all(path);
+            }
+            return Err(error);
+        }
+        if id == FOREGROUND {
+            self.process
+                .stop(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
+        }
+        if replaces_package && let Some(path) = previous_dir {
+            let _ = fs::remove_dir_all(path);
         }
         let slot = self.slots.get_mut(id).expect("existing plugin");
         slot.installed = next;
@@ -289,7 +364,123 @@ impl PluginHost {
         Ok(())
     }
 
+    fn save(&self, id: &str, installed: Option<&Installed>) -> Result<(), Failure> {
+        let rows = self
+            .db
+            .execute(
+                "UPDATE plugin_v1 SET installed = ?2 WHERE id = ?1",
+                params![id, encode(installed)?],
+            )
+            .map_err(|_| Failure::Storage)?;
+        (rows == 1).then_some(()).ok_or(Failure::Storage)
+    }
+
+    fn package_path(&self, manifest: &Manifest) -> PathBuf {
+        self.packages
+            .join(format!("{}-{}", manifest.id, manifest.version))
+    }
+
+    fn stage(&self, manifest: &Manifest) -> Result<PathBuf, Failure> {
+        match fs::create_dir(&self.packages) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(Failure::Storage),
+        }
+        check_directory(&self.packages).map_err(|_| Failure::Storage)?;
+        let path = self.package_path(manifest);
+        // This release is not referenced by the current install. A leftover
+        // directory can only be from an interrupted install or uninstall.
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Failure::Storage),
+        }
+        fs::create_dir(&path).map_err(|_| Failure::Storage)?;
+        let result =
+            process::copy_package(&self.catalog.join(&manifest.id), &path).and_then(|_| {
+                manifest
+                    .entry
+                    .as_ref()
+                    .expect("process package")
+                    .program(&path)
+            });
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&path);
+            return Err(Failure::InvalidPackage);
+        }
+        Ok(path)
+    }
+
+    pub(super) fn uses_process(&self) -> bool {
+        self.slots[FOREGROUND]
+            .installed
+            .as_ref()
+            .is_some_and(|item| item.manifest.entry.is_some())
+    }
+
+    pub(super) fn stop_process(&mut self, wall: i64) {
+        self.process.stop(wall);
+    }
+
+    pub(super) fn tick_process(
+        &mut self,
+        wall: i64,
+        collect: bool,
+        revision: Option<(cyberspine_ipc::ControlRevision, u64)>,
+    ) -> Option<String> {
+        if revision != self.process_revision {
+            self.process.invalidate_sample();
+            self.process_revision = revision;
+        }
+        let slot = self.slots.get(FOREGROUND)?;
+        let installed = slot.installed.as_ref().filter(|item| item.enabled)?;
+        installed.manifest.entry.as_ref()?;
+        let root = self.package_path(&installed.manifest);
+        let clean = check_directory(&self.packages)
+            .and_then(|_| check_directory(&root))
+            .is_ok();
+        let slot = self.slots.get_mut(FOREGROUND).expect("foreground slot");
+        let installed = slot.installed.as_ref().expect("installed");
+        let entry = installed.manifest.entry.as_ref().expect("process entry");
+        let reflex = installed.manifest.report_unavailable;
+        let result = if clean {
+            self.process.tick(
+                &root,
+                entry,
+                FOREGROUND,
+                &mut slot.generation,
+                wall,
+                collect,
+                reflex,
+            )
+        } else {
+            self.process.stop(wall);
+            Err(Reason::CannotStart)
+        };
+        match result {
+            Ok(Reading::App(app)) => Some(app),
+            Ok(Reading::Reflex | Reading::Unavailable | Reading::NoSample) => None,
+            Err(reason) => {
+                let mut next = installed.clone();
+                next.enabled = false;
+                next.stopped = Some(reason);
+                slot.installed = Some(next.clone());
+                if self.save(FOREGROUND, Some(&next)).is_err() {
+                    eprintln!("plugin_host could not save disabled state after process failure");
+                }
+                None
+            }
+        }
+    }
+
     fn state(&self, id: &str) -> PluginState {
+        if id == WINDOW && self.uses_process() {
+            return if self.slots[id].installed.is_some() {
+                PluginState::InstalledDisabled
+            } else {
+                PluginState::NotInstalled
+            };
+        }
         match &self.slots[id].installed {
             Some(installed) if installed.enabled => PluginState::InstalledEnabled,
             Some(_) => PluginState::InstalledDisabled,
@@ -339,6 +530,7 @@ impl PluginHost {
             plugins: vec![],
             enabled: vec![],
             error: None,
+            details: BTreeMap::new(),
         };
         for (&id, slot) in &self.slots {
             let Some(mut state) = applied(id) else {
@@ -352,18 +544,39 @@ impl PluginHost {
             if state == PluginState::InstalledEnabled {
                 reply.enabled.push(id.into());
             }
-            if let Some(installed) = installed {
+            let manifest = if let Some(installed) = installed {
                 if local
                     .as_ref()
-                    .is_some_and(|next| next.release() > installed.manifest.release())
+                    .is_some_and(|next| is_upgrade(&installed.manifest, next))
                 {
                     state = PluginState::UpgradeAvailable;
                 }
-                reply.plugins.push(installed.manifest.view(state));
+                &installed.manifest
             } else {
-                reply
-                    .plugins
-                    .push(local.unwrap_or_else(|| slot.bundled.clone()).view(state));
+                local.as_ref().unwrap_or(&slot.bundled)
+            };
+            reply.plugins.push(manifest.view(state));
+            if show_upgrades && id == FOREGROUND {
+                let process = manifest.process_info();
+                let upgrade_process = if state == PluginState::UpgradeAvailable {
+                    local.and_then(|next| next.process_info())
+                } else {
+                    None
+                };
+                let stopped = installed.and_then(|item| item.stopped);
+                let notice = stopped
+                    .map(|reason| format!("已自动关闭。{}", reason.notice()))
+                    .or_else(|| self.process.notice.map(|reason| reason.notice().into()));
+                if process.is_some() || upgrade_process.is_some() || notice.is_some() {
+                    reply.details.insert(
+                        id.into(),
+                        Details {
+                            process,
+                            upgrade_process,
+                            notice,
+                        },
+                    );
+                }
             }
         }
         reply
@@ -432,6 +645,19 @@ impl PluginHost {
         for slot in self.slots.values_mut() {
             slot.latest = None;
         }
+    }
+}
+
+fn is_upgrade(current: &Manifest, next: &Manifest) -> bool {
+    next.protocol >= current.protocol && next.release() > current.release()
+}
+
+fn check_directory(path: &Path) -> std::io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if meta.is_dir() && ordinary(&meta) {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::InvalidInput.into())
     }
 }
 
@@ -712,5 +938,55 @@ mod tests {
                 PluginState::NotInstalled
             );
         });
+        #[cfg(target_os = "linux")]
+        {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/plugins/foreground-perception");
+            let package = root.join("plugin-catalog").join(FOREGROUND);
+            for file in ["plugin.json", "foreground.py"] {
+                fs::copy(source.join(file), package.join(file)).unwrap();
+            }
+            exercise(&|client| {
+                let list = client.plugins(None).unwrap();
+                assert_eq!(
+                    list.details[FOREGROUND].process.as_ref().unwrap().entry,
+                    "Python 3 · foreground.py"
+                );
+                for operation in [Operation::Install, Operation::Enable] {
+                    let reply = client
+                        .plugins(Some(Command {
+                            id: FOREGROUND.into(),
+                            operation,
+                        }))
+                        .unwrap();
+                    assert_eq!(reply.error, None);
+                }
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    let list = client.plugins(None).unwrap();
+                    let card = &list.plugins[0];
+                    if let Some(reason) = list.details[FOREGROUND].notice.as_deref() {
+                        assert_eq!(card.state, PluginState::InstalledDisabled);
+                        assert!(reason.contains(Reason::UnsupportedPlatform.notice()));
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "reference process did not report platform status"
+                    );
+                }
+            });
+            exercise(&|client| {
+                let list = client.plugins(None).unwrap();
+                assert_eq!(list.plugins[0].state, PluginState::InstalledDisabled);
+                assert!(
+                    list.details[FOREGROUND]
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains(Reason::UnsupportedPlatform.notice())
+                );
+            });
+        }
     }
 }

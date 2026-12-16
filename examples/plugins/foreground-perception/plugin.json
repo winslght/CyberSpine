@@ -1,0 +1,20 @@
+{
+  "protocol": 2,
+  "id": "foreground-perception",
+  "name": "应用及窗口感知",
+  "description": "从前台窗口识别正在使用的应用，写入活动记录。",
+  "icon": "apps",
+  "version": "0.0.1.20",
+  "category": "perception",
+  "report_unavailable": true,
+  "entry": {
+    "command": "foreground.py",
+    "interpreter": "python3",
+    "args": []
+  },
+  "permissions": {
+    "foreground_app": true,
+    "window_title": false,
+    "network": false
+  }
+}

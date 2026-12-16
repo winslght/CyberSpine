@@ -903,6 +903,7 @@ fn start_host(
     clock: Clock,
     selected: PollSelection,
     activity: Arc<Mutex<Activity>>,
+    foreground_input: Arc<Mutex<plugins::ForegroundInput>>,
 ) -> Result<Host, Error> {
     #[cfg(windows)]
     {
@@ -910,7 +911,10 @@ fn start_host(
             clock,
             Vec::new(),
             DispatchPollSource {
-                source: plugins::WindowsSource,
+                source: plugins::ForegroundSource {
+                    native: cyberspine_sensing::desktop::WindowsPollSource,
+                    input: foreground_input,
+                },
                 activity,
             },
             selected,
@@ -918,7 +922,7 @@ fn start_host(
     }
     #[cfg(unix)]
     {
-        let _ = (selected, activity);
+        let _ = (selected, activity, foreground_input);
         let mut host = ResidentController::new(clock, None, std::time::Duration::ZERO, Vec::new())?;
         host.start(clock);
         Ok(host)
@@ -1009,8 +1013,15 @@ where
         }
     }
     let activity = Arc::new(Mutex::new(Activity::Unknown));
+    let foreground_input = Arc::new(Mutex::new(plugins::ForegroundInput::default()));
     let host = Arc::new(Mutex::new(
-        start_host(initial_clock, selected, activity.clone())?.with_daily_activity_sink(
+        start_host(
+            initial_clock,
+            selected,
+            activity.clone(),
+            foreground_input.clone(),
+        )?
+        .with_daily_activity_sink(
             daily_counts_dir
                 .clone()
                 .map(cyberspine_journal::episode::resident_daily_count_sink),
@@ -1296,8 +1307,14 @@ where
                         watch.pump();
                     }
                     #[cfg(windows)]
+                    let session_generation =
+                        session_watch.as_ref().map_or(0, |watch| watch.generation());
+                    #[cfg(not(windows))]
+                    let session_generation = 0;
+                    #[cfg(windows)]
                     let mut screen_ticked = false;
                     let mut activity_ticked = false;
+                    let mut process_ticked = false;
                     let mut unlock_reply = None;
                     runtime.worker_pending = provider_work.is_some();
                     let tick = runtime.prepare_tick(
@@ -1313,6 +1330,23 @@ where
                             } else {
                                 Session::Unknown
                             };
+                            process_ticked = true;
+                            let input = match plugin_host
+                                .as_mut()
+                                .filter(|host| host.uses_process())
+                            {
+                                Some(plugins) => {
+                                    plugins::ForegroundInput::process(plugins.tick_process(
+                                        now.unix_ms,
+                                        session == Session::Unlocked
+                                            && foreground_enabled
+                                            && host.policy().may_collect(SourceId::ForegroundApp),
+                                        Some((gate.sensing_revision, session_generation)),
+                                    ))
+                                }
+                                None => plugins::ForegroundInput::Native,
+                            };
+                            *foreground_input.lock().map_err(|_| Error::Unavailable)? = input;
                             if session != Session::Unlocked
                                 && let Some(settings) = gate.suggestions.as_mut()
                             {
@@ -1392,7 +1426,7 @@ where
                                             available,
                                         );
                                     }
-                                    if foreground_enabled {
+                                    if foreground_enabled && !plugin_host.uses_process() {
                                         plugin_host.observe(
                                             plugins::FOREGROUND,
                                             now.unix_ms,
@@ -1507,6 +1541,11 @@ where
                     if !screen_ticked {
                         screen.suspend();
                     }
+                    if !process_ticked && let Some(plugins) = &mut plugin_host {
+                        plugins.tick_process(now.unix_ms, false, None);
+                        *foreground_input.lock().map_err(|_| Error::Unavailable)? =
+                            plugins::ForegroundInput::process(None);
+                    }
                     if !activity_ticked && let Some(plugin_host) = &mut plugin_host {
                         // prepare_tick skips its closure while the resident is paused.
                         // Do not retain live signals after a global stop.
@@ -1564,6 +1603,9 @@ where
                 }
                 Ok(())
             })();
+            if let Some(plugins) = &mut plugin_host {
+                plugins.stop_process(clock().map_or(0, |now| now.unix_ms));
+            }
             let drained = if let Some(worker) = provider_work.take() {
                 if let Ok((_host, mut gate)) = control.lock() {
                     gate.invalidate();

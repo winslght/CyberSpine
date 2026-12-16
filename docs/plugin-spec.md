@@ -1,8 +1,8 @@
-# CyberSpine 本地插件规范 v1
+# CyberSpine 本地插件规范 v2
 
-resident 是插件的唯一宿主。安装记录、开关、有效采集许可和审批分别由宿主与现有策略管理。前台应用与窗口摘要由 315 已有的独立适配器负责，采样和历史沿用原通路。宿主接收能力注册、装卸目录包并执行生命周期管理。首版包是声明式的，目录内容没有脚本、动态库、命令行、网络下载或额外采集权限。新增适配器通过 resident 注册，单独换包可更新清单和该适配器已实现的只读反射规则。
+resident 是插件的唯一宿主。v2 包通过子进程供数。v1 声明式包仍沿用已登记的宿主适配器、历史和审批。当前商店为「应用及窗口感知」提供一个包位，ID 沿用 `foreground-perception`。
 
-## 本地目录包
+## v1 声明式目录包
 
 Windows 根目录是 `%LOCALAPPDATA%\CyberSpine`。把下面的 UTF-8 JSON 保存为 `plugin-catalog\foreground-perception\plugin.json`。Linux 的开发 resident 使用其私有 IPC 目录作为根目录。
 
@@ -61,4 +61,44 @@ Windows 根目录是 `%LOCALAPPDATA%\CyberSpine`。把下面的 UTF-8 JSON 保�
 
 `cyberspine_plugin_change_v1(input, length, output, capacity)` 接收 UTF-8 JSON，例 `{"id":"foreground-perception","operation":"disable"}`。操作枚举为 `install`、`uninstall`、`enable`、`disable`、`upgrade`。请求最多 512 字节，输出缓冲区至少 16 KiB。正数为 UTF-8 字节数，无终止 NUL，负数为桥入参或内部错误。输出容量在发送操作前验证。
 
-JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` 和 `notice`。每张卡片含 `id,name,description,icon,version,category,state`，四种状态为 `installed_enabled`、`installed_disabled`、`not_installed`、`upgrade_available`。有新版时 `version` 是当前已安装版本，`enabled` 顶层数组给出实际已启用的 ID，包括有新版的卡片。旧概览继续返回应用到采集入口的状态。读操作不修改状态，安装和升级只能由已认证的 UI 通道发起。桥不写文件或猜测开关。扫描在退出时可返回 `busy`，随后读回收敛的状态。旧 resident 无管理接口时，桥返回 `connected:false`，316 可回读旧概览。
+JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` 和 `notice`。每张卡片含 `id,name,description,icon,version,category,state`，四种状态为 `installed_enabled`、`installed_disabled`、`not_installed`、`upgrade_available`。顶层可选 `details` 按 ID 提供 `process`、`upgrade_process` 及 `notice`，两个进程说明各含 `entry` 和 `permissions`。有新版时 `version` 是当前已安装版本，`enabled` 顶层数组给出实际已启用的 ID，包括有新版的卡片。旧概览继续返回应用到采集入口的状态。读操作不修改状态，安装和升级只能由已认证的 UI 通道发起。桥不写文件或猜测开关。扫描在退出时可返回 `busy`，随后读回收敛的状态。旧 resident 无管理接口时，桥返回 `connected:false`，316 可回读旧概览。
+
+## v2 进程目录包
+
+- 参考包见 [examples/plugins/foreground-perception](../examples/plugins/foreground-perception)。把整个目录复制到 `%LOCALAPPDATA%\CyberSpine\plugin-catalog\foreground-perception`。商店里选择安装或升级，再开启。参考包使用 Python 3.8 及以上的标准库，后台启动时需要能从 PATH 找到已安装的 Python。Linux 开发宿主从私有 IPC 目录下查找包，参考包会报告当前平台无法读取前台应用。
+- 沿用 v1 的清单字符、版本和 2048 字节限制。进程包设置 `protocol: 2`，新增 `entry: {"command":"foreground.py","interpreter":"python3","args":[]}` 与 `permissions: {"foreground_app":true,"window_title":false,"network":false}`。清单协议标识包格式，进程协议在握手中独立协商。
+- 入口是相对包根的普通文件，最多 160 字节。路径各段只用英文字母、数字、点、下划线和连字符，以正斜杠分段，拒绝以点开头或以点结尾的段、空段、链接和重解析点。参数按数组原样传递，最多 8 个，每项最多 128 UTF-8 字节且无控制字符。省略 `interpreter` 时直接运行入口，例如 Windows 上的 `.exe` 或 Linux 上可执行的程序。程序可以用任何语言实现，运行时可随包提供。指定 `python3` 时，宿主用自己 PATH 里的绝对目录查找 `python.exe` 或 `python3`，以绝对路径启动，附加 `-I -u`、脚本绝对路径及声明的参数。宿主按参数数组启动，整个过程不调用 shell。
+- 这个槽位支持的权限组合是读取前台应用、无窗口标题、无网络。能力由 `category` 及 `foreground_app` 声明。商店在装前、升级前和开启前展示入口和权限。插件是你自己装的本地程序，会以你的账户权限运行。声明告诉你程序按约定会做什么，系统没有用它限制程序能做什么。只安装你信任的包。插件不许绕过批准打开应用、文件、目录或链接，反射授权继续走上面的 v1 规则。
+- 安装和升级将目录复制到 `plugin-installed/<id>-<version>`，拒绝普通文件和普通目录以外的内容。最多 512 个条目、8 层目录和 64 MiB 普通文件内容。已装副本独立于目录来源，升级同一 ID 要求发布版本升高，v1 可以升到 v2。安装和升级完成时关闭，由你再开启。卸载删除已安装的副本，保留目录来源和活动记录。包的工作目录是已安装的包根。子进程环境清空，仅在 Windows 保留 `SystemRoot` 和 `WINDIR`。包内参数也不得包含凭据。
+- 商店用原 `foreground-perception` ID 显示一张卡，沿用前台应用的已安装状态和历史。旧 `window-perception` 保留 v1 接口与已保存的配置，v1 卡的菜单可管理「旧版窗口摘要」。安装 v2 后，v1 窗口摘要在 v2 包占用该槽期间暂停。卸载 v2 后恢复原有窗口摘要设置。应用及窗口感知 v2 通过前台窗口定位进程，事件只带现有活动记录的应用可执行文件名 `app`。进程 ID、窗口句柄和绝对路径仅供窗口识别，且不发给宿主。参考包不读窗口标题，避免采集活动记录原来没有的字段。
+
+## 子进程信号 v2
+
+宿主写 stdin，插件写 stdout。两端用 UTF-8 JSON，每行一帧，LF 结束，含 LF 最多 4096 字节。stdout 只作协议通道。stderr 留作诊断通道，宿主每代最多读取 8192 字节后关闭管道，原文丢弃，只记读取字节数，界面显示受控原因。帧无持久队列，收发各最多排 8 帧。
+
+信封沿用 v1 字段 `protocol`、`plugin_id`、`generation`、`sequence`、`priority`、`unix_ms` 和 `body`。下面的握手使用固定引导信封版本 2，双方通过 `supported_versions` 报告支持的消息版本。宿主目前只支持 2，共同版本为 2 才能进入采样。无共同版本时停用并显示原因。
+
+```json
+{"protocol":2,"plugin_id":"foreground-perception","generation":2,"sequence":1,"priority":"control","unix_ms":1797405300000,"body":{"kind":"hello","supported_versions":[2]}}
+```
+
+| 方向 | 优先级 | body | 语义 |
+| --- | --- | --- | --- |
+| 双向 | `control` | `{"kind":"hello","supported_versions":[2]}` | 宿主先发，插件回报版本。插件从宿主握手取得 ID 和非零代次 |
+| 下行 | `control` | `{"kind":"set_enabled","enabled":true}` | 握手后显式启用。插件初始关闭且暂停，收到 `resume` 才能响应采样 |
+| 下行 | `control` | `{"kind":"pause"}` / `{"kind":"resume"}` | 运行中暂停、恢复。锁屏、会话未知及全局暂停期间不发 `sample`，到途读数丢弃 |
+| 下行 | `control` | `{"kind":"ping"}` | 握手后持续做心跳，暂停期间也回应 |
+| 上行 | `control` | `{"kind":"pong"}` | 响应该代唯一未答复的心跳 |
+| 下行 | `control` | `{"kind":"sample"}` | 最多每秒一次，即现有前台采样频率。同一时刻最多一项未答复请求 |
+| 上行 | `normal` | `{"kind":"perception","app":"notepad.exe"}` | 响应一项采样请求。仅用现有 `app`，去掉目录，最多 128 UTF-8 字节，使用有效的 Windows 可执行文件名 |
+| 上行 | `normal` | `{"kind":"unavailable"}` | 响应一项采样请求，表示当前取不到读数 |
+| 上行 | `urgent` | `{"kind":"reflex_unavailable"}` | 响应一项采样请求，清单须开启 `report_unavailable`。只读健康事件，无动作载荷 |
+| 上行 | `normal` | `{"kind":"error","code":"unsupported_platform"}` | 握手后报告当前平台不支持，宿主停止该代并停用 |
+| 上行 | `normal` | `{"kind":"error","code":"collector_error"}` | 握手后报告读取故障，进入有上限的退避重启 |
+| 下行 | `control` | `{"kind":"shutdown"}` | 立即退出，关闭前会尽力先发 `set_enabled:false` |
+
+每方向序号独立，从 1 开始，后续严格递增。允许跳号。每次重启产生新代次，旧进程和队列随之废弃。Unix 毫秒仅供诊断，显示时间使用北京时间。活动记录采用宿主的时间和政策，不采用插件的墙钟。缺失、过期或撤销的样本不会被当成用户没有活动。读数进入原有采样和活动记录通路。
+
+握手、心跳或采样等待超过 4 秒会终止该代。有效应用样本在宿主发出采样后 2 秒内才可使用。错误 ID、代次、优先级、非递增序号、无对应请求的读数、越界、未知字段、畸形或半截行均拒绝，该代进程终止。退出、管道断开与队列满也会终止该代。失败按 1、2、4 秒退避，第四次失败停用并保存原因，手动重新开启才开始新一轮。明确的版本不兼容、缺 Python 或不支持的平台直接停用。
+
+关闭、卸载、升级及 resident 正常退出时，宿主最多给子进程 120 毫秒退出，然后终止整棵树。Windows 通过进程创建属性将进程直接放入设有关闭即终止的 Job Object。resident 被强制终止时，最后一个 Job 句柄关闭也会终止 Job 中的进程。Linux 开发宿主用进程组和管道看门进程在 resident 退出时清理整组。插件不得主动脱离宿主管理的进程组，也不得委托宿主监控范围之外的服务代替执行。
