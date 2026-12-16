@@ -4,6 +4,7 @@
 mod deepseek_key;
 mod diagnostics;
 mod dialogue;
+mod judgement;
 mod overview;
 mod overview_reads;
 mod plugins;
@@ -22,8 +23,9 @@ use cyberspine_ipc::today::{ActivityChangeKind, ActivitySegment, AppTotal, Today
 use cyberspine_ipc::windows::{
     Client, read_ui_token, resident_image_verifier, ui_publication_in_use,
 };
-use cyberspine_ipc::{JudgementRound, PendingReviewItem, Role};
+use cyberspine_ipc::{PendingReviewItem, Role};
 use cyberspine_ui::situation::SituationView;
+use judgement::Judgement;
 use overview::{Live, OverviewCards};
 use review::Receipt;
 use serde::Serialize;
@@ -66,28 +68,6 @@ impl From<TodayActivity> for ActivityPreview {
             locked_ms: None,
             unassigned_ms: None,
             recent_unassigned: Vec::new(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct Judgement {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    at_ms: i64,
-    observed: String,
-    assessment: String,
-    suggestion: Option<&'static str>,
-}
-
-impl Judgement {
-    fn from_round(round: JudgementRound, version: u32) -> Self {
-        Self {
-            id: (version >= 2).then(|| round.id.to_string()),
-            at_ms: round.at_ms,
-            observed: round.observed_text(),
-            assessment: round.assessment_text(),
-            suggestion: round.suggestion_text(),
         }
     }
 }

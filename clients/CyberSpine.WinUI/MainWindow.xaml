@@ -326,9 +326,31 @@
                                 </StackPanel>
                             </Border>
                         </StackPanel>
-                        <StackPanel x:Name="JudgementPage" Spacing="6" Visibility="Collapsed">
-                            <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}"/>
-                            <ItemsControl x:Name="Decisions" ItemTemplate="{StaticResource DecisionRow}" AutomationProperties.Name="最近判断依据"/>
+                        <StackPanel x:Name="JudgementPage" Spacing="8" Visibility="Collapsed">
+                            <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                            <ItemsControl x:Name="Decisions" AutomationProperties.Name="最近判断">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:JudgementCard">
+                                        <Expander Margin="0,0,0,8" HorizontalAlignment="Stretch"
+                                                  HorizontalContentAlignment="Stretch"
+                                                  IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}">
+                                            <Expander.Header>
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                                    <TextBlock Text="{x:Bind HeaderResult}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Expander.Header>
+                                            <StackPanel Spacing="8">
+                                                <TextBlock Text="{x:Bind SeenLine}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{x:Bind ResultLine}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{x:Bind ReasonLine}" TextWrapping="Wrap"/>
+                                                <HyperlinkButton Content="去待确认查看" Click="OpenJudgementReviewClicked"
+                                                                 Visibility="{x:Bind ReviewLinkVisibility}"/>
+                                            </StackPanel>
+                                        </Expander>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
                         </StackPanel>
                         <StackPanel x:Name="ReviewPage" Spacing="12" Visibility="Collapsed">
                             <Button x:Name="StartTrialButton" Content="试一次打开文件夹"
