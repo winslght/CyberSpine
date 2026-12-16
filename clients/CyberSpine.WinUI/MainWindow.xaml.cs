@@ -14,7 +14,7 @@ public sealed partial class MainWindow : Window
     [
         new("自动（使用 DeepSeek）", "auto"),
         new("DeepSeek", "deepseek"),
-        new("按需要查记录（试用）", "codex"),
+        new("用 Codex 对话，按需要查记录", "codex"),
     ];
 
     private readonly DispatcherQueueTimer timer;
@@ -249,23 +249,21 @@ public sealed partial class MainWindow : Window
     private void RenderDialogue(DialogueReadResult result)
     {
         var reply = result.Data;
-        var state = reply?.State;
-        dialogueConnected = reply is { Connected: true } && state is not null;
-        Settings.RenderDeepSeekKeyStatus(dialogueConnected ? state?.DeepseekKeyStatus : null);
+        var state = reply is { Connected: true } ? reply.State : null;
+        dialogueConnected = state is not null;
+        Settings.RenderDeepSeekKeyStatus(state?.DeepseekKeyStatus);
         var needsDeepSeekKey = state is { Preference: "auto" or "deepseek", DeepseekReady: false };
         DialogueKeySettingsButton.Visibility = Show(dialogueConnected && needsDeepSeekKey);
-        if (reply?.SendReply is not null || (state is null && reply?.Notice is not null))
+        if (reply?.SendReply is not null || reply?.Notice is not null)
             localDialogueError = reply?.Notice;
-        if (reply is not { Connected: true } || state is null)
+        if (state is null)
         {
             dialogueBusy = false;
             dialogueTimer.Stop();
             DialogueBackendInfo.Text = "发往哪里：暂时无法确认";
             DialoguePreview.IsExpanded = false;
-            var offlineNotice = result.Error ?? reply?.Notice ?? "暂时无法连接后台对话服务。";
-            DialogueNotice.Title = offlineNotice;
-            DialogueNotice.Severity = InfoBarSeverity.Warning;
-            DialogueNotice.IsOpen = true;
+            ShowDialogueNotice(result.Error ?? reply?.Notice ?? "暂时连不上对话后台。请确认 CyberSpine 后台正在运行。");
+            RenderCodexStatus(null, null);
             UpdateDialogueControls();
             return;
         }
@@ -322,25 +320,33 @@ public sealed partial class MainWindow : Window
         }
 
         var notice = (needsDeepSeekKey ? state.StatusNotice : null)
-            ?? localDialogueError ?? reply.Notice ?? state.StatusNotice;
-        if (dialogueBusy)
-        {
-            DialogueNotice.Title = notice ?? "正在处理这次对话…";
-            DialogueNotice.Severity = InfoBarSeverity.Informational;
-            DialogueNotice.IsOpen = true;
-        }
-        else if (!string.IsNullOrEmpty(notice))
-        {
-            DialogueNotice.Title = notice;
-            DialogueNotice.Severity = InfoBarSeverity.Warning;
-            DialogueNotice.IsOpen = true;
-        }
-        else
-        {
-            DialogueNotice.IsOpen = false;
-        }
+            ?? localDialogueError ?? reply?.Notice ?? state.StatusNotice;
+        RenderCodexStatus(state, notice);
+        ShowDialogueNotice(notice, dialogueBusy ? "正在等回复…" : null);
 
         UpdateDialogueControls();
+    }
+
+    private void RenderCodexStatus(DialogueState? state, string? notice)
+    {
+        var selected = BackendSelector.SelectedItem is DialogueBackendOption { Value: "codex" };
+        DialogueCodexStatus.Visibility = Show(selected);
+        if (!selected)
+            return;
+
+        var sourceText = state?.CodexSourceText ?? DialogueState.UnknownCodexSource;
+        if (DialogueCodexSourceText.Text != sourceText)
+            DialogueCodexSourceText.Text = sourceText;
+        UseDeepSeekButton.Visibility = Show(state is not null
+            && (state.CodexSource == "none" || !string.IsNullOrWhiteSpace(notice)));
+    }
+
+    private void ShowDialogueNotice(string? notice, string? progress = null)
+    {
+        DialogueNotice.Title = progress ?? notice ?? "";
+        DialogueNotice.Message = progress is null ? "" : notice ?? "";
+        DialogueNotice.Severity = progress is null ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
+        DialogueNotice.IsOpen = progress is not null || !string.IsNullOrEmpty(notice);
     }
 
     private static string Destination(string? backend) => backend switch
@@ -420,6 +426,7 @@ public sealed partial class MainWindow : Window
         SendDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight && !dialogueBusy && hasText;
         NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         BackendSelector.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        UseDeepSeekButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         DialoguePreview.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
     }
 
@@ -457,6 +464,7 @@ public sealed partial class MainWindow : Window
             return;
 
         BeginDialogueCommand();
+        ShowDialogueNotice(null, "正在发送…");
         if (clearInput)
             DialogueInput.Text = "";
 
@@ -464,9 +472,9 @@ public sealed partial class MainWindow : Window
         if (closing.IsCancellationRequested)
             return;
 
-        var notConfigured = result.Data?.SendReply is { ValueKind: System.Text.Json.JsonValueKind.String } sendReply
-            && sendReply.GetString() == "not_configured";
-        if ((result.Error is not null || notConfigured) && clearInput && string.IsNullOrEmpty(DialogueInput.Text))
+        var accepted = result.Data?.SendReply is { ValueKind: System.Text.Json.JsonValueKind.Object } sendReply
+            && sendReply.TryGetProperty("accepted", out _);
+        if (!accepted && clearInput && string.IsNullOrEmpty(DialogueInput.Text))
             DialogueInput.Text = query;
         EndDialogueCommand(result);
     }
@@ -484,14 +492,21 @@ public sealed partial class MainWindow : Window
 
     private async void BackendChanged(object sender, SelectionChangedEventArgs args)
     {
-        if (updatingBackend || dialogueCommandInFlight || closing.IsCancellationRequested)
-            return;
-        if (BackendSelector.SelectedItem is not DialogueBackendOption option)
+        if (!updatingBackend && BackendSelector.SelectedItem is DialogueBackendOption option)
+            await SetDialogueBackendAsync(option.Value);
+    }
+
+    private async void UseDeepSeekClicked(object sender, RoutedEventArgs args) =>
+        await SetDialogueBackendAsync("deepseek");
+
+    private async Task SetDialogueBackendAsync(string backend)
+    {
+        if (!dialogueConnected || dialogueCommandInFlight || closing.IsCancellationRequested)
             return;
 
         BeginDialogueCommand();
         DialogueBackendInfo.Text = "正在切换对话服务…";
-        var result = await Task.Run(() => ResidentClient.SetDialogueBackend(option.Value));
+        var result = await Task.Run(() => ResidentClient.SetDialogueBackend(backend));
         if (!closing.IsCancellationRequested)
             EndDialogueCommand(result);
     }

@@ -127,6 +127,12 @@
                                 </StackPanel>
                             </Button>
                         </Grid>
+                        <StackPanel x:Name="DialogueCodexStatus" Spacing="6" Visibility="Collapsed">
+                            <TextBlock x:Name="DialogueCodexSourceText" Style="{StaticResource Muted}"
+                                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                            <Button x:Name="UseDeepSeekButton" Content="改用 DeepSeek"
+                                    Click="UseDeepSeekClicked" Visibility="Collapsed"/>
+                        </StackPanel>
                         <Expander x:Name="DialoguePreview" Header="发送前看看会带哪些记录"
                                   Expanding="DialogueDetailsExpanding">
                             <ScrollViewer MaxHeight="180" HorizontalScrollMode="Disabled">

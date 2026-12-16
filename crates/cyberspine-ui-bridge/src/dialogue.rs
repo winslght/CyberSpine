@@ -25,6 +25,8 @@ struct DialogueBridgeReply {
     version: u32,
     connected: bool,
     send_reply: Option<DialogueSendReply>,
+    // Serialize the IPC state directly so optional codex_source/codex_version
+    // reach WinUI unchanged. Missing source means unknown, distinct from "none".
     state: Option<DialogueState>,
     details: Option<DialogueDetails>,
     notice: Option<&'static str>,
@@ -38,14 +40,16 @@ fn send_notice(
         Some(DialogueSendReply::Busy) => Some("这一句没发出。上一句还在处理。"),
         Some(DialogueSendReply::EmptyInput) => Some("请先输入要说的话。"),
         Some(DialogueSendReply::InputTooLong) => Some("这条消息太长了，请精简后再发送。"),
-        Some(DialogueSendReply::Denied) => Some("这一句和附带的记录都没发出。内容未通过隐私检查。"),
+        Some(DialogueSendReply::Denied) => {
+            Some("隐私检查拦下了这条消息，消息和记录都没发出。请删去敏感内容后再试。")
+        }
         Some(DialogueSendReply::NotConfigured) => state
             .is_none_or(|state| state.status_notice.is_none())
             .then_some("这一句和附带的记录都没发出。所选对话服务还没配置。"),
         Some(DialogueSendReply::Unavailable) => {
             Some("这一句和附带的记录都没发出。请确认桌面已解锁、记录正在运行，再试一次。")
         }
-        None => Some("暂时无法确认这一句有没有发出。"),
+        None => Some("暂时无法确认这一句有没有发出。请先看对话记录，再决定要不要重发。"),
         Some(DialogueSendReply::Accepted { .. }) => None,
     }
 }
@@ -183,6 +187,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dialogue_bridge_keeps_legacy_source_unknown() {
+        let state = serde_json::from_value(serde_json::json!({
+            "preference": "codex",
+            "active_backend": "codex",
+            "deepseek_ready": true,
+            "codex_ready": true,
+            "busy": false,
+            "status_notice": null,
+            "messages": []
+        }))
+        .expect("an older resident can omit both Codex fields");
+        let reply = dialogue_reply(None, || Some(state), |_| None, |_| None, || None, |_| None);
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["connected"], true);
+        assert_eq!(json["state"]["codex_ready"], true);
+        assert!(json["state"]["codex_source"].is_null());
+        assert!(json["state"]["codex_version"].is_null());
+    }
+
+    #[test]
     fn dialogue_bridge_maps_send_rejections_and_disconnection_honestly() {
         let disconnected = dialogue_reply(
             Some(DialogueAction::Send {
@@ -195,7 +220,7 @@ mod tests {
             |_| None,
         );
         assert!(!disconnected.connected);
-        assert_eq!(disconnected.notice, Some("暂时无法确认这一句有没有发出。"));
+        assert!(disconnected.notice.unwrap().contains("再决定要不要重发"));
 
         let not_configured = dialogue_reply(
             Some(DialogueAction::Send {

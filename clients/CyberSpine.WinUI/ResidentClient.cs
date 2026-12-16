@@ -35,7 +35,20 @@ internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string 
     string? Backend, bool ContextUsed);
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
-    string? DeepseekKeyStatus = null);
+    string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null)
+{
+    internal const string UnknownCodexSource = "Codex 来源未知";
+
+    internal string CodexSourceText => CodexSource switch
+    {
+        "installed" when !string.IsNullOrWhiteSpace(CodexVersion) => $"已装 Codex（{CodexVersion}）",
+        "installed" => "已装 Codex（版本未知）",
+        "bundled" when !string.IsNullOrWhiteSpace(CodexVersion) => $"自带配套（{CodexVersion}）",
+        "bundled" => "自带配套",
+        "none" => "未检测到 Codex。请安装 Codex 或 ChatGPT 应用，或先用 DeepSeek。",
+        _ => UnknownCodexSource,
+    };
+}
 internal sealed record DialogueDetails(string? Backend, string Delivery, string? Activity,
     int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages);
 internal sealed record DialogueReply(uint Version, bool Connected, JsonElement? SendReply,
