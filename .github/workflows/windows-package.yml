@@ -4,7 +4,10 @@ name: Windows package
 # package on a clean Windows runner, so a runnable build never depends
 # on the user's PC compiling. The zip root holds only CyberSpine.exe,
 # VERSION.txt and runtime/ (enforced by tools/Package-CyberSpine.ps1);
-# unzip and double-click CyberSpine.exe.
+# unzip and double-click CyberSpine.exe. The artifact uploads the
+# extracted contents (not the zip): upload-artifact wraps its input in
+# a zip, so uploading our zip gave users a two-layer download. Contents
+# at the artifact root make the download a single-layer zip.
 #
 # Pinned environment (user direction 2026-12-16), matching the real
 # machines: windows-2025 runner (Windows SDK 10.0.26100.0, the csproj
@@ -65,11 +68,11 @@ jobs:
           $name = [IO.Path]::GetFileNameWithoutExtension($zip)
           "zip=$zip" >> $env:GITHUB_OUTPUT
           "name=$name" >> $env:GITHUB_OUTPUT
+          "verify=$($verifyDir.Replace('\', '/'))" >> $env:GITHUB_OUTPUT
           "Package: $name (commit ${{ github.sha }})" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.package.outputs.name }}
-          path: ${{ steps.package.outputs.zip }}
+          path: ${{ steps.package.outputs.verify }}/**
           if-no-files-found: error
-          compression-level: 0
           retention-days: 14
