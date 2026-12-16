@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-acp"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "libc",
  "serde_json",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-actions"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "cyberspine-journal",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-agent"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-cognition",
  "cyberspine-context",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-app"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-actions",
  "cyberspine-agent",
@@ -140,14 +140,14 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-cognition"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
 ]
 
 [[package]]
 name = "cyberspine-context"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "serde",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -164,15 +164,15 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-diagnostics"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "cyberspine-disclosure"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "cyberspine-executor"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-actions",
  "cyberspine-journal",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-executor-win"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-executor",
  "windows-sys",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-ipc"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-agent",
  "cyberspine-core",
@@ -208,14 +208,14 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-journal"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "cyberspine-localmodel"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-cognition",
  "cyberspine-core",
@@ -226,14 +226,14 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-manifest"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "cyberspine-mcp"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "cyberspine-disclosure",
@@ -245,11 +245,11 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-memory"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "cyberspine-policy"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "serde",
@@ -259,19 +259,19 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-resident"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "cyberspine-scheduler"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "cyberspine-secrets"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "cyberspine-secrets-win"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-secrets",
  "windows-sys",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-sensing"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "serde",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-sensing-win"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "cyberspine-sensing",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-store"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "rusqlite",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-topbrain"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-cognition",
  "cyberspine-core",
@@ -324,14 +324,14 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-tray"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "cyberspine-ui"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-core",
  "cyberspine-journal",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "cyberspine-ui-bridge"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cyberspine-agent",
  "cyberspine-ipc",
