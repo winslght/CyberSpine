@@ -117,7 +117,17 @@ def response(child, lines, request_id, deadline):
     raise Empty
 
 
+def product_version():
+    manifest = Path(__file__).resolve().parents[1] / "Cargo.toml"
+    match = re.search(r'^\[workspace\.package\]\nversion\s*=\s*"([^"]+)"',
+                      manifest.read_text(encoding="utf-8"), re.MULTILINE)
+    if not match:
+        raise ValueError("missing workspace package version")
+    return match[1]
+
+
 def probe(binary, directory):
+    client_version = product_version()
     scratch = directory / "scratch"
     scratch.mkdir()
     home = directory / "codex-home"
@@ -166,7 +176,7 @@ def probe(binary, directory):
         try:
             send(child, {"id": 1, "method": stage, "params": {
                 "capabilities": {"experimentalApi": True},
-                "clientInfo": {"name": "cyberspine", "version": "0.1.0"},
+                "clientInfo": {"name": "cyberspine", "version": client_version},
             }})
             init = response(child, lines, 1, deadline)
             agent = field_at(init, "userAgent")

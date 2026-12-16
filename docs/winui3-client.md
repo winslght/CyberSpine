@@ -17,7 +17,9 @@ WinUI 3 客户端从 Rust 后台读取活动、判断和工作区建议。双击
 
 成品位于仓库同级的 `Builds/CyberSpinePackages`。文件名是北京时间的 `CyberSpine-yyyyMMdd-HHmm.zip`。同一分钟成功重建会替换该分钟的包，发布后按文件名保留最新三个成品包。
 
-将整个 ZIP 解压到本机磁盘的新目录，双击根目录的 `CyberSpine.exe`。根目录还包含记录完整提交号和北京时间的 `VERSION.txt`，以及完整的 `runtime` 目录。入口打开 `runtime/CyberSpine.exe`，WinUI 保持与 Rust 后台、托盘、桥接、DLL 和 XAML 资源同目录，并在冷启动前照常核对后台和托盘的构建指纹。
+将整个 ZIP 解压到本机磁盘的新目录，双击根目录的 `CyberSpine.exe`。根目录还包含记录完整提交号、北京时间和产品版本的 `VERSION.txt`，以及完整的 `runtime` 目录。入口打开 `runtime/CyberSpine.exe`，WinUI 保持与 Rust 后台、托盘、桥接、DLL 和 XAML 资源同目录，并在冷启动前照常核对后台和托盘的构建指纹。
+
+根工作区 `Cargo.toml` 的 `[workspace.package].version` 是产品版本来源。Rust 使用三段 SemVer，当前 `0.0.1` 对应 Windows 的 `0.0.1.0`。后续数字尾号写作 Cargo 的 `0.0.1+数字`，WinUI 会将尾号写入程序集、文件版本和应用清单第四段。打包脚本从包内 WinUI 程序集读取版本并写入 `VERSION.txt`。内部插件按各自清单独立发布。
 
 交付包采用 .NET 和 Windows App SDK 自包含发布。微软仍列出 Visual C++ x64 Redistributable 作为未打包应用的要求。首次发给其他机器前，应在干净的 Windows x64 会话里验证双击，记录 Visual C++ 运行库状态。微软文档列出各类部署的依赖。 [Windows App SDK 部署说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/deployment-architecture)
 

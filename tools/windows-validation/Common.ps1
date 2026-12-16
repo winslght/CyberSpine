@@ -137,7 +137,11 @@ function Invoke-Validation {
                     $report.passed = 1
                 }
                 Sensing {
-                    Copy-Item -LiteralPath "$PSScriptRoot/sensing.toml" -Destination "$scratch/Cargo.toml"
+                    $metadata = Invoke-Probe metadata cargo.exe @('metadata','--no-deps','--format-version','1','--locked')
+                    $package = ($metadata | ConvertFrom-Json).packages | Where-Object name -CEQ 'cyberspine-app'
+                    if (!$package.version) { throw 'missing workspace package version' }
+                    $toml = [IO.File]::ReadAllText("$PSScriptRoot/sensing.toml").Replace('@CyberSpineVersion@', $package.version)
+                    [IO.File]::WriteAllText("$scratch/Cargo.toml", $toml)
                     Copy-Item -LiteralPath "$PSScriptRoot/sensing.rs" -Destination $scratch
                     $manifest = @('--manifest-path',"$scratch/Cargo.toml")
                     $null = Invoke-Probe compile cargo.exe (@('build','--offline','--target',$target) + $manifest)

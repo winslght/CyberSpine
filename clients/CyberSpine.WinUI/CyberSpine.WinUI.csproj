@@ -19,9 +19,14 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationVersion>0.0.1</ApplicationVersion>
-    <Version>$(ApplicationVersion)</Version>
+    <CyberSpineCargoManifest>$(MSBuildThisFileDirectory)../../Cargo.toml</CyberSpineCargoManifest>
+    <CyberSpineCargoVersionLine>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(CyberSpineCargoManifest)')), '(?m)^\[workspace\.package\]\r?\nversion\s*=\s*&quot;[^&quot;]+&quot;').Value)</CyberSpineCargoVersionLine>
+    <CyberSpineCargoVersion>$([System.Text.RegularExpressions.Regex]::Match('$(CyberSpineCargoVersionLine)', '(?&lt;=&quot;)[0-9]+\.[0-9]+\.[0-9]+(?:\+[0-9]+)?(?=&quot;)').Value)</CyberSpineCargoVersion>
+    <Version>$(CyberSpineCargoVersion)</Version>
+    <ApplicationVersion Condition="!$(Version.Contains('+'))">$(Version).0</ApplicationVersion>
+    <ApplicationVersion Condition="$(Version.Contains('+'))">$(Version.Replace('+', '.'))</ApplicationVersion>
+    <AssemblyVersion>$(ApplicationVersion)</AssemblyVersion>
+    <FileVersion>$(ApplicationVersion)</FileVersion>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <PropertyGroup Condition="'$(CyberSpinePackage)' == 'true'">
@@ -39,6 +44,19 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="[2.7.2]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="[2.7.2]" />
   </ItemGroup>
+  <Target Name="GenerateCyberSpineApplicationManifest" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(CyberSpineCargoVersion)' == ''" Text="Missing or invalid workspace package version in $(CyberSpineCargoManifest)." />
+    <PropertyGroup>
+      <ApplicationManifest>$(IntermediateOutputPath)CyberSpine.app.manifest</ApplicationManifest>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <WriteLinesToFile File="$(ApplicationManifest)"
+                      Lines="$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)app.manifest').Replace('@CyberSpineVersion@', '$(ApplicationVersion)'))"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" Encoding="UTF-8" />
+    <ItemGroup>
+      <FileWrites Include="$(ApplicationManifest)" />
+    </ItemGroup>
+  </Target>
   <!-- WinUI 2.7.2 registers loose XBFs for build output. Include them in publish using the same target paths.
        Do not gate on _SupportXbfAsEmbedFileResources: it is true with the pinned SDK and
        gating on it dropped every XBF from the package (CI windows-package failure). -->

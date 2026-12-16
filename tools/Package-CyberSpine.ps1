@@ -82,6 +82,11 @@ function Get-PackageChecksums([string] $Directory) {
     }
 }
 
+function Get-ClientVersion([string] $Directory) {
+    $assembly = Join-Path $Directory 'runtime/CyberSpine.dll'
+    [Reflection.AssemblyName]::GetAssemblyName($assembly).Version.ToString(4)
+}
+
 function Assert-Package([string] $Directory) {
     $root = Get-Item -LiteralPath $Directory -Force
     if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -106,12 +111,15 @@ function Assert-Package([string] $Directory) {
     }
     $version = @(Get-Content -LiteralPath (Join-Path $Directory 'VERSION.txt'))
     $built = [DateTimeOffset]::MinValue
-    if ($version.Count -ne 2 -or $version[0] -cnotmatch '^commit=[0-9a-f]{40}$' -or
+    if ($version.Count -notin 2, 3 -or $version[0] -cnotmatch '^commit=[0-9a-f]{40}$' -or
         $version[1] -cnotmatch '^built_bjt=(.+\+08:00)$' -or
         -not [DateTimeOffset]::TryParseExact(
             $Matches[1], $versionFormat, $invariantCulture, [Globalization.DateTimeStyles]::None, [ref] $built
         )) {
         throw 'Invalid VERSION.txt: expected a full Git commit and a valid Beijing build time (+08:00).'
+    }
+    if ($version.Count -eq 3 -and $version[2] -cne "version=$(Get-ClientVersion $Directory)") {
+        throw 'Invalid VERSION.txt: product version must match the bundled WinUI assembly.'
     }
     foreach ($exe in $guiExecutables) {
         Assert-GuiExecutable (Join-Path $Directory $exe)
@@ -187,7 +195,9 @@ try {
         Remove-Item -Force
     $now = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8))
     $built = $now.ToString($versionFormat, $invariantCulture)
-    Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Value "commit=$revision", "built_bjt=$built" -Encoding utf8NoBOM
+    $productVersion = Get-ClientVersion $stage
+    Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Encoding utf8NoBOM `
+        -Value "commit=$revision", "built_bjt=$built", "version=$productVersion"
     Set-Content -LiteralPath (Join-Path $stage $manifestPath) -Value @(Get-PackageChecksums $stage) -Encoding utf8NoBOM
     Assert-Package $stage
 
