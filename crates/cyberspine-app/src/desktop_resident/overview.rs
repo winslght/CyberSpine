@@ -141,6 +141,9 @@ impl TodayActivityProvider for Reads {
         overview.plugins = None;
         overview.sensor_switches = None;
         overview.fresh_for_ms = None;
+        if let Some(sensors) = &mut overview.sensors {
+            sensors.power_on_battery = None;
+        }
         overview.distribution = self
             .timeline
             .as_ref()
@@ -219,6 +222,7 @@ mod tests {
             wifi_enabled: true,
             wifi_connected: None,
             power_enabled: false,
+            power_on_battery: None,
             screen_enabled: Some(false),
             observed_ms: Some(base),
         };

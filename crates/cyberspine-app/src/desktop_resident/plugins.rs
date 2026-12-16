@@ -8,6 +8,7 @@ pub(super) use foreground::apply as apply_foreground;
 pub(super) mod window;
 
 use super::plugin_host::ordinary;
+use cyberspine_agent::resident::desktop::PollSelection;
 use cyberspine_ipc::today::PluginState;
 use std::{
     fs::File,
@@ -67,6 +68,13 @@ impl Selection {
         Self {
             foreground: state(FOREGROUND),
             window: state(WINDOW),
+        }
+    }
+
+    pub(super) fn desktop_poll(self, idle: bool) -> PollSelection {
+        PollSelection {
+            foreground: PluginState::enabled(self.foreground),
+            idle,
         }
     }
 
@@ -146,9 +154,15 @@ impl Adapter {
 mod tests {
     use super::*;
     use crate::desktop_resident::plugin_host::PluginHost;
-    use crate::desktop_resident::{Clock, Control, Host, PollSelection, Session, tests::Scratch};
+    use crate::desktop_resident::{
+        Activity, Clock, Control, DispatchPollSource, Host, Session, SituationSignals, poll,
+        tests::Scratch, today,
+    };
     use cyberspine_agent::resident::desktop::{PollSource, PollUnavailable};
-    use cyberspine_ipc::plugins::{Command, Operation};
+    use cyberspine_ipc::{
+        ControlRevision,
+        plugins::{Command, Operation},
+    };
     use std::{
         cell::Cell,
         sync::{
@@ -157,6 +171,89 @@ mod tests {
         },
         time::Instant,
     };
+
+    #[test]
+    fn cold_start_reads_saved_switch_and_records_app_changes() {
+        struct Collector(u8);
+
+        impl PollSource for Collector {
+            fn foreground_app(&mut self) -> Result<String, PollUnavailable> {
+                self.0 += 1;
+                Ok(if self.0 <= 6 {
+                    "Editor.exe"
+                } else {
+                    "Terminal.exe"
+                }
+                .into())
+            }
+
+            fn idle_seconds(&mut self) -> Result<u32, PollUnavailable> {
+                Ok(0)
+            }
+        }
+
+        let scratch = Scratch::new();
+        // Enable through the real host, then reopen with both install defaults off.
+        let registrations = Selection::for_platform(true, false, false).registered();
+        let mut plugins = PluginHost::open(&scratch.0, &registrations).unwrap();
+        plugins
+            .change(Command {
+                id: FOREGROUND.into(),
+                operation: Operation::Enable,
+            })
+            .unwrap();
+        drop(plugins);
+
+        let at = |tick| Clock {
+            unix_ms: 144_000_000 + tick,
+            offset_minutes_east: 480,
+        };
+        let plugins = PluginHost::open(&scratch.0, &registrations).unwrap();
+        let initial = Selection::for_host(&plugins, at(0).unix_ms);
+        assert_eq!(initial.window, Some(PluginState::InstalledDisabled));
+        let activity = Arc::new(Mutex::new(Activity::Unknown));
+        let source = DispatchPollSource {
+            source: Collector(0),
+            activity: activity.clone(),
+        };
+        let mut host =
+            Host::start_with_desktop(at(0), vec![], source, initial.desktop_poll(true)).unwrap();
+        let timeline = today::Timeline::open(&scratch.0, at(0)).unwrap();
+        let revision = ControlRevision::new_instance().unwrap();
+        for tick in (0..=11_000).step_by(1_000) {
+            let sampled = poll(
+                &mut host,
+                at(tick),
+                tick,
+                Session::Unlocked,
+                SituationSignals::default(),
+                None,
+                &activity,
+            )
+            .unwrap();
+            let reading = today::unlocked_reading(sampled.telemetry, host.foreground_at(tick));
+            assert!(matches!(reading, Some(today::Reading::App(_))));
+            timeline.observe(at(tick), tick, revision, reading);
+        }
+
+        let names = |timeline: &today::Timeline| {
+            timeline
+                .distribution(at(12_000))
+                .unwrap()
+                .activity
+                .recent
+                .into_iter()
+                .map(|segment| segment.app.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&timeline), ["Terminal.exe", "Editor.exe"]);
+        timeline.interrupt(at(12_000));
+        drop(timeline);
+        assert_eq!(
+            names(&today::Timeline::open(&scratch.0, at(12_000)).unwrap()),
+            ["Terminal.exe", "Editor.exe"]
+        );
+    }
 
     #[test]
     fn per_plugin_controls_stop_calls_and_signals_and_resume_independently() {

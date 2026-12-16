@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 const LEDGER: &str = "screen-uia.db";
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 const SUMMARY_LIFETIME_MS: i64 = 60 * 60 * 1_000;
+const SUMMARY_REFRESH_MS: i64 = SUMMARY_LIFETIME_MS - 2 * 60 * 1_000;
 
 pub(in super::super) struct ScreenRuntime {
     enabled: bool,
@@ -122,10 +123,14 @@ impl ScreenRuntime {
                 return;
             }
             self.last_retention = Some(now);
-            if let Ok(mut cache) = self.cache.lock()
-                && matches!(&*cache, ScreenStatus::Observed { at_ms, .. } if expired(*at_ms, now_ms))
+            if let Ok(cache) = self.cache.lock()
+                && match *cache {
+                    ScreenStatus::Observed { at_ms, .. } => refresh_due(at_ms, now_ms),
+                    ScreenStatus::Waiting | ScreenStatus::Unavailable { .. } => true,
+                    ScreenStatus::Disabled => false,
+                }
             {
-                *cache = ScreenStatus::Waiting;
+                self.sensor.request_refresh();
             }
         }
         let status = match self.sensor.poll(now) {
@@ -147,7 +152,7 @@ impl ScreenRuntime {
         if self.cache.lock().is_ok_and(|previous| {
             status.same_reading(&previous)
                 && !matches!(&*previous, ScreenStatus::Observed { at_ms, .. }
-                    if expired(*at_ms, now_ms))
+                    if refresh_due(*at_ms, now_ms))
         }) {
             return;
         }
@@ -209,6 +214,10 @@ impl ScreenStatusProvider for ScreenProjection {
             status => status.clone(),
         })
     }
+}
+
+fn refresh_due(at_ms: i64, now_ms: i64) -> bool {
+    at_ms > now_ms || now_ms.saturating_sub(at_ms) >= SUMMARY_REFRESH_MS
 }
 
 fn expired(at_ms: i64, now_ms: i64) -> bool {

@@ -134,6 +134,12 @@ fn resident_args(
     if explicit.idle.is_none() {
         argv.push("--sense-idle".into());
     }
+    if explicit.sense_wifi.is_none() {
+        argv.push("--sense-wifi".into());
+    }
+    if explicit.sense_power.is_none() {
+        argv.push("--sense-power".into());
+    }
     if !explicit.has_cli_workspace()
         && let Some(root) = approvals.as_deref().and_then(Path::parent)
     {
@@ -488,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn adds_default_local_paths_and_both_sensors_with_no_options() {
+    fn adds_default_local_paths_and_coarse_sensors_with_no_options() {
         let root = PathBuf::from(r"C:\Example User\AppData\Local\CyberSpine");
         let argv = resident_args(SID, &[], |needs_counts| {
             assert!(needs_counts);
@@ -505,6 +511,8 @@ mod tests {
                 root.join("daily-counts").to_str().unwrap(),
                 "--sense-foreground",
                 "--sense-idle",
+                "--sense-wifi",
+                "--sense-power",
             ]
         );
         let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
@@ -512,10 +520,17 @@ mod tests {
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
         assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
         assert!(!parsed.sense_screen);
-        assert!(
-            !argv
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "--sense-wifi" | "--sense-power"))
+        assert_eq!(
+            (parsed.sense_wifi, parsed.sense_power),
+            (Some(true), Some(true))
+        );
+
+        let disabled = ["--no-sense-wifi".into(), "--no-sense-power".into()];
+        let argv = resident_args(SID, &disabled, |_| Ok(root)).unwrap();
+        let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
+        assert_eq!(
+            (parsed.sense_wifi, parsed.sense_power),
+            (Some(false), Some(false))
         );
     }
 

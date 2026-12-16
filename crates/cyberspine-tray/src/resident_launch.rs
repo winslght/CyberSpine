@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-const USAGE: &str = "Usage: cyberspine-tray.exe [--launch-resident PATH] [--sense-foreground|--no-sense-foreground] [--sense-wifi] [--sense-power] [--approve-deepseek-judgement AVAILABILITY] [--workspace LABEL ABS_DIR]\nAVAILABILITY: observed, temporarily_unavailable, or unavailable";
+const USAGE: &str = "Usage: cyberspine-tray.exe [--launch-resident PATH] [--sense-foreground|--no-sense-foreground] [--sense-wifi|--no-sense-wifi] [--sense-power|--no-sense-power] [--approve-deepseek-judgement AVAILABILITY] [--workspace LABEL ABS_DIR]\nAVAILABILITY: observed, temporarily_unavailable, or unavailable";
 
 pub(crate) struct StartupArgs<'a> {
     launcher: Option<&'a Path>,
@@ -56,11 +56,11 @@ impl<'a> StartupArgs<'a> {
                     foreground_set = true;
                     1
                 }
-                (Some("--sense-wifi"), _) if !sense_wifi => {
+                (Some("--sense-wifi" | "--no-sense-wifi"), _) if !sense_wifi => {
                     sense_wifi = true;
                     1
                 }
-                (Some("--sense-power"), _) if !sense_power => {
+                (Some("--sense-power" | "--no-sense-power"), _) if !sense_power => {
                     sense_power = true;
                     1
                 }
@@ -199,7 +199,9 @@ mod tests {
             "--sense-foreground",
             "--no-sense-foreground",
             "--sense-wifi",
+            "--no-sense-wifi",
             "--sense-power",
+            "--no-sense-power",
         ] {
             assert!(parse(&[sensor]).is_ok());
             for invalid in [[sensor, sensor], [sensor, "true"]] {
@@ -212,6 +214,8 @@ mod tests {
             &["--launch-resident", absolute, "--launch-resident", absolute],
             &["--no-sense-idle"],
             &["--sense-foreground", "--no-sense-foreground"],
+            &["--sense-wifi", "--no-sense-wifi"],
+            &["--sense-power", "--no-sense-power"],
             &[judgement, "available"],
             &[judgement],
             &[workspace, "Relative", "relative"],

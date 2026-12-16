@@ -104,6 +104,7 @@ fn live_json_preserves_switches_unknown_and_negative_observations_within_budget(
             wifi_enabled: true,
             wifi_connected,
             power_enabled: false,
+            power_on_battery: None,
             screen_enabled: Some(false),
             observed_ms: Some(i64::MIN),
         }));
@@ -122,6 +123,13 @@ fn live_json_preserves_switches_unknown_and_negative_observations_within_budget(
         serde_json::to_vec(&live).unwrap().len() - without_field.len(),
         157
     );
+    for on_battery in [false, true] {
+        let sensors = live.sensors.as_mut().unwrap().as_mut().unwrap();
+        sensors.power_enabled = true;
+        sensors.power_on_battery = Some(on_battery);
+        let json = serde_json::to_value(&live).unwrap();
+        assert_eq!(json["sensors"]["power_on_battery"], on_battery);
+    }
 }
 
 #[test]

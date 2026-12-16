@@ -146,7 +146,6 @@ pub(super) struct Perception {
     pub(super) latest_draft: DraftState,
     work: WorkSessionTracker,
     previous: Option<(TimestampMs, TimestampMs)>,
-    last_sample: Option<SituationTelemetry>,
     received_coarse_signals: bool,
     focus: DailyFocus,
 }
@@ -178,7 +177,6 @@ impl Perception {
 
     fn interrupt_observations(&mut self) -> Option<WorkSessionEvent> {
         self.situation = None;
-        self.last_sample = None;
         if let Some((tick, _)) = self.previous {
             self.judge
                 .step_with_telemetry_and_draft(tick, SituationTelemetry::Unavailable, false);
@@ -214,47 +212,30 @@ impl Perception {
             context,
             valid_until_ms: tick.saturating_add(LIVE_MS),
         };
-        let expired = self.last_sample.take_if(|previous| {
-            matches!(previous, SituationTelemetry::Sample { valid_until_ms, .. } if tick >= *valid_until_ms)
-        });
-        let incomplete = if gap && expired.is_some() {
-            self.interrupt_activity()
-        } else if gap {
+        let incomplete = if gap {
             self.interrupt_observations()
         } else {
             None
         };
         self.previous = Some((tick, wall));
         let telemetry = match (context.session_lock, context.activity) {
-            (SessionLock::Locked, _) => {
-                self.last_sample = None;
-                sample
-            }
+            (SessionLock::Locked, _) => sample,
             (SessionLock::Unknown, _) | (_, Activity::Unknown | Activity::IdleBucketUnknown) => {
-                self.last_sample = None;
                 SituationTelemetry::Unavailable
             }
-            _ if !coarse_supplied => expired.unwrap_or(if self.received_coarse_signals {
-                SituationTelemetry::Unavailable
-            } else {
-                SituationTelemetry::Empty
-            }),
+            _ if !coarse_supplied => {
+                if self.received_coarse_signals {
+                    SituationTelemetry::Unavailable
+                } else {
+                    SituationTelemetry::Empty
+                }
+            }
             _ if context.connectivity == Connectivity::Unknown
                 || context.power == Power::Unknown =>
             {
-                self.last_sample = None;
                 SituationTelemetry::Unavailable
             }
-            _ => {
-                self.last_sample = Some(sample);
-                // Report the expired interval on the poll that detects it. The
-                // new reading starts the next interval without bridging the gap.
-                if gap {
-                    expired.unwrap_or(sample)
-                } else {
-                    sample
-                }
-            }
+            _ => sample,
         };
         let (assessment, draft) = self
             .judge

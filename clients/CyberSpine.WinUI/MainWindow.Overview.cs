@@ -20,6 +20,7 @@ public sealed partial class MainWindow
 
     private ActivityPreview? overviewActivity;
     private Live? overviewSnapshotLive;
+    private string? currentSituation;
 
     private void RenderOverviewCards(Snapshot? snapshot)
     {
@@ -38,7 +39,8 @@ public sealed partial class MainWindow
 
         var cards = snapshot?.OverviewCards;
         var unavailable = backendConnected ? "暂时读不到后台记录。" : OverviewDisconnected;
-        SituationLine.Text = PlainJudgement(cards?.Situation.Text ?? unavailable);
+        currentSituation = cards?.Situation.Text;
+        RenderCurrentJudgement();
         var rule = snapshot?.Rules.MaxBy(item => item.AtMs);
         SituationBasis.Text = rule is not null
             ? $"最近一条本机判断 · {Time(rule.AtMs, true)}（北京时间）\n{PlainJudgement(rule.Assessment)}"
@@ -130,12 +132,42 @@ public sealed partial class MainWindow
     private void SituationRecordsClicked(object sender, RoutedEventArgs args) =>
         Navigation.SelectedItem = JudgementNavItem;
 
+    private void RenderCurrentJudgement()
+    {
+        var message = PlainJudgement(currentSituation ??
+            (backendConnected ? "暂时读不到后台记录。" : OverviewDisconnected));
+        if (currentSituation == "还没判断，读数不可用。" &&
+            liveSnapshot is { Recording: "running", SensorSwitches: { } switches })
+        {
+            var sensors = liveDeadline > Environment.TickCount64 ? liveSnapshot.Sensors : null;
+            var wifi = switches.Wifi switch
+            {
+                false => "Wi-Fi 状态读取已关闭。",
+                true when sensors is { WifiConnected: null } => "Windows 没有提供 Wi-Fi 连接状态。",
+                _ => "",
+            };
+            var power = switches.Power switch
+            {
+                false => "电源状态读取已关闭。",
+                true when sensors is { PowerOnBattery: null } => "Windows 没有提供供电方式。",
+                _ => "",
+            };
+            if (wifi.Length > 0 || power.Length > 0)
+                message = $"{wifi}{power}暂时无法判断。";
+        }
+        SituationLine.Text = CurrentJudgement.Text = message;
+    }
+
     private static string PlainJudgement(string text) => text switch
     {
         "还没判断，还没收到读数。" => "还没收到使用记录，暂时没有判断。",
         "还没判断，现有读数不足以判断。" => "记录还太少，暂时没有判断。",
         "还没判断，读数不可用。" => "暂时读不到使用记录，还没有判断。",
-        "暂不提醒，读数时间没有更新。" => "使用记录还没更新，暂时不提醒。",
+        "暂不提醒，读数时间没有更新。" => "正在等新的读数，暂时不提醒。",
+        "继续观察，刚发现网络断开。" => "继续观察，刚发现 Wi-Fi 未连接。",
+        "继续观察，仍处于同一次断网中。" => "继续观察，Wi-Fi 仍未连接。",
+        "继续观察，网络正在恢复。" => "继续观察，正在确认 Wi-Fi 已恢复。",
+        "需要留意，网络已持续断开。" => "需要留意，Wi-Fi 已持续未连接。",
         _ => text,
     };
 

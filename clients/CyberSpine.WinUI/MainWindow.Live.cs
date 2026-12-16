@@ -87,6 +87,7 @@ public sealed partial class MainWindow
             ? CurrentApp.Text
             : $"从 {ActivityTime(foreground.StartedMs, includeDate: true)} 开始，最后记录于 {ActivityTime(foreground.ObservedMs, includeDate: true)}（北京时间）。";
         UpdateOverviewActivityNotice();
+        RenderCurrentJudgement();
 
         SensorNote.Text = live switch
         {

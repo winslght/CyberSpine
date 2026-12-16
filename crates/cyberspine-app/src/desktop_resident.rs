@@ -34,7 +34,7 @@ use cyberspine_app::workspace_review::{WorkspaceBinding, WorkspaceRegistration, 
 use cyberspine_cognition::wake_gate::situation::{
     SituationAssessment, SituationDecision, SituationReason, SituationTelemetry, SustainedDuration,
 };
-use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, SessionLock};
+use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, Power, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
 use cyberspine_ipc::today::{PluginState, SensorSwitches, history::GapReason};
@@ -70,15 +70,15 @@ use weekly_counts::WeeklyCountsCache;
 #[cfg(unix)]
 const USAGE: &str = "Usage: cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]";
 #[cfg(windows)]
-const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--suggest-workspace-on-unlock] [--suggest-workspace-on-return APP.exe] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
+const USAGE: &str = "Usage: cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi|--no-sense-wifi] [--sense-power|--no-sense-power] [--sense-screen|--no-sense-screen] [--record-foreground-judgement] [--workspace LABEL ABS_DIR] [--resume-workspace-after-lock APP.exe | --resume-workspace-for APP.exe LABEL ABS_DIR ...] [--suggest-workspace-on-unlock] [--suggest-workspace-on-return APP.exe] [--approve-deepseek-brief AVAILABILITY | --approve-deepseek-judgement AVAILABILITY]";
 
 pub(super) const WINDOWS_ENDPOINT_FLAG: &str = "--ipc-user-sid";
 
 pub(super) struct Options {
     pub(super) foreground: Option<bool>,
     pub(super) idle: Option<bool>,
-    sense_wifi: bool,
-    sense_power: bool,
+    pub(super) sense_wifi: Option<bool>,
+    pub(super) sense_power: Option<bool>,
     pub(super) sense_screen: bool,
     record_foreground_judgement: bool,
     workspace_on_return: Option<String>,
@@ -148,8 +148,8 @@ impl Options {
         let mut options = Self {
             foreground: None,
             idle: None,
-            sense_wifi: false,
-            sense_power: false,
+            sense_wifi: None,
+            sense_power: None,
             sense_screen: false,
             record_foreground_judgement: false,
             workspace_on_return: None,
@@ -256,8 +256,18 @@ impl Options {
                 "--no-sense-idle" if windows => options.idle = Some(false),
                 "--sense-screen" if windows => options.sense_screen = true,
                 "--no-sense-screen" if windows => options.sense_screen = false,
-                "--sense-wifi" if windows && !options.sense_wifi => options.sense_wifi = true,
-                "--sense-power" if windows && !options.sense_power => options.sense_power = true,
+                "--sense-wifi" if windows && options.sense_wifi.is_none() => {
+                    options.sense_wifi = Some(true);
+                }
+                "--no-sense-wifi" if windows && options.sense_wifi.is_none() => {
+                    options.sense_wifi = Some(false);
+                }
+                "--sense-power" if windows && options.sense_power.is_none() => {
+                    options.sense_power = Some(true);
+                }
+                "--no-sense-power" if windows && options.sense_power.is_none() => {
+                    options.sense_power = Some(false);
+                }
                 "--record-foreground-judgement" if windows => {
                     options.record_foreground_judgement = true;
                 }
@@ -988,13 +998,10 @@ where
         .map(|host| plugins::Selection::for_host(host, initial_clock.unix_ms))
         .unwrap_or_default();
     let (plugin_service, plugin_requests) = plugin_host::PluginService::channel();
-    let selected = PollSelection {
-        foreground: cfg!(windows) && PluginState::enabled(initial_plugins.foreground),
-        idle: idle.unwrap_or_default(),
-    };
+    let selected = initial_plugins.desktop_poll(idle.unwrap_or_default());
     let mut permissions = SensorPermissionRegistry::default();
     for (requested, id) in [(sense_wifi, WIFI), (sense_power, POWER)] {
-        if requested {
+        if requested == Some(true) {
             permissions.enable(
                 SensorOptIn::record_explicit(id, initial_clock.unix_ms)
                     .map_err(|_| Error::Unavailable)?,
@@ -1319,17 +1326,23 @@ where
                                 });
                             }
                             let signals = CoarseSignals::poll(&permissions);
+                            let situation_signals = signals.situation_signals();
                             gate.recent.observe_sensors(
                                 tick,
                                 cyberspine_ipc::today::LiveSensors {
                                     idle_enabled: host.policy().enabled(SourceId::IdleTime),
                                     wifi_enabled: signals.wifi.is_some(),
-                                    wifi_connected: match signals.situation_signals().connectivity {
+                                    wifi_connected: match situation_signals.connectivity {
                                         Connectivity::Online => Some(true),
                                         Connectivity::Offline => Some(false),
                                         Connectivity::Unknown => None,
                                     },
                                     power_enabled: signals.power.is_some(),
+                                    power_on_battery: match situation_signals.power {
+                                        Power::Battery => Some(true),
+                                        Power::Ac => Some(false),
+                                        Power::Unknown => None,
+                                    },
                                     screen_enabled: gate.plugins.window.map(|_| window_enabled),
                                     observed_ms: Some(now.unix_ms),
                                 },
@@ -1340,7 +1353,7 @@ where
                                     now,
                                     tick,
                                     session,
-                                    signals.situation_signals(),
+                                    situation_signals,
                                     activity,
                                     approved_judgement,
                                 )
@@ -1350,7 +1363,7 @@ where
                                     now,
                                     tick,
                                     session,
-                                    signals.situation_signals(),
+                                    situation_signals,
                                     automatic_reviews,
                                     activity,
                                 )
@@ -2673,7 +2686,7 @@ mod tests {
         }
 
         #[test]
-        fn ui_status_reads_the_resident_draft_through_a_stale_telemetry_gap() {
+        fn ui_status_uses_a_fresh_reading_after_a_gap_without_losing_the_draft() {
             let scratch = Scratch::new();
             let host = Arc::new(Mutex::new(focus_host()));
             let path = scratch.0.join("approvals.db");
@@ -2689,8 +2702,10 @@ mod tests {
                 observe.clone(),
             )
             .unwrap();
+            let (server, ui) =
+                cyberspine_ipc::test_support::connected(cyberspine_ipc::Role::Ui).unwrap();
             let server = attach_desktop_providers(
-                endpoint(&scratch),
+                server,
                 host.clone(),
                 None,
                 observe,
@@ -2705,7 +2720,6 @@ mod tests {
                 },
                 Arc::default(),
             );
-            let ui = Client::open_ui(&scratch.0).unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -2754,7 +2768,7 @@ mod tests {
                 let status = ui.ui_resident_status().unwrap();
                 assert_eq!(
                     status.situation,
-                    Some(SituationStatus::UnjudgedStaleTelemetry)
+                    Some(SituationStatus::WatchAlreadyEscalated)
                 );
                 assert_eq!(status.escalation_draft, draft);
                 assert_eq!(status.draft_absence_reason, DraftAbsenceReason::Present);

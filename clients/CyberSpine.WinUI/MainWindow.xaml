@@ -332,6 +332,7 @@
                             </Border>
                         </StackPanel>
                         <StackPanel x:Name="JudgementPage" Spacing="8" Visibility="Collapsed">
+                            <TextBlock x:Name="CurrentJudgement" TextWrapping="Wrap"/>
                             <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                             <ItemsControl x:Name="Decisions" AutomationProperties.Name="最近判断">
                                 <ItemsControl.ItemTemplate>

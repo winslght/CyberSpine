@@ -1012,9 +1012,14 @@ mod tests {
         };
         check_poll(&mut host, -66_000, SituationSignals::default());
         assert!(writes.lock().unwrap().is_empty());
-        // After a gap the first sample is stale and the next can be judged.
-        for ms in [-65_000, -64_000, -6_000, -5_000, -4_000] {
-            check_poll(&mut host, ms, ONLINE);
+        for (ms, signals) in [
+            (-65_000, ONLINE),
+            (-64_000, ONLINE),
+            (-6_000, SituationSignals::default()),
+            (-5_000, ONLINE),
+            (-4_000, ONLINE),
+        ] {
+            check_poll(&mut host, ms, signals);
         }
         let yesterday = 57_600_000;
         let first = (yesterday, 143_935_000, 1, 0);
@@ -1062,11 +1067,16 @@ mod tests {
         for ms in [
             -1_000, 1_000, 2_000, 58_000, 59_000, 118_000, 119_000, 120_000, 178_000, 179_000,
         ] {
+            let signals = if matches!(ms, 58_000 | 118_000 | 178_000) {
+                SituationSignals::default()
+            } else {
+                ONLINE
+            };
             host.poll_with_coarse_signals(
                 around_midnight(ms),
                 ms + 1_000,
                 Session::Unlocked,
-                ONLINE,
+                signals,
             )
             .unwrap();
         }
@@ -1337,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn situation_expires_at_the_live_deadline() {
+    fn situation_uses_the_new_sample_at_the_live_deadline() {
         let mut host = ResidentController::start_with_desktop(
             noon(0),
             vec![],
@@ -1352,7 +1362,7 @@ mod tests {
         for (ms, decision, reason) in [
             (0, Watch, OfflineObserved),
             (last, Watch, OfflineObserved),
-            (last + LIVE_MS, Unjudged, StaleTelemetry),
+            (last + LIVE_MS, Watch, OfflineObserved),
             (last + LIVE_MS + 1_000, Watch, OfflineObserved),
         ] {
             host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, OFFLINE)
@@ -1382,8 +1392,8 @@ mod tests {
             (1_000, OFFLINE, Watch, OfflineObserved),
             (2_000, OFFLINE, Escalate, OfflineSustained),
             (3_000, ONLINE, Watch, Recovering),
-            (gap, ONLINE, Unjudged, StaleTelemetry),
-            (gap + 1_000, ONLINE, Watch, Recovering),
+            (gap, ONLINE, Watch, Recovering),
+            (gap + 1_000, ONLINE, Quiet, ContextClear),
             (gap + 2_000, ONLINE, Quiet, ContextClear),
         ] {
             host.poll_with_coarse_signals(noon(ms), ms, Session::Unlocked, signals)
@@ -1541,7 +1551,7 @@ mod tests {
         );
         assert_eq!(before_gap.latest_escalation_draft(noon(1_999)), None);
 
-        // Exercise the no-poll read and a later poll reporting stale telemetry.
+        // Exercise the no-poll read and a later poll using the fresh reading.
         assert_eq!(
             before_gap.latest_escalation_draft(noon(61_999)),
             Some(first)
@@ -1549,7 +1559,7 @@ mod tests {
         host.poll_with_coarse_signals(noon(62_000), 62_000, Session::Unlocked, OFFLINE)
             .unwrap();
         let after_gap = host.desktop_status();
-        assert_eq!(after_gap.situation.unwrap().reason, StaleTelemetry);
+        assert_eq!(after_gap.situation.unwrap().reason, AlreadyEscalated);
         for (ms, age) in [
             (62_000, EscalationDraftAge::OneToUnderTenMinutes),
             (601_999, EscalationDraftAge::OneToUnderTenMinutes),
@@ -1561,7 +1571,7 @@ mod tests {
             );
         }
 
-        // A gap after the session was locked has no last sample to expire.
+        // A lock and later gap preserve the outstanding draft.
         host.poll_with_coarse_signals(noon(63_000), 63_000, Session::Locked, OFFLINE)
             .unwrap();
         host.poll_with_coarse_signals(noon(69_000), 69_000, Session::Unlocked, OFFLINE)

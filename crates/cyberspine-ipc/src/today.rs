@@ -126,6 +126,8 @@ pub struct LiveSensors {
     pub wifi_enabled: bool,
     pub wifi_connected: Option<bool>,
     pub power_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_on_battery: Option<bool>,
     /// The Windows resident's screen-summary switch, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_enabled: Option<bool>,

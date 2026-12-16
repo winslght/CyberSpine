@@ -51,6 +51,11 @@ pub struct ScreenSensor {
 }
 
 impl ScreenSensor {
+    /// Renew the current summary through the same throttled scanner.
+    pub fn request_refresh(&mut self) {
+        self.throttle.notify();
+    }
+
     /// Call on the resident thread only while sensing is admitted.
     /// An empty return means no new observation has completed.
     pub fn poll(&mut self, now: Instant) -> Reading {

@@ -26,7 +26,7 @@ internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
 internal sealed record PerceptionPlugin(string Id, string Name, string Description, string Icon,
     string Version, string Category, string State);
 internal sealed record SensorSwitchReading(bool? Idle = null, bool? Wifi = null, bool? Power = null);
-internal sealed record LiveSensors(bool? WifiConnected = null);
+internal sealed record LiveSensors(bool? WifiConnected = null, bool? PowerOnBattery = null);
 internal sealed record Live(string Recording, Foreground? Foreground, LiveSensors? Sensors = null,
     PerceptionPlugin[]? Plugins = null, SensorSwitchReading? SensorSwitches = null, int? FreshForMs = null);
 internal sealed record LiveRead(bool? Connected, Live? Live);

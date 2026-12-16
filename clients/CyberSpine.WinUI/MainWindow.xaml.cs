@@ -585,7 +585,7 @@ public sealed partial class MainWindow : Window
         var cards = (judgements ?? []).Select(item => new JudgementCard(
                 new DecisionRow(item.AtMs, "应用切换判断", item.Observed, item.Assessment, item.Suggestion), item))
             .Concat(rules.Select(item => new JudgementCard(
-                new DecisionRow(item.AtMs, "本机规则", "", item.Assessment, null), null)))
+                new DecisionRow(item.AtMs, "本机规则", "", PlainJudgement(item.Assessment), null), null)))
             .OrderByDescending(item => item.Row.AtMs).ToArray();
         var expanded = judgementCards.Where(card => card.IsExpanded).ToArray();
         foreach (var card in cards)
