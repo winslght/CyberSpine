@@ -1,6 +1,6 @@
 //! Locate native executables without running shell wrappers or searching the current directory.
 
-use super::{ChatError, HARNESS_DIR_ENV, SessionTemp, staged_harness};
+use super::{ChatError, HARNESS_DIR_ENV, SessionTemp};
 use crate::Cancellation;
 use std::{
     collections::HashSet,
@@ -16,9 +16,11 @@ use std::{
 
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_layout;
 
 const CODEX_FILE: &str = if cfg!(windows) { "codex.exe" } else { "codex" };
-const MINIMUM_VERSION: (u32, u32, u32) = (0, 178, 0);
+pub(super) const MINIMUM_VERSION: (u32, u32, u32) = (0, 178, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -31,7 +33,7 @@ pub(super) struct Candidate {
     pub(super) source: Source,
 }
 
-pub(super) fn candidates() -> Vec<Result<Candidate, ChatError>> {
+pub(super) fn candidates() -> Vec<Candidate> {
     let bundled = bundled_dirs(
         env::var_os(HARNESS_DIR_ENV),
         env::current_exe().ok().as_deref(),
@@ -59,7 +61,7 @@ fn ordered_candidates(
     apps: Vec<PathBuf>,
     path: Option<OsString>,
     bundled: Vec<PathBuf>,
-) -> Vec<Result<Candidate, ChatError>> {
+) -> Vec<Candidate> {
     let path_binaries = path
         .as_ref()
         .into_iter()
@@ -69,31 +71,32 @@ fn ordered_candidates(
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for bin in apps.into_iter().chain(path_binaries) {
-        if bin.is_absolute() && bin.is_file() {
+        if bin.is_absolute() {
             let identity = bin.canonicalize().unwrap_or_else(|_| bin.clone());
             if seen.insert(identity) {
-                candidates.push(Ok(Candidate {
+                candidates.push(Candidate {
                     bin,
                     source: Source::Installed,
-                }));
+                });
             }
         }
     }
-    for dir in bundled {
-        candidates.push(staged_harness(&dir).map(|bin| Candidate {
-            bin,
-            source: Source::Bundled,
-        }));
-    }
+    candidates.extend(bundled.into_iter().map(|dir| Candidate {
+        bin: dir.join(super::HARNESS_FILE),
+        source: Source::Bundled,
+    }));
     candidates
 }
 
 fn path_binaries(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     #[cfg(windows)]
-    let npm = windows::npm_binaries(dir);
+    let npm = windows_layout::npm_binaries(dir, env::consts::ARCH).into_iter();
     #[cfg(not(windows))]
     let npm = std::iter::empty();
-    std::iter::once(dir.join(CODEX_FILE)).chain(npm)
+    let native = dir.join(CODEX_FILE);
+    // Ordinary PATH directories with no Codex are not evidence of an installation.
+    let present = native.try_exists().unwrap_or(true);
+    present.then_some(native).into_iter().chain(npm)
 }
 
 pub(super) fn profile_home() -> Option<PathBuf> {
@@ -124,8 +127,10 @@ fn desktop_binaries(home: Option<&Path>) -> Vec<PathBuf> {
         .flat_map(|root| {
             ["Codex.app", "ChatGPT.app"]
                 .into_iter()
-                .flat_map(move |app| {
-                    let resources = root.join(app).join("Contents/Resources");
+                .map(move |app| root.join(app))
+                .filter(|app| app.try_exists().unwrap_or(true))
+                .flat_map(|app| {
+                    let resources = app.join("Contents/Resources");
                     [
                         resources.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
                         resources.join("codex"),
@@ -157,12 +162,17 @@ pub(super) fn child_command(bin: &Path) -> Command {
     cmd
 }
 
+pub(super) struct ProbedVersion {
+    pub(super) text: String,
+    pub(super) numbers: (u32, u32, u32),
+}
+
 pub(super) fn version(
     bin: &Path,
     scratch: &SessionTemp,
     deadline: Instant,
     cancel: &Cancellation,
-) -> Result<String, ChatError> {
+) -> Result<ProbedVersion, ChatError> {
     let mut child = child_command(bin)
         .arg("--version")
         .current_dir(&scratch.0)
@@ -195,7 +205,7 @@ pub(super) fn version(
                     return Err(ChatError::IncompatibleHarness);
                 }
                 if let Some(bytes) = output {
-                    return parse_version_output(&bytes).ok_or(ChatError::IncompatibleHarness);
+                    return parse_version_output(&bytes);
                 }
             }
             thread::sleep(super::POLL);
@@ -206,7 +216,15 @@ pub(super) fn version(
     result
 }
 
-fn parse_version_output(bytes: &[u8]) -> Option<String> {
+fn parse_version_output(bytes: &[u8]) -> Result<ProbedVersion, ChatError> {
+    let (text, numbers) = parse_version(bytes).ok_or(ChatError::CodexVersionUnknown)?;
+    Ok(ProbedVersion {
+        text: text.to_owned(),
+        numbers,
+    })
+}
+
+fn parse_version(bytes: &[u8]) -> Option<(&str, (u32, u32, u32))> {
     if bytes.len() > 1024 {
         return None;
     }
@@ -236,11 +254,13 @@ fn parse_version_output(bytes: &[u8]) -> Option<String> {
         piece.parse::<u32>().ok()
     };
     let parsed = (number()?, number()?, number()?);
-    (parts.next().is_none() && parsed >= MINIMUM_VERSION).then(|| version.to_owned())
+    parts.next().is_none().then_some((version, parsed))
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
+    use super::super::staged_harness;
     use super::*;
 
     #[test]
@@ -283,11 +303,12 @@ mod tests {
 
         let discover = || ordered_candidates(Vec::new(), None, bundled_dirs(None, Some(&resident)));
         let candidates = discover();
-        let [Ok(candidate)] = candidates.as_slice() else {
+        let [candidate] = candidates.as_slice() else {
             panic!("expected the package-relative Codex candidate");
         };
         assert_eq!(candidate.bin, bin);
         assert_eq!(candidate.source, Source::Bundled);
+        assert_eq!(staged_harness(&harness).unwrap(), bin);
 
         fs::remove_file(&bin).unwrap();
         let missing = CodexSession::select(
@@ -308,7 +329,7 @@ mod tests {
                 "codex 0.180.0-alpha.2+vendor",
                 Some("0.180.0-alpha.2+vendor"),
             ),
-            ("codex-cli 0.177.99", None),
+            ("codex-cli 0.177.99", Some("0.177.99")),
             ("codex-cli 1.0", None),
             ("codex-cli 0.0180.0", None),
             ("codex-cli 0.180.0-alpha..2", None),
@@ -317,12 +338,18 @@ mod tests {
             ("anything 0.180.0", None),
         ] {
             assert_eq!(
-                parse_version_output(line.as_bytes()).as_deref(),
+                parse_version_output(line.as_bytes())
+                    .ok()
+                    .map(|v| v.text)
+                    .as_deref(),
                 parsed,
                 "{line}"
             );
         }
-        assert_eq!(parse_version_output(&[b' '; 1025]), None);
+        assert!(matches!(
+            parse_version_output(&[b' '; 1025]),
+            Err(ChatError::CodexVersionUnknown)
+        ));
     }
 
     #[cfg(unix)]
@@ -356,10 +383,7 @@ mod tests {
         .unwrap();
         let results: Vec<_> = ordered_candidates(vec![app.clone()], Some(path), vec![stage])
             .into_iter()
-            .map(|item| {
-                let candidate = item.unwrap();
-                (candidate.bin, candidate.source)
-            })
+            .map(|candidate| (candidate.bin, candidate.source))
             .collect();
         assert_eq!(
             results,

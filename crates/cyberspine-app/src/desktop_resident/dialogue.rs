@@ -68,6 +68,9 @@ const SYSTEM_PROMPT: &str = "\
 如有建议，只能用文字说明并由用户自己决定。\n\
 4. 使用日常大白话，不要使用内部技术词汇。";
 
+const CHAT_ONLY_PROMPT: &str = "你是 CyberSpine。用自然、简洁的中文对话。你无法查询这台电脑的本地记录。用户询问电脑使用情况或时长时，请说明你查不了本地记录，不要猜测。时间用北京时间。";
+const DEEPSEEK_FALLBACK_NOTICE: &str = "当前用 DeepSeek 聊天，查不了这台电脑上的记录。";
+
 const RECORDS_PROMPT: &str = "\
 你是 CyberSpine，用自然中文回答。用户问某个应用用了多久时，先调用 query_app_usage。\
 今天只传应用名；指定时段时按北京时间同时传起止。只有工具返回用时才能报数字。\
@@ -79,6 +82,7 @@ const RECORDS_PROMPT: &str = "\
 只有工具返回已执行回执，才可以说已打开；拒绝、超时、无登记和失败都如实说明。";
 
 pub(super) struct TurnAccess<'a> {
+    chat_only: bool,
     on_attempt: &'a mut dyn FnMut(usize),
     can_send: &'a dyn Fn() -> bool,
     read_record: &'a mut ReadRecord<'a>,
@@ -98,8 +102,8 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
             configuration: self.configuration(DialogueBackendKind::Codex),
             source: CodexSource::None,
             version: None,
-            skipped: None,
-            checking: false,
+            notice: None,
+            bundled_needs_login: false,
         }
     }
 
@@ -123,8 +127,8 @@ pub(super) struct CodexState {
     configuration: Result<(), ChatError>,
     source: CodexSource,
     version: Option<String>,
-    skipped: Option<ChatError>,
-    checking: bool,
+    notice: Option<String>,
+    bundled_needs_login: bool,
 }
 
 #[derive(Default)]
@@ -146,13 +150,30 @@ impl RealTurnExecutor {
             let selected = found.session.as_ref().ok();
             *status = Some(CodexState {
                 configuration: found.session.as_ref().map(|_| ()).map_err(|error| *error),
-                source: selected.map_or(CodexSource::None, |session| match session.source() {
-                    codex::Source::Installed => CodexSource::Installed,
-                    codex::Source::Bundled => CodexSource::Bundled,
-                }),
+                source: selected.map_or_else(
+                    || {
+                        if found
+                            .session
+                            .as_ref()
+                            .is_err_and(|err| *err != ChatError::NotConfigured)
+                        {
+                            CodexSource::Unavailable
+                        } else {
+                            CodexSource::None
+                        }
+                    },
+                    |session| match session.source() {
+                        codex::Source::Installed => CodexSource::Installed,
+                        codex::Source::Bundled => CodexSource::Bundled,
+                    },
+                ),
                 version: selected.map(|session| session.version().to_owned()),
-                skipped: found.skipped,
-                checking: false,
+                notice: codex_discovery_notice(&found),
+                bundled_needs_login: found.session.is_err()
+                    && found.rejected.iter().any(|item| {
+                        item.source == codex::Source::Bundled
+                            && item.reason == ChatError::InvalidCredential
+                    }),
             });
         }
         found.session
@@ -188,15 +209,30 @@ impl TurnExecutor for RealTurnExecutor {
             .and_then(|state| state.clone())
             .unwrap_or(CodexState {
                 configuration: Err(ChatError::NotConfigured),
-                source: CodexSource::None,
+                source: CodexSource::Checking,
                 version: None,
-                skipped: None,
-                checking: true,
+                notice: None,
+                bundled_needs_login: false,
             })
     }
 
     fn refresh_codex(&self, cancel: &Cancellation) {
-        let _ = self.select_codex(None, Duration::from_secs(20), cancel);
+        match codex::dialogue_model() {
+            Ok(model) => {
+                let _ = self.select_codex(model.as_deref(), Duration::from_secs(20), cancel);
+            }
+            Err(error) => {
+                if let Ok(mut status) = self.codex.lock() {
+                    *status = Some(CodexState {
+                        configuration: Err(error),
+                        source: CodexSource::Unavailable,
+                        version: None,
+                        notice: error_notice(DialogueBackendKind::Codex, error).map(str::to_owned),
+                        bundled_needs_login: false,
+                    });
+                }
+            }
+        }
     }
 
     fn execute(
@@ -211,7 +247,11 @@ impl TurnExecutor for RealTurnExecutor {
     ) -> Result<String, ChatError> {
         match backend {
             DialogueBackendKind::DeepSeek => deepseek_chat::send(
-                SYSTEM_PROMPT,
+                if access.chat_only {
+                    CHAT_ONLY_PROMPT
+                } else {
+                    SYSTEM_PROMPT
+                },
                 history,
                 grounded_prompt,
                 timeout,
@@ -282,6 +322,7 @@ struct DialogueInner {
     messages: VecDeque<DialogueMessage>,
     details: BTreeMap<u64, DialogueDetails>,
     history: VecDeque<ChatTurn>,
+    auto_history: VecDeque<ChatTurn>,
     active_cancel: Option<Cancellation>,
 }
 
@@ -380,15 +421,28 @@ impl DialogueInner {
         }
     }
 
-    fn push_history(&mut self, user_query: String, assistant_reply: String) {
-        while self.history.len() >= MAX_HISTORY_TURNS * 2 {
-            self.history.pop_front();
+    fn history(&self, preference: DialogueBackendPreference) -> &VecDeque<ChatTurn> {
+        if preference == DialogueBackendPreference::Auto {
+            &self.auto_history
+        } else {
+            &self.history
         }
-        self.history.push_back(ChatTurn {
+    }
+
+    fn push_history(&mut self, chat_only: bool, user_query: String, assistant_reply: String) {
+        let history = if chat_only {
+            &mut self.auto_history
+        } else {
+            &mut self.history
+        };
+        while history.len() >= MAX_HISTORY_TURNS * 2 {
+            history.pop_front();
+        }
+        history.push_back(ChatTurn {
             role: ChatRole::User,
             content: user_query,
         });
-        self.history.push_back(ChatTurn {
+        history.push_back(ChatTurn {
             role: ChatRole::Assistant,
             content: assistant_reply,
         });
@@ -406,6 +460,7 @@ struct TurnJob {
     generation: u64,
     backend: DialogueBackendKind,
     history: Vec<ChatTurn>,
+    chat_only: bool,
     user_query: String,
     grounded_prompt: String,
     activity: GroundedActivity,
@@ -602,12 +657,21 @@ impl Service {
         }
     }
 
-    fn preferred_backend(preference: DialogueBackendPreference) -> DialogueBackendKind {
+    fn choose_backend(
+        preference: DialogueBackendPreference,
+        codex: &CodexState,
+        deepseek: Result<(), ChatError>,
+    ) -> Result<DialogueBackendKind, ChatError> {
         match preference {
-            DialogueBackendPreference::DeepSeek => DialogueBackendKind::DeepSeek,
-            DialogueBackendPreference::Auto | DialogueBackendPreference::Codex => {
-                DialogueBackendKind::Codex
+            DialogueBackendPreference::DeepSeek => deepseek.map(|()| DialogueBackendKind::DeepSeek),
+            DialogueBackendPreference::Auto
+                if codex.source != CodexSource::Checking
+                    && codex.configuration.is_err()
+                    && deepseek.is_ok() =>
+            {
+                Ok(DialogueBackendKind::DeepSeek)
             }
+            _ => codex.configuration.map(|()| DialogueBackendKind::Codex),
         }
     }
 
@@ -615,42 +679,39 @@ impl Service {
         &self,
         preference: DialogueBackendPreference,
     ) -> Result<DialogueBackendKind, ChatError> {
-        let backend = Self::preferred_backend(preference);
-        self.executor.configuration(backend).map(|()| backend)
-    }
-
-    fn resolve_backend(
-        &self,
-        preference: DialogueBackendPreference,
-    ) -> Option<DialogueBackendKind> {
-        self.backend_configuration(preference).ok()
+        Self::choose_backend(
+            preference,
+            &self.executor.codex_state(),
+            self.executor.deepseek_state().0,
+        )
     }
 
     fn build_state(&self, inner: &DialogueInner) -> DialogueState {
         let (deepseek, deepseek_key_status) = self.executor.deepseek_state();
         let codex = self.executor.codex_state();
-        let preferred = Self::preferred_backend(inner.preference);
-        let backend = match preferred {
-            DialogueBackendKind::DeepSeek => deepseek,
-            DialogueBackendKind::Codex => codex.configuration,
-        }
-        .map(|()| preferred);
-        let status_notice = if preferred == DialogueBackendKind::Codex && codex.checking {
+        let backend = Self::choose_backend(inner.preference, &codex, deepseek);
+        let status_notice = if inner.preference != DialogueBackendPreference::DeepSeek
+            && codex.source == CodexSource::Checking
+        {
             Some("正在检查这台电脑上的 Codex。".into())
+        } else if inner.preference == DialogueBackendPreference::Auto
+            && backend == Ok(DialogueBackendKind::DeepSeek)
+        {
+            let notice = inner
+                .status_notice
+                .as_deref()
+                .or(codex.notice.as_deref())
+                .unwrap_or("未检测到 Codex。");
+            Some(format!("{notice} {DEEPSEEK_FALLBACK_NOTICE}"))
+        } else if let Err(error) = backend {
+            codex
+                .notice
+                .filter(|_| inner.preference != DialogueBackendPreference::DeepSeek)
+                .or_else(|| Some(unconfigured_notice(inner.preference, error).to_owned()))
         } else {
-            backend
-                .err()
-                .map(|err| unconfigured_notice(inner.preference, err).to_owned())
-                .or_else(|| inner.status_notice.clone())
-                .or_else(|| match (preferred, codex.skipped) {
-                    (DialogueBackendKind::Codex, Some(ChatError::IncompatibleHarness)) => Some(
-                        "有一个 Codex 版本太旧或不支持安全查记录，已改用另一个可用版本。".into(),
-                    ),
-                    (DialogueBackendKind::Codex, Some(_)) => {
-                        Some("已跳过无法安全使用的 Codex，正在使用另一个可用版本。".into())
-                    }
-                    _ => None,
-                })
+            inner.status_notice.clone().or(codex
+                .notice
+                .filter(|_| backend == Ok(DialogueBackendKind::Codex)))
         };
         DialogueState {
             preference: inner.preference,
@@ -660,9 +721,12 @@ impl Service {
             codex_ready: codex.configuration.is_ok(),
             codex_source: codex.source,
             codex_version: codex.version,
+            codex_bundled_needs_login: codex.bundled_needs_login,
             busy: inner.busy(),
-            codex_status: (preferred == DialogueBackendKind::Codex).then_some(inner.codex_status),
-            codex_quota: inner.codex_quota,
+            codex_status: (backend == Ok(DialogueBackendKind::Codex)).then_some(inner.codex_status),
+            codex_quota: (backend == Ok(DialogueBackendKind::Codex))
+                .then_some(inner.codex_quota)
+                .flatten(),
             status_notice,
             messages: inner.messages.iter().cloned().collect(),
         }
@@ -725,14 +789,14 @@ impl DialogueHandler for Service {
             let inner = self.inner.lock().ok()?;
             (
                 inner.preference,
-                inner.history.len(),
+                inner.history(inner.preference).len(),
                 message_id.and_then(|id| inner.details.get(&id).cloned()),
             )
         };
         let mut details = match message_id {
             Some(_) => stored?,
             None => {
-                let Some(backend) = self.resolve_backend(preference) else {
+                let Some(backend) = self.backend_configuration(preference).ok() else {
                     return Some(empty_details(None, DialogueDelivery::NotConfigured));
                 };
                 empty_details(Some(backend), DialogueDelivery::Preview)
@@ -751,18 +815,16 @@ impl DialogueHandler for Service {
                 DialogueDelivery::Unavailable,
             ));
         };
-        if message_id.is_none() && details.backend != Some(DialogueBackendKind::Codex) {
-            let activity = taint.with_gate(|gate| {
-                self.gather_context(now, |text| gate.check_text(text) == Verdict::Allow)
-            });
-            details.history_messages = if details.backend == Some(DialogueBackendKind::DeepSeek) {
-                history_messages
-            } else {
-                0
-            };
-            details.filtered_lines = activity.filtered_lines;
-            details.limited = activity.limited;
-            details.activity = Some(activity.text);
+        if message_id.is_none() && details.backend == Some(DialogueBackendKind::DeepSeek) {
+            details.history_messages = history_messages;
+            if preference == DialogueBackendPreference::DeepSeek {
+                let activity = taint.with_gate(|gate| {
+                    self.gather_context(now, |text| gate.check_text(text) == Verdict::Allow)
+                });
+                details.filtered_lines = activity.filtered_lines;
+                details.limited = activity.limited;
+                details.activity = Some(activity.text);
+            }
         }
         if details
             .activity
@@ -836,7 +898,9 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Denied;
         }
 
-        let (activity, grounded_prompt) = if backend == DialogueBackendKind::Codex {
+        let chat_only = preference == DialogueBackendPreference::Auto
+            && backend == DialogueBackendKind::DeepSeek;
+        let (activity, grounded_prompt) = if backend == DialogueBackendKind::Codex || chat_only {
             (GroundedActivity::default(), trimmed.to_owned())
         } else {
             let activity = self.gather_context(now, |text| ticket.allows_text(text));
@@ -892,12 +956,13 @@ impl DialogueHandler for Service {
             );
             let cancel = Cancellation::default();
             inner.active_cancel = Some(cancel.clone());
-            let history = inner.history.iter().cloned().collect();
+            let history = inner.history(preference).iter().cloned().collect();
             let job = TurnJob {
                 message_id,
                 generation,
                 backend,
                 history,
+                chat_only,
                 user_query: trimmed.to_owned(),
                 grounded_prompt,
                 activity,
@@ -946,6 +1011,7 @@ impl DialogueHandler for Service {
             inner.messages.clear();
             inner.details.clear();
             inner.history.clear();
+            inner.auto_history.clear();
             if let Some(cancel) = inner.active_cancel.take() {
                 cancel.cancel();
             }
@@ -979,9 +1045,9 @@ impl DialogueHandler for Service {
             }
             (self.build_state(&inner), inner.generation, changed)
         };
-        let refresh = Self::preferred_backend(backend) == DialogueBackendKind::Codex
+        let refresh = backend != DialogueBackendPreference::DeepSeek
             && !state.codex_ready
-            && !self.executor.codex_state().checking;
+            && state.codex_source != CodexSource::Checking;
         if (changed || refresh)
             && let Ok(tx_guard) = self.worker_tx.lock()
             && let Some(tx) = tx_guard.as_ref()
@@ -1049,6 +1115,7 @@ fn run_worker_turn(
         &job.cancel,
         codex_session,
         TurnAccess {
+            chat_only: job.chat_only,
             on_attempt: &mut |included| included_history = Some(included),
             can_send: &|| {
                 sample_session_context(observe, tracker).is_some_and(|(now, session)| {
@@ -1244,7 +1311,7 @@ fn run_worker_turn(
                 context_used: activity.context_used,
             });
             if job.backend == DialogueBackendKind::DeepSeek {
-                state.push_history(job.user_query, text);
+                state.push_history(job.chat_only, job.user_query, text);
             }
         }
         Err(err) => {
@@ -1282,9 +1349,64 @@ const UNSAFE_CONFIG_NOTICE: &str =
     "这台电脑上的 Codex 配置无法安全用于查记录。可以改用 DeepSeek 聊天。";
 const CODEX_INSTALL_NOTICE: &str =
     "还没有可用的 Codex。请安装 Codex 或带 Codex 的 ChatGPT 桌面版，也可以改用 DeepSeek 聊天。";
-const CODEX_UPDATE_NOTICE: &str = "找到的 Codex 版本太旧，或不支持安全查记录。请更新 Codex 或 ChatGPT，也可以改用 DeepSeek 聊天。";
+const CODEX_UPDATE_NOTICE: &str =
+    "这个版本的 Codex 无法通过查记录前的安全检查。请更新 Codex 或 ChatGPT 后重试。";
+const CODEX_OLD_NOTICE: &str = "Codex 版本太旧，需要 0.178.0 或更新版本。请更新后重试。";
+const CODEX_VERSION_NOTICE: &str = "暂时读不到 Codex 的版本。请更新 Codex 或 ChatGPT 后重试。";
+const CODEX_FILES_NOTICE: &str = "找到了 Codex 的安装，但缺少运行文件。请修复或重新安装 Codex。";
 const CODEX_LOGIN_NOTICE: &str =
-    "Codex 登录暂时不可用。请打开 Codex 或 ChatGPT 登录后重试，也可以改用 DeepSeek。";
+    "已装的 Codex 没有可用的登录。请打开 Codex 或 ChatGPT 登录后重新检查。";
+const BUNDLED_CODEX_CONFIG_NOTICE: &str =
+    "CyberSpine 自带的 Codex 配置无法安全查记录。请重新解压最新版。";
+
+fn codex_discovery_notice(found: &codex::Discovery) -> Option<String> {
+    let reason = |source| {
+        found
+            .rejected
+            .iter()
+            .filter(|item| item.source == source && item.reason != ChatError::NotConfigured)
+            // A missing alternate layout is less actionable than a detected executable that failed.
+            .min_by_key(|item| match item.reason {
+                ChatError::InvalidCredential => 0,
+                ChatError::CodexExecutableMissing => 2,
+                ChatError::Timeout => 3,
+                _ => 1,
+            })
+            .map(|item| item.reason)
+    };
+    let installed = reason(codex::Source::Installed);
+    if found
+        .session
+        .as_ref()
+        .is_ok_and(|session| session.source() == codex::Source::Installed)
+    {
+        return None;
+    }
+    let installed =
+        installed.map(|error| unconfigured_notice(DialogueBackendPreference::Codex, error));
+    let bundled = match reason(codex::Source::Bundled) {
+        Some(ChatError::InvalidCredential) => {
+            Some("CyberSpine 自带的 Codex 还没登录。请登录后重新检查。")
+        }
+        Some(ChatError::UnsafeHarnessConfig) => Some(BUNDLED_CODEX_CONFIG_NOTICE),
+        Some(ChatError::IncompatibleHarness) => {
+            Some("CyberSpine 自带的 Codex 没能通过查记录前的安全检查。请重新解压最新版。")
+        }
+        Some(ChatError::CodexVersionTooOld) => {
+            Some("CyberSpine 自带的 Codex 版本太旧。请下载最新版。")
+        }
+        Some(_) => Some("CyberSpine 自带的 Codex 没能启动。请重新解压最新版后重试。"),
+        None => None,
+    };
+    if found.session.is_ok() {
+        return installed.map(|notice| format!("{notice} 已改用 CyberSpine 自带的 Codex。"));
+    }
+    match (installed, bundled) {
+        (Some(installed), Some(bundled)) => Some(format!("{installed} {bundled}")),
+        (Some(notice), None) | (None, Some(notice)) => Some(notice.to_owned()),
+        (None, None) => None,
+    }
+}
 
 fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) -> &'static str {
     if error == ChatError::UnsafeHarnessConfig {
@@ -1298,8 +1420,13 @@ fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) 
         },
         DialogueBackendPreference::Auto | DialogueBackendPreference::Codex => match error {
             ChatError::IncompatibleHarness => CODEX_UPDATE_NOTICE,
+            ChatError::CodexVersionTooOld => CODEX_OLD_NOTICE,
+            ChatError::CodexVersionUnknown => CODEX_VERSION_NOTICE,
+            ChatError::CodexExecutableMissing => CODEX_FILES_NOTICE,
             ChatError::InvalidCredential => CODEX_LOGIN_NOTICE,
-            _ => CODEX_INSTALL_NOTICE,
+            ChatError::Timeout => "检查 Codex 超时了，请重新检查。",
+            ChatError::NotConfigured => CODEX_INSTALL_NOTICE,
+            _ => "找到 Codex，但现在启动不了。请打开 Codex 确认能启动，再回来重试。",
         },
     }
 }
@@ -1323,6 +1450,9 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
         ChatError::Cancelled => return None,
         ChatError::UnsafeHarnessConfig => UNSAFE_CONFIG_NOTICE,
         ChatError::IncompatibleHarness => CODEX_UPDATE_NOTICE,
+        ChatError::CodexVersionTooOld => CODEX_OLD_NOTICE,
+        ChatError::CodexVersionUnknown => CODEX_VERSION_NOTICE,
+        ChatError::CodexExecutableMissing => CODEX_FILES_NOTICE,
         ChatError::InvalidConfiguration => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 的模型名称设置有误，请检查后再试。",
             DialogueBackendKind::Codex => "查记录模式的模型名称设置有误，请检查后再试。",
@@ -1989,6 +2119,9 @@ for line in sys.stdin:
               "isolatedDynamicTools": True, "approvalsReviewer": "user",
               "approvalPolicy": "on-request", "modelProvider": "openai", "cwd": os.getcwd(),
               "sandbox": {"type": "readOnly", "networkAccess": False}, "instructionSources": []}})
+    elif method == "account/read":
+        assert msg["params"] == {"refreshToken": False}
+        send({"id": msg["id"], "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True}})
     elif method == "account/rateLimits/read":
         rate_request = msg["id"]
     elif method == "turn/start":
@@ -2480,35 +2613,23 @@ for line in sys.stdin:
                 Arc::new(move || Some((now, Session::Unlocked))),
                 Arc::new(move || Some(now)),
                 Arc::new(move || Some((now, Session::Unlocked, epoch.load(Ordering::Acquire)))),
-                DialogueBackendPreference::Codex,
+                if mode.starts_with("auto-") {
+                    DialogueBackendPreference::Auto
+                } else {
+                    DialogueBackendPreference::Codex
+                },
                 Arc::new(RealTurnExecutor::default()),
                 Instant::now(),
             );
             let state = (0..500)
                 .find_map(|_| {
-                    if !service.executor.codex_state().checking {
+                    if service.executor.codex_state().source != CodexSource::Checking {
                         return service.state();
                     }
                     thread::sleep(Duration::from_millis(10));
                     None
                 })
                 .expect("fixture discovery timed out");
-            if mode == "config" || mode == "none" {
-                assert!(!state.codex_ready);
-                assert_eq!(state.codex_source, CodexSource::None);
-                assert_eq!(state.codex_version, None);
-                let notice = if mode == "config" {
-                    UNSAFE_CONFIG_NOTICE
-                } else {
-                    CODEX_INSTALL_NOTICE
-                };
-                assert_eq!(state.status_notice.as_deref(), Some(notice));
-                assert_eq!(
-                    service.send("first".into()),
-                    DialogueSendReply::NotConfigured
-                );
-                return;
-            }
             let isolated_temp = !std::env::temp_dir()
                 .canonicalize()
                 .unwrap()
@@ -2518,6 +2639,72 @@ for line in sys.stdin:
                         .iter()
                         .any(|entry| dir.join(entry).exists())
                 });
+            if mode.starts_with("auto-") {
+                assert_eq!(
+                    state.deepseek_key_status,
+                    Some(DeepSeekKeyStatus::Environment)
+                );
+                match mode.as_str() {
+                    "auto-installed" => {
+                        if isolated_temp {
+                            assert_eq!(state.codex_source, CodexSource::Installed);
+                        } else {
+                            // Some build sandboxes put a .git marker above every writable temp directory.
+                            assert_eq!(state.codex_source, CodexSource::Bundled);
+                            assert!(state.status_notice.unwrap().contains(UNSAFE_CONFIG_NOTICE));
+                        }
+                        assert_eq!(state.active_backend, Some(DialogueBackendKind::Codex));
+                    }
+                    "auto-bundled" => {
+                        assert_eq!(state.codex_source, CodexSource::Bundled);
+                        assert_eq!(state.active_backend, Some(DialogueBackendKind::Codex));
+                        assert!(state.status_notice.unwrap().contains(CODEX_OLD_NOTICE));
+                    }
+                    "auto-deepseek" => {
+                        assert_eq!(state.codex_source, CodexSource::Unavailable);
+                        assert_eq!(state.active_backend, Some(DialogueBackendKind::DeepSeek));
+                        assert!(state.codex_bundled_needs_login);
+                        assert!(
+                            state
+                                .status_notice
+                                .unwrap()
+                                .contains(DEEPSEEK_FALLBACK_NOTICE)
+                        );
+                        let preview = service.details(None).unwrap();
+                        assert_eq!(preview.backend, Some(DialogueBackendKind::DeepSeek));
+                        assert!(preview.activity.is_none());
+                        let explicit = service
+                            .set_backend(DialogueBackendPreference::Codex)
+                            .unwrap();
+                        assert_eq!(explicit.active_backend, None);
+                    }
+                    _ => unreachable!(),
+                }
+                return;
+            }
+            if matches!(mode.as_str(), "config" | "none" | "invalid-model") {
+                assert!(!state.codex_ready);
+                assert_eq!(
+                    state.codex_source,
+                    if mode == "none" {
+                        CodexSource::None
+                    } else {
+                        CodexSource::Unavailable
+                    }
+                );
+                assert_eq!(state.codex_version, None);
+                let notice = match mode.as_str() {
+                    "config" => BUNDLED_CODEX_CONFIG_NOTICE,
+                    "invalid-model" => "查记录模式的模型名称设置有误，请检查后再试。",
+                    _ => CODEX_INSTALL_NOTICE,
+                };
+                assert_eq!(state.status_notice.as_deref(), Some(notice));
+                assert_eq!(
+                    service.send("first".into()),
+                    DialogueSendReply::NotConfigured
+                );
+                return;
+            }
             assert_eq!(
                 state.codex_source,
                 if mode == "installed" && isolated_temp {
@@ -2547,16 +2734,6 @@ for line in sys.stdin:
                 }
                 panic!("fixture reply timed out");
             };
-            if mode == "invalid-model" {
-                assert_eq!(
-                    send("first"),
-                    (
-                        "查记录模式的模型名称设置有误，请检查后再试。".into(),
-                        DialogueDelivery::NotSent
-                    )
-                );
-                return;
-            }
             if mode == "provider-policy" {
                 assert_eq!(
                     send("policy"),
@@ -2606,6 +2783,12 @@ for line in sys.stdin:
     #[test]
     fn app_usage_round_trip_reuses_thread_and_reports_empty_records() {
         run_record_dialogue_fixture(&["usage"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_prefers_installed_then_bundled_then_environment_deepseek() {
+        run_record_dialogue_fixture(&["auto-installed", "auto-bundled", "auto-deepseek"]);
     }
 
     #[cfg(unix)]
@@ -2764,13 +2947,39 @@ for line in sys.stdin:
                 .env_remove(codex::MODEL_ENV)
                 .env_remove(BACKEND_ENV)
                 .env("CODEX_HOME", dir.join("home"))
-                .env("PATH", if mode == "installed" { &installed } else { dir })
+                .env(
+                    "PATH",
+                    if mode == "installed" || mode.starts_with("auto-") {
+                        &installed
+                    } else {
+                        dir
+                    },
+                )
                 .env("CYBERSPINE_TEST_TASK295", mode);
             if mode == "invalid-model" {
                 command.env(codex::MODEL_ENV, "not a valid model");
             }
             if mode == "none" {
                 command.env_remove(codex::HARNESS_DIR_ENV);
+            }
+            command.env_remove("DEEPSEEK_API_KEY");
+            if mode.starts_with("auto-") {
+                command.env("DEEPSEEK_API_KEY", "fixture.deepseek");
+            }
+            if mode == "auto-bundled" {
+                fs::write(
+                    installed.join("codex"),
+                    "#!/usr/bin/python3\nprint('codex-cli 0.177.9')\n",
+                )
+                .unwrap();
+            }
+            if mode == "auto-deepseek" {
+                fs::write(
+                    &bin,
+                    FAKE_DIALOGUE_APP_SERVER
+                        .replace(r#""account": {"type": "chatgpt"}"#, r#""account": None"#),
+                )
+                .unwrap();
             }
             command.output().unwrap()
         });
@@ -3078,6 +3287,94 @@ for line in sys.stdin:
         );
         service.reset().unwrap();
         assert!(service.details(Some(1)).is_none());
+    }
+
+    #[test]
+    fn automatic_selection_keeps_either_usable_codex_source_ahead_of_deepseek() {
+        for source in [CodexSource::Installed, CodexSource::Bundled] {
+            let codex = CodexState {
+                configuration: Ok(()),
+                source,
+                version: Some("0.180.0-alpha.2".into()),
+                notice: None,
+                bundled_needs_login: false,
+            };
+            assert_eq!(
+                Service::choose_backend(DialogueBackendPreference::Auto, &codex, Ok(())),
+                Ok(DialogueBackendKind::Codex),
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_deepseek_sends_chat_without_local_records_or_manual_history() {
+        let now = test_clock();
+        let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
+        host.start(now);
+        let exec = Arc::new(CapturingExecutor {
+            deepseek_ready: true,
+            codex_ready: false,
+            calls: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
+            release: Mutex::new(None),
+        });
+        let service = Service::with_executor(
+            Arc::new(Mutex::new(host)),
+            Arc::new(StaticToday(Mutex::new(None))),
+            None,
+            Arc::new(move || Some((now, Session::Unlocked))),
+            Arc::new(move || Some(now)),
+            Arc::new(move || Some((now, Session::Unlocked, 0))),
+            DialogueBackendPreference::Auto,
+            exec.clone(),
+            Instant::now(),
+        );
+        service
+            .inner
+            .lock()
+            .unwrap()
+            .push_history(false, "手动聊天".into(), "本地记录摘要".into());
+
+        for question in ["你好", "今天 Chrome 用了多久"] {
+            let DialogueSendReply::Accepted { message_id } = service.send(question.into()) else {
+                panic!("automatic DeepSeek should accept chat");
+            };
+            let state = (0..100)
+                .find_map(|_| {
+                    let state = service.state().unwrap();
+                    if !state.busy {
+                        return Some(state);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    None
+                })
+                .expect("expected a DeepSeek reply");
+            assert!(
+                state
+                    .status_notice
+                    .unwrap()
+                    .contains(DEEPSEEK_FALLBACK_NOTICE)
+            );
+            assert_eq!(
+                state.messages.last().unwrap().backend,
+                Some(DialogueBackendKind::DeepSeek)
+            );
+            let details = service.details(Some(message_id)).unwrap();
+            assert_eq!(details.delivery, DialogueDelivery::Answered);
+            assert!(details.activity.is_none());
+        }
+
+        assert_eq!(
+            *exec.calls.lock().unwrap(),
+            [
+                (DialogueBackendKind::DeepSeek, 0, "你好".to_owned()),
+                (
+                    DialogueBackendKind::DeepSeek,
+                    2,
+                    "今天 Chrome 用了多久".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]

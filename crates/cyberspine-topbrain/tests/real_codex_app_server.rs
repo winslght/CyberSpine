@@ -14,7 +14,7 @@ fn real_codex_app_server() {
         Duration::from_secs(15),
         &cancel,
     );
-    println!("discovery skipped={:?}", discovery.skipped);
+    println!("rejected candidates={:?}", discovery.rejected);
     let mut session = discovery
         .session
         .expect("installed Codex must pass discovery and handshake");

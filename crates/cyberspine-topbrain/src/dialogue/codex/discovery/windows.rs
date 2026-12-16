@@ -11,60 +11,19 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn desktop_binaries(_home: Option<&Path>) -> Vec<PathBuf> {
-    let mut bins = Vec::new();
-    for family in [
+    use super::windows_layout;
+    let packages = [
         "OpenAI.Codex_2p2nqsd0c76g0",
         "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
-    ] {
-        bins.extend(
-            package_paths(family)
-                .into_iter()
-                .map(|path| path.join("app/resources/codex.exe")),
-        );
-    }
-    if let Some(local) = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        let bin = local.join("OpenAI/Codex/bin");
-        let mut relocated: Vec<_> = std::fs::read_dir(&bin)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter_map(|entry| {
-                Some((
-                    entry.metadata().ok()?.modified().ok()?,
-                    entry.path().join("codex.exe"),
-                ))
-            })
-            .collect();
-        relocated.sort_unstable_by(|a, b| b.cmp(a));
-        bins.push(bin.join("codex.exe"));
-        bins.extend(relocated.into_iter().map(|(_, path)| path));
-    }
-    bins
-}
-
-pub(super) fn npm_binaries(dir: &Path) -> Vec<PathBuf> {
-    if !dir.join("codex.cmd").is_file() {
-        return Vec::new();
-    }
-    let (arch, target) = match std::env::consts::ARCH {
-        "x86_64" => ("x64", "x86_64-pc-windows-msvc"),
-        "aarch64" => ("arm64", "aarch64-pc-windows-msvc"),
-        _ => return Vec::new(),
-    };
-    let npm = dir.join("node_modules");
-    let package = npm.join("@openai/codex");
-    let optional = format!("@openai/codex-win32-{arch}");
-    [
-        package.join("node_modules").join(&optional),
-        npm.join(optional),
-        package,
     ]
-    .map(|root| root.join("vendor").join(target).join("bin/codex.exe"))
-    .into()
+    .into_iter()
+    .flat_map(package_paths);
+    windows_layout::desktop_binaries(
+        packages,
+        env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        env::var_os("APPDATA").as_deref().map(Path::new),
+        env::consts::ARCH,
+    )
 }
 
 fn package_paths(family: &str) -> Vec<PathBuf> {

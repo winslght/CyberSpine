@@ -74,7 +74,7 @@ internal sealed record CodexQuota(CodexQuotaWindow? Primary, CodexQuotaWindow? S
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
     string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null,
-    string? CodexStatus = null, CodexQuota? CodexQuota = null)
+    string? CodexStatus = null, CodexQuota? CodexQuota = null, bool CodexBundledNeedsLogin = false)
 {
     internal const string UnknownCodexSource = "Codex 来源未知";
 
@@ -82,9 +82,11 @@ internal sealed record DialogueState(string Preference, string? ActiveBackend, b
     {
         "installed" when !string.IsNullOrWhiteSpace(CodexVersion) => $"已装 Codex（{CodexVersion}）",
         "installed" => "已装 Codex（版本未知）",
-        "bundled" when !string.IsNullOrWhiteSpace(CodexVersion) => $"自带配套（{CodexVersion}）",
-        "bundled" => "自带配套",
-        "none" => "未检测到 Codex。请安装 Codex 或 ChatGPT 应用，或先用 DeepSeek。",
+        "bundled" when !string.IsNullOrWhiteSpace(CodexVersion) => $"CyberSpine 自带的 Codex（{CodexVersion}）",
+        "bundled" => "CyberSpine 自带的 Codex",
+        "checking" => "正在检查 Codex…",
+        "unavailable" => "Codex 暂时用不了",
+        "none" => "未检测到 Codex",
         _ => UnknownCodexSource,
     };
 }

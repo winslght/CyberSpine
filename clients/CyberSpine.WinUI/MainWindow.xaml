@@ -167,8 +167,20 @@
                                        TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
                             <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
                                        TextWrapping="Wrap" Visibility="Collapsed"/>
-                            <Button x:Name="UseDeepSeekButton" Content="改用 DeepSeek"
-                                    Click="UseDeepSeekClicked" Visibility="Collapsed"/>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="UseDeepSeekButton" Content="改用 DeepSeek"
+                                        Click="UseDeepSeekClicked" Visibility="Collapsed"/>
+                                <Button x:Name="RecheckCodexButton" Content="重新检查 Codex"
+                                        Click="RecheckCodexClicked" Visibility="Collapsed"/>
+                            </StackPanel>
+                            <Expander x:Name="BundledCodexLogin" Header="登录自带的 Codex" Visibility="Collapsed">
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="把下面的命令复制到 PowerShell 运行。登录后点「重新检查 Codex」。"
+                                               TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="BundledCodexLoginCommand" IsTextSelectionEnabled="True"
+                                               TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Expander>
                         </StackPanel>
                         <Expander x:Name="DialoguePreview" Header="发送前看看会带哪些记录"
                                   Expanding="DialogueDetailsExpanding">

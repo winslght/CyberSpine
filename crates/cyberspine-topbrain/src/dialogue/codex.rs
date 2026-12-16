@@ -355,7 +355,11 @@ fn same_path(value: &Value, expected: &Path) -> bool {
     value.as_str().is_some_and(|actual| {
         let actual = Path::new(actual);
         actual.is_absolute()
-            && actual.canonicalize().ok() == expected.canonicalize().ok()
+            && actual.canonicalize().is_ok_and(|path| {
+                expected
+                    .canonicalize()
+                    .is_ok_and(|expected| path == expected)
+            })
             && expected.is_dir()
     })
 }
@@ -377,7 +381,15 @@ pub fn dialogue_model() -> Result<Option<String>, ChatError> {
 
 pub struct Discovery {
     pub session: Result<CodexSession, ChatError>,
-    pub skipped: Option<ChatError>,
+    pub rejected: Vec<RejectedCandidate>,
+}
+
+#[derive(Debug)]
+pub struct RejectedCandidate {
+    pub bin: PathBuf,
+    pub source: Source,
+    pub reason: ChatError,
+    pub version: Option<String>,
 }
 
 fn dynamic_tools() -> Value {
@@ -462,56 +474,100 @@ impl CodexSession {
     }
 
     fn select(
-        candidates: Vec<Result<Candidate, ChatError>>,
+        candidates: Vec<Candidate>,
         system_prompt: &str,
         model: Option<&str>,
         timeout: Duration,
         cancel: &Cancellation,
     ) -> Discovery {
         let deadline = Instant::now() + timeout;
-        let mut skipped = None;
+        // WindowsApps and stale installations can take the full probe timeout.
+        // Leave time to start the shipped executable even after several failures.
+        let has_bundle = candidates.iter().any(|candidate| {
+            candidate.source == Source::Bundled
+                && candidate.bin.is_absolute()
+                && candidate.bin.is_file()
+        });
+        let installed_deadline = if has_bundle {
+            deadline - (timeout / 2).min(Duration::from_secs(8))
+        } else {
+            deadline
+        };
+        let mut rejected = Vec::new();
         for candidate in candidates {
-            if cancel.is_cancelled() || Instant::now() >= deadline {
+            if cancel.is_cancelled() {
                 break;
             }
-            let session = candidate.and_then(|candidate| {
-                Self::start_candidate(candidate, system_prompt, model, deadline, cancel)
-            });
-            match session {
+            let budget = match candidate.source {
+                Source::Installed => installed_deadline,
+                Source::Bundled => deadline,
+            };
+            let mut version = None;
+            match Self::start_candidate(
+                &candidate,
+                system_prompt,
+                model,
+                budget,
+                cancel,
+                &mut version,
+            ) {
                 Ok(session) => {
                     return Discovery {
                         session: Ok(session),
-                        skipped,
+                        rejected,
                     };
                 }
                 Err(ChatError::Cancelled) => break,
-                Err(error) if error != ChatError::NotConfigured => {
-                    skipped.get_or_insert(error);
-                }
-                Err(_) => {}
+                Err(reason) => rejected.push(RejectedCandidate {
+                    bin: candidate.bin,
+                    source: candidate.source,
+                    reason,
+                    version,
+                }),
             }
         }
         let error = if cancel.is_cancelled() {
             ChatError::Cancelled
         } else {
-            skipped.unwrap_or(ChatError::NotConfigured)
+            rejected
+                .iter()
+                .find(|entry| entry.reason != ChatError::NotConfigured)
+                .map_or(ChatError::NotConfigured, |entry| entry.reason)
         };
         Discovery {
             session: Err(error),
-            skipped,
+            rejected,
         }
     }
 
     fn start_candidate(
-        candidate: Candidate,
+        candidate: &Candidate,
         system_prompt: &str,
         model: Option<&str>,
         deadline: Instant,
         cancel: &Cancellation,
+        detected_version: &mut Option<String>,
     ) -> Result<Self, ChatError> {
         let source = candidate.source;
-        let bin = candidate.bin;
+        let bin = &candidate.bin;
         let dir = bin.parent().ok_or(ChatError::NotConfigured)?;
+        match std::fs::metadata(bin) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(ChatError::CodexExecutableMissing),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(match source {
+                    Source::Installed => ChatError::CodexExecutableMissing,
+                    Source::Bundled => ChatError::NotConfigured,
+                });
+            }
+            Err(_) => return Err(ChatError::Unavailable),
+        }
+        if source == Source::Bundled {
+            staged_harness(dir)?;
+        }
+        if Instant::now() >= deadline {
+            return Err(ChatError::Timeout);
+        }
         let temp = env::temp_dir();
         let scratch = SessionTemp::create(if source == Source::Bundled {
             dir
@@ -520,15 +576,20 @@ impl CodexSession {
         })
         .map_err(|_| ChatError::Unavailable)?;
         let version = discovery::version(
-            &bin,
+            bin,
             &scratch,
             deadline.min(Instant::now() + Duration::from_secs(2)),
             cancel,
         )
         .map_err(|error| match error {
-            ChatError::Timeout => ChatError::IncompatibleHarness,
+            ChatError::Timeout | ChatError::IncompatibleHarness => ChatError::CodexVersionUnknown,
             other => other,
         })?;
+        *detected_version = Some(version.text.clone());
+        if version.numbers < discovery::MINIMUM_VERSION {
+            return Err(ChatError::CodexVersionTooOld);
+        }
+        let version = version.text;
         let (home, cwd, disable_node_repl) = if source == Source::Bundled {
             // Recheck the staging contract immediately before launching app-server.
             staged_harness(dir)?;
@@ -550,7 +611,7 @@ impl CodexSession {
             }
             (home, cwd, disable_node_repl)
         };
-        let mut command = build_command(&bin, &scratch, &home, &cwd);
+        let mut command = build_command(bin, &scratch, &home, &cwd);
         if disable_node_repl {
             command.args(["-c", "mcp_servers.node_repl.enabled=false"]);
         }
@@ -568,12 +629,41 @@ impl CodexSession {
             }),
         )
         .map_err(|error| match error {
-            ChatError::Cancelled | ChatError::InvalidCredential => error,
+            ChatError::Cancelled | ChatError::InvalidCredential | ChatError::Unavailable => error,
+            ChatError::NotConfigured => ChatError::CodexExecutableMissing,
             _ => ChatError::IncompatibleHarness,
         })?;
+        session.check_account(
+            deadline.min(Instant::now() + Duration::from_secs(3)),
+            cancel,
+        )?;
         session.source = source;
         session.version = version;
         Ok(session)
+    }
+
+    fn check_account(&mut self, deadline: Instant, cancel: &Cancellation) -> Result<(), ChatError> {
+        let id = self.alloc_id();
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "account/read",
+            "params": {"refreshToken": false},
+        }))?;
+        let snapshot = self.wait_response(id, deadline, cancel)?;
+        // Only inspect the account kind. Never retain the account object or request tokens.
+        match (
+            snapshot.get("account"),
+            snapshot["requiresOpenaiAuth"].as_bool(),
+        ) {
+            (Some(Value::Null), Some(true)) => Err(ChatError::InvalidCredential),
+            (Some(account), Some(_))
+                if matches!(account["type"].as_str(), Some("chatgpt" | "apiKey")) =>
+            {
+                Ok(())
+            }
+            _ => Err(ChatError::InvalidReply),
+        }
     }
 
     pub fn source(&self) -> Source {
@@ -1369,7 +1459,7 @@ mod tests {
         use std::{fs, os::unix::fs::PermissionsExt};
 
         let temp = SessionTemp::create(&env::temp_dir()).unwrap();
-        let make = |name: &str, version: &str, echo: &str, source| {
+        let make = |name: &str, version: &str, echo: &str, account: &str, source| {
             let dir = temp.0.join(name);
             fs::create_dir(&dir).unwrap();
             let bin = dir.join(HARNESS_FILE);
@@ -1391,26 +1481,61 @@ for line in sys.stdin:
                    "modelProvider": "openai", "cwd": os.getcwd(), "instructionSources": [],
                    "sandbox": {{"type": "readOnly", "networkAccess": False}},
                    "thread": {{"id": "test", "cliVersion": "{version}", "ephemeral": True, "environments": []}}}}
+    elif msg["method"] == "account/read":
+        assert msg["params"] == {{"refreshToken": False}}
+        result = {{"account": {account}, "requiresOpenaiAuth": True}}
     else:
         continue
     print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
 "#)).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-            Ok(Candidate { bin, source })
+            Candidate { bin, source }
         };
         // Bundled classification here gives the fixtures an isolated home independent of the test runner.
-        let old = make("old", "0.177.4", "True", Source::Bundled);
-        let mismatch = make("mismatch", "0.178.0", "False", Source::Bundled);
-        let compatible = make("compatible", "0.180.0-alpha.2", "True", Source::Bundled);
+        let account = r#"{"type":"chatgpt"}"#;
+        let missing = Candidate {
+            bin: temp.0.join("absent/codex"),
+            source: Source::Installed,
+        };
+        let old = make("old", "0.177.4", "True", account, Source::Bundled);
+        let mismatch = make("mismatch", "0.178.0", "False", account, Source::Bundled);
+        let signed_out = make(
+            "signed-out",
+            "0.180.0-alpha.2",
+            "True",
+            "None",
+            Source::Bundled,
+        );
+        let compatible = make(
+            "compatible",
+            "0.180.0-alpha.2",
+            "True",
+            account,
+            Source::Bundled,
+        );
         let cancel = Cancellation::default();
         let found = CodexSession::select(
-            vec![old, mismatch, compatible],
+            vec![missing, old, mismatch, signed_out, compatible],
             "fixture",
             None,
             Duration::from_secs(5),
             &cancel,
         );
-        assert_eq!(found.skipped, Some(ChatError::IncompatibleHarness));
+        assert_eq!(
+            found
+                .rejected
+                .iter()
+                .map(|entry| entry.reason)
+                .collect::<Vec<_>>(),
+            [
+                ChatError::CodexExecutableMissing,
+                ChatError::CodexVersionTooOld,
+                ChatError::IncompatibleHarness,
+                ChatError::InvalidCredential,
+            ]
+        );
+        assert_eq!(found.rejected[1].version.as_deref(), Some("0.177.4"));
+        assert_eq!(found.rejected[2].version.as_deref(), Some("0.178.0"));
         let chosen = found.session.unwrap();
         assert_eq!(chosen.version(), "0.180.0-alpha.2");
         assert_eq!(chosen.source(), Source::Bundled);

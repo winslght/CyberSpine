@@ -206,7 +206,14 @@ def probe(binary, directory):
             thread_id = field_at(result, "thread.id")
             id_ok = report("thread/start.thread.id nonempty", True,
                            isinstance(thread_id, str) and bool(thread_id))
-            return version_ok and init_ok and thread_ok and id_ok
+            stage = "account/read"
+            send(child, {"id": 3, "method": stage, "params": {"refreshToken": False}})
+            account = response(child, lines, 3, deadline)
+            account_ok = report("account/read empty home is signed out", True,
+                                isinstance(account, dict) and "account" in account
+                                and account["account"] is None
+                                and account.get("requiresOpenaiAuth") is True)
+            return version_ok and init_ok and thread_ok and id_ok and account_ok
         except Empty:
             print(f"{stage} timed out", file=sys.stderr)
             return False

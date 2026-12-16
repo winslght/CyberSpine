@@ -63,6 +63,8 @@ pub enum DeepSeekKeyStatus {
 pub enum CodexSource {
     Installed,
     Bundled,
+    Checking,
+    Unavailable,
     #[default]
     None,
 }
@@ -104,11 +106,13 @@ pub struct DialogueState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek_key_status: Option<DeepSeekKeyStatus>,
     pub codex_ready: bool,
-    /// Source of the executable that passed the app-server handshake.
+    /// Source of the usable Codex, or its discovery state if none was selected.
     #[serde(default)]
     pub codex_source: CodexSource,
     #[serde(default)]
     pub codex_version: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_bundled_needs_login: bool,
     /// Send gate for an outstanding local request or active server thread.
     pub busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

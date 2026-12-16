@@ -12,7 +12,7 @@ public sealed partial class MainWindow : Window
 {
     private static readonly DialogueBackendOption[] BackendOptions =
     [
-        new("自动（使用 Codex）", "auto"),
+        new("自动选用对话服务", "auto"),
         new("DeepSeek", "deepseek"),
         new("用 Codex 对话，按需要查记录", "codex"),
     ];
@@ -275,7 +275,9 @@ public sealed partial class MainWindow : Window
         var state = reply is { Connected: true } ? reply.State : null;
         dialogueConnected = state is not null;
         Settings.RenderDeepSeekKeyStatus(state?.DeepseekKeyStatus);
-        var needsDeepSeekKey = state is { Preference: "deepseek", DeepseekReady: false };
+        var needsDeepSeekKey = state is { DeepseekReady: false } &&
+            (state.Preference == "deepseek" ||
+             state is { Preference: "auto", ActiveBackend: null, CodexSource: not "checking" });
         DialogueKeySettingsButton.Visibility = Show(dialogueConnected && needsDeepSeekKey);
         if (reply?.SendReply is not null || reply?.Notice is not null)
             localDialogueError = reply?.Notice;
@@ -287,7 +289,7 @@ public sealed partial class MainWindow : Window
             DialogueBackendInfo.Text = "发往哪里：暂时无法确认";
             DialoguePreview.IsExpanded = false;
             ShowDialogueNotice(result.Error ?? reply?.Notice ?? "暂时连不上对话后台。请确认 CyberSpine 后台正在运行。");
-            RenderCodexStatus(null, null);
+            RenderCodexStatus(null);
             UpdateDialogueControls();
             return;
         }
@@ -304,6 +306,7 @@ public sealed partial class MainWindow : Window
         {
             ("deepseek", "stored") => "发往 DeepSeek 云端（密钥来自 Windows 凭据管理器）",
             ("deepseek", "environment") => "发往 DeepSeek 云端（密钥来自环境变量）",
+            (null, _) when state.CodexSource == "checking" && state.Preference != "deepseek" => "正在检查 Codex…",
             _ => Destination(state.ActiveBackend),
         };
         if (DialogueBackendInfo.Text != destination)
@@ -336,7 +339,7 @@ public sealed partial class MainWindow : Window
 
         var notice = (needsDeepSeekKey ? state.StatusNotice : null)
             ?? localDialogueError ?? reply?.Notice ?? state.StatusNotice;
-        RenderCodexStatus(state, notice);
+        RenderCodexStatus(state);
         ShowDialogueNotice(notice);
 
         UpdateDialogueControls();
@@ -362,7 +365,7 @@ public sealed partial class MainWindow : Window
         return changed;
     }
 
-    private void RenderCodexStatus(DialogueState? state, string? notice)
+    private void RenderCodexStatus(DialogueState? state)
     {
         var selected = BackendSelector.SelectedItem is DialogueBackendOption { Value: "auto" or "codex" };
         DialogueCodexStatus.Visibility = Show(selected);
@@ -378,8 +381,30 @@ public sealed partial class MainWindow : Window
         if (DialogueCodexQuotaText.Text != quotaText)
             DialogueCodexQuotaText.Text = quotaText;
         DialogueCodexQuotaText.Visibility = Show(quotaText.Length != 0);
-        UseDeepSeekButton.Visibility = Show(state is not null
-            && (state.CodexSource == "none" || !string.IsNullOrWhiteSpace(notice)));
+        UseDeepSeekButton.Visibility = Show(state is
+            { DeepseekReady: true, CodexReady: false, CodexSource: not "checking", ActiveBackend: not "deepseek" });
+        RecheckCodexButton.Visibility = Show(state is { CodexReady: false, CodexSource: not "checking" });
+        if (state?.CodexBundledNeedsLogin == true && BundledCodexLogin.Visibility == Visibility.Collapsed)
+        {
+            // Single quotes keep the extracted package path literal in PowerShell.
+            var directory = Path.Combine(AppContext.BaseDirectory, "codex");
+            var executable = Path.Combine(directory, "cyberspine-codex-app-server.exe");
+            if (File.Exists(executable))
+            {
+                var home = Path.Combine(directory, "home").Replace("'", "''");
+                var executableLiteral = executable.Replace("'", "''");
+                BundledCodexLoginCommand.Text =
+                    $"$previousCodexHome = $env:CODEX_HOME\ntry {{\n    $env:CODEX_HOME = '{home}'\n" +
+                    $"    & '{executableLiteral}' login\n" +
+                    "} finally { $env:CODEX_HOME = $previousCodexHome }";
+                BundledCodexLogin.Visibility = Visibility.Visible;
+            }
+        }
+        else if (state?.CodexBundledNeedsLogin != true)
+        {
+            BundledCodexLogin.Visibility = Visibility.Collapsed;
+            BundledCodexLogin.IsExpanded = false;
+        }
     }
 
     private static string FormatCodexQuota(CodexQuotaWindow window, int index)
@@ -408,7 +433,7 @@ public sealed partial class MainWindow : Window
     {
         "deepseek" => "发往 DeepSeek 云端（api.deepseek.com）",
         "codex" => "发往 Codex（由本机转交）",
-        _ => "当前没有可用的对话服务",
+        _ => "消息暂时发不出去",
     };
 
     private async void DialogueDetailsExpanding(Expander sender, ExpanderExpandingEventArgs args)
@@ -433,6 +458,8 @@ public sealed partial class MainWindow : Window
         {
             "preview" when details.Backend == "codex" =>
                 "先发送本句。模型需要查记录时，后台才按请求读取、检查并发送相应内容。",
+            "preview" when details.Backend == "deepseek" && details.Activity is null =>
+                "DeepSeek 查不了这台电脑上的记录。这次只发送对话内容。",
             "preview" => "发送时会重新读取记录并检查内容。",
             "pending" => "这轮还在处理，稍后重新展开查看。",
             "not_configured" => "所选服务还没配置，消息和记录都不会发出。",
@@ -482,6 +509,7 @@ public sealed partial class MainWindow : Window
         NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         BackendSelector.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         UseDeepSeekButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        RecheckCodexButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight && !dialogueBusy;
         DialoguePreview.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
     }
 
@@ -553,6 +581,12 @@ public sealed partial class MainWindow : Window
 
     private async void UseDeepSeekClicked(object sender, RoutedEventArgs args) =>
         await SetDialogueBackendAsync("deepseek");
+
+    private async void RecheckCodexClicked(object sender, RoutedEventArgs args)
+    {
+        if (BackendSelector.SelectedItem is DialogueBackendOption { Value: "auto" or "codex" } option)
+            await SetDialogueBackendAsync(option.Value);
+    }
 
     private async Task SetDialogueBackendAsync(string backend)
     {
