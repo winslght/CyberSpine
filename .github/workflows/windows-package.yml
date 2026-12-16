@@ -65,6 +65,9 @@ jobs:
           }
           $verifyDir = Join-Path $env:RUNNER_TEMP 'cyberspine-verify'
           Expand-Archive -LiteralPath $zip -DestinationPath $verifyDir
+          $codex = Join-Path $verifyDir 'runtime/codex/cyberspine-codex-app-server.exe'
+          python ./tools/probe-codex-app-server.py --codex $codex --scratch-root $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'The packaged Codex failed the dialogue handshake.' }
           $name = [IO.Path]::GetFileNameWithoutExtension($zip)
           "name=$name" >> $env:GITHUB_OUTPUT
           "verify=$($verifyDir.Replace('\', '/'))" >> $env:GITHUB_OUTPUT

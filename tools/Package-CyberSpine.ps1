@@ -15,13 +15,23 @@ $ErrorActionPreference = 'Stop'
 $invariantCulture = [Globalization.CultureInfo]::InvariantCulture
 $versionFormat = "yyyy-MM-dd'T'HH:mm:sszzz"
 $manifestPath = 'runtime/SHA256SUMS.txt'
+$codexDirectory = 'runtime/codex'
+$codexExecutable = "$codexDirectory/cyberspine-codex-app-server.exe"
+$codexConfigPath = "$codexDirectory/home/config.toml"
+$codexConfig = @(
+    'approval_policy = "on-request"'
+    'sandbox_mode = "read-only"'
+    'cli_auth_credentials_store = "file"'
+    'skills.bundled.enabled = false'
+)
+$codexFiles = @($codexExecutable, $codexConfigPath, "$codexDirectory/LICENSE", "$codexDirectory/NOTICE")
 $guiExecutables = @(
     'CyberSpine.exe'
     'runtime/CyberSpine.exe'
     'runtime/CyberSpineResident.exe'
     'runtime/cyberspine-tray.exe'
 )
-$requiredFiles = $guiExecutables + @(
+$requiredFiles = $guiExecutables + $codexFiles + @(
     'VERSION.txt'
     $manifestPath
     'runtime/cyberspine_ui_bridge.dll'
@@ -39,7 +49,7 @@ $requiredFiles = $guiExecutables + @(
     'runtime/CyberSpine.pri'
 )
 
-function Assert-GuiExecutable([string] $Path) {
+function Assert-PackageExecutable([string] $Path, [int] $Subsystem) {
     $stream = [IO.File]::OpenRead($Path)
     try {
         $reader = [IO.BinaryReader]::new($stream)
@@ -63,7 +73,10 @@ function Assert-GuiExecutable([string] $Path) {
             throw "Expected a PE32+ executable in $Path"
         }
         $stream.Position = $header + 24 + 68
-        if ($reader.ReadUInt16() -ne 2) { throw "Expected the Windows GUI subsystem in $Path" }
+        if ($reader.ReadUInt16() -ne $Subsystem) {
+            $expected = if ($Subsystem -eq 2) { 'GUI' } else { 'console' }
+            throw "Expected the Windows $expected subsystem in $Path"
+        }
     } finally {
         $stream.Dispose()
     }
@@ -114,6 +127,20 @@ function Assert-Package([string] $Directory) {
             throw "Missing or empty package file: $file"
         }
     }
+    $codexRoot = Join-Path $Directory $codexDirectory
+    $codexEntries = @(
+        Get-ChildItem -LiteralPath $codexRoot -Force -Recurse |
+            ForEach-Object { [IO.Path]::GetRelativePath($Directory, $_.FullName).Replace('\', '/') }
+    )
+    $expectedCodexEntries = $codexFiles + @("$codexDirectory/home")
+    if ($codexEntries.Count -ne $expectedCodexEntries.Count -or
+        (Compare-Object $expectedCodexEntries $codexEntries -CaseSensitive)) {
+        throw "Unexpected entries in $codexDirectory. Distribute only the Codex executable, clean config and license files."
+    }
+    $config = Get-Content -LiteralPath (Join-Path $Directory $codexConfigPath) -Raw
+    if ($config.Replace("`r`n", "`n") -cne (($codexConfig -join "`n") + "`n")) {
+        throw "Unexpected settings in $codexConfigPath."
+    }
     $checksums = @(Get-PackageChecksums $Directory)
     $recorded = @(Get-Content -LiteralPath (Join-Path $Directory $manifestPath))
     if ($recorded.Count -ne $checksums.Count -or (Compare-Object $checksums $recorded -CaseSensitive)) {
@@ -132,8 +159,9 @@ function Assert-Package([string] $Directory) {
         throw 'Invalid VERSION.txt: product version must match the bundled WinUI assembly.'
     }
     foreach ($exe in $guiExecutables) {
-        Assert-GuiExecutable (Join-Path $Directory $exe)
+        Assert-PackageExecutable (Join-Path $Directory $exe) 2
     }
+    Assert-PackageExecutable (Join-Path $Directory $codexExecutable) 3
 }
 
 function Assert-PackageZip([string] $Path) {
@@ -181,6 +209,39 @@ function Get-CleanRevision([string] $Repository) {
     $revision
 }
 
+function Get-PinnedCodexFile([string] $Url, [string] $Path, [string] $Sha256) {
+    Invoke-WebRequest -Uri $Url -OutFile $Path
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Sha256) {
+        throw "SHA-256 mismatch for $Url"
+    }
+}
+
+function Install-PackageCodex([string] $Directory) {
+    # This release echoes isolatedDynamicTools. Keep the tag and hashes together.
+    $tag = 'rust-v0.180.0-alpha.2'
+    $asset = 'codex-package-x86_64-pc-windows-msvc.tar.gz'
+    $release = "https://github.com/openai/codex/releases/download/$tag"
+    $source = "https://raw.githubusercontent.com/openai/codex/$tag"
+    $work = Join-Path ([IO.Path]::GetTempPath()) "cyberspine-codex-$([Guid]::NewGuid().ToString('N'))"
+    [void][IO.Directory]::CreateDirectory($work)
+    try {
+        $archive = Join-Path $work $asset
+        Get-PinnedCodexFile "$release/$asset" $archive '3849e9835ebd3b7c59d33952386f205916d7763347bc4f14a87478096b041046'
+        # The isolated dialogue only uses the native CLI and CyberSpine's own tools.
+        tar -xzf $archive -C $work bin/codex.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the pinned Codex executable.' }
+
+        $config = Join-Path $Directory $codexConfigPath
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $config))
+        Move-Item -LiteralPath (Join-Path $work 'bin/codex.exe') -Destination (Join-Path $Directory $codexExecutable)
+        Get-PinnedCodexFile "$source/LICENSE" (Join-Path $Directory "$codexDirectory/LICENSE") 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc'
+        Get-PinnedCodexFile "$source/NOTICE" (Join-Path $Directory "$codexDirectory/NOTICE") '9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915'
+        Set-Content -LiteralPath $config -Value $codexConfig -Encoding utf8NoBOM
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }
+}
+
 function Write-PackageZip([string] $Directory, [string] $Path, [DateTimeOffset] $BuildTime) {
     $archive = [IO.Compression.ZipFile]::Open($Path, 'Create')
     try {
@@ -224,6 +285,7 @@ try {
     rustc --edition 2024 --target x86_64-pc-windows-msvc -C opt-level=s -C strip=symbols -C target-feature=+crt-static `
         (Join-Path $PSScriptRoot 'CyberSpineLauncher.rs') -o (Join-Path $stage 'CyberSpine.exe')
     if ($LASTEXITCODE -ne 0) { throw 'CyberSpine launcher build failed.' }
+    Install-PackageCodex $stage
     if ((Get-CleanRevision $repo) -cne $revision) { throw 'HEAD changed during packaging.' }
 
     Get-ChildItem -LiteralPath $stage -File -Recurse -Force |

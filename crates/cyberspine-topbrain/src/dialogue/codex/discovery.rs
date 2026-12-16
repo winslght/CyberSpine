@@ -46,6 +46,7 @@ pub(super) fn candidates() -> Vec<Result<Candidate, ChatError>> {
 fn bundled_dirs(configured: Option<OsString>, executable: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<_> = configured.into_iter().map(PathBuf::from).collect();
     if let Some(parent) = executable.and_then(Path::parent) {
+        // The Windows package puts both the resident and the codex directory in runtime/.
         let sibling = parent.join("codex");
         if !dirs.contains(&sibling) {
             dirs.push(sibling);
@@ -260,6 +261,43 @@ mod tests {
             bundled_dirs(Some(adjacent.clone().into_os_string()), Some(&executable)),
             vec![adjacent]
         );
+    }
+
+    #[test]
+    fn packaged_harness_is_found_without_override_and_missing_harness_is_reported() {
+        use super::super::{CodexSession, HARNESS_FILE, tests::STAGED_CONFIG};
+        use std::{fs, time::Duration};
+
+        let temp = SessionTemp::create(&env::temp_dir()).unwrap();
+        let resident = temp.0.join("runtime/CyberSpineResident.exe");
+        let harness = temp.0.join("runtime/codex");
+        let bin = harness.join(HARNESS_FILE);
+        fs::create_dir_all(harness.join("home")).unwrap();
+        fs::write(harness.join("home/config.toml"), STAGED_CONFIG).unwrap();
+        fs::write(&bin, b"fixture for discovery").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let discover = || ordered_candidates(Vec::new(), None, bundled_dirs(None, Some(&resident)));
+        let candidates = discover();
+        let [Ok(candidate)] = candidates.as_slice() else {
+            panic!("expected the package-relative Codex candidate");
+        };
+        assert_eq!(candidate.bin, bin);
+        assert_eq!(candidate.source, Source::Bundled);
+
+        fs::remove_file(&bin).unwrap();
+        let missing = CodexSession::select(
+            discover(),
+            "fixture",
+            None,
+            Duration::from_secs(1),
+            &Cancellation::default(),
+        );
+        assert!(matches!(missing.session, Err(ChatError::NotConfigured)));
     }
 
     #[test]
