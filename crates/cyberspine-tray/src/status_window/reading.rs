@@ -5,7 +5,10 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject},
+        System::Threading::{
+            EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+            WaitForSingleObject,
+        },
     },
     core::{PCWSTR, w},
 };
@@ -18,7 +21,10 @@ use windows_sys::Win32::{
 
 use super::StatusWindowReading;
 
-const EVENTS: [(StatusWindowReading, PCWSTR); 15] = {
+const SETTINGS_CHANGED: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.SettingsChanged");
+const GPUI_AVAILABLE: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.GpuiAvailable");
+
+const EVENTS: [(StatusWindowReading, PCWSTR); 17] = {
     use StatusWindowReading::*;
     [
         (
@@ -81,8 +87,43 @@ const EVENTS: [(StatusWindowReading, PCWSTR); 15] = {
             ExplicitGpuiFailed,
             w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpuiFailed"),
         ),
+        (
+            OpeningDisabled,
+            w!(r"Local\CyberSpine.TrayWindow.v1.OpeningDisabled"),
+        ),
+        (
+            SettingsUnreadable,
+            w!(r"Local\CyberSpine.TrayWindow.v1.SettingsUnreadable"),
+        ),
     ]
 };
+
+pub fn settings_event() -> Option<OwnedHandle> {
+    // SAFETY: the name is NUL-terminated; the handle is not inheritable.
+    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, SETTINGS_CHANGED) };
+    // SAFETY: transfer ownership of a successful open exactly once.
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+pub(super) fn signal_settings_changed(event: &OwnedHandle) {
+    // SAFETY: the handle is live and was opened with EVENT_MODIFY_STATE.
+    unsafe { SetEvent(event.as_raw_handle()) };
+}
+
+#[cfg(feature = "native-tray")]
+pub(crate) fn create_settings_event() -> io::Result<OwnedHandle> {
+    // SAFETY: the name is NUL-terminated; the auto-reset event starts unsignaled.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, SETTINGS_CHANGED) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: transfer ownership of a successful create exactly once.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+pub fn gpui_available() -> bool {
+    is_published(GPUI_AVAILABLE).unwrap_or(false)
+}
 
 /// Read the single tray's published choice in this Windows session.
 pub fn read_status_window() -> Option<StatusWindowReading> {
@@ -125,6 +166,11 @@ impl PublishedStatus {
     pub(crate) fn new(state: StatusWindowReading) -> io::Result<Self> {
         let name = EVENTS.iter().find(|(value, _)| *value == state).unwrap().1;
         Self::create(name)
+    }
+
+    #[cfg(feature = "native-tray")]
+    pub(crate) fn gpui_available() -> io::Result<Self> {
+        Self::create(GPUI_AVAILABLE)
     }
 
     fn create(name: PCWSTR) -> io::Result<Self> {

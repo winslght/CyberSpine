@@ -22,7 +22,10 @@ pub use resident_log::open_resident_log;
 #[cfg(any(windows, test))]
 mod status_window;
 #[cfg(windows)]
-pub use status_window::{StatusWindowReading, read_status_window};
+pub use status_window::{
+    StatusWindowReading, WindowSettings, gpui_available, read_status_window, settings_event,
+    update_window_settings,
+};
 #[cfg(all(windows, feature = "native-tray"))]
 pub mod windows;
 

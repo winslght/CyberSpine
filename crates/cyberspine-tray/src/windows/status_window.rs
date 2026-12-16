@@ -35,36 +35,58 @@ use windows_sys::{
 
 use crate::{
     MenuEntry, open_status_window_entry,
-    status_window::{StatusWindow, StatusWindowReading, WindowPreference, launch_command},
+    status_window::{
+        StatusWindow, StatusWindowReading, WindowPreference, WindowSettings, launch_command,
+    },
 };
 
 use super::{diagnostics, lifecycle::ProcessJob};
 
 pub(super) struct WindowLauncher {
+    inherited_preference: WindowPreference,
     preference: WindowPreference,
     winui: PathBuf,
     gpui: PathBuf,
-    child: Option<(StatusWindow, Child)>,
+    child: Option<(StatusWindow, WindowPreference, Child)>,
     winui_failed: bool,
     gpui_failure: Option<&'static str>,
 }
 
 impl WindowLauncher {
     pub(super) fn new(preference: WindowPreference, tray: &Path) -> Self {
-        Self {
+        let mut launcher = Self {
+            inherited_preference: preference,
             preference,
             winui: StatusWindow::WinUi.sibling_of(tray),
             gpui: StatusWindow::Gpui.sibling_of(tray),
             child: None,
             winui_failed: false,
             gpui_failure: None,
+        };
+        launcher.refresh_settings();
+        launcher
+    }
+
+    pub(super) fn refresh_settings(&mut self) {
+        let settings = WindowSettings::read()
+            .ok()
+            .map(|settings| (settings.open, settings.choice));
+        let preference = self.inherited_preference.with_settings(settings);
+        if self.preference != preference {
+            self.preference = preference;
+            self.winui_failed = false;
+            self.gpui_failure = None;
         }
+    }
+
+    pub(super) fn gpui_available(&self) -> bool {
+        self.gpui.is_file()
     }
 
     pub(super) fn status(&self) -> (StatusWindowReading, MenuEntry) {
         use StatusWindowReading::*;
 
-        let (winui, gpui) = (self.winui.is_file(), self.gpui.is_file());
+        let (winui, gpui) = (self.winui.is_file(), self.gpui_available());
         let reading =
             self.preference
                 .resolve(winui, gpui, self.winui_failed, self.gpui_failure.is_some());
@@ -81,17 +103,24 @@ impl WindowLauncher {
             WinUiMissingNoGpui => "无法打开界面（新版程序缺失，旧界面也打不开）",
             WinUiFailedNoGpui => "重试打开状态窗口（两套界面都打不开）",
             ExplicitGpuiFailed => self.gpui_failure.unwrap_or(entry.label),
+            OpeningDisabled => "已关闭从托盘打开状态窗口",
+            SettingsUnreadable => "无法读取托盘窗口设置",
             _ => entry.label,
         };
         (reading, entry)
     }
 
     pub(super) fn child(&self) -> Option<&Child> {
-        self.child.as_ref().map(|(_, child)| child)
+        self.child.as_ref().map(|(_, _, child)| child)
     }
 
     pub(super) fn open_requested(&mut self, job: &ProcessJob, log: &File) -> bool {
-        if self.child.is_some() {
+        if self.child.is_some()
+            || matches!(
+                self.preference,
+                WindowPreference::Disabled | WindowPreference::Unreadable
+            )
+        {
             return false;
         }
         self.winui_failed = false;
@@ -101,7 +130,8 @@ impl WindowLauncher {
     }
 
     pub(super) fn child_exited(&mut self, job: &ProcessJob, log: &File) -> bool {
-        let (window, mut child) = self.child.take().expect("waited status window");
+        let (window, selected_preference, mut child) =
+            self.child.take().expect("waited status window");
         let code = child.wait().ok().and_then(|status| status.code());
         if code == Some(0) {
             return false;
@@ -110,6 +140,11 @@ impl WindowLauncher {
             log,
             format_args!("Status window stopped: {} ({code:?})", window.executable()),
         );
+        // A preference change applies to the next click. Do not start a fallback
+        // when the failed child belongs to an older choice or opening is disabled.
+        if selected_preference != self.preference {
+            return false;
+        }
         match window {
             StatusWindow::WinUi => {
                 self.winui_failed = true;
@@ -148,7 +183,7 @@ impl WindowLauncher {
         );
         match open(image, job) {
             Ok(child) => {
-                self.child = child.map(|child| (window, child));
+                self.child = child.map(|child| (window, self.preference, child));
                 true
             }
             Err(error) => {

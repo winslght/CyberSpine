@@ -24,6 +24,19 @@ internal enum StartupOperation : uint
     Repair = 3,
 }
 
+internal sealed record TrayWindowReply(uint Version, TrayWindowReading Reading,
+    bool Configurable, bool GpuiAvailable, bool? Open, int? Choice, string? Notice);
+
+internal enum TrayWindowOperation : uint
+{
+    Read,
+    EnableOpening,
+    DisableOpening,
+    UseOriginalSetting,
+    PreferWinUi,
+    UseGpui,
+}
+
 internal enum TrayWindowReading
 {
     Unknown = 0,
@@ -42,26 +55,20 @@ internal enum TrayWindowReading
     WinUiMissingNoGpui = 13,
     WinUiFailedNoGpui = 14,
     ExplicitGpuiFailed = 15,
+    OpeningDisabled = 16,
+    SettingsUnreadable = 17,
 }
 
 internal static partial class ResidentClient
 {
-    [LibraryImport(Bridge, EntryPoint = "cyberspine_tray_status_window_v1")]
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_tray_window_settings_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static partial TrayWindowReading TrayWindowNative();
+    private static unsafe partial int TrayWindowNative(uint operation, byte* output, uint capacity);
 
-    internal static TrayWindowReading TrayWindow()
-    {
-        try
-        {
-            return TrayWindowNative();
-        }
-        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException
-            or EntryPointNotFoundException or FileNotFoundException or FileLoadException)
-        {
-            return TrayWindowReading.Unknown;
-        }
-    }
+    internal static unsafe SettingsResult<TrayWindowReply> TrayWindow(
+        TrayWindowOperation operation = TrayWindowOperation.Read) =>
+        ReadSettings<TrayWindowReply>((output, capacity) =>
+            TrayWindowNative((uint)operation, output, capacity), reply => reply.Version);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_control_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

@@ -20,6 +20,57 @@ pub extern "C" fn cyberspine_tray_status_window_v1() -> i32 {
     cyberspine_tray::read_status_window().map_or(0, |reading| reading as i32)
 }
 
+#[derive(Serialize)]
+struct TrayWindowReply {
+    version: u32,
+    reading: i32,
+    configurable: bool,
+    gpui_available: bool,
+    open: Option<bool>,
+    choice: Option<u32>,
+    notice: Option<&'static str>,
+}
+
+/// Read (0), enable/disable opening (1/2), or select inherited/WinUI/GPUI (3/4/5).
+///
+/// # Safety
+/// The caller must provide an exclusive writable buffer of capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_tray_window_settings_v1(
+    operation: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    use std::io::ErrorKind;
+
+    // SAFETY: settings_output validates the buffer before running the operation.
+    unsafe {
+        settings_output(output, capacity, || {
+            let notice = if operation == 0 {
+                None
+            } else {
+                cyberspine_tray::update_window_settings(operation)
+                    .err()
+                    .map(|error| match error.kind() {
+                        ErrorKind::NotConnected => "托盘未运行或版本较旧，无法保存。",
+                        ErrorKind::NotFound => "找不到旧版界面，无法切换。",
+                        _ => "无法保存托盘设置，请重试。",
+                    })
+            };
+            let settings = cyberspine_tray::WindowSettings::read().ok();
+            Ok(TrayWindowReply {
+                version: 1,
+                reading: cyberspine_tray_status_window_v1(),
+                configurable: cyberspine_tray::settings_event().is_some(),
+                gpui_available: cyberspine_tray::gpui_available(),
+                open: settings.map(|settings| settings.open),
+                choice: settings.map(|settings| settings.choice),
+                notice,
+            })
+        })
+    }
+}
+
 const MAX_REQUEST: u32 = 512;
 // The bounded settings replies fit within this capacity. Require it up front so
 // an undersized buffer is rejected before a write can reach the resident or registry.

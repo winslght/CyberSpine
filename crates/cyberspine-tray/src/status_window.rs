@@ -8,9 +8,13 @@ use std::{
 #[cfg(windows)]
 mod reading;
 #[cfg(all(windows, feature = "native-tray"))]
-pub(crate) use reading::PublishedStatus;
+pub(crate) use reading::{PublishedStatus, create_settings_event};
 #[cfg(windows)]
-pub use reading::read_status_window;
+pub use reading::{gpui_available, read_status_window, settings_event};
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+pub use settings::{WindowSettings, update_window_settings};
 
 #[cfg(all(windows, feature = "native-tray"))]
 pub(crate) const STATUS_WINDOW_SETTING: &str = "CYBERSPINE_TRAY_STATUS_WINDOW";
@@ -40,6 +44,10 @@ pub enum StatusWindowReading {
     WinUiMissingNoGpui = 13,
     WinUiFailedNoGpui = 14,
     ExplicitGpuiFailed = 15,
+    #[cfg(any(windows, test))]
+    OpeningDisabled = 16,
+    #[cfg(any(windows, test))]
+    SettingsUnreadable = 17,
 }
 
 #[cfg(any(feature = "native-tray", test))]
@@ -49,6 +57,8 @@ pub(crate) enum WindowPreference {
     WinUi,
     Gpui,
     Invalid,
+    Disabled,
+    Unreadable,
 }
 
 #[cfg(any(feature = "native-tray", test))]
@@ -59,6 +69,16 @@ impl WindowPreference {
             Some(value) if value == "winui" => Self::WinUi,
             Some(value) if value == "gpui" => Self::Gpui,
             Some(_) => Self::Invalid,
+        }
+    }
+
+    pub(crate) fn with_settings(self, settings: Option<(bool, u32)>) -> Self {
+        match settings {
+            Some((false, _)) => Self::Disabled,
+            Some((true, 0)) => self,
+            Some((true, 1)) => Self::WinUi,
+            Some((true, 2)) => Self::Gpui,
+            _ => Self::Unreadable,
         }
     }
 
@@ -75,6 +95,8 @@ impl WindowPreference {
             Self::Default => DefaultWinUi,
             Self::WinUi => ExplicitWinUi,
             Self::Invalid => InvalidSettingWinUi,
+            Self::Disabled => return OpeningDisabled,
+            Self::Unreadable => return SettingsUnreadable,
             Self::Gpui => {
                 return match (gpui_present, gpui_failed) {
                     (false, _) => ExplicitGpuiMissing,
@@ -168,6 +190,41 @@ mod tests {
             assert_eq!(decision, reading, "{setting:?}");
             assert_eq!(decision.target(), target, "{setting:?}");
         }
+    }
+
+    #[test]
+    fn saved_choice_overrides_the_environment_and_disabling_blocks_every_launch() {
+        use StatusWindowReading::*;
+        use WindowPreference::Gpui;
+
+        let inherited = Gpui;
+        for (settings, expected) in [
+            (Some((true, 0)), ExplicitGpui),
+            (Some((true, 1)), ExplicitWinUi),
+            (Some((true, 2)), ExplicitGpui),
+            (Some((false, 0)), OpeningDisabled),
+            (Some((false, 1)), OpeningDisabled),
+            (Some((false, 2)), OpeningDisabled),
+            (None, SettingsUnreadable),
+        ] {
+            let preference = inherited.with_settings(settings);
+            assert_eq!(preference.resolve(true, true, false, false), expected);
+            if matches!(expected, OpeningDisabled | SettingsUnreadable) {
+                assert_eq!(preference.resolve(true, true, true, false), expected);
+                assert!(expected.target().is_none());
+            }
+        }
+
+        let prefer_winui = inherited.with_settings(Some((true, 1)));
+        assert_eq!(
+            prefer_winui.resolve(false, true, false, false),
+            WinUiMissingUseGpui
+        );
+        let use_gpui = prefer_winui.with_settings(Some((true, 2)));
+        assert_eq!(
+            use_gpui.resolve(true, false, false, false),
+            ExplicitGpuiMissing
+        );
     }
 
     #[test]

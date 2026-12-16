@@ -36,7 +36,9 @@ use crate::{
     host::{HostIcon, LaunchAvailability, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
-    status_window::{PublishedStatus, STATUS_WINDOW_SETTING, WindowPreference},
+    status_window::{
+        PublishedStatus, STATUS_WINDOW_SETTING, WindowPreference, create_settings_event,
+    },
 };
 
 use super::{
@@ -158,6 +160,18 @@ pub(super) fn run(
         format_args!("Tray window preference: {preference:?}; choice: {window_reading:?}"),
     );
     let mut published_window = publish_window(window_reading, true);
+    let mut published_gpui = window
+        .gpui_available()
+        .then(PublishedStatus::gpui_available)
+        .and_then(std::result::Result::ok);
+    let window_settings = create_settings_event()
+        .inspect_err(|error| {
+            diagnostics::record(
+                &log,
+                format_args!("Cannot enable tray window settings ({})", error.kind()),
+            );
+        })
+        .ok();
 
     let refreshed = Arc::new(event()?);
     let quit = Arc::new(event()?);
@@ -382,6 +396,10 @@ pub(super) fn run(
                 update_autostart.as_raw_handle(),
                 duplicate.as_raw_handle(),
             ];
+            let settings_index = window_settings.as_ref().map(|event| {
+                handles.push(event.as_raw_handle());
+                WAIT_OBJECT_0 + handles.len() as u32 - 1
+            });
             let resident_index = launch.child().map(|child| {
                 handles.push(child.as_raw_handle());
                 WAIT_OBJECT_0 + handles.len() as u32 - 1
@@ -430,6 +448,11 @@ pub(super) fn run(
                 launch.launcher_exited(reason);
             }
             let ui_exited = ui_index == Some(wake);
+            let update_window =
+                status_refreshed || opening || ui_exited || settings_index == Some(wake);
+            if update_window {
+                window.refresh_settings();
+            }
             let window_failed = ui_exited && window.child_exited(&job, &log);
             let next_autostart = if status_refreshed {
                 AutostartMenu::read(&registration, Some(autostart))
@@ -451,7 +474,12 @@ pub(super) fn run(
                 let _ = tray.set_tooltip(Some(session_tooltip(false)));
             }
             let open_attempted = opening && window.open_requested(&job, &log);
-            if status_refreshed || opening || ui_exited {
+            if update_window {
+                match (window.gpui_available(), published_gpui.is_some()) {
+                    (true, false) => published_gpui = PublishedStatus::gpui_available().ok(),
+                    (false, true) => published_gpui = None,
+                    _ => {}
+                }
                 let (reading, entry) = window.status();
                 if entry != shown_open {
                     open_item.set_text(entry.label);
