@@ -65,6 +65,7 @@ public sealed partial class MainWindow : Window
             livePollTimer.Stop();
             liveLeaseTimer.Stop();
             dialogueTimer.Stop();
+            PluginStore.SetActive(false);
             lifetime.Cancel();
             lifetime.Dispose();
         };
@@ -669,6 +670,9 @@ public sealed partial class MainWindow : Window
         HistoryPage.Visibility = Show(item.Tag is "history");
         JudgementPage.Visibility = Show(item.Tag is "judgements");
         ReviewPage.Visibility = Show(item.Tag is "reviews");
+        var showPlugins = item.Tag is "plugins";
+        PluginStore.Visibility = Show(showPlugins);
+        PluginStore.SetActive(showPlugins);
         var showSettings = item.Tag is "settings";
         var showSummary = item.Tag is "daily-summary";
         Settings.Visibility = Show(showSettings);
@@ -677,7 +681,7 @@ public sealed partial class MainWindow : Window
         LogPage.Visibility = Show(showLogs);
         AboutPage.Visibility = Show(showAbout);
         DailySummary.Visibility = Show(showSummary);
-        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings && !showSummary && !showLogs && !showAbout);
+        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings && !showSummary && !showLogs && !showAbout && !showPlugins);
         DailySummary.SetActive(showSummary);
         if (showLogs || showAbout)
         {
