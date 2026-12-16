@@ -130,7 +130,7 @@ fn dialogue_reply(
 
 /// Read dialogue state with `(null, 0)`, or send a UTF-8 JSON command:
 /// `{"action":"send","query":"..."}`, `{"action":"details","message_id":1}`, `{"action":"reset"}`, or
-/// `{"action":"set_backend","backend":"auto"|"deepseek"|"codex"}`.
+/// `{"action":"set_backend","backend":"auto"|"installed_codex"|"bundled_codex"|"deep_seek"}`.
 ///
 /// # Safety
 /// A non-null input must be readable for `length` bytes and remain unchanged
@@ -186,6 +186,60 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogue_bridge_accepts_winui_provider_names() {
+        use cyberspine_ipc::DialogueBackendKind;
+        for (wire, preference, kind, active) in [
+            (
+                "auto",
+                DialogueBackendPreference::Auto,
+                DialogueBackendKind::Codex,
+                "codex",
+            ),
+            (
+                "installed_codex",
+                DialogueBackendPreference::InstalledCodex,
+                DialogueBackendKind::Codex,
+                "codex",
+            ),
+            (
+                "bundled_codex",
+                DialogueBackendPreference::BundledCodex,
+                DialogueBackendKind::Codex,
+                "codex",
+            ),
+            (
+                "deep_seek",
+                DialogueBackendPreference::DeepSeek,
+                DialogueBackendKind::DeepSeek,
+                "deep_seek",
+            ),
+        ] {
+            let command = serde_json::from_value(serde_json::json!({
+                "action": "set_backend", "backend": wire
+            }))
+            .unwrap();
+            let reply = dialogue_reply(
+                Some(command),
+                || None,
+                |_| None,
+                |_| None,
+                || None,
+                |requested| {
+                    assert_eq!(requested, preference);
+                    Some(DialogueState {
+                        preference: requested,
+                        active_backend: Some(kind),
+                        ..Default::default()
+                    })
+                },
+            );
+            let reply = serde_json::to_value(reply).unwrap();
+            assert_eq!(reply["state"]["preference"], wire);
+            assert_eq!(reply["state"]["active_backend"], active);
+        }
+    }
 
     #[test]
     fn dialogue_bridge_defaults_fields_for_legacy_residents() {

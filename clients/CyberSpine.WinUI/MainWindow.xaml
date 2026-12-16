@@ -29,7 +29,14 @@
                                      AutomationProperties.AccessibilityView="Raw"/>
                     </StackPanel>
                 </DataTemplate>
-                <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
+                <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption">
+                    <StackPanel Spacing="3" MaxWidth="300">
+                        <TextBlock Text="{x:Bind Label}"/>
+                        <TextBlock Text="{x:Bind Notice, Mode=OneWay}"
+                                   Visibility="{x:Bind NoticeVisibility, Mode=OneWay}"
+                                   Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DataTemplate>
                 <DataTemplate x:Key="ActivityBasis" x:DataType="local:ActivityBasis">
                     <Grid Margin="0,2">
                         <Button Click="ActivityBasisClicked" Visibility="{x:Bind ActionVisibility}"
@@ -146,11 +153,11 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <ComboBox x:Name="BackendSelector" Header="对话模型"
+                            <ComboBox x:Name="BackendSelector" Header="对话服务"
                                       SelectionChanged="BackendChanged"
                                       MinWidth="200"
                                       ItemTemplate="{StaticResource BackendOption}"
-                                      AutomationProperties.Name="选择对话模型"/>
+                                      AutomationProperties.Name="选择对话服务"/>
                             <TextBlock Grid.Column="1" x:Name="DialogueBackendInfo"
                                        Style="{StaticResource Muted}"
                                        TextWrapping="Wrap" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
@@ -162,26 +169,25 @@
                                 </StackPanel>
                             </Button>
                         </Grid>
-                        <StackPanel x:Name="DialogueCodexStatus" Spacing="6" Visibility="Collapsed">
-                            <TextBlock x:Name="DialogueCodexSourceText" Style="{StaticResource Muted}"
-                                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                            <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
-                                       TextWrapping="Wrap" Visibility="Collapsed"/>
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button x:Name="UseDeepSeekButton" Content="改用 DeepSeek"
-                                        Click="UseDeepSeekClicked" Visibility="Collapsed"/>
-                                <Button x:Name="RecheckCodexButton" Content="重新检查 Codex"
-                                        Click="RecheckCodexClicked" Visibility="Collapsed"/>
-                            </StackPanel>
-                            <Expander x:Name="BundledCodexLogin" Header="登录自带的 Codex" Visibility="Collapsed">
+                        <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
+                                   TextWrapping="Wrap" Visibility="Collapsed"/>
+                        <Button x:Name="RecheckCodexButton" Content="重新检查 Codex"
+                                Click="RecheckCodexClicked" Visibility="Collapsed"/>
+                        <Expander x:Name="BundledCodexLogin" Header="集成 Codex 怎么登录" Visibility="Collapsed">
+                            <ScrollViewer MaxHeight="190" HorizontalScrollMode="Disabled">
                                 <StackPanel Spacing="6">
-                                    <TextBlock Text="把下面的命令复制到 PowerShell 运行。登录后点「重新检查 Codex」。"
+                                    <TextBlock Text="CyberSpine 解压后就带着这份 Codex。点「复制登录命令」，在 Windows PowerShell 粘贴并回车，按浏览器提示登录 ChatGPT。登录完成后，回这里点「重新检查 Codex」。"
                                                TextWrapping="Wrap"/>
+                                    <TextBlock Text="登录状态存在解压目录的 runtime/codex/home/auth.json 里，和已安装 Codex 的 ~/.codex 分开。换到新的解压目录后，需要重新登录。"
+                                               TextWrapping="Wrap"/>
+                                    <Button x:Name="CopyBundledLoginButton" Content="复制登录命令" Click="CopyBundledLoginClicked"/>
+                                    <TextBlock x:Name="BundledCodexLoginFeedback" TextWrapping="Wrap"
+                                               AutomationProperties.LiveSetting="Polite"/>
                                     <TextBlock x:Name="BundledCodexLoginCommand" IsTextSelectionEnabled="True"
-                                               TextWrapping="Wrap"/>
+                                               TextWrapping="Wrap" Visibility="Collapsed"/>
                                 </StackPanel>
-                            </Expander>
-                        </StackPanel>
+                            </ScrollViewer>
+                        </Expander>
                         <Expander x:Name="DialoguePreview" Header="发送前看看会带哪些记录"
                                   Expanding="DialogueDetailsExpanding">
                             <ScrollViewer MaxHeight="180" HorizontalScrollMode="Disabled">

@@ -14,8 +14,11 @@ pub(super) const MAX_DIALOGUE_REPLY: usize = 64 * 1024;
 pub enum DialogueBackendPreference {
     #[default]
     Auto,
+    #[serde(alias = "deepseek")]
     DeepSeek,
     Codex,
+    InstalledCodex,
+    BundledCodex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +116,12 @@ pub struct DialogueState {
     pub codex_version: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_bundled_needs_login: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_checking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_installed_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_bundled_notice: Option<String>,
     /// Send gate for an outstanding local request or active server thread.
     pub busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,10 +150,14 @@ impl DialogueState {
                 .messages
                 .iter()
                 .all(|msg| msg.text.len() <= MAX_DIALOGUE_TEXT_BYTES)
-            && self
-                .status_notice
-                .as_deref()
-                .is_none_or(|notice| notice.len() <= MAX_DIALOGUE_NOTICE_BYTES)
+            && [
+                &self.status_notice,
+                &self.codex_installed_notice,
+                &self.codex_bundled_notice,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|notice| notice.len() <= MAX_DIALOGUE_NOTICE_BYTES)
     }
 }
 
@@ -483,6 +496,48 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_provider_names_match_winui_requests_and_replies() {
+        for (wire, preference, kind, backend) in [
+            (
+                "installed_codex",
+                DialogueBackendPreference::InstalledCodex,
+                DialogueBackendKind::Codex,
+                "codex",
+            ),
+            (
+                "bundled_codex",
+                DialogueBackendPreference::BundledCodex,
+                DialogueBackendKind::Codex,
+                "codex",
+            ),
+            (
+                "deep_seek",
+                DialogueBackendPreference::DeepSeek,
+                DialogueBackendKind::DeepSeek,
+                "deep_seek",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<DialogueBackendPreference>(serde_json::json!(wire))
+                    .unwrap(),
+                preference
+            );
+            let state = DialogueState {
+                preference,
+                active_backend: Some(kind),
+                ..Default::default()
+            };
+            let wire_state = serde_json::to_value(state).unwrap();
+            assert_eq!(wire_state["preference"], wire);
+            assert_eq!(wire_state["active_backend"], backend);
+        }
+        assert_eq!(
+            serde_json::from_str::<DialogueBackendPreference>(r#""deepseek""#).unwrap(),
+            DialogueBackendPreference::DeepSeek,
+        );
+    }
+
+    #[test]
     fn codex_state_wire_fields_default_for_older_replies() {
         let mut state = serde_json::to_value(DialogueState::default()).unwrap();
         assert_eq!(state["codex_source"], "none");
@@ -550,8 +605,16 @@ mod tests {
         assert_eq!(st.deepseek_key_status, Some(DeepSeekKeyStatus::Environment));
         assert_eq!(st.messages.len(), 1);
         assert_eq!(st.messages[0].text, "今天用了什么？");
-        let st = exchange!(dialogue_set_backend, DialogueBackendPreference::Codex).unwrap();
-        assert_eq!(st.preference, DialogueBackendPreference::Codex);
+        for preference in [
+            DialogueBackendPreference::Codex,
+            DialogueBackendPreference::InstalledCodex,
+            DialogueBackendPreference::BundledCodex,
+            DialogueBackendPreference::DeepSeek,
+            DialogueBackendPreference::Auto,
+        ] {
+            let st = exchange!(dialogue_set_backend, preference).unwrap();
+            assert_eq!(st.preference, preference);
+        }
         let st = exchange!(dialogue_reset).unwrap();
         assert!(st.messages.is_empty());
 

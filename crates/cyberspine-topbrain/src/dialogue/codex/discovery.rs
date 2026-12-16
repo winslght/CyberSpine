@@ -45,6 +45,39 @@ pub(super) fn candidates() -> Vec<Candidate> {
     )
 }
 
+pub(super) fn source_candidates(source: Source) -> Vec<Candidate> {
+    let executable = env::current_exe().ok();
+    // The Windows UI's integrated login and the resident use the same shipped directory.
+    let override_dir = if cfg!(windows) {
+        None
+    } else {
+        env::var_os(HARNESS_DIR_ENV)
+    };
+    let bundled = bundled_dirs(override_dir, executable.as_deref());
+    match source {
+        Source::Bundled => ordered_candidates(Vec::new(), None, bundled),
+        Source::Installed => {
+            let bundled_bins: HashSet<_> = bundled
+                .into_iter()
+                .filter_map(|dir| dir.join(super::HARNESS_FILE).canonicalize().ok())
+                .collect();
+            ordered_candidates(
+                desktop_binaries(profile_home().as_deref()),
+                env::var_os("PATH"),
+                Vec::new(),
+            )
+            .into_iter()
+            .filter(|candidate| {
+                candidate
+                    .bin
+                    .canonicalize()
+                    .map_or(true, |path| !bundled_bins.contains(&path))
+            })
+            .collect()
+        }
+    }
+}
+
 fn bundled_dirs(configured: Option<OsString>, executable: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<_> = configured.into_iter().map(PathBuf::from).collect();
     if let Some(parent) = executable.and_then(Path::parent) {

@@ -473,6 +473,23 @@ impl CodexSession {
         )
     }
 
+    /// Probe only the requested source, with the same checks as automatic discovery.
+    pub fn discover_source(
+        source: Source,
+        system_prompt: &str,
+        model: Option<&str>,
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> Discovery {
+        Self::select(
+            discovery::source_candidates(source),
+            system_prompt,
+            model,
+            timeout,
+            cancel,
+        )
+    }
+
     fn select(
         candidates: Vec<Candidate>,
         system_prompt: &str,

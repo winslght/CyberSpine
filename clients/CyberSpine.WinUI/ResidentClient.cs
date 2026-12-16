@@ -74,16 +74,17 @@ internal sealed record CodexQuota(CodexQuotaWindow? Primary, CodexQuotaWindow? S
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
     string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null,
-    string? CodexStatus = null, CodexQuota? CodexQuota = null, bool CodexBundledNeedsLogin = false)
+    string? CodexStatus = null, CodexQuota? CodexQuota = null, bool CodexBundledNeedsLogin = false,
+    string? CodexInstalledNotice = null, string? CodexBundledNotice = null, bool CodexChecking = false)
 {
     internal const string UnknownCodexSource = "Codex 来源未知";
 
     internal string CodexSourceText => CodexSource switch
     {
-        "installed" when !string.IsNullOrWhiteSpace(CodexVersion) => $"已装 Codex（{CodexVersion}）",
-        "installed" => "已装 Codex（版本未知）",
-        "bundled" when !string.IsNullOrWhiteSpace(CodexVersion) => $"CyberSpine 自带的 Codex（{CodexVersion}）",
-        "bundled" => "CyberSpine 自带的 Codex",
+        "installed" when !string.IsNullOrWhiteSpace(CodexVersion) => $"已安装 Codex（{CodexVersion}）",
+        "installed" => "已安装 Codex（版本未知）",
+        "bundled" when !string.IsNullOrWhiteSpace(CodexVersion) => $"集成 Codex（{CodexVersion}）",
+        "bundled" => "集成 Codex",
         "checking" => "正在检查 Codex…",
         "unavailable" => "Codex 暂时用不了",
         "none" => "未检测到 Codex",

@@ -1060,7 +1060,9 @@ where
     // A custom coarse-count directory may be redirected. Keep app names in
     // the launcher's per-user local directory even in that configuration.
     #[cfg(windows)]
-    let activity_root = data_root.map(|root| root.join(crate::launcher::DAILY_COUNTS));
+    let activity_root = data_root
+        .as_ref()
+        .map(|root| root.join(crate::launcher::DAILY_COUNTS));
     #[cfg(not(windows))]
     let activity_root = daily_counts_dir.clone();
     let timeline = activity_root
@@ -1188,6 +1190,7 @@ where
         clock,
         observe_codex,
         start,
+        data_root.as_deref(),
     ));
     let server = attach_desktop_providers(
         server,
