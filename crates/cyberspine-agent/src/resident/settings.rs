@@ -101,9 +101,68 @@ impl ConfirmationWitness {
     }
 }
 
+/// Single-use review for the fixed, non-collecting desktop suggestion grant.
+pub struct SuggestionReview {
+    generation: Arc<()>,
+    revision: SettingsRevision,
+    issued_ms: i64,
+}
+
 impl<A: AuditSink> ResidentController<A> {
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn review_workspace_suggestions(&self, now: Clock) -> Result<SuggestionReview, Error> {
+        self.suggestion_grant_allowed(now)?;
+        Ok(SuggestionReview {
+            generation: self.generations.revision.clone(),
+            revision: self.agent.state()?.store.settings_revision()?,
+            issued_ms: now.unix_ms,
+        })
+    }
+
+    pub fn confirm_workspace_suggestions(
+        &mut self,
+        now: Clock,
+        review: SuggestionReview,
+    ) -> Result<(), Error> {
+        self.suggestion_grant_allowed(now)?;
+        if now.unix_ms < review.issued_ms
+            || now.unix_ms.abs_diff(review.issued_ms) >= 60_000
+            || !Arc::ptr_eq(&review.generation, &self.generations.revision)
+        {
+            return Err(Error::Rejected);
+        }
+        let next = self
+            .settings
+            .with_unlock_suggestion(true)
+            .ok_or(Error::Rejected)?;
+        self.commit_widening(now, next, review.revision)
+    }
+
+    fn suggestion_grant_allowed(&self, now: Clock) -> Result<(), Error> {
+        if !matches!(self.policy.state(), State::Running | State::Paused(_))
+            || self.policy.recovery().is_some()
+            || self
+                .policy
+                .high_water_ms()
+                .is_some_and(|time| now.unix_ms < time)
+            || !now.valid_offset()
+        {
+            return Err(Error::Rejected);
+        }
+        Ok(())
+    }
+
+    pub fn disable_workspace_suggestions(&mut self, now: Clock) {
+        if self.settings.unlock_suggestion_enabled() {
+            let next = self
+                .settings
+                .with_unlock_suggestion(false)
+                .expect("revocation is valid");
+            self.narrow(now, next, RevocationOutcome::NonWidening);
+        }
     }
 
     /// Capture both identities before presenting the candidate. An unavailable

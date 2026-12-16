@@ -5,7 +5,7 @@ use cyberspine_policy::settings::{
 };
 
 const V0: &str = include_str!("fixtures/settings-v0.conf");
-const DEFAULT: &str = "schema_version=2
+const DEFAULT: &str = "schema_version=3
 session_lock=false
 idle_time=false
 foreground_app=false
@@ -19,12 +19,13 @@ quiet_end_minute=420
 inferences_per_minute=0
 generated_tokens_per_call=64
 timeout_ms=2000
+unlock_suggestion=false
 ";
 
 #[test]
 fn defaults_are_closed_and_canonical() {
     let current = Settings::default();
-    assert_eq!(current.schema_version(), 2);
+    assert_eq!(current.schema_version(), 3);
     assert_eq!(current.export(), DEFAULT);
     assert_eq!(current.local_model().inferences_per_minute, 0);
     assert!(!current.top_brain_enabled());
@@ -120,7 +121,7 @@ fn reject_forged_consent_unknown_fields_and_conflicting_or_identical_duplicates(
         }
         for extra in [
             "schema_version=0",
-            "schema_version=2",
+            "schema_version=3",
             "limbs=false",
             "limbs=true",
         ] {
@@ -136,10 +137,10 @@ fn reject_forged_consent_unknown_fields_and_conflicting_or_identical_duplicates(
     );
     assert_eq!(
         current.import(
-            &DEFAULT.replace("schema_version=2", "schema_version=3"),
+            &DEFAULT.replace("schema_version=3", "schema_version=4"),
             Explicit
         ),
-        Err(UnsupportedVersion(3))
+        Err(UnsupportedVersion(4))
     );
     assert_eq!(
         current.import(&DEFAULT.replace("limbs=false\n", ""), Explicit),
@@ -163,7 +164,7 @@ fn reject_overflow_signs_fractions_and_out_of_range_limits() {
         ("generated_tokens_per_call", "64", "0"),
         ("timeout_ms", "2000", "0"),
         ("timeout_ms", "2000", "5001"),
-        ("schema_version", "2", "4294967296"),
+        ("schema_version", "3", "4294967296"),
     ] {
         for bad in [
             outside,
@@ -217,8 +218,8 @@ fn quiet_hours_are_half_open_and_wrap_midnight() {
 
 #[test]
 fn consent_free_transitions_are_exactly_the_subsets() {
-    // Exhaust all 256 x 256 transitions, including mixed grants and revocations.
-    let snapshots: Vec<_> = (0u16..256)
+    // Exhaust all 512 x 512 transitions, including mixed grants and revocations.
+    let snapshots: Vec<_> = (0u16..512)
         .map(|mask| {
             let mut bit = 1;
             let mut text = String::new();
@@ -252,7 +253,9 @@ fn consent_free_transitions_are_exactly_the_subsets() {
 #[test]
 fn legacy_utc_round_trips_and_basis_changes_require_consent_both_ways() {
     let current = Settings::default();
-    let v1 = DEFAULT.replace("schema_version=2", "schema_version=1");
+    let v1 = DEFAULT
+        .replace("schema_version=3", "schema_version=1")
+        .replace("unlock_suggestion=false\n", "");
     assert_eq!(current.import(&v1, Absent), Err(QuietBasisRequiresConsent));
     let legacy = current.import(&v1, Explicit).unwrap();
     assert_eq!(legacy.export(), v1);
@@ -262,4 +265,33 @@ fn legacy_utc_round_trips_and_basis_changes_require_consent_both_ways() {
         Err(QuietBasisRequiresConsent)
     );
     assert_eq!(legacy.import(DEFAULT, Explicit), Ok(current));
+}
+
+#[test]
+fn v2_migrates_closed_and_both_versions_enforce_their_exact_fields() {
+    let v2 = DEFAULT
+        .replace("schema_version=3", "schema_version=2")
+        .replace("unlock_suggestion=false\n", "");
+    let (migrated, rewrite) = Settings::read_desktop_file(&v2).unwrap();
+    assert!(rewrite);
+    assert_eq!(migrated.export(), DEFAULT);
+    assert_eq!(
+        Settings::read_desktop_file(DEFAULT),
+        Ok((migrated.clone(), false))
+    );
+    assert_eq!(
+        Settings::read_desktop_file(&format!("{v2}unlock_suggestion=true")),
+        Err(UnknownField)
+    );
+    let incomplete = DEFAULT.replace("unlock_suggestion=false\n", "");
+    assert_eq!(
+        Settings::read_desktop_file(&incomplete),
+        Err(Missing("unlock_suggestion"))
+    );
+    let enabled = migrated.with_unlock_suggestion(true).unwrap();
+    assert_eq!(
+        migrated.import(&enabled.export(), Absent),
+        Err(UnlockSuggestionRequiresConsent)
+    );
+    assert!(!enabled.revoked().unlock_suggestion_enabled());
 }

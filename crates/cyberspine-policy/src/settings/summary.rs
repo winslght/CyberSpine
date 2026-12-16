@@ -25,7 +25,7 @@ impl SettingsSummary {
                 "schema_version" => {
                     let basis = match value {
                         "1" => "UTC",
-                        "2" => "local time",
+                        "3" => "local time",
                         _ => "unknown",
                     };
                     writeln!(text, "Settings version {value} (quiet hours in {basis})").unwrap();
@@ -120,7 +120,11 @@ mod tests {
                 ("timeout_ms", _) => "2001",
                 _ => panic!("add mutation for {key}"),
             };
-            let changed = project(&export.replacen(row, &format!("{key}={replacement}"), 1));
+            let mut modified = export.replacen(row, &format!("{key}={replacement}"), 1);
+            if key == "schema_version" {
+                modified = modified.replace("unlock_suggestion=false\n", "");
+            }
+            let changed = project(&modified);
             assert_ne!(baseline.digest(), changed.digest(), "{key}");
             assert_ne!(
                 baseline.text().lines().nth(index),

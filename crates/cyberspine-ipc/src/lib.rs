@@ -39,10 +39,12 @@ pub use coarse_status::{
 };
 mod control;
 use control::ControlFrame;
+mod suggestions;
 pub use control::{
     ControlHandler, ControlRejectReason, ControlReply, ControlRequest, ControlRevision,
     ControlState, ControlStatus, ControlTarget,
 };
+pub use suggestions::{SuggestionCommand, SuggestionStatus};
 mod daily_focus;
 pub mod dialogue;
 pub use dialogue::{
@@ -157,6 +159,7 @@ enum IncomingRequest {
     Approval(ApprovalFrame),
     Dismissal(DismissalFrame),
     Control(ControlFrame),
+    WorkspaceSuggestions(suggestions::SuggestionFrame),
     History(history::HistoryFrame),
     Dialogue(DialogueFrame),
     Existing(Request),
@@ -177,6 +180,7 @@ enum View {
     CoarseResidentStatus(UiResidentStatus),
     ControlStatus(ControlStatus),
     ControlReply(ControlReply),
+    WorkspaceSuggestions(SuggestionStatus),
     PendingReviews(Vec<PendingReviewItem>),
     TrialReply(TrialReply),
     #[serde(deserialize_with = "daily_focus::Summary::deserialize")]
@@ -482,6 +486,7 @@ enum Method {
     CoarseResidentStatus { with_control: bool },
     ControlStatus,
     SetControl(ControlRequest),
+    WorkspaceSuggestions(SuggestionCommand),
     PendingReviews { named: bool, detailed: bool },
     StartConfirmationTrial,
     DailyFocus,
@@ -667,6 +672,7 @@ impl<L: Listener> ReadServer<L> {
             IncomingRequest::Approval(frame) => (frame.version, &frame.token),
             IncomingRequest::Dismissal(frame) => (frame.version, &frame.token),
             IncomingRequest::Control(frame) => (frame.version, &frame.token),
+            IncomingRequest::WorkspaceSuggestions(frame) => (frame.version, &frame.token),
             IncomingRequest::History(frame) => (frame.version, &frame.token),
             IncomingRequest::Dialogue(frame) => (frame.version, &frame.token),
             IncomingRequest::Existing(request) => (request.version, &request.token),
@@ -706,6 +712,12 @@ impl<L: Listener> ReadServer<L> {
                 return Ok(Method::SetControl(frame.into_request()));
             }
             IncomingRequest::Control(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            IncomingRequest::WorkspaceSuggestions(frame) if role == Role::Ui => {
+                return Ok(Method::WorkspaceSuggestions(frame.workspace_suggestions));
+            }
+            IncomingRequest::WorkspaceSuggestions(_) => {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             IncomingRequest::History(frame) if role == Role::Ui => {
                 return frame
                     .history
@@ -867,6 +879,7 @@ impl<L: Listener> ReadServer<L> {
                 with_control: false,
             } => coarse_status::MAX_RESPONSE,
             Method::ControlStatus | Method::SetControl(_) => control::MAX_REPLY,
+            Method::WorkspaceSuggestions(_) => suggestions::MAX_REPLY,
             Method::PendingReviews { named: true, .. } => {
                 review_feed::MAX_NAMED_REVIEW_FEED_RESPONSE
             }
@@ -960,6 +973,11 @@ impl<L: Listener> ReadServer<L> {
                 .as_ref()
                 .and_then(|handler| handler.status())
                 .map(View::ControlStatus),
+            (Method::WorkspaceSuggestions(command), _) => self
+                .control
+                .as_ref()
+                .and_then(|handler| handler.workspace_suggestions(command))
+                .map(View::WorkspaceSuggestions),
             (Method::SetControl(request), _) => {
                 let reply = self.control.as_ref().map_or(
                     ControlReply::Rejected(ControlRejectReason::Unavailable),

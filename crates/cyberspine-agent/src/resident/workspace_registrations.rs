@@ -116,7 +116,7 @@ impl Registrations {
         if !meta.is_dir() || is_reparse_point(&meta) {
             return Err(Error::WriteFailed);
         }
-        let _lock = lock(root)?;
+        let _lock = lock(&root.join(LOCK_FILE))?;
         let mut saved = Self::load(root)?.unwrap_or(Self {
             version: VERSION,
             entries: Vec::new(),
@@ -135,11 +135,12 @@ impl Registrations {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Full);
         }
-        replace(root, &bytes).map_err(|_| Error::WriteFailed)
+        replace(&root.join(FILE_NAME), &root.join(STAGING_FILE), &bytes)
+            .map_err(|_| Error::WriteFailed)
     }
 }
 
-fn open_existing(path: &Path) -> io::Result<Option<File>> {
+pub(super) fn open_existing(path: &Path) -> io::Result<Option<File>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && !is_reparse_point(&meta) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -154,12 +155,12 @@ fn open_existing(path: &Path) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-fn lock(root: &Path) -> Result<File, Error> {
+pub(super) fn lock(path: &Path) -> Result<File, Error> {
     let file = file_options()
         .read(true)
         .write(true)
         .create(true)
-        .open(root.join(LOCK_FILE))
+        .open(path)
         .map_err(|_| Error::WriteFailed)?;
     let meta = file.metadata().map_err(|_| Error::WriteFailed)?;
     if !meta.is_file() || is_reparse_point(&meta) {
@@ -172,20 +173,19 @@ fn lock(root: &Path) -> Result<File, Error> {
     Ok(file)
 }
 
-fn replace(root: &Path, bytes: &[u8]) -> io::Result<()> {
-    let staging = root.join(STAGING_FILE);
+pub(super) fn replace(path: &Path, staging: &Path, bytes: &[u8]) -> io::Result<()> {
     // Only the writer holding the lock can clear staging left by an interrupted save.
-    match fs::remove_file(&staging) {
+    match fs::remove_file(staging) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut file = file_options().write(true).create_new(true).open(&staging)?;
+    let mut file = file_options().write(true).create_new(true).open(staging)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| fs::rename(&staging, root.join(FILE_NAME)));
+    let result = written.and_then(|()| fs::rename(staging, path));
     if result.is_err() {
-        let _ = fs::remove_file(&staging);
+        let _ = fs::remove_file(staging);
     }
     result
 }
@@ -206,7 +206,7 @@ fn file_options() -> OpenOptions {
     options
 }
 
-fn is_reparse_point(metadata: &Metadata) -> bool {
+pub(super) fn is_reparse_point(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn avoids_lost_updates_and_recovers_from_staging_left_by_a_previous_process() {
         let root = Scratch::new();
-        let held = lock(&root.0).unwrap();
+        let held = lock(&root.0.join(LOCK_FILE)).unwrap();
         let staging = root.0.join(STAGING_FILE);
         fs::write(&staging, b"partial").unwrap();
         assert_eq!(

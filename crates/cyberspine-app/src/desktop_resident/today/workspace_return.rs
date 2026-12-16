@@ -12,8 +12,7 @@ const MAX_AWAY_MS: i64 = 2 * 60_000;
 const MIN_RETURN_MS: i64 = 15_000;
 
 pub(in crate::desktop_resident) struct Watch {
-    app: String,
-    target: usize,
+    scope: Option<(String, usize)>,
     checked_start: Option<i64>,
     finished: bool,
 }
@@ -21,8 +20,15 @@ pub(in crate::desktop_resident) struct Watch {
 impl Watch {
     pub(in crate::desktop_resident) fn new(app: String, target: usize) -> Self {
         Self {
-            app,
-            target,
+            scope: Some((app, target)),
+            checked_start: None,
+            finished: false,
+        }
+    }
+
+    pub(in crate::desktop_resident) fn registered_apps() -> Self {
+        Self {
+            scope: None,
             checked_start: None,
             finished: false,
         }
@@ -37,26 +43,34 @@ impl Watch {
         session: Session,
     ) -> Result<(), Error> {
         let matched = if self.finished {
-            false
+            None
         } else {
             let recorder = timeline.0.lock().map_err(|_| Error::Unavailable)?;
             match self.read(&recorder, poll.now) {
-                Ok(matched) => matched,
+                Ok(true) => recorder.active.as_ref().and_then(|run| run.app.clone()),
+                Ok(false) => None,
                 Err(_) => {
                     eprintln!("本地判断暂时无法核对活动记录。");
-                    false
+                    None
                 }
             }
         };
         let now = poll.now.unix_ms;
         let mut reviews = reviews.lock().map_err(|_| Error::Unavailable)?;
-        if !matched {
+        let target = matched.and_then(|app| {
+            if let Some((_, target)) = self.scope {
+                Some(target)
+            } else {
+                reviews.resume_target(&app)
+            }
+        });
+        let Some(target) = target else {
             return reviews.observe(now, poll.tick, false);
-        }
-        self.finished = true;
+        };
+        self.finished = self.scope.is_some();
         let admitted = host.permits_recorded_workspace_review(session)?;
         let result = if admitted {
-            offer(&mut reviews, now, poll.tick, self.target)?
+            offer(&mut reviews, now, poll.tick, target)?
         } else {
             reviews.observe(now, poll.tick, false)?;
             "当前状态不适合询问，未提出打开建议。"
@@ -76,14 +90,17 @@ impl Watch {
         let Some((id, end)) = run.saved else {
             return Ok(false);
         };
+        let Some(app) = &run.app else {
+            return Ok(false);
+        };
         if recorder.failed
             || run.last.at != now.unix_ms
             || self.checked_start == Some(run.start)
             || end - run.start < MIN_RETURN_MS
-            || !run
-                .app
+            || self
+                .scope
                 .as_ref()
-                .is_some_and(|app| app.eq_ignore_ascii_case(&self.app))
+                .is_some_and(|(expected, _)| !app.eq_ignore_ascii_case(expected))
         {
             return Ok(false);
         }
@@ -113,7 +130,7 @@ impl Watch {
                 params![
                     day,
                     run.start,
-                    self.app,
+                    app,
                     MIN_AWAY_MS,
                     MAX_AWAY_MS,
                     wrap_up::MIN_MS,
@@ -140,7 +157,12 @@ fn offer(
         return Ok("已有待确认的建议，这次未再询问。");
     }
     Ok(
-        match reviews.offer_resume(now, tick, target, cyberspine_ipc::ReviewReason::AppReturn)? {
+        match reviews.offer_suggestion(
+            now,
+            tick,
+            target,
+            cyberspine_ipc::ReviewReason::AppReturn,
+        )? {
             Offer::Pending
                 if reviews
                     .confirmation(now)?
@@ -381,12 +403,17 @@ mod tests {
         let registration = scratch.register_directory();
         let db = scratch.0.join("approvals.db");
         let opened = Arc::new(Mutex::new(Vec::new()));
+        let bindings = [WorkspaceBinding {
+            app: PRIVATE_APP.into(),
+            registration: WorkspaceRegistration {
+                display_name: registration.display_name.clone(),
+                path: registration.path.clone(),
+            },
+        }];
         let reviews = Mutex::new(
-            WorkspaceReviews::open_with_opener(
-                &db,
-                std::slice::from_ref(&registration),
-                RecordingOpener(opened.clone()),
-            )
+            WorkspaceReviews::open_for_resume_with_opener(&db, &bindings, false, || {
+                RecordingOpener(opened.clone())
+            })
             .unwrap(),
         );
         let mut host = Host::start_with_desktop(
@@ -399,7 +426,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut watch = Watch::new(PRIVATE_APP.into(), 0);
+        let mut watch = Watch::registered_apps();
         let tick = 645_000;
         let now = at(tick);
         record(&timeline, tick, Some(Reading::App("Browser.exe")));
@@ -449,9 +476,10 @@ mod tests {
             *opened.lock().unwrap(),
             [registration.path.canonicalize().unwrap()]
         );
-        assert!(watch.finished);
+        assert_eq!(watch.checked_start, Some(at(630_000).unix_ms));
+        assert!(!watch.finished);
         drop(reviews);
-        let mut restarted = WorkspaceReviews::open(&db, &[registration]).unwrap();
+        let mut restarted = WorkspaceReviews::open_for_resume(&db, &bindings, false).unwrap();
         let receipt = restarted.recent_receipts().unwrap().pop().unwrap();
         assert_eq!(receipt.proposal_id, id);
         assert_eq!(receipt.result, Ok(()));

@@ -78,6 +78,7 @@ struct Pending {
     target: usize,
     expires: i64,
     reason: ReviewReason,
+    automatic_suggestion: bool,
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
     trial: Option<TrialTarget>,
@@ -374,6 +375,44 @@ impl WorkspaceReviews {
         self.offer(now, tick, Some(reason), None, target, None)
     }
 
+    pub fn offer_suggestion(
+        &mut self,
+        now: i64,
+        tick: i64,
+        target: usize,
+        reason: ReviewReason,
+    ) -> Result<Offer, Error> {
+        let result = self.offer_resume(now, tick, target, reason)?;
+        if matches!(result, Offer::Pending) {
+            self.pending
+                .as_mut()
+                .expect("new suggestion")
+                .automatic_suggestion = true;
+        }
+        Ok(result)
+    }
+
+    pub fn withdraw_automatic_suggestion(&mut self, now: i64) {
+        let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.automatic_suggestion && now < pending.expires)
+        else {
+            return;
+        };
+        if self
+            .book
+            .workspace_review(&pending.challenge, now)
+            .is_ok_and(|review| matches!(review.status, Status::Closed(_)))
+        {
+            return;
+        }
+        let pending = self.pending.take().expect("automatic suggestion");
+        // Remove the live challenge even when the ledger cannot close it.
+        let _ = self.book.dismiss(&pending.challenge, now);
+        self.book.drain_events();
+    }
+
     fn offer(
         &mut self,
         now: i64,
@@ -425,6 +464,7 @@ impl WorkspaceReviews {
                     target,
                     expires,
                     reason,
+                    automatic_suggestion: false,
                     challenge,
                     blocked,
                     trial: trial_path.map(|path| TrialTarget {

@@ -8,6 +8,7 @@ pub(crate) mod resume;
 mod screen;
 #[cfg(windows)]
 mod session_watch;
+mod suggestions;
 mod today;
 #[cfg(windows)]
 pub(crate) use today::foreground_review::run as foreground_judgements;
@@ -62,6 +63,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use suggestions::{Mode as SuggestionMode, Suggestions};
 use weekly_counts::WeeklyCountsCache;
 
 #[cfg(unix)]
@@ -977,6 +979,13 @@ where
     }
     let resume_mapped = !resume_workspaces.is_empty();
     let approvals = approvals.as_deref();
+    let settings_root = approvals.and_then(|path| path.parent()).map(|path| {
+        if path.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            path
+        }
+    });
     let reviews = approvals
         .filter(|_| selected.foreground && selected.idle)
         .and_then(|path| {
@@ -1041,8 +1050,22 @@ where
     if watch_for_return && workspace_return.is_none() {
         eprintln!("无法读取活动记录或审批记录，未启用切回应用后打开目录的建议。");
     }
+    let mut registered_return = today::workspace_return::Watch::registered_apps();
     let start = Instant::now();
-    let control = Arc::new(Control::new(host.clone(), start)?);
+    let suggestions = {
+        let mut host = host.lock().map_err(|_| Error::Unavailable)?;
+        Suggestions::open(
+            settings_root.map(std::path::Path::to_path_buf),
+            reviews.clone(),
+            timeline.is_some()
+                && reviews.is_some()
+                && (resume_mapped || workspace_return.is_some()),
+            suggest_workspace_on_unlock || watch_for_return,
+            &mut host,
+            initial_clock,
+        )?
+    };
+    let control = Arc::new(Control::new(host.clone(), start)?.with_suggestions(suggestions)?);
     let observe = || Some((clock()?, session()));
     // The tray's coarse count reads the same approval ledger as WorkspaceReviews.
     let provider =
@@ -1168,6 +1191,11 @@ where
                             } else {
                                 Session::Unknown
                             };
+                            if session != Session::Unlocked
+                                && let Some(settings) = gate.suggestions.as_mut()
+                            {
+                                settings.cancel_review();
+                            }
                             #[cfg(windows)]
                             {
                                 screen_ticked = true;
@@ -1234,12 +1262,18 @@ where
                                     _ => None,
                                 };
                                 let active_app = matches!(reading, Some(today::Reading::App(_)));
-                                let resume_reviews = reviews.as_deref().filter(|_| {
-                                    suggest_workspace_on_unlock
-                                        && poll.blocked.is_none()
-                                        && host.policy().may_collect(SourceId::ForegroundApp)
-                                        && host.policy().may_collect(SourceId::IdleTime)
-                                });
+                                let suggestion_mode = gate
+                                    .suggestions
+                                    .as_ref()
+                                    .map_or(SuggestionMode::Off, |settings| settings.mode(host));
+                                let (unlock_enabled, return_enabled) = suggestion_mode
+                                    .triggers(suggest_workspace_on_unlock, watch_for_return);
+                                let may_suggest = poll.blocked.is_none()
+                                    && host.policy().may_collect(SourceId::ForegroundApp)
+                                    && host.policy().may_collect(SourceId::IdleTime);
+                                let resume_reviews = reviews
+                                    .as_deref()
+                                    .filter(|_| may_suggest && resume_mapped && unlock_enabled);
                                 if let Some(reviews) = resume_reviews {
                                     let lock = timeline
                                         .observe_and_match_unlock(now, tick, revision, reading);
@@ -1250,10 +1284,17 @@ where
                                 } else {
                                     timeline.observe(now, tick, revision, reading);
                                 }
-                                if let (Some(watch), Some(reviews)) =
-                                    (&mut workspace_return, reviews.as_deref())
-                                {
-                                    watch.consider(timeline, host, reviews, &poll, session)?;
+                                if return_enabled && let Some(reviews) = reviews.as_deref() {
+                                    let watch = if suggestion_mode == SuggestionMode::Enabled
+                                        && resume_mapped
+                                    {
+                                        Some(&mut registered_return)
+                                    } else {
+                                        workspace_return.as_mut()
+                                    };
+                                    if let Some(watch) = watch {
+                                        watch.consider(timeline, host, reviews, &poll, session)?;
+                                    }
                                 }
                                 if let Some(review) = &mut foreground_review {
                                     if host.policy().enabled(SourceId::ForegroundApp)

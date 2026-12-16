@@ -48,7 +48,7 @@ where
                     Ok(_) => return Ok(NoRecentLock),
                     Err(_) => return Ok(RecordingUnavailable),
                 };
-                propose(reviews, now, super::elapsed_ms(self.start), lock)
+                propose(reviews, now, super::elapsed_ms(self.start), lock, false)
             })
             .unwrap_or(Unavailable)
     }
@@ -63,7 +63,7 @@ pub(super) fn on_unlock(
     reviews
         .lock()
         .ok()
-        .and_then(|mut reviews| propose(&mut reviews, now.unix_ms, tick, lock).ok())
+        .and_then(|mut reviews| propose(&mut reviews, now.unix_ms, tick, lock, true).ok())
         .unwrap_or(WorkspaceResumeReply::Unavailable)
 }
 
@@ -102,6 +102,7 @@ fn propose(
     now: i64,
     tick: i64,
     lock: RecordedLock,
+    automatic: bool,
 ) -> Result<WorkspaceResumeReply, DismissalFailure> {
     use WorkspaceResumeReply::*;
 
@@ -125,10 +126,13 @@ fn propose(
     {
         return Ok(AlreadyPending);
     }
-    match reviews
-        .offer_resume(now, tick, target, cyberspine_ipc::ReviewReason::Unlock)
-        .map_err(|_| DismissalFailure::Unavailable)?
-    {
+    let reason = cyberspine_ipc::ReviewReason::Unlock;
+    let offer = if automatic {
+        reviews.offer_suggestion(now, tick, target, reason)
+    } else {
+        reviews.offer_resume(now, tick, target, reason)
+    };
+    match offer.map_err(|_| DismissalFailure::Unavailable)? {
         Offer::Pending => {}
         Offer::Skipped => return Ok(NoReview),
         Offer::WorkspaceUnavailable => return Ok(WorkspaceUnavailable),

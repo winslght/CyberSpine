@@ -13,8 +13,8 @@ pub use summary::SettingsSummary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-/// V1 retains UTC endpoints on import and re-export. V2 uses local time.
-pub const SCHEMA_VERSION: u32 = 2;
+/// V1 retains UTC endpoints on import and re-export. V2 and V3 use local time.
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuietBasis {
@@ -63,6 +63,7 @@ pub enum SettingsError {
     CollectionRequiresConsent(Sensor),
     TopBrainRequiresConsent,
     LimbsRequireConsent,
+    UnlockSuggestionRequiresConsent,
 }
 
 /// Daily half-open interval in minutes since midnight in the specified time basis.
@@ -94,7 +95,7 @@ pub struct LocalModelBudget {
     pub timeout_ms: u32,
 }
 
-/// Only default construction and validated imports produce active settings.
+/// Policy values come from defaults, validated imports and narrow typed updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     collection: BTreeSet<Sensor>,
@@ -102,6 +103,7 @@ pub struct Settings {
     budget: LocalModelBudget,
     top_brain: bool,
     limbs: bool,
+    unlock_suggestion: bool,
 }
 
 impl Default for Settings {
@@ -120,6 +122,7 @@ impl Default for Settings {
             },
             top_brain: false,
             limbs: false,
+            unlock_suggestion: false,
         }
     }
 }
@@ -131,6 +134,7 @@ impl Settings {
         next.collection.clear();
         next.top_brain = false;
         next.limbs = false;
+        next.unlock_suggestion = false;
         next.budget.inferences_per_minute = 0;
         next
     }
@@ -157,10 +161,34 @@ impl Settings {
         self.limbs
     }
 
+    pub fn unlock_suggestion_enabled(&self) -> bool {
+        self.unlock_suggestion
+    }
+
+    /// The current desktop setting uses local quiet hours. Legacy UTC
+    /// snapshots retain their original schema and cannot carry this grant.
+    pub fn with_unlock_suggestion(&self, enabled: bool) -> Option<Self> {
+        if enabled && self.quiet.basis == QuietBasis::LegacyUtc {
+            return None;
+        }
+        let mut next = self.clone();
+        next.unlock_suggestion = enabled;
+        Some(next)
+    }
+
+    /// Read a complete on-disk v2 or v3 snapshot. Only v2 requires rewriting.
+    pub fn read_desktop_file(input: &str) -> Result<(Self, bool), SettingsError> {
+        let (settings, version) = Self::decode(input)?;
+        if !matches!(version, 2 | SCHEMA_VERSION) {
+            return Err(SettingsError::UnsupportedVersion(version));
+        }
+        Ok((settings, version == 2))
+    }
+
     /// Compare the final migrated snapshot against the trusted current state.
     /// Use the default as baseline when there is no trusted previous state.
     pub fn import(&self, input: &str, consent: Consent) -> Result<Self, SettingsError> {
-        let next = Self::decode(input)?;
+        let (next, _) = Self::decode(input)?;
         if consent == Consent::Absent {
             if let Some(&sensor) = next.collection.difference(&self.collection).next() {
                 return Err(SettingsError::CollectionRequiresConsent(sensor));
@@ -176,14 +204,17 @@ impl Settings {
             if next.limbs && !self.limbs {
                 return Err(SettingsError::LimbsRequireConsent);
             }
+            if next.unlock_suggestion && !self.unlock_suggestion {
+                return Err(SettingsError::UnlockSuggestionRequiresConsent);
+            }
         }
         Ok(next)
     }
 
-    fn decode(input: &str) -> Result<Self, SettingsError> {
+    fn decode(input: &str) -> Result<(Self, u32), SettingsError> {
         let mut fields = Fields::parse(input)?;
         let version = fields.number("schema_version", 0, u32::MAX)?;
-        if !matches!(version, 0 | 1 | SCHEMA_VERSION) {
+        if !matches!(version, 0 | 1 | 2 | SCHEMA_VERSION) {
             return Err(SettingsError::UnsupportedVersion(version));
         }
         let mut next = Self::default();
@@ -216,10 +247,13 @@ impl Settings {
                 timeout_ms: fields.number("timeout_ms", 1, 5000)?,
             };
         }
+        if version == SCHEMA_VERSION {
+            next.unlock_suggestion = fields.boolean("unlock_suggestion")?;
+        }
         if !fields.0.is_empty() {
             return Err(SettingsError::UnknownField);
         }
-        Ok(next)
+        Ok((next, version))
     }
 
     /// Canonical snapshot, with a final LF. No persisted consent.
@@ -245,6 +279,9 @@ impl Settings {
         )
         .unwrap();
         writeln!(out, "timeout_ms={}", self.budget.timeout_ms).unwrap();
+        if self.schema_version() == SCHEMA_VERSION {
+            writeln!(out, "unlock_suggestion={}", self.unlock_suggestion).unwrap();
+        }
         out
     }
 }

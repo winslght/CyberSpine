@@ -9,6 +9,9 @@ internal sealed record ControlReading(ControlRevision? Revision, string State);
 internal sealed record RecordingCommand(string Target, ControlRevision Revision);
 internal sealed record SensorSettings(bool? Foreground, bool? Idle, bool? Wifi, bool? Power, bool? Screen);
 internal sealed record RecordingReply(uint Version, ControlReading? Control, string? Notice, SensorSettings? Sensors);
+internal sealed record SuggestionStatus(bool Enabled, bool CanEnable, bool CanDisable,
+    ControlRevision Revision, ControlRevision? Confirmation, string? Notice);
+internal sealed record SuggestionReply(uint Version, SuggestionStatus? Status);
 internal sealed record AutostartReply(uint Version, string State, string? Notice,
     StartupOperation? Retry, string? RetryNotice);
 internal sealed record SettingsResult<T>(T? Data, string? Error) where T : class;
@@ -59,6 +62,23 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int AutostartNative(uint operation, byte* output, uint capacity);
 
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_workspace_suggestions_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int SuggestionsNative(byte* input, uint length, byte* output, uint capacity);
+
+    internal static unsafe SettingsResult<SuggestionReply> Suggestions(string operation = "read",
+        ControlRevision? revision = null)
+    {
+        object command = revision is null ? operation :
+            new Dictionary<string, ControlRevision> { [operation] = revision };
+        var input = JsonSerializer.SerializeToUtf8Bytes(command, JsonOptions);
+        return ReadSettings<SuggestionReply>((output, capacity) =>
+        {
+            fixed (byte* address = input)
+                return SuggestionsNative(address, (uint)input.Length, output, capacity);
+        }, reply => reply.Version);
+    }
+
     private unsafe delegate int SettingsCall(byte* output, uint capacity);
 
     internal static unsafe SettingsResult<RecordingReply> Recording(RecordingCommand? command = null)
@@ -92,7 +112,7 @@ internal static partial class ResidentClient
                 return new(null, "没有收到有效回复，请稍后再试。");
 
             var data = JsonSerializer.Deserialize<T>(payload[..length], JsonOptions);
-            return data is not null && version(data) == 1
+            return data is not null && version(data) >= 1
                 ? new(data, null)
                 : new(null, "设置组件版本不匹配，请重新构建客户端。");
         }

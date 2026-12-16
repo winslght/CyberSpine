@@ -1,11 +1,14 @@
-use super::{Host, clock, elapsed_ms, overview::RecentActivity, perception_freshness};
+use super::{
+    Host, clock, elapsed_ms, overview::RecentActivity, perception_freshness, session,
+    suggestions::Suggestions,
+};
 use cyberspine_agent::{
     Error,
     resident::{Clock, LifecycleState, Pause},
 };
 use cyberspine_ipc::{
     ControlHandler, ControlRejectReason, ControlReply, ControlRequest, ControlRevision,
-    ControlState, ControlStatus, today::ActivityChangeKind,
+    ControlState, ControlStatus, SuggestionCommand, SuggestionStatus, today::ActivityChangeKind,
 };
 use cyberspine_topbrain::Cancellation;
 use std::{
@@ -36,9 +39,18 @@ impl Control {
                 drained_from: None,
                 flight: None,
                 recent: RecentActivity::default(),
+                suggestions: None,
             }),
             start,
         })
+    }
+
+    pub(super) fn with_suggestions(mut self, suggestions: Suggestions) -> Result<Self, Error> {
+        self.gate
+            .get_mut()
+            .map_err(|_| Error::Unavailable)?
+            .suggestions = Some(suggestions);
+        Ok(self)
     }
 
     // Always take the host first. Collection, command admission, dispatch preparation
@@ -75,6 +87,16 @@ impl ControlHandler for Control {
         })
     }
 
+    fn workspace_suggestions(&self, command: SuggestionCommand) -> Option<SuggestionStatus> {
+        let (mut host, mut gate) = self.lock().ok()?;
+        let revision = gate.revision;
+        Some(
+            gate.suggestions
+                .as_mut()?
+                .command(&mut host, revision, command, clock()?, session),
+        )
+    }
+
     fn set_target(&self, request: ControlRequest) -> ControlReply {
         self.set_with_clock(request, clock)
             .unwrap_or(ControlReply::Rejected(ControlRejectReason::Unavailable))
@@ -100,6 +122,7 @@ pub(super) struct Gate {
     drained_from: Option<ControlRevision>,
     flight: Option<Flight>,
     pub(super) recent: RecentActivity,
+    pub(super) suggestions: Option<Suggestions>,
 }
 
 #[derive(Clone)]

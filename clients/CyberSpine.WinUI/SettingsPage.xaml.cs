@@ -16,6 +16,9 @@ public sealed partial class SettingsPage : UserControl
     private StartupOperation? startupAction;
     private string? recordingFailure;
     private string? startupFailure;
+    private SuggestionStatus? suggestionStatus;
+    private string? suggestionFailure;
+    private bool renderingSuggestions;
 
     public SettingsPage()
     {
@@ -38,13 +41,15 @@ public sealed partial class SettingsPage : UserControl
             return;
         }
 
-        recordingFailure = startupFailure = null;
+        recordingFailure = startupFailure = suggestionFailure = null;
         SettingsConnection.IsOpen = true;
         SettingsConnection.Title = "正在连接后台";
         SettingsConnection.Message = "";
         SettingsConnection.Severity = InfoBarSeverity.Informational;
         RenderRecording(null);
         RenderAutostart(null);
+        RenderSuggestions(null);
+        SetNotice(SuggestionsNotice, "正在读取");
         SetText(RecordingStatus, "正在读取");
         SetText(SensorStatus, "正在读取采集设置");
         SetText(AutostartStatus, "正在读取");
@@ -149,6 +154,97 @@ public sealed partial class SettingsPage : UserControl
             await ApplyAsync(null, StartupOperation.Disable);
     }
 
+    private async void SuggestionsToggled(object sender, RoutedEventArgs args)
+    {
+        if (renderingSuggestions || suggestionStatus is not { } current)
+            return;
+
+        RenderSuggestionToggle(current.Enabled);
+        await ApplySuggestionsAsync(current);
+    }
+
+    private async void SuggestionsRetryClicked(object sender, RoutedEventArgs args)
+    {
+        if (suggestionStatus is { CanDisable: true } current)
+            await ApplySuggestionsAsync(current);
+    }
+
+    private async Task ApplySuggestionsAsync(SuggestionStatus current)
+    {
+        if (!active || writing || (!current.CanDisable && !current.CanEnable))
+            return;
+
+        writing = true;
+        RecordingButton.IsEnabled = AutostartButton.IsEnabled = RemoveOldStartupButton.IsEnabled = false;
+        SuggestionsToggle.IsEnabled = SuggestionsRetry.IsEnabled = false;
+        suggestionFailure = null;
+        SetNotice(SuggestionsNotice, "正在确认建议设置…");
+        try
+        {
+            if (reading is { } pending)
+            {
+                await pending;
+                reading = null;
+            }
+
+            SettingsResult<SuggestionReply>? result = null;
+            if (current.CanDisable)
+            {
+                result = await Task.Run(() => ResidentClient.Suggestions("disable", current.Revision));
+            }
+            else
+            {
+                var review = await Task.Run(() => ResidentClient.Suggestions("review"));
+                if (active && XamlRoot is { } root &&
+                    review.Data?.Status?.Confirmation is { } token)
+                {
+                    var dialog = new ContentDialog
+                    {
+                        XamlRoot = root,
+                        Title = "开启工作区建议？",
+                        Content = "解锁或切回已登记的应用时，CyberSpine 可以建议打开工作文件夹。此设置沿用现有活动记录。打开文件夹仍需你确认。",
+                        PrimaryButtonText = "开启建议",
+                        CloseButtonText = "取消",
+                        DefaultButton = ContentDialogButton.Close,
+                    };
+                    if (await dialog.ShowAsync() == ContentDialogResult.Primary && active)
+                        result = await Task.Run(() => ResidentClient.Suggestions("enable", token));
+                }
+                else
+                {
+                    result = review;
+                }
+            }
+
+            suggestionFailure = result?.Error ?? result?.Data?.Status?.Notice
+                ?? (result is { Data.Status: null } ? "没有收到后台确认，请查看当前设置。" : null);
+        }
+        finally
+        {
+            writing = false;
+            await RefreshAsync();
+        }
+    }
+
+    private void RenderSuggestionToggle(bool enabled)
+    {
+        renderingSuggestions = true;
+        SuggestionsToggle.IsOn = enabled;
+        renderingSuggestions = false;
+    }
+
+    private void RenderSuggestions(SettingsResult<SuggestionReply>? result)
+    {
+        suggestionStatus = result?.Data?.Status;
+        RenderSuggestionToggle(suggestionStatus?.Enabled == true);
+        SuggestionsToggle.IsEnabled = suggestionStatus is { CanEnable: true } or { Enabled: true, CanDisable: true };
+        SuggestionsRetry.Visibility = suggestionStatus is { Enabled: false, CanDisable: true }
+            ? Visibility.Visible : Visibility.Collapsed;
+        SuggestionsRetry.IsEnabled = SuggestionsRetry.Visibility == Visibility.Visible;
+        SetNotice(SuggestionsNotice, suggestionFailure ?? result?.Error ?? suggestionStatus?.Notice
+            ?? (suggestionStatus is null ? "读不到建议设置，请确认后台与客户端均为新版。" : null));
+    }
+
     private async Task ApplyAsync(RecordingCommand? command, StartupOperation operation)
     {
         if (!active || writing)
@@ -156,6 +252,7 @@ public sealed partial class SettingsPage : UserControl
 
         writing = true;
         RecordingButton.IsEnabled = AutostartButton.IsEnabled = RemoveOldStartupButton.IsEnabled = false;
+        SuggestionsToggle.IsEnabled = SuggestionsRetry.IsEnabled = false;
         if (command is not null)
         {
             recordingFailure = null;
@@ -193,7 +290,7 @@ public sealed partial class SettingsPage : UserControl
         // before offering or applying a change from this page.
         var recording = ResidentClient.Recording(command);
         return new(recording, recording.Data?.Control is null ? null : ResidentClient.Autostart(operation),
-            ResidentClient.TrayWindow());
+            ResidentClient.TrayWindow(), ResidentClient.Suggestions());
     }
 
     private void Render(SettingsSnapshot snapshot)
@@ -213,6 +310,7 @@ public sealed partial class SettingsPage : UserControl
         SetText(SensorStatus, $"采集设置 · 前台应用{SensorSetting(sensors?.Foreground)} · 空闲{SensorSetting(sensors?.Idle)} · " +
             $"Wi-Fi {SensorSetting(sensors?.Wifi)} · 电源{SensorSetting(sensors?.Power)} · 屏幕{SensorSetting(sensors?.Screen)}");
         RenderAutostart(snapshot.Autostart);
+        RenderSuggestions(snapshot.Suggestions);
         SetText(TrayWindowStatus, snapshot.TrayWindow switch
         {
             TrayWindowReading.DefaultGpui => "GPUI（旧界面）。托盘启动时没有收到切换设置，沿用默认。",
@@ -302,5 +400,6 @@ public sealed partial class SettingsPage : UserControl
     }
 
     private sealed record SettingsSnapshot(SettingsResult<RecordingReply> Recording,
-        SettingsResult<AutostartReply>? Autostart, TrayWindowReading TrayWindow);
+        SettingsResult<AutostartReply>? Autostart, TrayWindowReading TrayWindow,
+        SettingsResult<SuggestionReply> Suggestions);
 }

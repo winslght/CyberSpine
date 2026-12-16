@@ -339,7 +339,17 @@ fn changing_only_the_basis_requires_bound_consent_even_at_zero_offset() {
     use cyberspine_resident::FixedOffset;
     let (mut host, _) = running(None);
     let local = host.settings().clone();
-    let legacy = change(&host, "schema_version=2", "schema_version=1");
+    let legacy = host
+        .settings()
+        .import(
+            &host
+                .settings()
+                .export()
+                .replace("schema_version=3", "schema_version=1")
+                .replace("unlock_suggestion=false\n", ""),
+            Consent::Explicit,
+        )
+        .unwrap();
     assert!(host.apply_settings(at(0), legacy.clone(), None).is_err());
     let proof = host.simulate_review(at(0), &legacy);
     // A mismatched witness cannot veto an unchanged snapshot.

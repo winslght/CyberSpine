@@ -265,6 +265,43 @@ pub(super) unsafe fn settings_output<T: Serialize>(
     .unwrap_or(-3)
 }
 
+#[derive(Serialize)]
+struct SuggestionReply {
+    version: u32,
+    status: Option<cyberspine_ipc::SuggestionStatus>,
+}
+
+/// Read or change workspace suggestions using a bounded UTF-8 JSON command.
+/// The output follows the contract of `settings_output`.
+///
+/// # Safety
+/// The caller supplies readable input and writable output buffers of the
+/// declared lengths. The buffers must remain valid and must not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_workspace_suggestions_v1(
+    input: *const u8,
+    length: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    unsafe {
+        settings_output(output, capacity, || {
+            if input.is_null() || !(1..=MAX_REQUEST).contains(&length) {
+                return Err(-1);
+            }
+            let bytes = std::slice::from_raw_parts(input, length as usize);
+            let command = serde_json::from_slice(bytes).map_err(|_| -1)?;
+            let image = resident_image().map_err(|_| -2)?;
+            let status = ui_client(image).and_then(|client| {
+                client
+                    .with_frame_timeout(Duration::from_secs(1))
+                    .workspace_suggestions(command)
+            });
+            Ok(SuggestionReply { version: 1, status })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -337,6 +374,16 @@ mod tests {
             );
             assert_eq!(
                 cyberspine_control_v1(std::ptr::null(), 1, output.as_mut_ptr(), MIN_OUTPUT),
+                -1
+            );
+            let invalid_suggestion = br#"{"enable":{"generation":0}}"#;
+            assert_eq!(
+                cyberspine_workspace_suggestions_v1(
+                    invalid_suggestion.as_ptr(),
+                    invalid_suggestion.len() as u32,
+                    output.as_mut_ptr(),
+                    MIN_OUTPUT,
+                ),
                 -1
             );
             assert_eq!(

@@ -812,7 +812,7 @@ fn screen_status_frames_require_the_ui_role_and_token() {
 }
 
 #[test]
-fn control_frames_require_the_authenticated_ui_role_and_bounded_schema() {
+fn control_and_suggestion_frames_require_the_authenticated_ui_role_and_bounded_schema() {
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]
@@ -827,6 +827,21 @@ fn control_frames_require_the_authenticated_ui_role_and_bounded_schema() {
             self.0.fetch_add(1, Ordering::Relaxed);
             ControlReply::Completed
         }
+
+        fn workspace_suggestions(&self, command: SuggestionCommand) -> Option<SuggestionStatus> {
+            let SuggestionCommand::Disable(revision) = command else {
+                panic!("expected the exact settings command");
+            };
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(SuggestionStatus {
+                enabled: false,
+                can_enable: true,
+                can_disable: false,
+                revision,
+                confirmation: None,
+                notice: None,
+            })
+        }
     }
 
     let (server, _) = concurrent_server();
@@ -836,53 +851,64 @@ fn control_frames_require_the_authenticated_ui_role_and_bounded_schema() {
     let provider = agent.provider();
     let revision = ControlRevision::new_instance().unwrap();
     let (events, replies) = mpsc::channel();
-    for (role, token, session, extra, allowed) in [
-        (Role::Mcp, [1u8; 32], 7, false, false),
-        (Role::Ui, [1; 32], 7, false, false),
-        (Role::Ui, [2; 32], 9, false, false),
-        (Role::Ui, [2; 32], 7, true, false),
-        (Role::Ui, [2; 32], 7, false, true),
-    ] {
-        let mut body = serde_json::json!({
-            "version": VERSION, "token": token, "method": "pause_full", "revision": revision
-        });
-        if extra {
-            body["payload"] = serde_json::json!("synthetic canary");
-        }
-        let mut frame = Vec::new();
-        write_frame(&mut frame, &body, MAX_REQUEST).unwrap();
-        let peer = PeerIdentity {
-            boundary: admission::Boundary::NamedPipe { server_session: 7 },
-            facts: admission::Facts {
-                pid: Some(42),
-                session_id: Some(session),
-                pipe_session_id: Some(7),
-                ..Default::default()
-            },
-        };
-        server
-            .handle(
-                role,
-                Connection::with_input(Some(frame), &events),
-                peer,
-                Reads::Agent(&provider),
-                FRAME_TIMEOUT,
-                Instant::now,
-            )
-            .unwrap();
-        let reply = replies.recv().unwrap();
-        if allowed {
-            assert!(matches!(
-                connection_reply(reply),
-                View::ControlReply(ControlReply::Completed)
-            ));
-        } else {
-            assert!(matches!(reply, ConnectionEvent::Closed(bytes) if bytes.is_empty()));
+    for suggestions in [false, true] {
+        for (role, token, session, extra, allowed) in [
+            (Role::Mcp, [1u8; 32], 7, false, false),
+            (Role::Ui, [1; 32], 7, false, false),
+            (Role::Ui, [2; 32], 9, false, false),
+            (Role::Ui, [2; 32], 7, true, false),
+            (Role::Ui, [2; 32], 7, false, true),
+        ] {
+            let mut body = serde_json::json!({
+                "version": VERSION, "token": token, "method": "pause_full", "revision": revision
+            });
+            if suggestions {
+                body = serde_json::json!({
+                    "version": VERSION, "token": token, "workspace_suggestions": {"disable": revision}
+                });
+            }
+            if extra {
+                body["payload"] = serde_json::json!("synthetic canary");
+            }
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &body, MAX_REQUEST).unwrap();
+            let peer = PeerIdentity {
+                boundary: admission::Boundary::NamedPipe { server_session: 7 },
+                facts: admission::Facts {
+                    pid: Some(42),
+                    session_id: Some(session),
+                    pipe_session_id: Some(7),
+                    ..Default::default()
+                },
+            };
+            server
+                .handle(
+                    role,
+                    Connection::with_input(Some(frame), &events),
+                    peer,
+                    Reads::Agent(&provider),
+                    FRAME_TIMEOUT,
+                    Instant::now,
+                )
+                .unwrap();
+            let reply = replies.recv().unwrap();
+            if allowed && suggestions {
+                assert!(matches!(connection_reply(reply),
+                    View::WorkspaceSuggestions(status) if !status.enabled && status.revision == revision
+                ));
+            } else if allowed {
+                assert!(matches!(
+                    connection_reply(reply),
+                    View::ControlReply(ControlReply::Completed)
+                ));
+            } else {
+                assert!(matches!(reply, ConnectionEvent::Closed(bytes) if bytes.is_empty()));
+            }
         }
     }
-    assert_eq!(handler.0.load(Ordering::Relaxed), 1);
+    assert_eq!(handler.0.load(Ordering::Relaxed), 2);
     assert_eq!(
         server.audit.lock().unwrap().verify_audit_chain().unwrap(),
-        6
+        11
     );
 }

@@ -95,6 +95,12 @@ pub struct ControlRequest {
 pub trait ControlHandler: Send + Sync {
     fn status(&self) -> Option<ControlStatus>;
     fn set_target(&self, request: ControlRequest) -> ControlReply;
+    fn workspace_suggestions(
+        &self,
+        _command: super::SuggestionCommand,
+    ) -> Option<super::SuggestionStatus> {
+        None
+    }
 }
 
 #[derive(Serialize, Deserialize)]
