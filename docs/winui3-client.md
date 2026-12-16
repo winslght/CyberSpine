@@ -7,11 +7,31 @@ WinUI 3 客户端从 Rust 后台读取活动、判断和工作区建议。双击
 - **判断**显示应用切换判断与本机规则，标明当时的观察、判断过程和已有建议。
 - **待确认**显示建议打开的工作区、原因和到期时间。批准打开只对当前这条建议生效，忽略和拒绝会关闭建议。最近打开记录显示后台保存的结果。
 
-## 构建与启动
+## 打包与双击启动
 
-需要 Windows x64、PowerShell 7、现有项目的 Rust MSVC 工具链，以及 .NET 10 SDK x64。用 .NET SDK 10.0.405 和 Windows SDK 10.0.26100 验证。运行需要 .NET 10 x64 运行时和 Windows App Runtime 2.7.2 x64。项目锁定微软的 WinUI 和 Runtime 组件，不依赖 Visual Studio IDE。
+在干净的 Git 工作区里打开 Windows x64 上的 PowerShell 7，使用 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、MSVC C++ 构建工具、Windows SDK 10.0.26100 和 .NET 10 SDK x64。从仓库根目录执行以下命令。
 
-从仓库根目录构建 WinUI、Rust 桥接、托盘和后台。重新构建前先退出正在使用输出目录的 CyberSpine 进程。
+```powershell
+./tools/Package-CyberSpine.ps1
+```
+
+成品位于仓库同级的 `Builds/CyberSpinePackages`。文件名是北京时间的 `CyberSpine-yyyyMMdd-HHmm.zip`。同一分钟成功重建会替换该分钟的包，发布后按文件名保留最新三个成品包。
+
+将整个 ZIP 解压到本机磁盘的新目录，双击根目录的 `CyberSpine.exe`。根目录还包含记录完整提交号和北京时间的 `VERSION.txt`，以及完整的 `runtime` 目录。入口打开 `runtime/CyberSpine.exe`，WinUI 保持与 Rust 后台、托盘、桥接、DLL 和 XAML 资源同目录，并在冷启动前照常核对后台和托盘的构建指纹。
+
+交付包采用 .NET 和 Windows App SDK 自包含发布。微软仍列出 Visual C++ x64 Redistributable 作为未打包应用的要求。首次发给其他机器前，应在干净的 Windows x64 会话里验证双击，记录 Visual C++ 运行库状态。微软文档列出各类部署的依赖。 [Windows App SDK 部署说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/deployment-architecture)
+
+从仓库根目录对已解压的目录独立核验。任一必需文件、根目录、PE 子系统、版本格式、PDB 或文件指纹检查失败，脚本以非零退出。
+
+```powershell
+./tools/Package-CyberSpine.ps1 -VerifyDirectory 'C:\Builds\CyberSpine 解压目录'
+```
+
+原 Gate 1 打包入口已由此脚本取代。[Gate 2](../tools/gate2-acceptance/README.md) 保留为 GPUI 历史试验和日志核对说明。
+
+## 开发构建
+
+开发构建使用共享的 .NET 10 x64 运行时和 Windows App Runtime 2.7.2 x64。重新构建前先退出正在使用输出目录的 CyberSpine 进程。
 
 ```powershell
 ./clients/CyberSpine.WinUI/build.ps1
@@ -63,13 +83,13 @@ Rust 桥接 DLL 复用现有的 UI 令牌发现、管道角色、认证和用户
 
 桥接返回有限大小的版本化 UTF-8 展示数据，并通过现有界面角色提交单条建议的决定。普通建议的路径和批准凭证留在后台，后台核对建议、执行并保存结果。C# 在工作线程调用它，连接正常时每五秒刷新。断连退避到最长三十秒并清空旧的展示数据。当前应用及持续时间只使用后台已观测的读数，历史沿用 GPUI 的活动回退条件。关闭 WinUI 窗口会结束客户端进程，采集仍由 Rust 后台负责。
 
-原生 XAML 控件使用微软 Windows App SDK。NuGet 依赖由微软维护，二进制许可见各包的 `license.txt`。用共享的 Windows App Runtime 代替随客户端复制整个运行时，以减小工作目录。WinUI NuGet 包会传递提供 WebView2 组件，客户端的页面全部使用 XAML，运行验证中没有加载 WebView2Loader。
+原生 XAML 控件使用微软 Windows App SDK。NuGet 依赖由微软维护，二进制许可见各包的 `license.txt`。WinUI NuGet 包会传递提供 WebView2 组件，客户端的页面全部使用 XAML，既有运行验证中没有加载 WebView2Loader。
 
 ## Windows 验收
 
 用同一版本的后台依次运行 WinUI 和 GPUI。记录 Windows 版本、缩放、主题和电源模式。
 
-1. 退出托盘后从资源管理器双击 `CyberSpine.exe`。确认没有控制台黑框、窗口出现、托盘和 `CyberSpineResident.exe` 自动启动，窗口自动连上后台。切换应用并锁屏、解锁，核对当前前台、今日用时、近期时段，以及空白和未知状态。
+1. 退出旧托盘和后台，从资源管理器双击新解压目录根部的 `CyberSpine.exe`。确认没有控制台黑框、窗口出现、托盘和 `CyberSpineResident.exe` 自动启动，窗口自动连上后台。切换应用并锁屏、解锁，核对当前前台、今日用时、近期时段，以及空白和未知状态。
 2. 用「退出托盘」停止双击拉起的后台，确认 WinUI 清除旧数据。关窗再双击，确认重新开始连接。旧命令行路径另验一次。
 3. 记录从启动到首屏的时间、滚动和切换页面时的响应、前端内存和后台空闲资源用量。
    检查混合 DPI、浅色和深色模式、键盘及屏幕阅读器。

@@ -2,7 +2,8 @@
 param(
     [string] $ResidentImage,
     [string] $DotNet = 'dotnet',
-    [switch] $Launch
+    [switch] $Launch,
+    [string] $PublishDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,18 @@ $output = Join-Path $builds 'WinUI3'
 $rustBuild = Join-Path $builds 'Cache/WinUI3Rust'
 $dotnetArtifacts = Join-Path $builds 'Cache/DotNet'
 $residentName = 'CyberSpineResident.exe'
+$publish = $PSBoundParameters.ContainsKey('PublishDirectory')
+if ($publish) {
+    if ($Launch -or $PSBoundParameters.ContainsKey('ResidentImage')) {
+        throw 'PublishDirectory cannot be used with Launch or ResidentImage.'
+    }
+    $output = (Get-Item -LiteralPath $PublishDirectory).FullName
+    if (-not (Test-Path -LiteralPath $output -PathType Container) -or
+        (Get-ChildItem -LiteralPath $output -Force)) {
+        throw 'PublishDirectory must be an existing, empty directory.'
+    }
+    $dotnetArtifacts = Join-Path $builds 'Cache/DotNetPackage'
+}
 
 $configuredResident = $null
 if ($PSBoundParameters.ContainsKey('ResidentImage')) {
@@ -44,11 +57,26 @@ try {
             ForEach-Object { Remove-Item -LiteralPath $_.FullName }
     }
 
-    & $DotNet build $project -c Release -p:Platform=x64 -p:RestoreLockedMode=true "-p:ResidentSha256=$residentHash" "-p:TraySha256=$trayHash" --artifacts-path $dotnetArtifacts -o $output
-    if ($LASTEXITCODE) { throw 'WinUI build failed.' }
+    $dotnetArguments = @(
+        $project, '-c', 'Release', '-p:Platform=x64', '-p:RestoreLockedMode=true',
+        "-p:ResidentSha256=$residentHash", "-p:TraySha256=$trayHash",
+        '--artifacts-path', $dotnetArtifacts, '-o', $output
+    )
+    if ($publish) {
+        & $DotNet publish @dotnetArguments -p:CyberSpinePackage=true
+    } else {
+        & $DotNet build @dotnetArguments
+    }
+    if ($LASTEXITCODE) { throw 'WinUI build or publish failed.' }
 
     $bridgeDll = Join-Path $rustOutput 'cyberspine_ui_bridge.dll'
     Copy-Item -LiteralPath $bridgeDll, $resident, $tray -Destination $output
+    if ($publish -and (
+        (Get-FileHash -LiteralPath (Join-Path $output $residentName) -Algorithm SHA256).Hash -cne $residentHash -or
+        (Get-FileHash -LiteralPath (Join-Path $output 'cyberspine-tray.exe') -Algorithm SHA256).Hash -cne $trayHash
+    )) {
+        throw 'Published resident or tray differs from the image paired with WinUI.'
+    }
     $legacyWinUi = @(
         'CyberSpine.WinUI.exe', 'CyberSpine.WinUI.dll', 'CyberSpine.WinUI.deps.json',
         'CyberSpine.WinUI.runtimeconfig.json', 'CyberSpine.WinUI.pdb'

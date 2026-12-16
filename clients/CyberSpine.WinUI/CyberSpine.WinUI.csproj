@@ -20,6 +20,12 @@
     <Version>$(ApplicationVersion)</Version>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(CyberSpinePackage)' == 'true'">
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
   <ItemGroup Condition="'$(ResidentSha256)' != ''">
     <AssemblyMetadata Include="ResidentSha256" Value="$(ResidentSha256)" />
     <AssemblyMetadata Include="TraySha256" Value="$(TraySha256)" />
@@ -29,4 +35,17 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="[2.7.2]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="[2.7.2]" />
   </ItemGroup>
+  <!-- WinUI 2.7.2 registers loose XBFs for build output. Include them in publish using the same target paths. -->
+  <Target Name="PublishCyberSpineXaml"
+          BeforeTargets="ComputeFilesToPublish"
+          DependsOnTargets="AddProcessedXamlFilesToCopyLocal"
+          Condition="'$(CyberSpinePackage)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="@(_ProcessedXamlFilesToCopyLocalWithTargetPath)"
+                             Condition="'%(_ProcessedXamlFilesToCopyLocalWithTargetPath.Extension)' == '.xbf' and '$(_SupportXbfAsEmbedFileResources)' != 'true'">
+        <RelativePath>%(_ProcessedXamlFilesToCopyLocalWithTargetPath.TargetPath)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
 </Project>

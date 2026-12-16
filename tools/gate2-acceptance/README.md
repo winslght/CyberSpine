@@ -1,8 +1,8 @@
-# 门槛 2 PC 验收
+# 门槛 2 GPUI 历史验收
 
-试用包内的 `cyberspine-ui-preview.exe`（GPUI）负责批准、忽略和回读回执。
-当前另行构建的 WinUI 3 客户端可以查看活动和判断，属于只读预览。
-请选择同一提交构建的试用包，记录 `VERSION.txt` 中的提交号。
+当前成品使用 [CyberSpine WinUI 打包流程](../../docs/winui3-client.md#打包与双击启动)。
+以下步骤用于复核旧版 GPUI 试验，其中 `cyberspine-ui-preview.exe` 负责批准、忽略和回读回执。
+复核时使用保留的历史试用包，记录 `VERSION.txt` 中的提交号。日志核对脚本保留在源码仓库。
 
 ## 试用确认卡
 
@@ -34,7 +34,7 @@ cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement obse
 
 ## 六步验收
 
-1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认初步判断有没有触发进一步判断、后者有没有建议打开工作区。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
+1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在源码仓库根目录用 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认初步判断有没有触发进一步判断、后者有没有建议打开工作区。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
 
    ```powershell
    .\tools\gate2-acceptance\Check-Gate2.ps1
