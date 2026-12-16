@@ -359,10 +359,15 @@ impl Running {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err(Reason::Exited),
             };
+            let sequence_valid = if self.received == 0 {
+                frame.sequence == 1
+            } else {
+                frame.sequence > self.received
+            };
             if frame.protocol != VERSION
                 || frame.plugin_id != self.id
                 || frame.generation != self.generation
-                || frame.sequence <= self.received
+                || !sequence_valid
                 || frame.unix_ms < 0
             {
                 return Err(Reason::Protocol);

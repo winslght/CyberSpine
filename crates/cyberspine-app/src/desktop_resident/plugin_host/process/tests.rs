@@ -1,10 +1,12 @@
 use super::*;
 use crate::desktop_resident::{
     Clock, Host, PollSelection, Session,
-    plugins::{ForegroundInput, ForegroundSource},
+    plugin_host::PluginHost,
+    plugins::{APP_WINDOW, FOREGROUND, ForegroundInput, ForegroundSource, Selection, WINDOW},
     tests::Scratch,
     today::{Reading as Activity, Timeline},
 };
+use cyberspine_ipc::plugins::{Command as PluginCommand, Operation};
 use cyberspine_sensing::desktop::{PollSource, PollUnavailable};
 use std::sync::{Arc, Mutex};
 
@@ -13,12 +15,16 @@ const FAKE: &str = r#"
 import json, os, subprocess, sys, time
 
 mode = sys.argv[1]
+if mode == "recover" and not os.path.exists("started"):
+    with open("started", "w"):
+        pass
+    mode = "malformed"
 if mode == "exit":
     with open("starts", "a") as out:
         out.write("start\n")
     sys.exit(3)
 child = None
-if mode == "tree":
+if mode in ("tree", "stubborn"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
@@ -35,6 +41,10 @@ for line in sys.stdin:
             continue
         if mode == "malformed":
             print("{")
+            continue
+        if mode == "partial":
+            os.write(sys.stdout.fileno(), b"{")
+            os.close(sys.stdout.fileno())
             continue
         body = {"kind": "hello", "supported_versions": [99 if mode == "incompatible" else 2]}
         priority = "control"
@@ -54,16 +64,21 @@ for line in sys.stdin:
             body = {"kind": "open", "target": "Editor.exe"}
         priority = "normal"
     elif b == "shutdown":
+        if mode == "stubborn":
+            time.sleep(120)
         sys.exit(0)
     else:
         continue
     sequence += 1
     f.update(body=body, priority=priority,
-             sequence=1 if mode == "replay" else sequence,
+             sequence=1 if mode == "replay" else sequence + (mode == "first_sequence"),
              generation=f["generation"] + (mode == "generation"))
-    if mode == "tree":
+    if mode in ("tree", "stubborn"):
         assert "PATH" not in os.environ and "HOME" not in os.environ
     print(json.dumps(f), flush=True)
+    if b == "sample" and mode == "stubborn":
+        with open("samples", "a") as out:
+            out.write("sent\n")
 "#;
 
 fn fake(dir: &Path, mode: &str) -> Entry {
@@ -73,6 +88,31 @@ fn fake(dir: &Path, mode: &str) -> Entry {
         args: vec![mode.into()],
         interpreter: Some(Interpreter::Python3),
     }
+}
+
+fn catalog_package(root: &Path, mode: &str, version: &str) -> PathBuf {
+    let source = root.join("plugin-catalog").join(ID);
+    fs::create_dir_all(&source).unwrap();
+    let entry = fake(&source, mode);
+    let manifest = serde_json::json!({
+        "protocol": 2, "id": ID, "name": "应用及窗口感知", "description": "读取前台应用",
+        "version": version, "icon": "apps", "category": "perception", "entry": entry,
+        "permissions": { "foreground_app": true, "window_title": false, "network": false }
+    });
+    fs::write(
+        source.join("plugin.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    source
+}
+
+fn change(host: &mut PluginHost, id: &str, operation: Operation) {
+    host.change(PluginCommand {
+        id: id.into(),
+        operation,
+    })
+    .unwrap();
 }
 
 fn until<T>(seconds: u64, mut check: impl FnMut() -> Option<T>) -> T {
@@ -96,7 +136,9 @@ fn process_protocol_rejects_invalid_frames_and_incompatible_versions() {
     for mode in [
         "oversize",
         "malformed",
+        "partial",
         "replay",
+        "first_sequence",
         "generation",
         "path",
         "action",
@@ -113,6 +155,25 @@ fn process_protocol_rejects_invalid_frames_and_incompatible_versions() {
         };
         assert_eq!(error.notice(), expected.notice(), "{mode}");
     }
+}
+
+#[test]
+fn process_protocol_recovers_after_rejecting_a_bad_frame() {
+    let scratch = Scratch::new();
+    catalog_package(&scratch.0, "recover", "0.0.1.20");
+    let adapters = Selection::for_platform(false, false, false).registered();
+    let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
+    change(&mut host, APP_WINDOW, Operation::Install);
+    change(&mut host, APP_WINDOW, Operation::Enable);
+    until(4, || {
+        assert_eq!(host.tick_process(1000, true, None), None);
+        matches!(host.process.notice, Some(Reason::Protocol)).then_some(())
+    });
+    assert!(host.process.running.is_none());
+    let rejected_generation = host.slots[FOREGROUND].generation;
+    let app = until(4, || host.tick_process(1000, true, None));
+    assert_eq!(app, "Editor.exe");
+    assert_eq!(host.slots[FOREGROUND].generation, rejected_generation + 1);
 }
 
 #[test]
@@ -219,6 +280,11 @@ fn process_protocol_foreground_reaches_existing_activity_history() {
     };
     let timeline = Timeline::open(&scratch.0, at(0)).unwrap();
     let input = Arc::new(Mutex::new(ForegroundInput::Process(None)));
+    catalog_package(&scratch.0, "events", "0.0.1.20");
+    let adapters = Selection::for_platform(false, false, false).registered();
+    let mut plugins = PluginHost::open(&scratch.0, &adapters).unwrap();
+    change(&mut plugins, APP_WINDOW, Operation::Install);
+    change(&mut plugins, APP_WINDOW, Operation::Enable);
     let mut host = Host::start_with_desktop(
         at(0),
         vec![],
@@ -232,15 +298,13 @@ fn process_protocol_foreground_reaches_existing_activity_history() {
         },
     )
     .unwrap();
-    let mut child = running(&scratch.0, &fake(&scratch.0, "events"));
     let revision = cyberspine_ipc::ControlRevision::new_instance().unwrap();
     for sample in 0..9 {
         let tick = sample * 1000;
-        let app = until(3, || {
-            match child.tick(at(tick).unix_ms, true, false).unwrap() {
-                Reading::App(app) => Some(app),
-                _ => None,
-            }
+        let app = until(4, || {
+            let selected = Selection::for_collection(&plugins, at(tick).unix_ms);
+            let collect = selected.desktop_poll(false).foreground;
+            plugins.tick_process(at(tick).unix_ms, collect, Some((revision, 0)))
         });
         *input.lock().unwrap() = ForegroundInput::Process(Some(app.clone()));
         host.poll_with_session(at(tick), tick, Session::Unlocked)
@@ -258,6 +322,56 @@ fn process_protocol_foreground_reaches_existing_activity_history() {
         })
         .unwrap();
     assert_eq!(segment, ("Editor.exe".into(), 7000));
+}
+
+#[test]
+fn process_protocol_revocation_kills_tree_and_drops_queued_event() {
+    let scratch = Scratch::new();
+    let version = "0.0.1.20";
+    catalog_package(&scratch.0, "stubborn", version);
+    let installed = scratch
+        .0
+        .join("plugin-installed")
+        .join(format!("{ID}-{version}"));
+    let adapters = Selection::for_platform(false, false, false).registered();
+    let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
+    change(&mut host, APP_WINDOW, Operation::Install);
+    let manifest = installed.join("plugin.json");
+    for id in [Some(FOREGROUND), Some(WINDOW), Some(APP_WINDOW), None] {
+        change(&mut host, APP_WINDOW, Operation::Enable);
+        let pids = until(4, || {
+            assert_eq!(host.tick_process(1000, false, None), None);
+            let pids = fs::read_to_string(installed.join("pids")).ok()?;
+            (pids.split_whitespace().count() == 2 && host.process.ready()).then_some(pids)
+        });
+        assert!(pids.split_whitespace().all(alive));
+
+        // Leave a real response unread in the pipe before switching off.
+        assert_eq!(host.tick_process(1000, true, None), None);
+        until(3, || fs::read_to_string(installed.join("samples")).ok());
+        if let Some(id) = id {
+            change(&mut host, id, Operation::Disable);
+        } else {
+            fs::write(&manifest, b"{}").unwrap();
+            assert!(!host.uses_process());
+            assert_eq!(host.tick_process(1000, true, None), None);
+        }
+        assert!(host.process.running.is_none());
+        until(3, || {
+            pids.split_whitespace().all(|pid| !alive(pid)).then_some(())
+        });
+        for _ in 0..4 {
+            assert_eq!(host.tick_process(1000, true, None), None);
+            assert!(host.process.running.is_none());
+        }
+        assert!(
+            !Selection::for_collection(&host, 1000)
+                .desktop_poll(false)
+                .foreground
+        );
+        fs::remove_file(installed.join("pids")).unwrap();
+        fs::remove_file(installed.join("samples")).unwrap();
+    }
 }
 
 #[test]
@@ -295,32 +409,13 @@ fn process_protocol_watchdog_on_resident_kill() {
 
 #[test]
 fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
-    use crate::desktop_resident::{
-        plugin_host::PluginHost,
-        plugins::{APP_WINDOW, FOREGROUND, Selection, WINDOW},
-    };
-    use cyberspine_ipc::plugins::{Command, Operation::*};
+    use Operation::*;
 
     let scratch = Scratch::new();
-    let source = scratch.0.join("plugin-catalog").join(ID);
-    fs::create_dir_all(&source).unwrap();
-    let entry = fake(&source, "tree");
-    let write_manifest =
-        |version| {
-            fs::write(source.join("plugin.json"), serde_json::to_vec(&serde_json::json!({
-            "protocol": 2, "id": ID, "name": "应用及窗口感知", "description": "读取前台应用",
-            "version": version, "icon": "apps", "category": "perception", "entry": entry,
-            "permissions": { "foreground_app": true, "window_title": false, "network": false }
-        })).unwrap()).unwrap();
-        };
-    write_manifest("0.0.1.20");
+    let source = catalog_package(&scratch.0, "tree", "0.0.1.20");
     let adapters = Selection::for_platform(true, true, false).registered();
     let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
-    host.change(Command {
-        id: FOREGROUND.into(),
-        operation: Upgrade,
-    })
-    .unwrap();
+    change(&mut host, FOREGROUND, Upgrade);
     drop(host);
     let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
     // A saved window switch that was dormant under v2 stays dormant until
@@ -331,11 +426,7 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
             .enabled
             .is_empty()
     );
-    host.change(Command {
-        id: FOREGROUND.into(),
-        operation: Enable,
-    })
-    .unwrap();
+    change(&mut host, FOREGROUND, Enable);
     // A legacy one-member enable cannot start the process or window polling.
     assert_eq!(host.tick_process(1000, true, None), None);
     assert!(!host.process.ready());
@@ -346,13 +437,6 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
     assert!(!cyberspine_ipc::today::PluginState::enabled(
         selected.window
     ));
-    let change = |host: &mut PluginHost, operation| {
-        host.change(Command {
-            id: APP_WINDOW.into(),
-            operation,
-        })
-        .unwrap()
-    };
     // The catalog can change independently from the installed copy.
     fs::write(source.join("fake.py"), "raise SystemExit(1)\n").unwrap();
     let launch = |host: &mut PluginHost, version| {
@@ -361,7 +445,7 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
             .join("plugin-installed")
             .join(format!("{ID}-{version}"))
             .join("pids");
-        change(host, Enable);
+        change(host, APP_WINDOW, Enable);
         let app = until(4, || host.tick_process(1000, true, None));
         assert_eq!(app, "Editor.exe");
         let selected = Selection::for_host(host, 1000);
@@ -380,7 +464,7 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
     };
 
     let pids = launch(&mut host, "0.0.1.20");
-    change(&mut host, Disable);
+    change(&mut host, APP_WINDOW, Disable);
     let selected = Selection::for_host(&host, 1000);
     assert!(
         host.store_inventory(|id| selected.state(id))
@@ -389,11 +473,10 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
     );
     check_stopped(pids);
     let pids = launch(&mut host, "0.0.1.20");
-    fake(&source, "tree");
-    write_manifest("0.0.1.21");
-    change(&mut host, Upgrade);
+    catalog_package(&scratch.0, "tree", "0.0.1.21");
+    change(&mut host, APP_WINDOW, Upgrade);
     check_stopped(pids);
     let pids = launch(&mut host, "0.0.1.21");
-    change(&mut host, Uninstall);
+    change(&mut host, APP_WINDOW, Uninstall);
     check_stopped(pids);
 }

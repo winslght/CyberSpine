@@ -1359,21 +1359,24 @@ where
                                 Session::Unknown
                             };
                             process_ticked = true;
-                            let input = match plugin_host
-                                .as_mut()
-                                .filter(|host| host.uses_process())
-                            {
-                                Some(plugins) => {
-                                    plugins::ForegroundInput::process(plugins.tick_process(
-                                        now.unix_ms,
-                                        session == Session::Unlocked
-                                            && foreground_enabled
-                                            && window_enabled
-                                            && host.policy().may_collect(SourceId::ForegroundApp),
-                                        Some((gate.sensing_revision, session_generation)),
-                                    ))
+                            let input = if let Some(plugins) = &mut plugin_host {
+                                // Validate and stop even if the process package has disappeared.
+                                let uses_process = plugins.uses_process();
+                                let app = plugins.tick_process(
+                                    now.unix_ms,
+                                    session == Session::Unlocked
+                                        && foreground_enabled
+                                        && window_enabled
+                                        && host.policy().may_collect(SourceId::ForegroundApp),
+                                    Some((gate.sensing_revision, session_generation)),
+                                );
+                                if uses_process {
+                                    plugins::ForegroundInput::process(app)
+                                } else {
+                                    plugins::ForegroundInput::Native
                                 }
-                                None => plugins::ForegroundInput::Native,
+                            } else {
+                                plugins::ForegroundInput::Native
                             };
                             if session != Session::Unlocked
                                 && let Some(settings) = gate.suggestions.as_mut()

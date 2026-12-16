@@ -326,8 +326,13 @@ impl PluginHost {
                 None
             }
             Operation::Enable | Operation::Disable => {
-                let mut next = installed.cloned().ok_or(Failure::NotInstalled)?;
                 let enabled = operation == Operation::Enable;
+                let current = if enabled {
+                    installed
+                } else {
+                    slot.installed.as_ref()
+                };
+                let mut next = current.cloned().ok_or(Failure::NotInstalled)?;
                 if next.enabled == enabled {
                     return Ok(None);
                 }
@@ -413,10 +418,13 @@ impl PluginHost {
                     next.stopped = None;
                     Some(self.next_change(id, Some(next), installed.is_none(), false)?)
                 }
-                (Operation::Uninstall, _) if slot.installed.is_none() => None,
-                (Operation::Disable | Operation::Upgrade, None) | (Operation::Install, Some(_)) => {
+                (Operation::Disable | Operation::Uninstall | Operation::Upgrade, _)
+                    if slot.installed.is_none() =>
+                {
                     None
                 }
+                (Operation::Install, Some(_)) => None,
+                (Operation::Upgrade, None) => self.plan(id, Operation::Disable)?,
                 (Operation::Upgrade, Some(_)) => match self.plan(id, Operation::Upgrade) {
                     Ok(change) => {
                         upgrading = true;
@@ -441,7 +449,12 @@ impl PluginHost {
         if changes.is_empty() {
             return Ok(());
         }
-        if changes.iter().any(|change| change.id == FOREGROUND) {
+        if changes
+            .iter()
+            .any(|change| matches!(change.id, FOREGROUND | WINDOW))
+        {
+            // Both switches gate the same process. Drop its queued events and
+            // release open package files before moving directories or replying.
             self.stop_process(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
         }
         let mut staged = Vec::new();
@@ -558,7 +571,9 @@ impl PluginHost {
         collect: bool,
         revision: Option<(cyberspine_ipc::ControlRevision, u64)>,
     ) -> Option<String> {
-        if self.state(WINDOW) != PluginState::InstalledEnabled {
+        if self.state(FOREGROUND) != PluginState::InstalledEnabled
+            || self.state(WINDOW) != PluginState::InstalledEnabled
+        {
             self.stop_process(wall);
             return None;
         }
@@ -566,15 +581,11 @@ impl PluginHost {
             self.process.invalidate_sample();
             self.process_revision = revision;
         }
-        let Some(installed) = self.installed(FOREGROUND).filter(|item| item.enabled) else {
-            self.stop_process(wall);
-            return None;
-        };
-        installed.manifest.entry.as_ref()?;
-        let root = package_path(&self.packages, &installed.manifest);
+        // state() above validates the installed directories and both switches.
         let slot = self.slots.get_mut(FOREGROUND).expect("foreground slot");
         let installed = slot.installed.as_ref().expect("installed");
-        let entry = installed.manifest.entry.as_ref().expect("process entry");
+        let entry = installed.manifest.entry.as_ref()?;
+        let root = package_path(&self.packages, &installed.manifest);
         let result = self.process.tick(
             &root,
             entry,
@@ -1212,6 +1223,19 @@ mod tests {
         assert!(!PluginState::enabled(
             Selection::for_collection(&host, 1000).foreground
         ));
+        change(&mut host, APP_WINDOW, Operation::Disable).unwrap();
+        let restored = installed_path(root, FOREGROUND, 5).join("plugin.json");
+        fs::copy(
+            root.join("plugin-catalog")
+                .join(FOREGROUND)
+                .join("plugin.json"),
+            &restored,
+        )
+        .unwrap();
+        for id in [FOREGROUND, WINDOW] {
+            assert_eq!(host.state(id), PluginState::InstalledDisabled);
+        }
+        fs::write(restored, "{}").unwrap();
         change(&mut host, APP_WINDOW, Operation::Install).unwrap();
         assert_eq!(host.state(FOREGROUND), PluginState::InstalledDisabled);
     }
