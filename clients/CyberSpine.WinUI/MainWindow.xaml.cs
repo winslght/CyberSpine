@@ -298,7 +298,12 @@ public sealed partial class MainWindow : Window
             updatingBackend = false;
         }
 
-        var destination = Destination(state.ActiveBackend);
+        var destination = (state.ActiveBackend, state.DeepseekKeyStatus) switch
+        {
+            ("deepseek", "stored") => "发往 DeepSeek 云端（密钥来自 Windows 凭据管理器）",
+            ("deepseek", "environment") => "发往 DeepSeek 云端（密钥来自环境变量）",
+            _ => Destination(state.ActiveBackend),
+        };
         if (DialogueBackendInfo.Text != destination)
             DialoguePreview.IsExpanded = false;
         DialogueBackendInfo.Text = destination;

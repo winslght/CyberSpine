@@ -42,6 +42,13 @@ fn write_error(code: u32) -> StoreError {
     }
 }
 
+fn read_size(len: usize) -> Result<(), StoreError> {
+    if len == 0 {
+        return Err(StoreError::Missing);
+    }
+    checked_size(len).map(|_| ())
+}
+
 pub(super) fn put(handle: Handle, value: Secret) -> Result<(), StoreError> {
     let size = checked_size(value.expose().len())?;
     let mut name = target(handle);
@@ -96,7 +103,7 @@ pub(super) fn get(handle: Handle) -> Result<Secret, StoreError> {
     // SAFETY: success returned a non-null credential owned by buffer.
     let entry = unsafe { buffer.0.as_ref() };
     let len = entry.CredentialBlobSize as usize;
-    checked_size(len)?;
+    read_size(len)?;
     if entry.CredentialBlob.is_null() {
         return Err(StoreError::Unavailable);
     }
@@ -131,6 +138,16 @@ mod tests {
         );
         assert_eq!(lookup_error(u32::MAX), StoreError::Unavailable);
         assert_eq!(write_error(u32::MAX), StoreError::Unavailable);
+    }
+
+    #[test]
+    fn empty_credential_blob_means_no_saved_secret() {
+        assert_eq!(read_size(0), Err(StoreError::Missing));
+        assert_eq!(read_size(1), Ok(()));
+        assert_eq!(
+            read_size(MAX_SECRET_BYTES + 1),
+            Err(StoreError::InvalidSize)
+        );
     }
 }
 

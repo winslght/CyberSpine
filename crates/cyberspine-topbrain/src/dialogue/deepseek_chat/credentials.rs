@@ -3,6 +3,9 @@ use cyberspine_secrets::{Handle, ProviderIdentity, Secret, SecretStore, StoreErr
 use cyberspine_secrets_win::CredentialManager;
 use std::{env, ffi::OsString};
 
+#[cfg(windows)]
+mod windows_environment;
+
 // Stable identity for the built-in DeepSeek route at api.deepseek.com and
 // the single user-selected account. Slot 1 is reserved for its dialogue key.
 fn handle() -> Handle {
@@ -54,7 +57,14 @@ pub fn clear_key() -> Result<(), StoreError> {
 }
 
 pub(super) fn resolve() -> Result<(KeyStatus, Secret), KeyStatus> {
-    resolve_from(&CredentialManager, || env::var_os(API_KEY_ENV))
+    resolve_from(&CredentialManager, || {
+        environment_key(env::var_os(API_KEY_ENV), || {
+            #[cfg(windows)]
+            return windows_environment::read();
+            #[cfg(not(windows))]
+            Ok(None)
+        })
+    })
 }
 
 fn valid(bytes: &[u8]) -> bool {
@@ -77,7 +87,7 @@ fn clear(store: &mut impl SecretStore) -> Result<(), StoreError> {
 
 fn resolve_from(
     store: &impl SecretStore,
-    environment: impl FnOnce() -> Option<OsString>,
+    environment: impl FnOnce() -> Result<Option<Secret>, KeyStatus>,
 ) -> Result<(KeyStatus, Secret), KeyStatus> {
     match store.get(handle()) {
         Ok(key) if valid(key.expose()) => return Ok((KeyStatus::Stored, key)),
@@ -85,15 +95,23 @@ fn resolve_from(
         Err(StoreError::Missing | StoreError::Unsupported) => {}
         Err(_) => return Err(KeyStatus::Unavailable),
     }
-    let value = environment()
-        .filter(|value| !value.is_empty())
-        .ok_or(KeyStatus::Missing)?;
-    let key = Secret::new(value.into_encoded_bytes().into_boxed_slice())
-        .map_err(|_| KeyStatus::InvalidEnvironment)?;
+    let key = environment()?.ok_or(KeyStatus::Missing)?;
     if !valid(key.expose()) {
         return Err(KeyStatus::InvalidEnvironment);
     }
     Ok((KeyStatus::Environment, key))
+}
+
+fn environment_key(
+    process: Option<OsString>,
+    persisted: impl FnOnce() -> Result<Option<Secret>, KeyStatus>,
+) -> Result<Option<Secret>, KeyStatus> {
+    match process.filter(|value| !value.is_empty()) {
+        Some(value) => Secret::new(value.into_encoded_bytes().into_boxed_slice())
+            .map(Some)
+            .map_err(|_| KeyStatus::InvalidEnvironment),
+        None => persisted(),
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +149,7 @@ mod tests {
     #[test]
     fn current_store_wins_and_changes_apply_on_the_next_read() {
         let mut store = TestStore::default();
-        let environment = || Some("fixture.env".into());
+        let environment = || environment_key(Some("fixture.env".into()), || unreachable!());
         assert_eq!(
             resolve_from(&store, environment).unwrap().0,
             KeyStatus::Environment
@@ -153,9 +171,27 @@ mod tests {
             KeyStatus::Environment
         );
         assert_eq!(
-            resolve_from(&store, || None).unwrap_err(),
+            resolve_from(&store, || Ok(None)).unwrap_err(),
             KeyStatus::Missing
         );
+    }
+
+    #[test]
+    fn persisted_environment_is_used_when_the_process_did_not_inherit_it() {
+        let store = TestStore::default();
+        for process in [None, Some(OsString::new())] {
+            let (source, key) = resolve_from(&store, || {
+                environment_key(process, || {
+                    Ok(Some(
+                        Secret::new(b"fixture.persisted".as_slice().into()).unwrap(),
+                    ))
+                })
+            })
+            .unwrap();
+            assert_eq!(source, KeyStatus::Environment);
+            assert_eq!(source.configuration(), Ok(()));
+            assert!(key.expose() == b"fixture.persisted");
+        }
     }
 
     #[test]
@@ -174,7 +210,10 @@ mod tests {
             KeyStatus::Unavailable
         );
         assert_eq!(
-            resolve_from(&TestStore::default(), || Some("bad fixture".into())).unwrap_err(),
+            resolve_from(&TestStore::default(), || {
+                environment_key(Some("bad fixture".into()), || unreachable!())
+            })
+            .unwrap_err(),
             KeyStatus::InvalidEnvironment
         );
     }

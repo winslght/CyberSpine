@@ -18,7 +18,7 @@ public sealed partial class SettingsPage
             "missing" => "未录入",
             "invalid_stored" => "已录入的密钥格式有误，请重新填写或清除。",
             "invalid_environment" => "环境变量里的密钥格式有误，可以在此录入新密钥。",
-            "unavailable" => "暂时无法读取 Windows 凭据管理器。",
+            "unavailable" => "暂时无法读取 DeepSeek 密钥配置。",
             _ => "暂时无法确认后台使用的密钥。",
         });
         UpdateDeepSeekKeyControls();
