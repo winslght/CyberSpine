@@ -9,7 +9,7 @@ use cyberspine_ipc::{
     },
     today::{PerceptionPlugin, PluginState},
 };
-use process::{Entry, Reading, Reason, Supervisor};
+use process::{Entry, Reading, Reason, Supervisor, Tick};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -449,9 +449,11 @@ impl PluginHost {
                 entry,
                 FOREGROUND,
                 &mut slot.generation,
-                wall,
-                collect,
-                reflex,
+                Tick {
+                    wall,
+                    collect,
+                    reflex,
+                },
             )
         } else {
             self.process.stop(wall);

@@ -35,7 +35,8 @@ public sealed partial class MainWindow
             UsageBasis(app.App, app.DurationMs, longest, "active", app.App)).ToArray());
 
         var periods = overviewActivity?.Recent ?? [];
-        SetOverviewRows(OverviewPeriods, periods.Select(item => ToActivityPeriod(item, "recorded")).ToArray());
+        SetOverviewRows(OverviewPeriods, periods.Select(item => ToActivityPeriod(
+                new HistorySegment(item.App, item.StartMs, item.DurationMs), "recorded")).ToArray());
         OverviewRecentActivity.Visibility = Show(periods.Length > 0);
 
         var cards = snapshot?.OverviewCards;

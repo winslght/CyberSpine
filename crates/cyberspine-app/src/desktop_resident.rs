@@ -3090,7 +3090,7 @@ mod tests {
             assert_eq!(feed(2_000), [terminal.clone(), notes.clone()]);
             assert_eq!(reject(3_000, notes.proposal_id), Some(DismissalReply::Ack));
             assert_eq!(reject(3_001, editor.proposal_id), Some(DismissalReply::Ack));
-            assert_eq!(feed(3_001), [terminal.clone()]);
+            assert_eq!(feed(3_001), vec![terminal.clone()]);
             assert!(opened.lock().unwrap().is_empty());
 
             let receipt = gate2_exchange_with(&host, &reviews, 4_000, |ui| {

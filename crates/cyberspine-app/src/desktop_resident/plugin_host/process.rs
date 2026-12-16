@@ -463,6 +463,12 @@ pub(super) struct Supervisor {
     reflex_reported: bool,
 }
 
+pub(super) struct Tick {
+    pub wall: i64,
+    pub collect: bool,
+    pub reflex: bool,
+}
+
 impl Supervisor {
     pub fn stop(&mut self, wall: i64) {
         if let Some(mut running) = self.running.take() {
@@ -484,10 +490,13 @@ impl Supervisor {
         entry: &Entry,
         id: &str,
         generation: &mut u64,
-        wall: i64,
-        collect: bool,
-        reflex: bool,
+        tick: Tick,
     ) -> Result<Reading, Reason> {
+        let Tick {
+            wall,
+            collect,
+            reflex,
+        } = tick;
         if self.retry.is_some_and(|until| Instant::now() < until) {
             return Ok(Reading::NoSample);
         }

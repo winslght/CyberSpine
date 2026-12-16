@@ -138,7 +138,17 @@ fn process_protocol_restarts_with_backoff_then_stops() {
     let start = Instant::now();
     let error = until(12, || {
         supervisor
-            .tick(&scratch.0, &entry, ID, &mut generation, 1000, true, false)
+            .tick(
+                &scratch.0,
+                &entry,
+                ID,
+                &mut generation,
+                Tick {
+                    wall: 1000,
+                    collect: true,
+                    reflex: false,
+                },
+            )
             .err()
     });
     assert!(matches!(error, Reason::Exited));
@@ -169,7 +179,10 @@ fn process_protocol_stop_kills_descendants_and_pause_blocks_samples() {
         (pids.split_whitespace().count() == 2).then_some(pids)
     });
     until(5, || match child.tick(1000, true, false).unwrap() {
-        Reading::App(app) => Some(assert_eq!(app, "Editor.exe")),
+        Reading::App(app) => {
+            assert_eq!(app, "Editor.exe");
+            Some(())
+        }
         _ => None,
     });
     let start = Instant::now();
