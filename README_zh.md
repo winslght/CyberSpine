@@ -97,4 +97,8 @@ cargo test --workspace
 
 涉及桌面交互的改动还需要在 Windows 真机上验证。提交时请说明触发条件、实际观察到的行为，以及还有哪些环节待验证。
 
-[产品定义](docs/product.md) · [系统架构](docs/architecture.md) · [开发路线](docs/roadmap.md) · [早期技术选型](docs/research-2026-12-12.md) · [开发约定](AGENTS.md) · [Windows 真机验证](tools/windows-validation/README.md) · [确认与回执验收](tools/gate2-acceptance/README.md) · [MIT](LICENSE)
+[产品定义](docs/product.md) · [系统架构](docs/architecture.md) · [开发路线](docs/roadmap.md) · [早期技术选型](docs/research-2026-12-12.md) · [开发约定](AGENTS.md) · [Windows 真机验证](tools/windows-validation/README.md) · [确认与回执验收](tools/gate2-acceptance/README.md) · [AGPL-3.0](LICENSE)
+
+## 许可
+
+CyberSpine 采用双许可：社区与个人使用为 AGPL-3.0，闭源商业使用需商业许可。商业授权请联系作者。

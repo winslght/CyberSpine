@@ -2,7 +2,7 @@
 
 > Historical Rust and GPUI build inventory. The current [WinUI build](winui3-client.md) and [Windows handoff](../HANDOFF.md) document the active desktop entry points.
 
-Inventory against develop b3602c5. Paths below are relative to `crates/`.
+Inventory against dev b3602c5. Paths below are relative to `crates/`.
 There were 17 Rust sites mentioning Windows, including test, negative and
 `cfg!` cases, plus four Cargo dependency tables. None used
 `target_os = "windows"`. To refresh the list from the repository root run

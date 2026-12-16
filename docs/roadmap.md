@@ -5,7 +5,7 @@ record real activity, read the reason for a decision, receive timely help,
 and check the result. Each increment starts with one sentence describing
 what the user can newly do. See the [development guide](../AGENTS.md).
 
-| Priority | User outcome | State on `develop` | Windows acceptance |
+| Priority | User outcome | State on `dev` | Windows acceptance |
 | --- | --- | --- | --- |
 | 1. Activity | See the apps just used and the time spent in each. | Rust records foreground activity. WinUI 3 reads today's totals and recent intervals. | Switch between real apps, then lock and unlock. Compare known activity with the live view and timeline. Check gaps and unknown time. |
 | 2. Reasons | Understand why CyberSpine offered help or stayed quiet. | WinUI 3 renders resident judgments and rules. A foreground judgment recording mode and an authorized DeepSeek evaluation are available for trials. | Exercise both a suggestion and a quiet outcome. Compare displayed reasons with the observed activity. |
