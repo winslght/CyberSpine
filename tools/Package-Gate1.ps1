@@ -9,7 +9,7 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $builds = Join-Path (Split-Path -Parent $root) 'Builds'
 $target = 'x86_64-pc-windows-msvc'
 $artifacts = @(
-    @{ Manifest = 'Cargo.toml'; Package = 'cyberspine-app'; Binary = 'cyberspine'; Features = @('--features', 'desktop-entry') }
+    @{ Manifest = 'Cargo.toml'; Package = 'cyberspine-app'; Binary = 'CyberSpineResident'; Features = @('--features', 'desktop-entry') }
     @{ Manifest = 'crates/cyberspine-tray/Cargo.toml'; Package = 'cyberspine-tray'; Binary = 'cyberspine-tray'; Features = @() }
     @{ Manifest = 'crates/cyberspine-ui/host/Cargo.toml'; Package = 'cyberspine-ui-preview'; Binary = 'cyberspine-ui-preview'; Features = @() }
 )

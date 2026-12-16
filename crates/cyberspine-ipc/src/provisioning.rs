@@ -92,7 +92,8 @@ mod tests {
     #[test]
     fn winui_image_defaults_to_resident_sibling_with_exact_os_spelling() {
         let root = std::env::current_dir().unwrap();
-        let expected = winui_review_image(None, || Ok(root.join("cyberspine.exe"))).unwrap();
+        let expected =
+            winui_review_image(None, || Ok(root.join("CyberSpineResident.exe"))).unwrap();
         assert_eq!(expected, root.join("CyberSpine.WinUI.exe"));
         assert!(check_server_image(&expected, Ok(expected.clone())).is_ok());
         for image in [

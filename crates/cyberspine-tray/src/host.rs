@@ -421,11 +421,11 @@ mod tests {
 
         let mut launch = ResidentLaunch::Idle;
         launch.begin(Available, || {
-            Err("重试启动后台（缺少同目录 cyberspine.exe）")
+            Err("重试启动后台（缺少同目录 CyberSpineResident.exe）")
         });
         assert_eq!(
             launch.entry(Available),
-            ("重试启动后台（缺少同目录 cyberspine.exe）", true)
+            ("重试启动后台（缺少同目录 CyberSpineResident.exe）", true)
         );
 
         launch.begin(Available, || Ok(()));

@@ -113,7 +113,7 @@ fn valid_workspace_label(label: &str) -> bool {
 }
 
 pub(crate) fn sibling_launcher(tray: &Path) -> PathBuf {
-    tray.with_file_name("cyberspine.exe")
+    tray.with_file_name("CyberSpineResident.exe")
 }
 
 pub(crate) fn resident_command(image: &Path, args: &[&OsStr]) -> Command {
@@ -160,17 +160,17 @@ mod tests {
             "--launch-resident".into(),
             launcher.clone().into_os_string(),
         ];
-        assert_eq!(launcher, tray.with_file_name("cyberspine.exe"));
+        assert_eq!(launcher, tray.with_file_name("CyberSpineResident.exe"));
         let validate = |args: &[OsString]| {
             StartupArgs::parse(args)?.validate_launcher(&launcher, |p| Ok(p.to_owned()))
         };
         assert!(validate(&[]).is_ok());
         assert!(validate(&args).is_ok());
         for invalid in [
-            ["--launch-resident".into(), "cyberspine.exe".into()],
+            ["--launch-resident".into(), "CyberSpineResident.exe".into()],
             [
                 "--launch-resident".into(),
-                tray.with_file_name("other.exe").into_os_string(),
+                tray.with_file_name("CyberSpine.exe").into_os_string(),
             ],
         ] {
             assert!(validate(&invalid).is_err());
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn managed_command_forwards_only_resident_options() {
         let directory = std::env::temp_dir().join("Workspace With Spaces 工作区");
-        let image = directory.join("cyberspine.exe");
+        let image = directory.join("CyberSpineResident.exe");
         let resident_args = [
             "--no-sense-foreground".into(),
             "--sense-wifi".into(),

@@ -3,7 +3,7 @@ use std::process::Command;
 #[test]
 fn composition_prints_only_repeatable_status() {
     let run = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+        let output = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
             .arg("--composition-demo")
             .output()
             .unwrap();

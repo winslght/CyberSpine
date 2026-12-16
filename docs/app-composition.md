@@ -27,7 +27,7 @@ or a Windows resident runtime.
 
 ## Single-shot coarse escalation check
 
-`cyberspine --loop-once [--sense-power]` checks the in-memory sensor
+`CyberSpineResident --loop-once [--sense-power]` checks the in-memory sensor
 permissions before reading either cell. The current registry has no Wi-Fi
 declaration, so the command reports `wifi=Unavailable(denied)`. A permitted
 poll on Linux would return `Unknown(unsupported)`. When a reading is known,

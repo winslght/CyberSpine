@@ -112,7 +112,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Usage: cyberspine --mcp-stdio [--synthetic | --store DB --sensors JSON [--approvals DB] | --ipc DIR (Unix)]"
+                        "Usage: CyberSpineResident --mcp-stdio [--synthetic | --store DB --sensors JSON [--approvals DB] | --ipc DIR (Unix)]"
                     );
                     return ExitCode::from(2);
                 }
@@ -155,7 +155,7 @@ fn main() -> ExitCode {
         },
         Some(role @ "--ui") => {
             eprintln!(
-                "cyberspine {role} is not implemented yet in the M0 foundation build; see docs/roadmap.md"
+                "CyberSpineResident {role} is not implemented yet in the M0 foundation build; see docs/roadmap.md"
             );
             ExitCode::from(2)
         }
@@ -169,7 +169,7 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn resident(args: &[String]) -> ExitCode {
-    let usage = "Usage: cyberspine --agent --ipc DIR --store DB --sensors JSON";
+    let usage = "Usage: CyberSpineResident --agent --ipc DIR --store DB --sensors JSON";
     let [ipc, dir, store, path, sensors, file] = args else {
         eprintln!("{usage}");
         return ExitCode::from(2);
@@ -214,41 +214,41 @@ fn print_help() {
     println!(
         "CyberSpine — local fact and permission layer for AI agents\n\n\
          Usage:\n  \
-         cyberspine --status         Print a one-line local status summary\n  \
-         cyberspine --status --ipc DIR   Check the resident connection (Unix)\n  \
-         cyberspine --loop-once [--sense-power] [--sense-wifi] [--sense-idle]   Run one local pass with optional power, Wi-Fi, and coarse idle sensing\n  \
-         cyberspine --activity-goal DB HH:MM HH:MM MIN APP.exe [APP.exe ...]   核对今天一段时间内指定应用的前台用时（北京时间）\n  \
-         cyberspine --agent --makeup-calendar 开始 结束 目标分钟 补时开始 应用名...   核对今天的目标后，确认保存补时日历文件（Windows 命令行版本，北京时间）\n  \
-         cyberspine --diagnose       Print redacted foundation diagnostics as JSON\n  \
-         cyberspine --composition-demo   Check synthetic resident and audited context reads offline\n  \
-         cyberspine --context-demo   Print a synthetic gated context snapshot\n  \
-         cyberspine --agent          Check in-memory agent reads and audit, then exit\n  \
-         cyberspine --launch [RESIDENT OPTIONS]   Launch the Windows resident with local approvals, daily counts, foreground and idle sensing\n  \
+         CyberSpineResident --status         Print a one-line local status summary\n  \
+         CyberSpineResident --status --ipc DIR   Check the resident connection (Unix)\n  \
+         CyberSpineResident --loop-once [--sense-power] [--sense-wifi] [--sense-idle]   Run one local pass with optional power, Wi-Fi, and coarse idle sensing\n  \
+         CyberSpineResident --activity-goal DB HH:MM HH:MM MIN APP.exe [APP.exe ...]   核对今天一段时间内指定应用的前台用时（北京时间）\n  \
+         CyberSpineResident --agent --makeup-calendar 开始 结束 目标分钟 补时开始 应用名...   核对今天的目标后，确认保存补时日历文件（Windows 命令行版本，北京时间）\n  \
+         CyberSpineResident --diagnose       Print redacted foundation diagnostics as JSON\n  \
+         CyberSpineResident --composition-demo   Check synthetic resident and audited context reads offline\n  \
+         CyberSpineResident --context-demo   Print a synthetic gated context snapshot\n  \
+         CyberSpineResident --agent          Check in-memory agent reads and audit, then exit\n  \
+         CyberSpineResident --launch [RESIDENT OPTIONS]   Launch the Windows resident with local approvals, daily counts, foreground and idle sensing\n  \
              --no-sense-foreground / --no-sense-idle disable the corresponding sensor\n  \
              --sense-screen opts in to local foreground UI Automation summaries\n  \
              --resume-workspace-for APP.exe LABEL ABS_DIR   为一个应用登记工作目录，可重复使用，为多个应用登记不同目录\n  \
              --workspace LABEL ABS_DIR --resume-workspace-after-lock APP.exe   为应用登记一个工作区，解锁后可手动请求打开\n  \
              --suggest-workspace-on-unlock   主动开启解锁后建议，需先登记工作目录，打开前仍需确认\n  \
              --suggest-workspace-on-return APP.exe   主动开启切回应用后建议，可使用该应用的登记或单独的 --workspace 登记\n  \
-         cyberspine --resume-workspace   核对锁屏前的活动，符合条件时提出打开建议（Windows）\n  \
-         cyberspine --focus-wrap-up   读取今天已结束的长段前台活动和结束依据（Windows）\n  \
-         cyberspine --launch --record-foreground-judgement   试记前台变化是否值得再看一眼（Windows）\n  \
-         cyberspine --foreground-judgements   查看今天的判断试记（Windows）\n  \
-         cyberspine --autostart enable|disable|status   Manage current-user Windows sign-in startup\n  \
-         cyberspine --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
-         cyberspine --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
+         CyberSpineResident --resume-workspace   核对锁屏前的活动，符合条件时提出打开建议（Windows）\n  \
+         CyberSpineResident --focus-wrap-up   读取今天已结束的长段前台活动和结束依据（Windows）\n  \
+         CyberSpineResident --launch --record-foreground-judgement   试记前台变化是否值得再看一眼（Windows）\n  \
+         CyberSpineResident --foreground-judgements   查看今天的判断试记（Windows）\n  \
+         CyberSpineResident --autostart enable|disable|status   Manage current-user Windows sign-in startup\n  \
+         CyberSpineResident --agent --serve --ipc DIR [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--workspace LABEL ABS_DIR]   Run the resident with a Unix socket\n  \
+         CyberSpineResident --agent --serve --ipc-user-sid SID [--approvals DB] [--daily-counts-dir PRIVATE_DIR] [--sense-foreground|--no-sense-foreground] [--sense-idle|--no-sense-idle] [--sense-wifi] [--sense-power] [--sense-screen|--no-sense-screen] [--workspace LABEL ABS_DIR]   Run the Windows resident with launcher-provisioned named pipes\n  \
          --approve-deepseek-brief AVAILABILITY (Windows)   Approve one DeepSeek assessment on an eligible resident wake within five minutes of launch. The brief has unknown changes and the specified Wi-Fi/power availability.\n  \
          --approve-deepseek-judgement AVAILABILITY (Windows)   Approve one active foreground judgement within five minutes, with up to two DeepSeek requests using a coarse foreground change count, a recovery count if applicable, and the specified Wi-Fi/power availability.\n  \
          --approve-deepseek-judgement-for APP.exe AVAILABILITY (Windows)   配合一个 --workspace 使用，五分钟内只为指定应用的前台变化进行一次判断，打开目录前仍需确认。\n  \
-         cyberspine --agent --ipc DIR --store DB --sensors JSON   Serve stored reads and a UI connection probe (Unix)\n  \
-         cyberspine --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
+         CyberSpineResident --agent --ipc DIR --store DB --sensors JSON   Serve stored reads and a UI connection probe (Unix)\n  \
+         CyberSpineResident --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
-         cyberspine --ui             Native GPUI interface (planned, M3)\n  \
-         cyberspine --mcp-stdio      Read-only MCP (disconnected by default)\n  \
-         cyberspine --mcp-stdio --synthetic   Serve an isolated synthetic resident with history\n  \
-         cyberspine --mcp-stdio --store DB --sensors JSON [--approvals DB]   Serve audited agent reads\n  \
+         CyberSpineResident --ui             Native GPUI interface (planned, M3)\n  \
+         CyberSpineResident --mcp-stdio      Read-only MCP (disconnected by default)\n  \
+         CyberSpineResident --mcp-stdio --synthetic   Serve an isolated synthetic resident with history\n  \
+         CyberSpineResident --mcp-stdio --store DB --sensors JSON [--approvals DB]   Serve audited agent reads\n  \
              --approvals DB attaches an existing dedicated workspace approval ledger\n  \
-         cyberspine --version        Print version"
+         CyberSpineResident --version        Print version"
     );
 }
 
@@ -265,7 +265,7 @@ fn print_status(args: &[String]) -> ExitCode {
         }
         _ => {
             let ipc = if cfg!(unix) { " [--ipc DIR]" } else { "" };
-            eprintln!("Usage: cyberspine --status{ipc}");
+            eprintln!("Usage: CyberSpineResident --status{ipc}");
             return ExitCode::from(2);
         }
     };

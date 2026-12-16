@@ -106,7 +106,7 @@ fn parse_resident_image(text: &str) -> io::Result<PathBuf> {
     );
     if !local
         || !path.is_absolute()
-        || path.file_name().and_then(|name| name.to_str()) != Some("cyberspine.exe")
+        || path.file_name().and_then(|name| name.to_str()) != Some("CyberSpineResident.exe")
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -129,7 +129,7 @@ fn resident_image() -> io::Result<PathBuf> {
 }
 
 fn sibling_resident(window: PathBuf) -> io::Result<PathBuf> {
-    let image = window.with_file_name("cyberspine.exe");
+    let image = window.with_file_name("CyberSpineResident.exe");
     parse_resident_image(image.to_str().ok_or(io::ErrorKind::InvalidInput)?)
 }
 
@@ -330,7 +330,7 @@ mod tests {
     fn packaged_resident_uses_the_windows_executable_directory() {
         assert_eq!(
             sibling_resident(PathBuf::from(r"C:\Test App\CyberSpine.WinUI.exe")).unwrap(),
-            PathBuf::from(r"C:\Test App\cyberspine.exe")
+            PathBuf::from(r"C:\Test App\CyberSpineResident.exe")
         );
         assert!(sibling_resident(PathBuf::from(r"\\host\share\CyberSpine.WinUI.exe")).is_err());
     }
@@ -338,15 +338,16 @@ mod tests {
     #[test]
     fn local_configuration_requires_an_absolute_drive_path_and_resident_name() {
         assert_eq!(
-            parse_resident_image("C:\\Test App\\cyberspine.exe\r\n").unwrap(),
-            PathBuf::from("C:\\Test App\\cyberspine.exe")
+            parse_resident_image("C:\\Test App\\CyberSpineResident.exe\r\n").unwrap(),
+            PathBuf::from("C:\\Test App\\CyberSpineResident.exe")
         );
         for path in [
-            "cyberspine.exe",
-            "C:cyberspine.exe",
+            "CyberSpineResident.exe",
+            "C:CyberSpineResident.exe",
             "C:\\test\\other.exe",
-            "\\\\host\\share\\cyberspine.exe",
-            "C:\\test\\cyberspine.exe\nextra",
+            "C:\\test\\CyberSpine.exe",
+            "\\\\host\\share\\CyberSpineResident.exe",
+            "C:\\test\\CyberSpineResident.exe\nextra",
         ] {
             assert!(parse_resident_image(path).is_err(), "{path}");
         }

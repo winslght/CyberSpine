@@ -46,7 +46,7 @@ internal static class ResidentStartup
             // Keep both checked files open without write/delete sharing until the tray
             // has created its child and the child has answered the authenticated probe.
             using var residentFile = status == ResidentStartupStatus.Absent
-                ? OpenPairedFile(directory, fileName = "cyberspine.exe", "ResidentSha256")
+                ? OpenPairedFile(directory, fileName = "CyberSpineResident.exe", "ResidentSha256")
                 : null;
             using var trayFile = status == ResidentStartupStatus.Absent
                 ? OpenPairedFile(directory, fileName = "cyberspine-tray.exe", "TraySha256")

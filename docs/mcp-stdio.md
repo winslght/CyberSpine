@@ -2,14 +2,14 @@
 
 ## Connect to the resident on Unix
 
-Use `cyberspine --mcp-stdio --ipc DIR` with the [private directory and
+Use `CyberSpineResident --mcp-stdio --ipc DIR` with the [private directory and
 resident launch command](local-ipc.md). The bridge opens only the token
 and local socket. Both stdio revisions use the same audited read path.
 
 ## Serve stored agent state directly
 
 ```sh
-cyberspine --mcp-stdio --store state.db --sensors sensors.json
+CyberSpineResident --mcp-stdio --store state.db --sensors sensors.json
 ```
 
 Use an existing CyberSpine ledger and an owner-controlled JSON array of
@@ -91,7 +91,7 @@ execution or protection against direct access to the ledger.
 ## Reproduction and findings
 
 Run `cargo test -p cyberspine-app --test stdio` to launch the real
-`cyberspine --mcp-stdio` process for both revisions. The test client sends
+`CyberSpineResident --mcp-stdio` process for both revisions. The test client sends
 newline-delimited JSON-RPC over pipes with empty client capabilities.
 
 | Revision | Observed on Linux x86-64 with rmcp 3.13.0 |
@@ -132,7 +132,7 @@ failures are audited too. Losing the agent or failing to write audit yields
 unavailable. The record tracks provider access even if the bridge later
 rejects a view that expired in transit.
 
-`cyberspine --agent` polls an empty registry once, reads both views, verifies
+`CyberSpineResident --agent` polls an empty registry once, reads both views, verifies
 the in-memory audit chain, prints counts and exits. It collects no OS data.
 The resident still needs a session
 lifecycle, tray controls for consent and shutdown, and scheduled retention.

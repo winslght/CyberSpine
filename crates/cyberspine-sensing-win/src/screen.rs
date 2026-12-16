@@ -311,7 +311,7 @@ impl Uia {
         // The viewing surface keeps the preceding observation when opened.
         if app.as_ref().is_some_and(|app| {
             [
-                "cyberspine.exe",
+                "CyberSpineResident.exe",
                 "cyberspine-ui-preview.exe",
                 "cyberspine-ui-win.exe",
             ]

@@ -2,7 +2,7 @@ use cyberspine_topbrain::{API_KEY_ENV, BASE_URL_ENV, MODEL_ENV};
 use std::process::Command;
 
 fn child() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"));
     command.arg("--loop-once");
     for name in [BASE_URL_ENV, MODEL_ENV, API_KEY_ENV] {
         command.env_remove(name);

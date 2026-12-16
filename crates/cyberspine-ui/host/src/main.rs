@@ -7,7 +7,7 @@ mod resident;
 
 #[cfg(any(windows, test))]
 fn sibling_resident(host_image: &std::path::Path) -> std::path::PathBuf {
-    host_image.with_file_name("cyberspine.exe")
+    host_image.with_file_name("CyberSpineResident.exe")
 }
 
 #[cfg(windows)]
@@ -29,7 +29,7 @@ mod tests {
         let image = install.join("cyberspine-ui-preview.exe");
         assert_eq!(
             super::sibling_resident(&image),
-            install.join("cyberspine.exe")
+            install.join("CyberSpineResident.exe")
         );
     }
 }

@@ -16,7 +16,7 @@ pub fn run(args: &[String]) -> ExitCode {
         [arg] if arg == "disable" => Operation::Disable,
         [arg] if arg == "status" => Operation::Status,
         _ => {
-            eprintln!("Usage: cyberspine --autostart enable|disable|status");
+            eprintln!("Usage: CyberSpineResident --autostart enable|disable|status");
             return ExitCode::from(2);
         }
     };
@@ -99,13 +99,13 @@ mod tests {
     use super::*;
 
     const TRAY: &str = r"C:\Program Files\脊柱\cyberspine-tray.exe";
-    const LAUNCHER: &str = r"C:\Program Files\脊柱\cyberspine.exe";
+    const LAUNCHER: &str = r"C:\Program Files\脊柱\CyberSpineResident.exe";
 
     #[test]
     fn quotes_both_paths_and_leaves_defaults_to_launcher() {
         assert_eq!(
             startup_command(TRAY, LAUNCHER).unwrap(),
-            r#""C:\Program Files\脊柱\cyberspine-tray.exe" --launch-resident "C:\Program Files\脊柱\cyberspine.exe""#,
+            r#""C:\Program Files\脊柱\cyberspine-tray.exe" --launch-resident "C:\Program Files\脊柱\CyberSpineResident.exe""#,
         );
         assert!(startup_command(TRAY, "a\"b").is_none());
         assert!(startup_command("a\0b", LAUNCHER).is_none());
@@ -142,7 +142,7 @@ mod tests {
         );
         for altered in [
             command.replace(TRAY, r"D:\CyberSpine\cyberspine-tray.exe"),
-            command.replace(LAUNCHER, r"D:\CyberSpine\cyberspine.exe"),
+            command.replace(LAUNCHER, r"D:\CyberSpine\CyberSpineResident.exe"),
             format!("{command} --no-sense-idle"),
         ] {
             assert_eq!(

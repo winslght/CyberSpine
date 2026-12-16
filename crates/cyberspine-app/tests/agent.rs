@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn agent_checks_empty_ledger_and_exits() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+    let output = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
         .arg("--agent")
         .output()
         .unwrap();

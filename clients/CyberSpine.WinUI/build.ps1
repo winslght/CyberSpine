@@ -12,25 +12,26 @@ $builds = Join-Path (Split-Path -Parent $repo) 'Builds'
 $output = Join-Path $builds 'WinUI3'
 $rustBuild = Join-Path $builds 'Cache/WinUI3Rust'
 $dotnetArtifacts = Join-Path $builds 'Cache/DotNet'
+$residentName = 'CyberSpineResident.exe'
 
-$legacyResident = $null
+$configuredResident = $null
 if ($PSBoundParameters.ContainsKey('ResidentImage')) {
-    $legacyResident = Get-Item -LiteralPath $ResidentImage
-    if ($legacyResident.PSIsContainer -or $legacyResident.Name -cne 'cyberspine.exe' -or
-        $legacyResident.FullName -notmatch '^[A-Za-z]:\\') {
+    $configuredResident = Get-Item -LiteralPath $ResidentImage
+    if ($configuredResident.PSIsContainer -or $configuredResident.Name -cne $residentName -or
+        $configuredResident.FullName -notmatch '^[A-Za-z]:\\') {
         throw 'Specify the full executable path of the trusted local Rust resident.'
     }
 }
 
 Push-Location -LiteralPath $repo
 try {
-    cargo build --locked --release -p cyberspine-app -p cyberspine-ui-bridge --target x86_64-pc-windows-msvc --target-dir $rustBuild
+    cargo build --locked --release -p cyberspine-app -p cyberspine-ui-bridge --features cyberspine-app/desktop-entry --target x86_64-pc-windows-msvc --target-dir $rustBuild
     if ($LASTEXITCODE) { throw 'Rust resident or bridge build failed.' }
     cargo build --locked --release --manifest-path crates/cyberspine-tray/Cargo.toml --target x86_64-pc-windows-msvc --target-dir $rustBuild
     if ($LASTEXITCODE) { throw 'Rust tray build failed.' }
 
     $rustOutput = Join-Path $rustBuild 'x86_64-pc-windows-msvc/release'
-    $resident = Join-Path $rustOutput 'cyberspine.exe'
+    $resident = Join-Path $rustOutput $residentName
     $tray = Join-Path $rustOutput 'cyberspine-tray.exe'
     $residentHash = (Get-FileHash -LiteralPath $resident -Algorithm SHA256).Hash
     $trayHash = (Get-FileHash -LiteralPath $tray -Algorithm SHA256).Hash
@@ -40,8 +41,12 @@ try {
 
     $bridgeDll = Join-Path $rustOutput 'cyberspine_ui_bridge.dll'
     Copy-Item -LiteralPath $bridgeDll, $resident, $tray -Destination $output
-    if ($null -ne $legacyResident) {
-        Set-Content -LiteralPath (Join-Path $output 'resident-image.txt') -Value $legacyResident.FullName -Encoding utf8NoBOM
+    # Remove the previous resident artifact from reused WinUI3 output directories.
+    Get-ChildItem -LiteralPath $output -File -Filter 'cyberspine.exe' |
+        Where-Object { $_.Name -ceq 'cyberspine.exe' } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    if ($null -ne $configuredResident) {
+        Set-Content -LiteralPath (Join-Path $output 'resident-image.txt') -Value $configuredResident.FullName -Encoding utf8NoBOM
     }
     $exe = Join-Path $output 'CyberSpine.WinUI.exe'
     Write-Output $exe

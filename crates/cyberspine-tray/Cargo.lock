@@ -124,6 +124,7 @@ dependencies = [
  "cyberspine-sensing",
  "cyberspine-store",
  "cyberspine-ui",
+ "serde",
  "serde_json",
  "sha2",
 ]

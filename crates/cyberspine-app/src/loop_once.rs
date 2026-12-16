@@ -60,7 +60,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--sense-idle" if !sense_idle => sense_idle = true,
             _ => {
                 eprintln!(
-                    "Usage: cyberspine --loop-once [--sense-power] [--sense-wifi] [--sense-idle]"
+                    "Usage: CyberSpineResident --loop-once [--sense-power] [--sense-wifi] [--sense-idle]"
                 );
                 return ExitCode::from(2);
             }

@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn status_without_an_endpoint_reports_only_known_state() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+    let output = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
         .arg("--status")
         .output()
         .unwrap();
@@ -20,7 +20,7 @@ fn status_without_an_endpoint_reports_only_known_state() {
 
 #[test]
 fn help_lists_status() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+    let output = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
         .arg("--help")
         .output()
         .unwrap();

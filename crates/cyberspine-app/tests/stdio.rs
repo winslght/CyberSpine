@@ -167,7 +167,7 @@ fn ambiguous_consent_fails_before_serving() {
     let mut sensors: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     sensors[0]["enabled"] = json!(false);
     std::fs::write(&path, sensors.to_string()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+    let output = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
         .args(["--mcp-stdio", "--store"])
         .arg(fixture.dir.join("state.db"))
         .arg("--sensors")
@@ -187,7 +187,7 @@ fn exchange(stateless: bool, fixture: Option<&Fixture>) {
 }
 
 fn run_bridge(stateless: bool, fixture: Option<&Fixture>, ipc: bool) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"));
     command.arg("--mcp-stdio");
     if ipc {
         command.arg("--ipc").arg(&fixture.unwrap().dir);
@@ -367,7 +367,7 @@ fn launch_resident(fixture: &Fixture) -> (Resident, Command) {
     use std::os::unix::fs::PermissionsExt;
     let dir = &fixture.dir;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut launch = Command::new(env!("CARGO_BIN_EXE_cyberspine"));
+    let mut launch = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"));
     launch
         .args(["--agent", "--ipc"])
         .arg(dir)
@@ -391,7 +391,7 @@ fn status_probes_the_resident_and_reports_disconnection_after_exit() {
     let fixture = Fixture::seeded();
     let (resident, _) = launch_resident(&fixture);
     let status = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+        let output = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
             .args(["--status", "--ipc"])
             .arg(&fixture.dir)
             .output()

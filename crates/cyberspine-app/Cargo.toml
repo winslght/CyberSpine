@@ -40,7 +40,7 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 [[bin]]
-name = "cyberspine"
+name = "CyberSpineResident"
 path = "src/main.rs"
 
 [dev-dependencies]

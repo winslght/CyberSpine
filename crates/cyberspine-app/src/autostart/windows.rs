@@ -23,7 +23,7 @@ pub(super) fn apply(operation: Operation) -> io::Result<Status> {
             let command = installed_command()?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "install cyberspine.exe and cyberspine-tray.exe side by side in a path that fits the Windows Run command limit",
+                    "install CyberSpineResident.exe and cyberspine-tray.exe side by side in a path that fits the Windows Run command limit",
                 )
             })?;
             write_entry(&command)?;
@@ -49,7 +49,7 @@ fn installed_command() -> io::Result<Option<String>> {
     if !launcher
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("cyberspine.exe"))
+        .is_some_and(|name| name.eq_ignore_ascii_case("CyberSpineResident.exe"))
     {
         return Ok(None);
     }

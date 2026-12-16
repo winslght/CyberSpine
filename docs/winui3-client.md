@@ -17,18 +17,28 @@ WinUI 3 客户端从 Rust 后台读取活动、判断和工作区建议。双击
 ./clients/CyberSpine.WinUI/build.ps1
 ```
 
-在仓库同级的 `Builds/WinUI3` 双击 `CyberSpine.WinUI.exe`，也可以在构建时传 `-Launch`。保留同目录的 `cyberspine.exe`、`cyberspine-tray.exe`、DLL、PRI 和 XBF。自带 SDK 时可用 `-DotNet` 指定完整路径。构建中间文件放在 `Builds/Cache`。
+在仓库同级的 `Builds/WinUI3` 双击 `CyberSpine.WinUI.exe`，也可以在构建时传 `-Launch`。保留同目录的 `CyberSpineResident.exe`、`cyberspine-tray.exe`、DLL、PRI 和 XBF。自带 SDK 时可用 `-DotNet` 指定完整路径。构建中间文件放在 `Builds/Cache`。
 
 双击冷启动的托盘会打开 WinUI。关闭 WinUI 窗口只退出窗口。需要停止托盘管理的后台时，右键任务栏通知区的 CyberSpine 图标，选「退出托盘」。图标可能在隐藏图标菜单里。后台退出后，当前窗口会显示断开连接。需要重新运行时，关闭窗口再双击。
 
-已有从其他位置手动启动的同版本后台时，仍可沿用原命令。先在一个终端运行 `cyberspine.exe --launch`，再在另一个 PowerShell 7 终端执行下面的命令。
+需要从终端手动启动同版本后台时，用普通 CLI 构建保留控制台。先在仓库根目录打开 PowerShell 7 并执行以下命令。
 
 ```powershell
-$resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\release\cyberspine.exe').Path
+cargo build --locked --release -p cyberspine-app --target x86_64-pc-windows-msvc --target-dir ../Builds/Cache/Cargo
+$resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\x86_64-pc-windows-msvc\release\CyberSpineResident.exe').Path
+& $resident --launch
+```
+
+在另一个 PowerShell 7 终端从仓库根目录执行以下命令，让 WinUI 连接这个后台。
+
+```powershell
+$resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\x86_64-pc-windows-msvc\release\CyberSpineResident.exe').Path
 ./clients/CyberSpine.WinUI/build.ps1 -ResidentImage $resident -Launch
 ```
 
-`-ResidentImage` 会把可信的绝对路径写入 `resident-image.txt`，供 WinUI 连接原位置的后台。默认构建保留已有的这份配置。可在没有这份文件的干净部署中直接使用同目录配套。原路径后台由其启动入口负责退出。通过终端启动时，到原终端按 Ctrl+C。
+`-ResidentImage` 会把可信的绝对路径写入 `resident-image.txt`，供 WinUI 连接原位置的后台。默认构建保留已有的这份配置。若升级前配置了旧文件名，请重新指定同版本的 `CyberSpineResident.exe`，或把这份配置移出输出目录以使用同目录配套。原路径后台由其启动入口负责退出。通过终端启动时，到原终端按 Ctrl+C。
+
+升级前已开启登录自启时，在新托盘菜单中点「开机自启：登记路径或命令不匹配（点击修复）」，登记新的后台路径。
 
 ## 手动试用工作区批准
 
@@ -47,7 +57,7 @@ $resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\release\cyberspine
 
 ## 数据与边界
 
-Rust 桥接 DLL 复用现有的 UI 令牌发现、管道角色、认证和用户校验。连接时使用同目录后台映像以及明确配置的旧后台映像。冷启动只执行同目录配套，启动前校验托盘和后台文件的构建指纹。与 `cyberspine.exe --launch` 一样，默认开启前台应用和空闲感知，屏幕、Wi-Fi 和电源感知默认关闭。已有后台沿用它自己的采集与暂停状态。「设置」显示后台报告的采集设置，取不到状态时会明确标示。
+Rust 桥接 DLL 复用现有的 UI 令牌发现、管道角色、认证和用户校验。连接时使用同目录后台映像以及明确配置的外部后台映像。冷启动只执行同目录配套，启动前校验托盘和后台文件的构建指纹。与 `CyberSpineResident.exe --launch` 一样，默认开启前台应用和空闲感知，屏幕、Wi-Fi 和电源感知默认关闭。已有后台沿用它自己的采集与暂停状态。「设置」显示后台报告的采集设置，取不到状态时会明确标示。
 
 桥接返回有限大小的版本化 UTF-8 展示数据，并通过现有界面角色提交单条建议的决定。普通建议的路径和批准凭证留在后台，后台核对建议、执行并保存结果。C# 在工作线程调用它，连接正常时每五秒刷新。断连退避到最长三十秒并清空旧的展示数据。当前应用及持续时间只使用后台已观测的读数，历史沿用 GPUI 的活动回退条件。关闭 WinUI 窗口会结束客户端进程，采集仍由 Rust 后台负责。
 

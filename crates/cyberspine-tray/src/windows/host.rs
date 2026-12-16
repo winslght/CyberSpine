@@ -116,10 +116,13 @@ pub(super) fn run(
             .map_err(|error| {
                 diagnostics::record(
                     &log,
-                    format_args!("Cannot start sibling cyberspine.exe ({})", error.kind()),
+                    format_args!(
+                        "Cannot start sibling CyberSpineResident.exe ({})",
+                        error.kind()
+                    ),
                 );
                 match error.kind() {
-                    io::ErrorKind::NotFound => "重试启动后台（缺少同目录 cyberspine.exe）",
+                    io::ErrorKind::NotFound => "重试启动后台（缺少同目录 CyberSpineResident.exe）",
                     io::ErrorKind::PermissionDenied => "重试启动后台（启动或进程管理被拒绝）",
                     _ => "重试启动后台（无法启动程序，请查看日志）",
                 }

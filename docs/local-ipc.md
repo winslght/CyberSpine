@@ -41,9 +41,9 @@ Run the agent in the foreground and launch bridges separately.
 
 ```sh
 mkdir -m 700 "$HOME/.cyberspine-ipc"
-cyberspine --agent --ipc "$HOME/.cyberspine-ipc" --store state.db --sensors sensors.json
+CyberSpineResident --agent --ipc "$HOME/.cyberspine-ipc" --store state.db --sensors sensors.json
 # In the MCP host
-cyberspine --mcp-stdio --ipc "$HOME/.cyberspine-ipc"
+CyberSpineResident --mcp-stdio --ipc "$HOME/.cyberspine-ipc"
 ```
 
 The agent owns the existing ledger and uses the [same allowlist](mcp-stdio.md)
@@ -201,7 +201,7 @@ usage of the transport ledger, which has no automatic rotation.
 The Windows launcher starts the interactive resident with the user's SID and
 two fresh 32-byte role tokens provisioned over its inherited stdin pipe.
 The UI discovers its current token locally. The resident owns per-user
-discovery and the transport ledger. Use `cyberspine.exe --launch` or the
+discovery and the transport ledger. Use `CyberSpineResident.exe --launch` or the
 current tray to start it. See the [Windows handoff](../HANDOFF.md).
 
 The [WinUI bridge](winui3-client.md) uses the UI role for read-only activity and

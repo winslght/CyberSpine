@@ -147,7 +147,7 @@ impl Client {
 
 #[test]
 fn synthetic_resident_over_stdio() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cyberspine"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_CyberSpineResident"))
         .args(["--mcp-stdio", "--synthetic"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

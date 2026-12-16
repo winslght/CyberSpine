@@ -175,8 +175,8 @@ mod tests {
     use super::*;
 
     const TRAY: &str = r"C:\Program Files\脊柱\cyberspine-tray.exe";
-    const LAUNCHER: &str = r"C:\Program Files\脊柱\cyberspine.exe";
-    const COMMAND: &str = r#""C:\Program Files\脊柱\cyberspine-tray.exe" --launch-resident "C:\Program Files\脊柱\cyberspine.exe""#;
+    const LAUNCHER: &str = r"C:\Program Files\脊柱\CyberSpineResident.exe";
+    const COMMAND: &str = r#""C:\Program Files\脊柱\cyberspine-tray.exe" --launch-resident "C:\Program Files\脊柱\CyberSpineResident.exe""#;
     const READ_FAILED: &str = "注册表读取失败";
     const WRITE_FAILED: &str = "注册表写入失败";
 

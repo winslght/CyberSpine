@@ -227,7 +227,7 @@ pub fn open_desktop() -> ExitCode {
     use windows_sys::w;
 
     let result = (|| {
-        let image = std::env::current_exe().map_err(|_| "Cannot locate cyberspine.exe")?;
+        let image = std::env::current_exe().map_err(|_| "Cannot locate CyberSpineResident.exe")?;
         let tray = image.with_file_name("cyberspine-tray.exe");
         if !tray.is_file() {
             return Err("Missing sibling cyberspine-tray.exe");
