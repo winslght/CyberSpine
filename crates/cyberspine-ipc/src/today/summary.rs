@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 const MINUTE_MS: u64 = 60_000;
 pub(crate) const METHOD: &str = "daily_activity_summary";
-pub(crate) const MAX_REPLY: usize = 8 * 1024 * 1024;
+pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 // Even an alternating lock/unlock every poll needs two samples per kept span.
 pub const MAX_SEGMENTS: usize = 48_000;
 

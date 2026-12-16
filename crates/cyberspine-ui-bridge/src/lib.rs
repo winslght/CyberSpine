@@ -288,6 +288,33 @@ pub unsafe extern "C" fn cyberspine_daily_summary_v1(output: *mut u8, capacity: 
     }
 }
 
+/// Reads one complete daily summary with the resident's daily-summary size bound.
+/// See `cyberspine_read_v1` for return codes and the buffer contract.
+///
+/// # Safety
+/// The caller must supply a writable buffer of at least capacity bytes, with
+/// exclusive access until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_daily_summary_v2(output: *mut u8, capacity: u32) -> i32 {
+    // SAFETY: same output buffer contract as write_json_bounded.
+    unsafe {
+        write_json_bounded(
+            output,
+            capacity,
+            cyberspine_ipc::today::summary::MAX_REPLY as u32,
+            || {
+                let image = resident_image().map_err(|_| -2)?;
+                let summary = ui_client(image).and_then(|client| {
+                    client
+                        .with_frame_timeout(Duration::from_secs(1))
+                        .daily_activity_summary()
+                });
+                Ok(daily_summary::CompleteReply::new(summary))
+            },
+        )
+    }
+}
+
 unsafe fn write_json<T: Serialize>(
     output: *mut u8,
     capacity: u32,

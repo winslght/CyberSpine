@@ -7,6 +7,33 @@ use serde::Serialize;
 const EVIDENCE_LIMIT: usize = 24;
 const ROWS: [Row; 4] = [Row::Focus, Row::Active, Row::Interruptions, Row::Away];
 
+// Reuse the resident's timeline and indexes, so even overlapping interruption
+// groups never duplicate records in the payload.
+#[derive(Serialize)]
+pub(crate) struct CompleteReply {
+    version: u32,
+    kind: Option<&'static str>,
+    summary: Option<DailySummary>,
+}
+
+impl CompleteReply {
+    pub(crate) fn new(summary: Option<DailySummary>) -> Self {
+        Self {
+            version: 2,
+            kind: summary.as_ref().map(|summary| match summary.state() {
+                SummaryState::Empty => "empty",
+                SummaryState::Short => "short",
+                SummaryState::Ready => match summary.suggestion() {
+                    Some((_, Row::Focus)) => "same_app",
+                    Some(_) => "longest",
+                    None => "ready",
+                },
+            }),
+            summary,
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) struct Reply {
     summary: Option<DailySummary>,
@@ -273,6 +300,42 @@ mod tests {
     }
 
     #[test]
+    fn complete_reply_keeps_all_records_past_both_preview_limits() {
+        const CYCLES: i64 = 48;
+        let app = "长\\\"\t名".repeat(120);
+        let segments: Vec<_> = (0..CYCLES)
+            .flat_map(|i| [span(Some(&app), i * 3, 2), span(None, i * 3 + 2, 1)])
+            .collect();
+        let expected_segments = json!(segments);
+        let summary = DailySummary::from_segments(START + CYCLES * 3 * MINUTE, segments);
+        let preview = read(&summary, MAX_BYTES);
+        assert!(preview["interruptions"]["groups"].as_array().unwrap().len() < 24);
+        assert_eq!(preview["away"]["groups"].as_array().unwrap().len(), 24);
+
+        let bytes = serde_json::to_vec(&CompleteReply::new(Some(summary))).unwrap();
+        assert!(bytes.len() > MAX_BYTES);
+        assert!(bytes.len() <= cyberspine_ipc::today::summary::MAX_REPLY);
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["version"], 2);
+        assert_eq!(reply["kind"], "ready");
+        let full = &reply["summary"];
+        assert_eq!(full["active_ms"], CYCLES * 2 * MINUTE);
+        assert_eq!(full["away_ms"], CYCLES * MINUTE);
+        assert_eq!(full["segments"], expected_segments);
+        assert_eq!(
+            full["interruptions"],
+            json!(
+                (0..CYCLES - 1)
+                    .map(|i| [2 * i, 2 * i + 2])
+                    .collect::<Vec<_>>()
+            )
+        );
+        // The bridge can forward any summary that fits the existing IPC frame.
+        let ipc = json!({"version": 1, "result": {"daily_activity_summary": full}});
+        assert!(bytes.len() <= serde_json::to_vec(&ipc).unwrap().len());
+    }
+
+    #[test]
     fn same_app_conclusion_points_to_all_three_ranked_spans() {
         let summary = DailySummary::from_segments(
             START + 85 * MINUTE,
@@ -292,5 +355,8 @@ mod tests {
                 [span(Some("Editor.exe"), 0, 25)],
             ])
         );
+        let full = serde_json::to_value(CompleteReply::new(Some(summary))).unwrap();
+        assert_eq!(full["kind"], "same_app");
+        assert_eq!(full["summary"]["focus"], json!([1, 2, 0]));
     }
 }
