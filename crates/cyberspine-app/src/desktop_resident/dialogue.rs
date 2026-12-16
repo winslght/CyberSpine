@@ -62,7 +62,8 @@ const SYSTEM_PROMPT: &str = "\
 （当前前台应用、锁屏状态、电量、网络连接和每日活动记录都是你的感知与身体状态）。\
 请用真诚、简洁、自然的中文大白话与用户对话。\n\n\
 严格守则：\n\
-1. 普通聊天直接回答。涉及这台电脑时，只能看这次附带的【此刻真实观测数据】和对话上下文。你无法额外查询本地记录。\n\
+1. 普通聊天直接回答。涉及这台电脑时，只能看这次附带的【此刻真实观测数据】摘要和对话上下文。\n\
+不要说自己查过本机记录；如果根据摘要回答，要说明数字和事实来自随消息发送的摘要。\n\
 2. 当用户问到当前前台、今天用过什么应用、用了多久、活动时段或最近做过什么判断时，\
 只能引用观测数据里明确给出的名称、北京时间、时长和判断内容；对于未开启、已暂停、暂无记录或暂不可用的数据，\
 必须如实说明自己看不到或还没有记录，绝不编造、猜测或补全任何不存在的应用名、时长或判断。\n\
@@ -70,8 +71,10 @@ const SYSTEM_PROMPT: &str = "\
 如有建议，只能用文字说明并由用户自己决定。\n\
 4. 使用日常大白话，不要使用内部技术词汇。";
 
-const CHAT_ONLY_PROMPT: &str = "你是 CyberSpine。用自然、简洁的中文对话。你无法查询这台电脑的本地记录。用户询问电脑使用情况或时长时，请说明你查不了本地记录，不要猜测。时间用北京时间。";
-const DEEPSEEK_FALLBACK_NOTICE: &str = "当前用 DeepSeek 聊天，查不了这台电脑上的记录。";
+const CHAT_ONLY_PROMPT: &str = "你是 CyberSpine。用自然、简洁的中文对话。你无法查询这台电脑的本地记录。用户询问电脑使用情况或时长时，请说明这次没查本机记录，不要猜测。时间用北京时间。";
+const DEEPSEEK_FALLBACK_NOTICE: &str = "已改用 DeepSeek 聊天，只发对话内容。";
+const DEEPSEEK_NO_LOOKUP: &str = "这次没查本机记录。";
+const DEEPSEEK_SUMMARY_NOTICE: &str = "DeepSeek 只能参考随消息发送的摘要和对话内容。";
 
 const RECORDS_PROMPT: &str = "\
 你是 CyberSpine，用自然中文回答。用户问某个应用用了多久时，先调用 query_app_usage。\
@@ -148,6 +151,13 @@ impl Default for CodexState {
             notice: Some("正在检查…".into()),
             bundled_needs_login: false,
         }
+    }
+}
+
+impl CodexState {
+    fn deepseek_fallback_notice(&self) -> String {
+        let reason = self.notice.as_deref().unwrap_or("没有可用的 Codex。");
+        format!("{reason} {DEEPSEEK_FALLBACK_NOTICE}")
     }
 }
 
@@ -549,7 +559,7 @@ struct TurnJob {
     backend: DialogueBackendKind,
     codex_source: Option<codex::Source>,
     history: Vec<ChatTurn>,
-    chat_only: bool,
+    fallback_notice: Option<String>,
     user_query: String,
     grounded_prompt: String,
     activity: GroundedActivity,
@@ -830,13 +840,13 @@ impl Service {
             Some("正在检查这台电脑上的 Codex。".into())
         } else if inner.preference == DialogueBackendPreference::Auto
             && backend == Ok(DialogueBackendKind::DeepSeek)
+            && current_backend == Some(DialogueBackendKind::DeepSeek)
         {
-            let notice = inner
-                .status_notice
-                .as_deref()
-                .or(codex.notice.as_deref())
-                .unwrap_or("未检测到 Codex。");
-            Some(format!("{notice} {DEEPSEEK_FALLBACK_NOTICE}"))
+            let fallback = codex.deepseek_fallback_notice();
+            Some(match &inner.status_notice {
+                Some(notice) => format!("{fallback} {notice}"),
+                None => fallback,
+            })
         } else if let Err(error) = backend {
             codex
                 .notice
@@ -1041,8 +1051,10 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Denied;
         }
 
-        let chat_only = preference == DialogueBackendPreference::Auto
-            && backend == DialogueBackendKind::DeepSeek;
+        let fallback_notice = (preference == DialogueBackendPreference::Auto
+            && backend == DialogueBackendKind::DeepSeek)
+            .then(|| codex.deepseek_fallback_notice());
+        let chat_only = fallback_notice.is_some();
         let (activity, grounded_prompt) = if backend == DialogueBackendKind::Codex || chat_only {
             (GroundedActivity::default(), trimmed.to_owned())
         } else {
@@ -1107,7 +1119,7 @@ impl DialogueHandler for Service {
                 backend,
                 codex_source,
                 history,
-                chat_only,
+                fallback_notice,
                 user_query: trimmed.to_owned(),
                 grounded_prompt,
                 activity,
@@ -1311,7 +1323,7 @@ fn run_worker_turn(
         &job.cancel,
         codex_session,
         TurnAccess {
-            chat_only: job.chat_only,
+            chat_only: job.fallback_notice.is_some(),
             codex_source: job.codex_source,
             on_attempt: &mut |included| included_history = Some(included),
             can_send: &|| {
@@ -1499,17 +1511,26 @@ fn run_worker_turn(
         Ok(text) => {
             state.status_notice = None;
             let id = state.alloc_id();
+            let display_text = if job.backend == DialogueBackendKind::DeepSeek {
+                let scope = job
+                    .fallback_notice
+                    .as_deref()
+                    .unwrap_or(DEEPSEEK_SUMMARY_NOTICE);
+                format!("{DEEPSEEK_NO_LOOKUP}{scope}\n\n{text}")
+            } else {
+                text.clone()
+            };
             state.push_message(DialogueMessage {
                 id,
                 at_ms: finish_clock.unix_ms,
                 role: DialogueRole::Assistant,
                 kind: None,
-                text: text.clone(),
+                text: display_text,
                 backend: Some(job.backend),
                 context_used: activity.context_used,
             });
             if job.backend == DialogueBackendKind::DeepSeek {
-                state.push_history(job.chat_only, job.user_query, text);
+                state.push_history(job.fallback_notice.is_some(), job.user_query, text);
             }
         }
         Err(err) => {
@@ -2874,12 +2895,9 @@ for line in sys.stdin:
                         assert_eq!(state.codex_source, CodexSource::Unavailable);
                         assert_eq!(state.active_backend, Some(DialogueBackendKind::DeepSeek));
                         assert!(state.codex_bundled_needs_login);
-                        assert!(
-                            state
-                                .status_notice
-                                .unwrap()
-                                .contains(DEEPSEEK_FALLBACK_NOTICE)
-                        );
+                        let notice = state.status_notice.unwrap();
+                        assert!(notice.contains("集成 Codex 还没登录"));
+                        assert!(notice.contains("已改用 DeepSeek 聊天，只发对话内容。"));
                         let preview = service.details(None).unwrap();
                         assert_eq!(preview.backend, Some(DialogueBackendKind::DeepSeek));
                         assert!(preview.activity.is_none());
@@ -3487,7 +3505,10 @@ for line in sys.stdin:
         assert_eq!(st.active_backend, Some(DialogueBackendKind::DeepSeek));
         assert_eq!(st.messages.len(), 2);
         assert!(st.messages[0].context_used);
-        assert_eq!(st.messages[1].text, "收到（DeepSeek）");
+        assert_eq!(
+            st.messages[1].text,
+            "这次没查本机记录。DeepSeek 只能参考随消息发送的摘要和对话内容。\n\n收到（DeepSeek）"
+        );
 
         let calls = exec.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -3628,7 +3649,7 @@ for line in sys.stdin:
                 DialogueBackendPreference::DeepSeek,
                 DialogueBackendKind::DeepSeek,
                 CodexSource::Installed,
-                "DeepSeek 回复",
+                "这次没查本机记录。DeepSeek 只能参考随消息发送的摘要和对话内容。\n\nDeepSeek 回复",
             ),
             (
                 DialogueBackendPreference::InstalledCodex,
@@ -3642,10 +3663,11 @@ for line in sys.stdin:
             if backend == DialogueBackendKind::Codex {
                 assert_eq!(state.codex_source, source);
             }
-            assert!(matches!(
-                service.send("今天 Chrome 用了多久".into()),
-                DialogueSendReply::Accepted { .. }
-            ));
+            let DialogueSendReply::Accepted { message_id } =
+                service.send("今天 Chrome 用了多久".into())
+            else {
+                panic!("the selected service should accept the question");
+            };
             let state = (0..500)
                 .find_map(|_| {
                     let state = service.state().unwrap();
@@ -3660,6 +3682,15 @@ for line in sys.stdin:
             let reply = state.messages.last().unwrap();
             assert_eq!(reply.backend, Some(backend));
             assert_eq!(reply.text, answer);
+            if backend == DialogueBackendKind::Codex {
+                assert!(
+                    state.messages[state.messages.len() - 2]
+                        .text
+                        .starts_with("这轮查了")
+                );
+                let details = service.details(Some(message_id)).unwrap();
+                assert!(details.activity.unwrap().contains("1分15秒"));
+            }
         }
     }
 
@@ -3762,15 +3793,15 @@ for line in sys.stdin:
                     None
                 })
                 .expect("expected a DeepSeek reply");
-            assert!(
-                state
-                    .status_notice
-                    .unwrap()
-                    .contains(DEEPSEEK_FALLBACK_NOTICE)
-            );
             assert_eq!(
-                state.messages.last().unwrap().backend,
-                Some(DialogueBackendKind::DeepSeek)
+                state.status_notice.as_deref(),
+                Some("没有可用的 Codex。 已改用 DeepSeek 聊天，只发对话内容。")
+            );
+            let reply = state.messages.last().unwrap();
+            assert_eq!(reply.backend, Some(DialogueBackendKind::DeepSeek));
+            assert_eq!(
+                reply.text,
+                "这次没查本机记录。没有可用的 Codex。 已改用 DeepSeek 聊天，只发对话内容。\n\n收到（DeepSeek）"
             );
             let details = service.details(Some(message_id)).unwrap();
             assert_eq!(details.delivery, DialogueDelivery::Answered);

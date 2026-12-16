@@ -327,6 +327,8 @@ public sealed partial class MainWindow : Window
             (null, _) when state.CodexSource == "checking" && state.Preference != "deep_seek" => "正在检查 Codex…",
             _ => Destination(state.ActiveBackend),
         };
+        if (state.ActiveBackend == "deep_seek")
+            destination += "。DeepSeek 不会查本机记录。";
         if (DialogueBackendInfo.Text != destination)
             DialoguePreview.IsExpanded = false;
         DialogueBackendInfo.Text = destination;
@@ -490,8 +492,9 @@ public sealed partial class MainWindow : Window
             "preview" when details.Backend == "codex" =>
                 "先发送本句。模型需要查记录时，后台才按请求读取、检查并发送相应内容。",
             "preview" when details.Backend == "deep_seek" && details.Activity is null =>
-                "DeepSeek 查不了这台电脑上的记录。这次只发送对话内容。",
-            "preview" => "发送时会重新读取记录并检查内容。",
+                "DeepSeek 不会查本机记录。只会发送对话内容。",
+            "preview" when details.Backend == "deep_seek" =>
+                "DeepSeek 不会查本机记录。发送时，CyberSpine 会重新生成下面这类摘要并检查内容。",
             "pending" => "这轮还在处理，稍后重新展开查看。",
             "not_configured" => "所选服务还没配置，消息和记录都不会发出。",
             "unavailable" => preview
@@ -510,6 +513,10 @@ public sealed partial class MainWindow : Window
         lines.Add(status);
         if (details.Backend == "codex" && (details.Delivery is "preview" or "answered" or "unconfirmed"))
             lines.Add("同一段对话可能会沿用之前已发送的内容。");
+        if (details.Backend == "deep_seek" && (details.Delivery is "answered" or "unconfirmed"))
+            lines.Add(details.Activity is null
+                ? "这次没查本机记录。请求里只有对话内容。"
+                : "这次没查本机记录。请求里附了摘要。");
         if (details.Activity is null)
         {
             if (details.Backend == "codex" && details.Delivery == "answered")
