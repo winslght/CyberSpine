@@ -1107,8 +1107,7 @@ where
         start,
     });
     #[cfg(windows)]
-    let session_watch = std::env::var_os(cyberspine_topbrain::dialogue::codex::HARNESS_DIR_ENV)
-        .and_then(|_| session_watch::SessionWatch::start());
+    let session_watch = session_watch::SessionWatch::start();
     #[cfg(windows)]
     let observe_codex = session_watch
         .as_ref()

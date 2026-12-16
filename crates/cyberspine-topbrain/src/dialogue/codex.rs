@@ -10,11 +10,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
+mod discovery;
 mod session_temp;
+pub use discovery::Source;
+use discovery::{Candidate, child_command};
 use session_temp::SessionTemp;
 
 pub const HARNESS_DIR_ENV: &str = "CYBERSPINE_HARNESS_DIR";
@@ -57,15 +60,6 @@ impl RecordTool {
 pub type DeliverRecord<'a> = dyn FnMut(&str) -> Result<(), ChatError> + 'a;
 pub type ReadRecord<'a> =
     dyn FnMut(RecordTool, &mut DeliverRecord<'_>) -> Result<bool, ChatError> + 'a;
-
-pub fn configuration() -> Result<(), ChatError> {
-    configured_harness().map(|_| ())
-}
-
-fn configured_harness() -> Result<PathBuf, ChatError> {
-    let dir = env::var_os(HARNESS_DIR_ENV).ok_or(ChatError::NotConfigured)?;
-    staged_harness(Path::new(&dir))
-}
 
 fn staged_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
     let metadata = std::fs::symlink_metadata(path)?;
@@ -162,7 +156,7 @@ fn allowed_config(text: &str) -> bool {
         let key = trim(key);
         if !matches!(
             (key, trim(value)),
-            ("approval_policy", "\"untrusted\"")
+            ("approval_policy", "\"untrusted\"" | "\"on-request\"")
                 | ("sandbox_mode", "\"read-only\"")
                 | ("cli_auth_credentials_store", "\"file\"")
                 | ("skills.bundled.enabled", "false")
@@ -174,30 +168,171 @@ fn allowed_config(text: &str) -> bool {
     keys.len() == 4
 }
 
-fn build_command(bin: &Path) -> io::Result<(Command, SessionTemp)> {
-    let dir = bin.parent().expect("staged harness directory");
-    let scratch = SessionTemp::create(dir)?;
-    let mut cmd = Command::new(bin);
-    cmd.env_clear();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        // Win32 needs the system directory. Keep other launch variables out.
-        if let Some(root) = env::var_os("SystemRoot") {
-            cmd.env("SystemRoot", root);
-        }
+// App-server has no switch that ignores the user configuration while preserving its
+// login backend. Accept only understood bootstrap settings before starting it.
+fn check_installed_config(home: &Path) -> Result<bool, ChatError> {
+    let path = home.join("config.toml");
+    let unsafe_config = ChatError::UnsafeHarnessConfig;
+    match staged_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err(unsafe_config),
     }
+    const LIMIT: u64 = 64 * 1024;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut text))
+        .map_err(|_| unsafe_config)?;
+    if text.len() as u64 > LIMIT {
+        return Err(unsafe_config);
+    }
+    let config = text.parse::<toml::Table>().map_err(|_| unsafe_config)?;
+    use toml::Value;
+    let table_is = |value: &Value, test: fn(&str, &Value) -> bool| {
+        value
+            .as_table()
+            .is_some_and(|table| table.iter().all(|(key, value)| test(key, value)))
+    };
+    let safe = config.iter().all(|(key, value)| match key.as_str() {
+        "model" => value.as_str().is_some_and(valid_brief_model),
+        "model_provider" => value.as_str() == Some("openai"),
+        "model_reasoning_effort"
+        | "model_verbosity"
+        | "personality"
+        | "approval_policy"
+        | "sandbox_mode"
+        | "approvals_reviewer"
+        | "service_tier"
+        | "web_search" => value.is_str(),
+        "cli_auth_credentials_store" => matches!(value.as_str(), Some("file" | "keyring" | "auto")),
+        "features" => table_is(value, |key, value| {
+            key == "secret_auth_storage" && value.is_bool() || value.as_bool() == Some(false)
+        }),
+        "windows" => table_is(value, |key, value| {
+            key == "sandbox" && matches!(value.as_str(), Some("elevated" | "unelevated"))
+        }),
+        // Codex's plugin feature is disabled at bootstrap, including its startup tasks.
+        // Permit the Desktop-generated enable flags but no plugin configuration payload.
+        "plugins" => table_is(value, |_, value| {
+            value.as_table().is_some_and(|table| {
+                table.len() == 1 && table.get("enabled").is_some_and(Value::is_bool)
+            })
+        }),
+        "marketplaces" => table_is(value, |key, value| {
+            key == "openai-bundled"
+                && value.as_table().is_some_and(|table| {
+                    table.iter().all(|(key, value)| match key.as_str() {
+                        "source" | "last_updated" => value.is_str(),
+                        "source_type" => value.as_str() == Some("local"),
+                        _ => false,
+                    })
+                })
+        }),
+        // Desktop may write its Node REPL registration automatically. The launch
+        // override disables this exact server, also before the thread handshake.
+        "mcp_servers" => table_is(value, |key, value| key == "node_repl" && value.is_table()),
+        "projects" => table_is(value, |_, value| {
+            value.as_table().is_some_and(|table| {
+                table.len() == 1
+                    && matches!(
+                        table.get("trust_level").and_then(Value::as_str),
+                        Some("trusted" | "untrusted")
+                    )
+            })
+        }),
+        "notice" => table_is(value, |_, value| value.is_bool()),
+        "skills" => table_is(value, |key, value| {
+            key == "bundled"
+                && value.as_table().is_some_and(|table| {
+                    table.len() == 1 && table.get("enabled").is_some_and(Value::is_bool)
+                })
+        }),
+        _ => false,
+    });
+    if !safe {
+        return Err(unsafe_config);
+    }
+    Ok(config
+        .get("mcp_servers")
+        .and_then(Value::as_table)
+        .is_some_and(|servers| servers.contains_key("node_repl")))
+}
+
+struct Handshake<'a> {
+    version: &'a str,
+    home: &'a Path,
+    cwd: &'a Path,
+}
+
+fn build_command(bin: &Path, scratch: &SessionTemp, home: &Path, cwd: &Path) -> Command {
+    let mut cmd = child_command(bin);
     cmd.args(["app-server", "--listen", "stdio://"])
-        .current_dir(dir)
-        .env("CODEX_HOME", dir.join("home"))
+        .current_dir(cwd)
+        .env("CODEX_HOME", home)
         .env("TEMP", &scratch.0)
         .env("TMP", &scratch.0)
+        .env("TMPDIR", &scratch.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    Ok((cmd, scratch))
+        .stderr(Stdio::null());
+    cmd.env(
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+        &scratch.0,
+    );
+    cmd.args([
+        "--disable",
+        "plugins",
+        "--disable",
+        "hooks",
+        "-c",
+        "approval_policy=\"on-request\"",
+        "-c",
+        "sandbox_mode=\"read-only\"",
+        "-c",
+        "skills.bundled.enabled=false",
+        "-c",
+        "analytics.enabled=false",
+        "-c",
+        "history.persistence=\"none\"",
+        "-c",
+        "web_search=\"disabled\"",
+    ])
+    // These overrides only apply to this app-server process.
+    .env("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", "1");
+    let value = serde_json::to_string(&scratch.0.to_string_lossy()).expect("encode path");
+    for key in ["sqlite_home", "log_dir"] {
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
+    cmd
+}
+
+fn same_path(value: &Value, expected: &Path) -> bool {
+    value.as_str().is_some_and(|actual| {
+        let actual = Path::new(actual);
+        actual.is_absolute()
+            && actual.canonicalize().ok() == expected.canonicalize().ok()
+            && expected.is_dir()
+    })
+}
+
+pub fn dialogue_model() -> Result<Option<String>, ChatError> {
+    Ok(match env::var_os(MODEL_ENV).filter(|m| !m.is_empty()) {
+        Some(value) => {
+            let model = value
+                .into_string()
+                .map_err(|_| ChatError::InvalidConfiguration)?;
+            if !valid_brief_model(&model) {
+                return Err(ChatError::InvalidConfiguration);
+            }
+            Some(model)
+        }
+        None => None,
+    })
+}
+
+pub struct Discovery {
+    pub session: Result<CodexSession, ChatError>,
+    pub skipped: Option<ChatError>,
 }
 
 fn dynamic_tools() -> Value {
@@ -227,42 +362,151 @@ pub struct CodexSession {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout_rx: Option<Receiver<io::Result<String>>>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
     thread_id: String,
     next_rpc_id: u64,
     healthy: bool,
     scratch: Option<SessionTemp>,
+    source: Source,
+    version: String,
 }
 
 impl CodexSession {
-    pub fn start(
+    pub fn discover(
         system_prompt: &str,
+        model: Option<&str>,
         timeout: Duration,
         cancel: &Cancellation,
-    ) -> Result<Self, ChatError> {
-        let bin = configured_harness()?;
-        let model = match env::var_os(MODEL_ENV).filter(|m| !m.is_empty()) {
-            Some(value) => {
-                let model = value
-                    .into_string()
-                    .map_err(|_| ChatError::InvalidConfiguration)?;
-                if !valid_brief_model(&model) {
-                    return Err(ChatError::InvalidConfiguration);
-                }
-                Some(model)
-            }
-            None => None,
-        };
-        let (command, scratch) = build_command(&bin).map_err(|_| ChatError::Unavailable)?;
-        Self::start_with_command(
-            command,
-            Some(scratch),
+    ) -> Discovery {
+        Self::select(
+            discovery::candidates(),
             system_prompt,
-            model.as_deref(),
+            model,
             timeout,
             cancel,
         )
+    }
+
+    fn select(
+        candidates: Vec<Result<Candidate, ChatError>>,
+        system_prompt: &str,
+        model: Option<&str>,
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> Discovery {
+        let deadline = Instant::now() + timeout;
+        let mut skipped = None;
+        for candidate in candidates {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                break;
+            }
+            let session = candidate.and_then(|candidate| {
+                Self::start_candidate(candidate, system_prompt, model, deadline, cancel)
+            });
+            match session {
+                Ok(session) => {
+                    return Discovery {
+                        session: Ok(session),
+                        skipped,
+                    };
+                }
+                Err(ChatError::Cancelled) => break,
+                Err(error) if error != ChatError::NotConfigured => {
+                    skipped.get_or_insert(error);
+                }
+                Err(_) => {}
+            }
+        }
+        let error = if cancel.is_cancelled() {
+            ChatError::Cancelled
+        } else {
+            skipped.unwrap_or(ChatError::NotConfigured)
+        };
+        Discovery {
+            session: Err(error),
+            skipped,
+        }
+    }
+
+    fn start_candidate(
+        candidate: Candidate,
+        system_prompt: &str,
+        model: Option<&str>,
+        deadline: Instant,
+        cancel: &Cancellation,
+    ) -> Result<Self, ChatError> {
+        let source = candidate.source;
+        let bin = candidate.bin;
+        let dir = bin.parent().ok_or(ChatError::NotConfigured)?;
+        let temp = env::temp_dir();
+        let scratch = SessionTemp::create(if source == Source::Bundled {
+            dir
+        } else {
+            &temp
+        })
+        .map_err(|_| ChatError::Unavailable)?;
+        let version = discovery::version(
+            &bin,
+            &scratch,
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+            cancel,
+        )
+        .map_err(|error| match error {
+            ChatError::Timeout => ChatError::IncompatibleHarness,
+            other => other,
+        })?;
+        let (home, cwd, disable_node_repl) = if source == Source::Bundled {
+            // Recheck the staging contract immediately before launching app-server.
+            staged_harness(dir)?;
+            (dir.join("home"), dir.to_path_buf(), false)
+        } else {
+            let home = discovery::installed_home(&scratch).map_err(|_| ChatError::Unavailable)?;
+            let disable_node_repl = check_installed_config(&home)?;
+            // Avoid starting Codex inside a checkout or a parent project config.
+            let cwd = scratch
+                .0
+                .canonicalize()
+                .map_err(|_| ChatError::Unavailable)?;
+            if cwd.ancestors().any(|path| {
+                path.join(".codex/config.toml").exists()
+                    || path.join(".codex/hooks.json").exists()
+                    || path.join(".git").exists()
+            }) {
+                return Err(ChatError::UnsafeHarnessConfig);
+            }
+            (home, cwd, disable_node_repl)
+        };
+        let mut command = build_command(&bin, &scratch, &home, &cwd);
+        if disable_node_repl {
+            command.args(["-c", "mcp_servers.node_repl.enabled=false"]);
+        }
+        let mut session = Self::start_with_command(
+            command,
+            Some(scratch),
+            system_prompt,
+            model,
+            deadline.min(Instant::now() + Duration::from_secs(6)),
+            cancel,
+            Some(Handshake {
+                version: &version,
+                home: &home,
+                cwd: &cwd,
+            }),
+        )
+        .map_err(|error| match error {
+            ChatError::Cancelled | ChatError::InvalidCredential => error,
+            _ => ChatError::IncompatibleHarness,
+        })?;
+        session.source = source;
+        session.version = version;
+        Ok(session)
+    }
+
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     pub fn is_healthy(&mut self) -> bool {
@@ -279,30 +523,28 @@ impl CodexSession {
         scratch: Option<SessionTemp>,
         system_prompt: &str,
         model: Option<&str>,
-        timeout: Duration,
+        deadline: Instant,
         cancel: &Cancellation,
+        expected: Option<Handshake<'_>>,
     ) -> Result<Self, ChatError> {
         if cancel.is_cancelled() {
             return Err(ChatError::Cancelled);
         }
-        if system_prompt.trim().is_empty() || timeout.is_zero() {
+        if system_prompt.trim().is_empty() || deadline <= Instant::now() {
             return Err(ChatError::InvalidInput);
         }
-        let deadline = Instant::now() + timeout;
         let mut child = command.spawn().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => ChatError::NotConfigured,
             _ => ChatError::Unavailable,
         })?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(ChatError::Unavailable);
         };
 
         let (tx, stdout_rx) = mpsc::sync_channel(64);
-        let stdout_thread = thread::spawn(move || {
+        thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = String::new();
@@ -331,21 +573,16 @@ impl CodexSession {
                 }
             }
         });
-        let stderr_thread = thread::spawn(move || {
-            let mut sink = io::sink();
-            let _ = io::copy(&mut stderr.take(1024 * 1024), &mut sink);
-        });
-
         let mut session = Self {
             child,
             stdin: Some(BufWriter::new(stdin)),
             stdout_rx: Some(stdout_rx),
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
             thread_id: String::new(),
             next_rpc_id: 1,
             healthy: false,
             scratch,
+            source: Source::Bundled,
+            version: String::new(),
         };
 
         let init_id = session.alloc_id();
@@ -361,7 +598,19 @@ impl CodexSession {
                 }
             }
         }))?;
-        let _init_result = session.wait_response(init_id, deadline, cancel)?;
+        let init_result = session.wait_response(init_id, deadline, cancel)?;
+        if let Some(expected) = &expected
+            && (!same_path(&init_result["codexHome"], expected.home)
+                || init_result["platformOs"].as_str() != Some(env::consts::OS)
+                || init_result["userAgent"]
+                    .as_str()
+                    .and_then(|agent| agent.split_whitespace().next())
+                    .and_then(|product| product.split_once('/'))
+                    .map(|(_, version)| version)
+                    != Some(expected.version))
+        {
+            return Err(ChatError::IncompatibleHarness);
+        }
 
         session.send_json(&json!({
             "jsonrpc": "2.0",
@@ -370,7 +619,7 @@ impl CodexSession {
 
         let thread_id_rpc = session.alloc_id();
         let mut thread_params = json!({
-            "approvalPolicy": "untrusted",
+            "approvalPolicy": "on-request",
             "sandbox": "read-only",
             "ephemeral": true,
             "approvalsReviewer": "user",
@@ -392,6 +641,19 @@ impl CodexSession {
         let thread_result = session.wait_response(thread_id_rpc, deadline, cancel)?;
         if thread_result["isolatedDynamicTools"].as_bool() != Some(true)
             || thread_result["approvalsReviewer"].as_str() != Some("user")
+        {
+            return Err(ChatError::IncompatibleHarness);
+        }
+        if let Some(expected) = &expected
+            && (thread_result["approvalPolicy"] != "on-request"
+                || thread_result["sandbox"]["type"] != "readOnly"
+                || thread_result["sandbox"]["networkAccess"] != false
+                || thread_result["modelProvider"] != "openai"
+                || thread_result["thread"]["ephemeral"] != true
+                || thread_result["thread"]["cliVersion"].as_str() != Some(expected.version)
+                || !same_path(&thread_result["cwd"], expected.cwd)
+                || !is_empty_array(&thread_result["thread"]["environments"])
+                || !is_empty_array(&thread_result["instructionSources"]))
         {
             return Err(ChatError::IncompatibleHarness);
         }
@@ -432,7 +694,7 @@ impl CodexSession {
             "params": {
                 "threadId": self.thread_id,
                 "input": [{ "type": "text", "text": user_message }],
-                "approvalPolicy": "untrusted",
+                "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",
                 "environments": [],
                 "sandboxPolicy": {
@@ -734,13 +996,11 @@ impl Drop for CodexSession {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.scratch.take();
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
     }
+}
+
+fn is_empty_array(value: &Value) -> bool {
+    value.as_array().is_some_and(Vec::is_empty)
 }
 
 fn tool_response(id: &Value, success: bool, text: &str) -> Value {
@@ -777,6 +1037,89 @@ fn map_turn_error(error: &Value) -> ChatError {
 mod tests {
     use super::*;
 
+    pub(super) const STAGED_CONFIG: &str = "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\ncli_auth_credentials_store = \"file\"\nskills.bundled.enabled = false\n";
+
+    #[test]
+    fn selects_only_a_server_that_echoes_the_requested_isolation() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = SessionTemp::create(&env::temp_dir()).unwrap();
+        let make = |name: &str, version: &str, echo: &str, source| {
+            let dir = temp.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            let bin = dir.join(HARNESS_FILE);
+            fs::create_dir(dir.join("home")).unwrap();
+            fs::write(dir.join("home/config.toml"), STAGED_CONFIG).unwrap();
+            fs::write(&bin, format!(r#"#!/usr/bin/python3
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli {version}")
+    sys.exit(0)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialize":
+        result = {{"userAgent": "cyberspine/{version} fixture", "codexHome": os.environ["CODEX_HOME"], "platformOs": sys.platform}}
+    elif msg["method"] == "thread/start":
+        assert msg["params"]["ephemeral"] and msg["params"]["environments"] == []
+        assert msg["params"]["isolatedDynamicTools"] and msg["params"]["approvalPolicy"] == "on-request"
+        result = {{"isolatedDynamicTools": {echo}, "approvalsReviewer": "user", "approvalPolicy": "on-request",
+                   "modelProvider": "openai", "cwd": os.getcwd(), "instructionSources": [],
+                   "sandbox": {{"type": "readOnly", "networkAccess": False}},
+                   "thread": {{"id": "test", "cliVersion": "{version}", "ephemeral": True, "environments": []}}}}
+    else:
+        continue
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+"#)).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            Ok(Candidate { bin, source })
+        };
+        // Bundled classification here gives the fixtures an isolated home independent of the test runner.
+        let old = make("old", "0.177.4", "True", Source::Bundled);
+        let mismatch = make("mismatch", "0.178.0", "False", Source::Bundled);
+        let compatible = make("compatible", "0.180.0-alpha.2", "True", Source::Bundled);
+        let cancel = Cancellation::default();
+        let found = CodexSession::select(
+            vec![old, mismatch, compatible],
+            "fixture",
+            None,
+            Duration::from_secs(5),
+            &cancel,
+        );
+        assert_eq!(found.skipped, Some(ChatError::IncompatibleHarness));
+        let chosen = found.session.unwrap();
+        assert_eq!(chosen.version(), "0.180.0-alpha.2");
+        assert_eq!(chosen.source(), Source::Bundled);
+        assert!(matches!(
+            CodexSession::select(vec![], "fixture", None, Duration::from_secs(5), &cancel).session,
+            Err(ChatError::NotConfigured)
+        ));
+    }
+
+    #[test]
+    fn rejects_installed_bootstrap_config_with_extra_instruction_sources() {
+        let temp = SessionTemp::create(&env::temp_dir()).unwrap();
+        let path = temp.0.join("config.toml");
+        assert_eq!(check_installed_config(&temp.0), Ok(false));
+        std::fs::write(&path, "model = \"gpt-6.3-astra\"\ncli_auth_credentials_store = \"auto\"\n[plugins.\"fixture@example\"]\nenabled = true\n").unwrap();
+        assert_eq!(check_installed_config(&temp.0), Ok(false));
+        std::fs::write(&path, "[marketplaces.openai-bundled]\nsource_type = \"local\"\nsource = \"/fixture\"\n[mcp_servers.node_repl]\ncommand = \"fixture\"\n").unwrap();
+        assert_eq!(check_installed_config(&temp.0), Ok(true));
+        for config in [
+            "notify = [\"external-command\"]",
+            "model_provider = \"other\"",
+            "[mcp_servers.fixture]\ncommand = \"external-command\"",
+            "[hooks]\nallow = true",
+            "[features]\nremote_control = true",
+            "[plugins.fixture]\nenabled = true\ncommand = \"external-command\"",
+        ] {
+            std::fs::write(&path, config).unwrap();
+            assert_eq!(
+                check_installed_config(&temp.0),
+                Err(ChatError::UnsafeHarnessConfig)
+            );
+        }
+    }
+
     #[test]
     fn staged_harness_refuses_mcp_and_permissive_configuration() {
         let dir = env::temp_dir().join(format!("cyberspine-config-test-{}", std::process::id()));
@@ -788,7 +1131,7 @@ mod tests {
             .or_else(|_| std::fs::copy("/usr/bin/true", &bin).map(|_| ()))
             .unwrap();
         let config = home.join("config.toml");
-        let safe = "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\ncli_auth_credentials_store = \"file\"\nskills.bundled.enabled = false\n";
+        let safe = STAGED_CONFIG;
         std::fs::write(&config, safe).unwrap();
         let accepts_safe = staged_harness(&dir).is_ok();
         let rejected = [
@@ -846,7 +1189,8 @@ print(json.dumps(sorted(os.environ)))
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (mut command, scratch) = build_command(&bin).unwrap();
+        let scratch = SessionTemp::create(&dir).unwrap();
+        let mut command = build_command(&bin, &scratch, &dir.join("home"), &dir);
         let output = command.output().unwrap();
         assert!(scratch.0.join("probe").is_file());
         let path = scratch.0.clone();
@@ -854,7 +1198,8 @@ print(json.dumps(sorted(os.environ)))
         assert!(!path.exists());
 
         // This child writes its marker, then fails the initialize handshake.
-        let (command, scratch) = build_command(&bin).unwrap();
+        let scratch = SessionTemp::create(&dir).unwrap();
+        let command = build_command(&bin, &scratch, &dir.join("home"), &dir);
         let second_path = scratch.0.clone();
         assert_ne!(path, second_path);
         let result = CodexSession::start_with_command(
@@ -862,8 +1207,9 @@ print(json.dumps(sorted(os.environ)))
             Some(scratch),
             "fixture",
             None,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             &Cancellation::default(),
+            None,
         );
         assert!(matches!(result, Err(ChatError::Unavailable)));
         assert!(!second_path.exists());
@@ -876,7 +1222,17 @@ print(json.dumps(sorted(os.environ)))
         // Python may synthesize LC_CTYPE on startup. It is not passed by the resident.
         let mut names: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
         names.retain(|name| name != "LC_CTYPE");
-        assert_eq!(names, ["CODEX_HOME", "TEMP", "TMP"]);
+        assert_eq!(
+            names,
+            [
+                "CODEX_HOME",
+                "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED",
+                "HOME",
+                "TEMP",
+                "TMP",
+                "TMPDIR"
+            ]
+        );
     }
 
     #[test]
@@ -892,14 +1248,14 @@ for line in sys.stdin:
         assert msg["params"]["capabilities"]["experimentalApi"] is True
         print(json.dumps({"id": msg["id"], "result": {"userAgent": "mock", "codexHome": "/tmp", "platformFamily": "unix", "platformOs": "linux"}}), flush=True)
     elif m == "thread/start":
-        assert msg["params"]["approvalPolicy"] == "untrusted"
+        assert msg["params"]["approvalPolicy"] == "on-request"
         assert msg["params"]["sandbox"] == "read-only"
         assert msg["params"]["approvalsReviewer"] == "user"
         assert msg["params"]["environments"] == []
         assert msg["params"]["isolatedDynamicTools"] is True
         assert [t["name"] for t in msg["params"]["dynamicTools"]] == ["read_today_activity", "read_recent_judgements"]
         print(json.dumps({"method": "configWarning", "params": {"summary": "ok"}}), flush=True)
-        print(json.dumps({"id": msg["id"], "result": {"thread": {"id": thread_id}, "isolatedDynamicTools": True, "approvalPolicy": "untrusted", "approvalsReviewer": "user", "cwd": "/tmp", "model": "gpt", "modelProvider": "openai", "sandbox": "read-only"}}), flush=True)
+        print(json.dumps({"id": msg["id"], "result": {"thread": {"id": thread_id}, "isolatedDynamicTools": True, "approvalPolicy": "on-request", "approvalsReviewer": "user", "cwd": "/tmp", "model": "gpt", "modelProvider": "openai", "sandbox": "read-only"}}), flush=True)
     elif m == "turn/start":
         assert msg["params"]["threadId"] == thread_id
         assert msg["params"]["environments"] == []
@@ -966,8 +1322,9 @@ for line in sys.stdin:
                 None,
                 "你是 CyberSpine。",
                 None,
-                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
                 &cancel,
+                None,
             )
             .unwrap()
         };

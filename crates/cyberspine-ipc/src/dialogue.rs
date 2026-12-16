@@ -55,6 +55,15 @@ pub enum DeepSeekKeyStatus {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexSource {
+    Installed,
+    Bundled,
+    #[default]
+    None,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogueState {
@@ -64,6 +73,11 @@ pub struct DialogueState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek_key_status: Option<DeepSeekKeyStatus>,
     pub codex_ready: bool,
+    /// Source of the executable that passed the app-server handshake.
+    #[serde(default)]
+    pub codex_source: CodexSource,
+    #[serde(default)]
+    pub codex_version: Option<String>,
     pub busy: bool,
     pub status_notice: Option<String>,
     pub messages: Vec<DialogueMessage>,
@@ -71,7 +85,13 @@ pub struct DialogueState {
 
 impl DialogueState {
     pub fn bounded(&self) -> bool {
-        self.messages.len() <= MAX_DIALOGUE_MESSAGES
+        self.codex_version.as_deref().is_none_or(|version| {
+            !version.is_empty()
+                && version.len() <= 64
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+        }) && self.messages.len() <= MAX_DIALOGUE_MESSAGES
             && self
                 .messages
                 .iter()
@@ -398,6 +418,40 @@ mod tests {
             let mut state = self.0.lock().unwrap();
             state.preference = backend;
             Some(state.clone())
+        }
+    }
+
+    #[test]
+    fn codex_state_wire_fields_default_for_older_replies() {
+        let mut state = serde_json::to_value(DialogueState::default()).unwrap();
+        assert_eq!(state["codex_source"], "none");
+        assert!(state["codex_version"].is_null());
+        let fields = state.as_object_mut().unwrap();
+        fields.remove("codex_source");
+        fields.remove("codex_version");
+        assert_eq!(
+            serde_json::from_value::<DialogueState>(state).unwrap(),
+            DialogueState::default()
+        );
+
+        for (source, wire) in [
+            (CodexSource::Installed, "installed"),
+            (CodexSource::Bundled, "bundled"),
+        ] {
+            let state = DialogueState {
+                codex_ready: true,
+                codex_source: source,
+                codex_version: Some("0.180.0-alpha.2".into()),
+                ..DialogueState::default()
+            };
+            let value = serde_json::to_value(&state).unwrap();
+            assert_eq!(value["codex_source"], wire);
+            assert_eq!(value["codex_version"], "0.180.0-alpha.2");
+            assert!(state.bounded());
+            assert_eq!(
+                serde_json::from_value::<DialogueState>(value).unwrap(),
+                state
+            );
         }
     }
 

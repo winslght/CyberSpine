@@ -6,8 +6,8 @@ use cyberspine_ipc::{
     ActionReceipt, ControlState, DialogueBackendKind, DialogueBackendPreference, DialogueHandler,
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
     dialogue::{
-        DeepSeekKeyStatus, DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES,
-        MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
+        CodexSource, DeepSeekKeyStatus, DialogueDelivery, DialogueDetails,
+        MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
     },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider,
@@ -77,6 +77,18 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
         (self.configuration(DialogueBackendKind::DeepSeek), None)
     }
 
+    fn codex_state(&self) -> CodexState {
+        CodexState {
+            configuration: self.configuration(DialogueBackendKind::Codex),
+            source: CodexSource::None,
+            version: None,
+            skipped: None,
+            checking: false,
+        }
+    }
+
+    fn refresh_codex(&self, _cancel: &Cancellation) {}
+
     #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
@@ -90,13 +102,52 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
     ) -> Result<String, ChatError>;
 }
 
-struct RealTurnExecutor;
+#[derive(Clone)]
+pub(super) struct CodexState {
+    configuration: Result<(), ChatError>,
+    source: CodexSource,
+    version: Option<String>,
+    skipped: Option<ChatError>,
+    checking: bool,
+}
+
+#[derive(Default)]
+struct RealTurnExecutor {
+    codex: Mutex<Option<CodexState>>,
+}
+
+impl RealTurnExecutor {
+    fn select_codex(
+        &self,
+        model: Option<&str>,
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> Result<CodexSession, ChatError> {
+        let found = CodexSession::discover(RECORDS_PROMPT, model, timeout, cancel);
+        if !cancel.is_cancelled()
+            && let Ok(mut status) = self.codex.lock()
+        {
+            let selected = found.session.as_ref().ok();
+            *status = Some(CodexState {
+                configuration: found.session.as_ref().map(|_| ()).map_err(|error| *error),
+                source: selected.map_or(CodexSource::None, |session| match session.source() {
+                    codex::Source::Installed => CodexSource::Installed,
+                    codex::Source::Bundled => CodexSource::Bundled,
+                }),
+                version: selected.map(|session| session.version().to_owned()),
+                skipped: found.skipped,
+                checking: false,
+            });
+        }
+        found.session
+    }
+}
 
 impl TurnExecutor for RealTurnExecutor {
     fn configuration(&self, backend: DialogueBackendKind) -> Result<(), ChatError> {
         match backend {
             DialogueBackendKind::DeepSeek => deepseek_chat::configuration(),
-            DialogueBackendKind::Codex => codex::configuration(),
+            DialogueBackendKind::Codex => self.codex_state().configuration,
         }
     }
 
@@ -112,6 +163,24 @@ impl TurnExecutor for RealTurnExecutor {
             KeyStatus::Unavailable => DeepSeekKeyStatus::Unavailable,
         };
         (key.configuration(), Some(status))
+    }
+
+    fn codex_state(&self) -> CodexState {
+        self.codex
+            .lock()
+            .ok()
+            .and_then(|state| state.clone())
+            .unwrap_or(CodexState {
+                configuration: Err(ChatError::NotConfigured),
+                source: CodexSource::None,
+                version: None,
+                skipped: None,
+                checking: true,
+            })
+    }
+
+    fn refresh_codex(&self, cancel: &Cancellation) {
+        let _ = self.select_codex(None, Duration::from_secs(20), cancel);
     }
 
     fn execute(
@@ -140,8 +209,11 @@ impl TurnExecutor for RealTurnExecutor {
                 if needs_start {
                     *codex_session = None;
                     let init_budget = timeout.min(Duration::from_secs(20));
-                    *codex_session =
-                        Some(CodexSession::start(RECORDS_PROMPT, init_budget, cancel)?);
+                    *codex_session = Some(self.select_codex(
+                        codex::dialogue_model()?.as_deref(),
+                        init_budget,
+                        cancel,
+                    )?);
                 }
                 let session = codex_session.as_mut().expect("codex session initialized");
                 let result = session.ask_turn(
@@ -251,7 +323,7 @@ impl DialogueInner {
 
 enum WorkerCmd {
     Turn(Box<TurnJob>),
-    ResetCodex,
+    ResetCodex { refresh: bool },
     Shutdown,
 }
 
@@ -280,6 +352,8 @@ pub(super) struct Service {
     executor: Arc<dyn TurnExecutor>,
     worker_tx: Mutex<Option<Sender<WorkerCmd>>>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
+    probe_cancel: Cancellation,
+    probe_handle: Option<JoinHandle<()>>,
 }
 
 impl Service {
@@ -303,7 +377,7 @@ impl Service {
             Arc::new(clock),
             Arc::new(observe_codex),
             preference,
-            Arc::new(RealTurnExecutor),
+            Arc::new(RealTurnExecutor::default()),
         )
     }
 
@@ -332,13 +406,21 @@ impl Service {
         let worker_overview = Arc::clone(&overview);
         let worker_reviews = reviews.clone();
 
+        let probe_cancel = Cancellation::default();
+        let worker_probe_cancel = probe_cancel.clone();
+        let initial_cancel = probe_cancel.clone();
+        let initial_executor = Arc::clone(&executor);
+        let probe_handle = thread::spawn(move || initial_executor.refresh_codex(&initial_cancel));
         let handle = thread::spawn(move || {
             let mut codex_session: Option<CodexSession> = None;
             let mut codex_scope = None;
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    WorkerCmd::ResetCodex => {
+                    WorkerCmd::ResetCodex { refresh } => {
                         codex_session = None;
+                        if refresh {
+                            worker_executor.refresh_codex(&worker_probe_cancel);
+                        }
                     }
                     WorkerCmd::Shutdown => {
                         drop(codex_session);
@@ -388,6 +470,8 @@ impl Service {
             executor,
             worker_tx: Mutex::new(Some(tx)),
             worker_handle: Mutex::new(Some(handle)),
+            probe_cancel,
+            probe_handle: Some(probe_handle),
         }
     }
 
@@ -417,23 +501,38 @@ impl Service {
 
     fn build_state(&self, inner: &DialogueInner) -> DialogueState {
         let (deepseek, deepseek_key_status) = self.executor.deepseek_state();
-        let codex = self.executor.configuration(DialogueBackendKind::Codex);
+        let codex = self.executor.codex_state();
         let preferred = Self::preferred_backend(inner.preference);
         let backend = match preferred {
             DialogueBackendKind::DeepSeek => deepseek,
-            DialogueBackendKind::Codex => codex,
+            DialogueBackendKind::Codex => codex.configuration,
         }
         .map(|()| preferred);
-        let status_notice = backend
-            .err()
-            .map(|err| unconfigured_notice(inner.preference, err).to_owned())
-            .or_else(|| inner.status_notice.clone());
+        let status_notice = if preferred == DialogueBackendKind::Codex && codex.checking {
+            Some("正在检查这台电脑上的 Codex。".into())
+        } else {
+            backend
+                .err()
+                .map(|err| unconfigured_notice(inner.preference, err).to_owned())
+                .or_else(|| inner.status_notice.clone())
+                .or_else(|| match (preferred, codex.skipped) {
+                    (DialogueBackendKind::Codex, Some(ChatError::IncompatibleHarness)) => Some(
+                        "有一个 Codex 版本太旧或不支持安全查记录，已改用另一个可用版本。".into(),
+                    ),
+                    (DialogueBackendKind::Codex, Some(_)) => {
+                        Some("已跳过无法安全使用的 Codex，正在使用另一个可用版本。".into())
+                    }
+                    _ => None,
+                })
+        };
         DialogueState {
             preference: inner.preference,
             active_backend: backend.ok(),
             deepseek_ready: deepseek.is_ok(),
             deepseek_key_status,
-            codex_ready: codex.is_ok(),
+            codex_ready: codex.configuration.is_ok(),
+            codex_source: codex.source,
+            codex_version: codex.version,
             busy: inner.busy,
             status_notice,
             messages: inner.messages.iter().cloned().collect(),
@@ -464,6 +563,10 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
+        self.probe_cancel.cancel();
+        if let Some(probe) = self.probe_handle.take() {
+            let _ = probe.join();
+        }
         if let Ok(inner) = self.inner.lock()
             && let Some(cancel) = &inner.active_cancel
         {
@@ -714,7 +817,7 @@ impl DialogueHandler for Service {
         if let Ok(tx_guard) = self.worker_tx.lock()
             && let Some(tx) = tx_guard.as_ref()
         {
-            let _ = tx.send(WorkerCmd::ResetCodex);
+            let _ = tx.send(WorkerCmd::ResetCodex { refresh: false });
         }
         Some(state)
     }
@@ -736,7 +839,11 @@ impl DialogueHandler for Service {
         if let Ok(tx_guard) = self.worker_tx.lock()
             && let Some(tx) = tx_guard.as_ref()
         {
-            let _ = tx.send(WorkerCmd::ResetCodex);
+            let _ = tx.send(WorkerCmd::ResetCodex {
+                refresh: backend == DialogueBackendPreference::Codex
+                    && !state.codex_ready
+                    && !self.executor.codex_state().checking,
+            });
         }
         Some(state)
     }
@@ -956,7 +1063,12 @@ fn run_worker_turn(
 const DEEPSEEK_KEY_REQUIRED: &str = "还没填 DeepSeek 密钥。去「设置」填好并保存，就能在这里聊天。";
 
 const UNSAFE_CONFIG_NOTICE: &str =
-    "查记录模式没有启动。请让开发者恢复只读配置，移除额外工具或放宽权限的规则。";
+    "这台电脑上的 Codex 配置无法安全用于查记录。可以改用 DeepSeek 聊天。";
+const CODEX_INSTALL_NOTICE: &str =
+    "还没有可用的 Codex。请安装 Codex 或带 Codex 的 ChatGPT 桌面版，也可以改用 DeepSeek 聊天。";
+const CODEX_UPDATE_NOTICE: &str = "找到的 Codex 版本太旧，或不支持安全查记录。请更新 Codex 或 ChatGPT，也可以改用 DeepSeek 聊天。";
+const CODEX_LOGIN_NOTICE: &str =
+    "Codex 登录暂时不可用。请打开 Codex 或 ChatGPT 登录后重试，也可以改用 DeepSeek。";
 
 fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) -> &'static str {
     if error == ChatError::UnsafeHarnessConfig {
@@ -968,7 +1080,11 @@ fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) 
             ChatError::Unavailable => "暂时无法读取 DeepSeek 密钥，请到「设置」查看。",
             _ => DEEPSEEK_KEY_REQUIRED,
         },
-        DialogueBackendPreference::Codex => "查记录模式还未配置，请联系 CyberSpine 开发者。",
+        DialogueBackendPreference::Codex => match error {
+            ChatError::IncompatibleHarness => CODEX_UPDATE_NOTICE,
+            ChatError::InvalidCredential => CODEX_LOGIN_NOTICE,
+            _ => CODEX_INSTALL_NOTICE,
+        },
     }
 }
 
@@ -976,20 +1092,18 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
     Some(match err {
         ChatError::Cancelled => return None,
         ChatError::UnsafeHarnessConfig => UNSAFE_CONFIG_NOTICE,
-        ChatError::IncompatibleHarness => {
-            "查记录模式无法按只读方式启动。请联系 CyberSpine 开发者。"
-        }
+        ChatError::IncompatibleHarness => CODEX_UPDATE_NOTICE,
         ChatError::InvalidConfiguration => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 的模型名称设置有误，请检查后再试。",
             DialogueBackendKind::Codex => "查记录模式的模型名称设置有误，请检查后再试。",
         },
         ChatError::NotConfigured => match backend {
             DialogueBackendKind::DeepSeek => DEEPSEEK_KEY_REQUIRED,
-            DialogueBackendKind::Codex => "查记录模式还未配置，请联系 CyberSpine 开发者。",
+            DialogueBackendKind::Codex => CODEX_INSTALL_NOTICE,
         },
         ChatError::InvalidCredential => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 密钥无效或已失效，请到「设置」更新后重试。",
-            DialogueBackendKind::Codex => "查记录模式的模型服务授权失败，请检查该服务的配置。",
+            DialogueBackendKind::Codex => CODEX_LOGIN_NOTICE,
         },
         ChatError::Timeout => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 响应超时了，请再试一次。",
@@ -1623,18 +1737,43 @@ mod tests {
                 Arc::new(move || Some(now)),
                 Arc::new(move || Some((now, Session::Unlocked, epoch.load(Ordering::Acquire)))),
                 DialogueBackendPreference::Codex,
-                Arc::new(RealTurnExecutor),
+                Arc::new(RealTurnExecutor::default()),
             );
-            if mode == "config" {
-                let state = service.state().unwrap();
+            let state = (0..500)
+                .find_map(|_| {
+                    let state = service.state().unwrap();
+                    if !service.executor.codex_state().checking {
+                        return Some(state);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    None
+                })
+                .expect("fixture discovery timed out");
+            if mode == "config" || mode == "none" {
                 assert!(!state.codex_ready);
-                assert_eq!(state.status_notice.as_deref(), Some(UNSAFE_CONFIG_NOTICE));
+                assert_eq!(state.codex_source, CodexSource::None);
+                assert_eq!(state.codex_version, None);
+                let notice = if mode == "config" {
+                    UNSAFE_CONFIG_NOTICE
+                } else {
+                    CODEX_INSTALL_NOTICE
+                };
+                assert_eq!(state.status_notice.as_deref(), Some(notice));
                 assert_eq!(
                     service.send("first".into()),
                     DialogueSendReply::NotConfigured
                 );
                 return;
             }
+            assert_eq!(
+                state.codex_source,
+                if mode == "installed" {
+                    CodexSource::Installed
+                } else {
+                    CodexSource::Bundled
+                }
+            );
+            assert_eq!(state.codex_version.as_deref(), Some("0.178.0"));
             let send = |query: &str| {
                 let DialogueSendReply::Accepted { message_id } = service.send(query.into()) else {
                     panic!("fixture request was rejected");
@@ -1679,6 +1818,9 @@ mod tests {
                 first, second,
                 "an ordinary follow-up should reuse the thread"
             );
+            if mode == "installed" {
+                return;
+            }
             if mode == "lock" {
                 // OS notification for lock/unlock while the request sampler sees only Unlocked.
                 lock_epoch.fetch_add(1, Ordering::Release);
@@ -1705,6 +1847,9 @@ mod tests {
             &bin,
             r#"#!/usr/bin/python3
 import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.178.0")
+    sys.exit(0)
 thread = str(os.getpid())
 def send(msg):
     print(json.dumps(msg), flush=True)
@@ -1712,10 +1857,14 @@ for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
     if method == "initialize":
-        send({"id": msg["id"], "result": {}})
+        send({"id": msg["id"], "result": {"userAgent": "cyberspine/0.178.0 fixture",
+              "codexHome": os.environ["CODEX_HOME"], "platformOs": sys.platform}})
     elif method == "thread/start":
-        send({"id": msg["id"], "result": {"thread": {"id": thread}, "isolatedDynamicTools": True,
-              "approvalsReviewer": "user", "approvalPolicy": "untrusted", "sandbox": "read-only"}})
+        send({"id": msg["id"], "result": {"thread": {"id": thread, "ephemeral": True,
+              "environments": [], "cliVersion": "0.178.0"},
+              "isolatedDynamicTools": True, "approvalsReviewer": "user",
+              "approvalPolicy": "on-request", "modelProvider": "openai", "cwd": os.getcwd(),
+              "sandbox": {"type": "readOnly", "networkAccess": False}, "instructionSources": []}})
     elif method == "turn/start":
         assert msg["params"]["threadId"] == thread
         send({"id": msg["id"], "result": {"turn": {"id": "turn"}}})
@@ -1740,7 +1889,12 @@ for line in sys.stdin:
             module_path!()
         );
         let test = test.split_once("::").unwrap().1;
+        let installed = dir.join("installed");
+        fs::create_dir(&installed).unwrap();
+        fs::copy(&bin, installed.join("codex")).unwrap();
         let modes = [
+            "installed",
+            "none",
             "lock",
             "invalid",
             "invalid-model",
@@ -1761,9 +1915,21 @@ for line in sys.stdin:
                 .args(["--exact", test])
                 .env(codex::HARNESS_DIR_ENV, &dir)
                 .env_remove(codex::MODEL_ENV)
+                .env("CODEX_HOME", dir.join("home"))
+                .env(
+                    "PATH",
+                    if mode == "installed" {
+                        &installed
+                    } else {
+                        &dir
+                    },
+                )
                 .env(FIXTURE_MODE, mode);
             if mode == "invalid-model" {
                 command.env(codex::MODEL_ENV, "not a valid model");
+            }
+            if mode == "none" {
+                command.env_remove(codex::HARNESS_DIR_ENV);
             }
             command.output().unwrap()
         });
