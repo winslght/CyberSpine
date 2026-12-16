@@ -18,7 +18,7 @@ mod resident_launch;
 #[cfg(windows)]
 mod resident_log;
 #[cfg(windows)]
-pub use resident_log::open_resident_log;
+pub use resident_log::{open_log_directory, open_resident_log};
 #[cfg(any(windows, test))]
 mod status_window;
 #[cfg(windows)]

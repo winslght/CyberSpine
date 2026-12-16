@@ -1,28 +1,22 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    ptr::{null, null_mut},
+    ptr::null_mut,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use windows_sys::{
     Win32::{
         Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
-        UI::{
-            Shell::ShellExecuteW,
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL},
-        },
+        UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
     },
     w,
 };
 
 pub(super) use crate::resident_log::RESIDENT_LOG;
-use crate::resident_log::{log_paths, pin_directory};
+use crate::resident_log::log_paths;
 
 fn create_local_dir(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
@@ -51,28 +45,6 @@ pub(super) fn open(name: &str) -> io::Result<File> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(log)
-}
-
-pub(super) fn open_log_directory() -> io::Result<()> {
-    let (root, logs) = log_paths()?;
-    let _root = pin_directory(&root)?;
-    let _logs = pin_directory(&logs)?;
-    let path: Vec<_> = logs.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: the operation and absolute directory are NUL-terminated.
-    let result = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            w!("open"),
-            path.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if result as isize <= 32 {
-        return Err(io::Error::other("Windows could not open the log directory"));
-    }
-    Ok(())
 }
 
 fn append(mut log: &File, message: std::fmt::Arguments<'_>) -> io::Result<()> {

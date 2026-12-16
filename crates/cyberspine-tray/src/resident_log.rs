@@ -1,26 +1,33 @@
-//! Shared, read-only access to the tray-managed resident log.
+//! Shared access to the tray-managed resident log and its directory.
 
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io,
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf, Prefix},
-    ptr::null_mut,
+    ptr::{null, null_mut},
 };
 
-use windows_sys::Win32::{
-    Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle,
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle,
+        },
+        System::Com::CoTaskMemFree,
+        UI::{
+            Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, ShellExecuteW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
     },
-    System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
+    w,
 };
 
 fn local_app_data() -> io::Result<PathBuf> {
@@ -69,6 +76,35 @@ pub(crate) fn pin_directory(path: &Path) -> io::Result<File> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(dir)
+}
+
+/// Open the existing directory used by the tray's diagnostic files in Explorer.
+/// Call from a thread initialized for COM, preferably a UI thread's STA.
+pub fn open_log_directory() -> io::Result<()> {
+    let (root, logs) = log_paths()?;
+    let _root = pin_directory(&root)?;
+    let _logs = pin_directory(&logs)?;
+    let path: Vec<_> = logs.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the operation and absolute directory are NUL-terminated.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        return Ok(());
+    }
+    match result as u32 {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_ACCESS_DENIED => {
+            Err(io::Error::from_raw_os_error(result as i32))
+        }
+        _ => Err(io::Error::other("Windows could not open the log directory")),
+    }
 }
 
 /// Open the existing managed resident log without creating or modifying it.

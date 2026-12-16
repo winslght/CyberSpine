@@ -1,8 +1,8 @@
-//! Read-only WinUI diagnostics.
+//! WinUI diagnostics and access to the log directory.
 
 use cyberspine_ipc::ResidentBuild;
 #[cfg(windows)]
-use cyberspine_tray::open_resident_log;
+use cyberspine_tray::{open_log_directory, open_resident_log};
 use cyberspine_ui::runtime_log::{Filter, RuntimeLog};
 use serde::Serialize;
 
@@ -68,6 +68,26 @@ pub unsafe extern "C" fn cyberspine_read_log_v1(
             present(&RuntimeLog::read(open_resident_log), filter)
         })
     }
+}
+
+/// Opens the fixed local log directory. Call from WinUI's STA thread.
+/// Status: 0 = accepted by Windows, -1 = missing, -2 = access denied,
+/// -3 = invalid location, -4 = other failure or panic.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn cyberspine_open_log_directory_v1() -> i32 {
+    use std::io::ErrorKind;
+
+    std::panic::catch_unwind(|| match open_log_directory() {
+        Ok(()) => 0,
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound => -1,
+            ErrorKind::PermissionDenied => -2,
+            ErrorKind::InvalidInput | ErrorKind::NotADirectory => -3,
+            _ => -4,
+        },
+    })
+    .unwrap_or(-4)
 }
 
 /// Reads the DLL build version and probes the running resident for its build version.

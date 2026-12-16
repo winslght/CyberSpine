@@ -26,6 +26,10 @@ internal static partial class ResidentClient
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadLogNative(RuntimeLogFilter filter, byte* output, uint capacity);
 
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_open_log_directory_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int OpenLogDirectoryNative();
+
     [LibraryImport(Bridge, EntryPoint = "cyberspine_read_about_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadAboutNative(byte* output, uint capacity);
@@ -37,6 +41,25 @@ internal static partial class ResidentClient
         var reply = ReadDiagnostic<RuntimeLogReply>(
             (output, capacity) => ReadLogNative(filter, output, capacity), LogOutputCapacity);
         return reply is { Version: 1, Lines: not null } ? reply : null;
+    }
+
+    internal static string? OpenLogDirectory()
+    {
+        try
+        {
+            return OpenLogDirectoryNative() switch
+            {
+                0 => null,
+                -1 => "日志目录还没生成，或已被移走。请确认 CyberSpine 后台已启动。",
+                -2 => "没有权限打开日志目录，请检查文件夹权限。",
+                -3 => "日志目录的位置无效，打不开。",
+                _ => "Windows 没能打开日志目录，请稍后重试。",
+            };
+        }
+        catch (Exception error) when (DiagnosticBridgeUnavailable(error))
+        {
+            return "当前安装的 CyberSpine 无法打开日志目录，请更新 CyberSpine 后重试。";
+        }
     }
 
     internal static unsafe AboutReply ReadAbout()
@@ -62,8 +85,7 @@ internal static partial class ResidentClient
                 ? JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), JsonOptions)
                 : null;
         }
-        catch (Exception error) when (error is DllNotFoundException or BadImageFormatException
-            or EntryPointNotFoundException or FileNotFoundException or FileLoadException or JsonException)
+        catch (Exception error) when (DiagnosticBridgeUnavailable(error) || error is JsonException)
         {
             return null;
         }
@@ -72,4 +94,8 @@ internal static partial class ResidentClient
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
+
+    private static bool DiagnosticBridgeUnavailable(Exception error) =>
+        error is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException
+            or FileNotFoundException or FileLoadException;
 }

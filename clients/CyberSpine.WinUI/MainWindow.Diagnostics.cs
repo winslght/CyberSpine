@@ -58,6 +58,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OpenLogDirectoryClicked(object sender, RoutedEventArgs args)
+    {
+        // The Windows shell can use COM extensions that require the UI thread's STA.
+        var error = ResidentClient.OpenLogDirectory();
+        LogDirectoryStatus.Text = AboutLogDirectoryStatus.Text = error ?? "";
+        LogDirectoryStatus.Visibility = AboutLogDirectoryStatus.Visibility =
+            error is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private async void AboutRefreshClicked(object sender, RoutedEventArgs args) => await RefreshAboutAsync();
 
     private async Task RefreshAboutAsync()

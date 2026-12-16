@@ -458,6 +458,9 @@
                             </StackPanel>
                             <TextBlock Text="这里只显示日志摘要。旧日志可能含有应用名和使用时长，已有日志文件仍保存在本机。"
                                        Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                            <Button Content="打开日志目录" Click="OpenLogDirectoryClicked"/>
+                            <TextBlock x:Name="LogDirectoryStatus" TextWrapping="Wrap" Visibility="Collapsed"
+                                       AutomationProperties.LiveSetting="Polite"/>
                             <TextBlock x:Name="LogStatus" TextWrapping="Wrap"
                                        AutomationProperties.LiveSetting="Polite"/>
                             <ItemsControl x:Name="LogLines">
@@ -473,6 +476,9 @@
                             <TextBlock x:Name="ResidentVersion" TextWrapping="Wrap"
                                        AutomationProperties.LiveSetting="Polite"/>
                             <Button x:Name="AboutRefreshButton" Content="刷新版本" Click="AboutRefreshClicked"/>
+                            <Button Content="打开日志目录" Click="OpenLogDirectoryClicked"/>
+                            <TextBlock x:Name="AboutLogDirectoryStatus" TextWrapping="Wrap" Visibility="Collapsed"
+                                       AutomationProperties.LiveSetting="Polite"/>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>

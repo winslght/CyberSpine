@@ -10,12 +10,7 @@ mod host;
 mod lifecycle;
 mod status_window;
 
-pub use crate::open_resident_log;
-
-/// Open the directory used by the tray's diagnostic files in Explorer.
-pub fn open_log_directory() -> std::io::Result<()> {
-    diagnostics::open_log_directory()
-}
+pub use crate::{open_log_directory, open_resident_log};
 
 pub use crate::host::recording_row;
 pub use crate::{StartupClick, StartupState, sign_in_startup};
