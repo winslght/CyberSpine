@@ -470,6 +470,12 @@ pub(super) struct Tick {
 }
 
 impl Supervisor {
+    pub fn ready(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.hello.is_none())
+    }
+
     pub fn stop(&mut self, wall: i64) {
         if let Some(mut running) = self.running.take() {
             running.stop(wall);

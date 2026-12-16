@@ -17,6 +17,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) const APP_WINDOW: &str = "app-window-perception";
+pub(super) const APP_WINDOW_NAME: &str = "应用及窗口感知";
 pub(super) const WINDOW: &str = "window-perception";
 pub(super) const FOREGROUND: &str = "foreground-perception";
 
@@ -49,7 +51,7 @@ impl Selection {
         [
             AdapterRegistration {
                 id: FOREGROUND,
-                name: "应用及窗口感知",
+                name: APP_WINDOW_NAME,
                 description: "从前台窗口识别正在使用的应用，写入活动记录。",
                 icon: "apps",
                 initial: self.foreground,
@@ -340,6 +342,13 @@ mod tests {
         change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Enable);
         assert_eq!(tick(4_000), (0, true));
         assert_eq!(tick(5_000), (1, true));
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert_eq!(window_reads.get(), 5);
+        assert_eq!(window_signals.get(), 5);
+
+        change(&mut plugins.borrow_mut(), APP_WINDOW, Operation::Disable);
+        assert_eq!(tick(6_000), (0, false));
+        assert_eq!(tick(7_000), (0, false));
         assert_eq!(calls.load(Ordering::Relaxed), 4);
         assert_eq!(window_reads.get(), 5);
         assert_eq!(window_signals.get(), 5);

@@ -4,13 +4,19 @@ using System.Text.Json;
 
 namespace CyberSpine.WinUI;
 
-internal sealed record PluginInventory(PluginCard[]? Items, string[]? Enabled, string? Notice = null)
+internal sealed record PluginInventory(PluginCard[]? Items, string[]? Enabled, string? Notice = null,
+    bool ConfirmingSwitches = false)
 {
     internal bool CanManage => Items is not null && Notice is null;
 }
 
 internal sealed record PluginCard(PerceptionPlugin Plugin, PluginDetails? Details = null)
 {
+    internal const string AppWindow = "app-window-perception";
+    internal const string AppWindowName = "应用及窗口感知";
+    internal const string Foreground = "foreground-perception";
+    internal const string Window = "window-perception";
+
     internal string Id => Plugin.Id;
     internal string Name => Plugin.Name;
     internal string Description => Plugin.Description;
@@ -51,7 +57,8 @@ internal static partial class ResidentClient
             var reply = CallPlugins(null);
             if (!reply.Connected)
                 return ReadLegacyPlugins();
-            if (reply.Error is not null)
+            var confirming = IsConfirmingSwitches(reply);
+            if (reply.Error is not null && !confirming)
                 return new(null, null, PluginFailure(reply));
 
             var items = reply.Plugins?.Where(item => item is not null && !string.IsNullOrWhiteSpace(item.Id))
@@ -59,7 +66,7 @@ internal static partial class ResidentClient
                 .Select(item => new PluginCard(item, reply.Details?.GetValueOrDefault(item.Id))).ToArray();
             return items is null
                 ? new(null, null, "后台没有返回插件清单。")
-                : new(items, reply.Enabled);
+                : ProjectInventory(items, reply.Enabled) with { ConfirmingSwitches = confirming };
         }
         catch (EntryPointNotFoundException)
         {
@@ -82,7 +89,10 @@ internal static partial class ResidentClient
             var reply = CallPlugins(command);
             if (!reply.Connected)
                 return "操作时常驻未连上。请刷新查看插件状态。";
-            return reply.Error is null ? null : PluginFailure(reply);
+            if (reply.Error is null ||
+                (command.Id == PluginCard.AppWindow && IsConfirmingSwitches(reply)))
+                return null;
+            return PluginFailure(reply);
         }
         catch (EntryPointNotFoundException)
         {
@@ -102,12 +112,36 @@ internal static partial class ResidentClient
     {
         var reply = ReadLive();
         if (reply is { Connected: true, Live.Plugins: { } plugins })
-            return new(plugins.Select(plugin => new PluginCard(plugin)).ToArray(), null, PluginsReadOnly);
+            return ProjectInventory(plugins.Select(plugin => new PluginCard(plugin)).ToArray(), null, PluginsReadOnly);
 
         // A newer bridge paired with an older resident may have no plugin RPC.
         // A connected snapshot distinguishes that from a resident that is down.
         var connected = reply.Connected ?? Read().Data?.Connected;
         return new(null, null, connected == true ? PluginsReadOnly : PluginsDisconnected);
+    }
+
+    private static bool IsConfirmingSwitches(PluginReply reply) =>
+        reply.Error == "busy" && reply.Plugins?.Any(item => item?.Id == PluginCard.AppWindow) == true;
+
+    private static PluginInventory ProjectInventory(PluginCard[] items, string[]? enabled, string? notice = null)
+    {
+        // Older residents still supply individual entries. Keep them visible
+        // as one card, with management disabled until the resident is updated.
+        var members = items.Where(item => item.Id is PluginCard.Foreground or PluginCard.Window).ToArray();
+        if (members.Length == 0)
+            return new(items, enabled, notice);
+
+        var otherCards = items.Except(members);
+        if (!items.Any(item => item.Id == PluginCard.AppWindow))
+        {
+            enabled ??= members.Where(item => item.State == "installed_enabled").Select(item => item.Id).ToArray();
+            var state = members.All(item => item.State == "not_installed") ? "not_installed" : "installed_disabled";
+            otherCards = otherCards.Append(new PluginCard(new PerceptionPlugin(
+                PluginCard.AppWindow, PluginCard.AppWindowName, "记录正在使用的应用，读取当前窗口的摘要。",
+                "apps", "", "perception", state)));
+        }
+
+        return new(otherCards.ToArray(), enabled, notice ?? PluginsReadOnly);
     }
 
     private static bool IsPluginBridgeLoadError(Exception error) =>

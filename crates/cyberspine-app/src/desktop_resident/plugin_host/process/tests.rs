@@ -295,7 +295,10 @@ fn process_protocol_watchdog_on_resident_kill() {
 
 #[test]
 fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
-    use crate::desktop_resident::{plugin_host::PluginHost, plugins::Selection};
+    use crate::desktop_resident::{
+        plugin_host::PluginHost,
+        plugins::{APP_WINDOW, FOREGROUND, Selection, WINDOW},
+    };
     use cyberspine_ipc::plugins::{Command, Operation::*};
 
     let scratch = Scratch::new();
@@ -311,15 +314,30 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
         })).unwrap()).unwrap();
         };
     write_manifest("0.0.1.20");
-    let mut host = PluginHost::open(&scratch.0, &Selection::default().registered()).unwrap();
+    let adapters = Selection::for_platform(true, true, false).registered();
+    let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
+    host.change(Command {
+        id: FOREGROUND.into(),
+        operation: Upgrade,
+    })
+    .unwrap();
+    drop(host);
+    let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
+    // A saved window switch that was dormant under v2 stays dormant until
+    // the user explicitly opens the whole card.
+    let selected = Selection::for_host(&host, 1000);
+    assert!(
+        host.store_inventory(|id| selected.state(id))
+            .enabled
+            .is_empty()
+    );
     let change = |host: &mut PluginHost, operation| {
         host.change(Command {
-            id: ID.into(),
+            id: APP_WINDOW.into(),
             operation,
         })
         .unwrap()
     };
-    change(&mut host, Install);
     // The catalog can change independently from the installed copy.
     fs::write(source.join("fake.py"), "raise SystemExit(1)\n").unwrap();
     let launch = |host: &mut PluginHost, version| {
@@ -331,6 +349,11 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
         change(host, Enable);
         let app = until(4, || host.tick_process(1000, true, None));
         assert_eq!(app, "Editor.exe");
+        let selected = Selection::for_host(host, 1000);
+        assert_eq!(
+            host.store_inventory(|id| selected.state(id)).enabled,
+            [FOREGROUND, WINDOW]
+        );
         let pids = fs::read_to_string(path).unwrap();
         assert!(pids.split_whitespace().all(alive));
         pids
@@ -343,6 +366,12 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
 
     let pids = launch(&mut host, "0.0.1.20");
     change(&mut host, Disable);
+    let selected = Selection::for_host(&host, 1000);
+    assert!(
+        host.store_inventory(|id| selected.state(id))
+            .enabled
+            .is_empty()
+    );
     check_stopped(pids);
     let pids = launch(&mut host, "0.0.1.20");
     fake(&source, "tree");

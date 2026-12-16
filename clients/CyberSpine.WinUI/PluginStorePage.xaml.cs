@@ -82,8 +82,12 @@ public sealed partial class PluginStorePage : UserControl
             if (!active)
                 return;
 
-            if (inventory is not { CanManage: true } current || !current.Items!.Contains(plugin) ||
-                (plugin.State == "upgrade_available" && (operation is "enable" or "disable") &&
+            var turningGroupOff = plugin.Id == PluginCard.AppWindow && operation == "disable";
+            if (inventory is not { CanManage: true } current || current.Items is not { } items ||
+                (turningGroupOff ? !items.Any(item => item.Id == plugin.Id) : !items.Contains(plugin)) ||
+                (current.ConfirmingSwitches && !turningGroupOff) ||
+                (plugin.Id != PluginCard.AppWindow && plugin.State == "upgrade_available" &&
+                 (operation is "enable" or "disable") &&
                  (current.Enabled is not { } enabled || enabled.Contains(plugin.Id) != (operation == "disable"))))
             {
                 ShowFailure(label, plugin, "插件状态变了，请按现在显示的状态操作。");
@@ -127,6 +131,7 @@ public sealed partial class PluginStorePage : UserControl
 
         if (current.Items is { } items && (previous?.Items is null || !previous.Items.SequenceEqual(items)
             || previous.CanManage != current.CanManage
+            || previous.ConfirmingSwitches != current.ConfirmingSwitches
             || !(previous.Enabled ?? []).SequenceEqual(current.Enabled ?? [])
             || (previous.Enabled is null) != (current.Enabled is null)))
         {
@@ -135,7 +140,7 @@ public sealed partial class PluginStorePage : UserControl
             UnknownCards.Children.Clear();
             cardButtons.Clear();
 
-            foreach (var plugin in items.Where(item => item.Id != "window-perception"))
+            foreach (var plugin in items)
             {
                 var target = plugin.State switch
                 {
@@ -184,6 +189,25 @@ public sealed partial class PluginStorePage : UserControl
             _ => ("状态未知", null, null),
         };
 
+        var appWindow = plugin.Id == PluginCard.AppWindow;
+        if (appWindow && current.ConfirmingSwitches)
+        {
+            (state, operation, label) = ("采集状态未确认", "disable", "全部关闭");
+        }
+        else if (appWindow && plugin.State is ("installed_enabled" or "installed_disabled" or "upgrade_available"))
+        {
+            var foreground = current.Enabled?.Contains(PluginCard.Foreground) == true;
+            var window = current.Enabled?.Contains(PluginCard.Window) == true;
+            (state, operation, label) = current.Enabled is null
+                ? ("状态未知", null, null)
+                : (foreground, window) switch
+                {
+                    (true, true) => ("已开启", "disable", "关闭"),
+                    (false, false) => ("已关闭", "enable", "开启"),
+                    _ => ("部分已开启", "disable", "全部关闭"),
+                };
+        }
+
         var name = NameOf(plugin);
         var icon = plugin.Icon switch
         {
@@ -192,8 +216,9 @@ public sealed partial class PluginStorePage : UserControl
             _ => Symbol.Library,
         };
         var category = plugin.Category == "perception" ? "感知" : plugin.Category;
-        var metadata = string.Join(" · ", new[] { plugin.Version, category }
-            .Where(text => !string.IsNullOrWhiteSpace(text)));
+        var metadata = appWindow
+            ? (plugin.State == "upgrade_available" ? "有新版" : "")
+            : string.Join(" · ", new[] { plugin.Version, category }.Where(text => !string.IsNullOrWhiteSpace(text)));
 
         var content = new Grid { RowSpacing = 6 };
         content.RowDefinitions.Add(new());
@@ -220,31 +245,21 @@ public sealed partial class PluginStorePage : UserControl
         footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Grid.SetRow(footer, 1);
 
-        if (current.CanManage && plugin.State is ("installed_enabled" or "installed_disabled" or "upgrade_available"))
+        if (current.CanManage && !current.ConfirmingSwitches &&
+            plugin.State is ("installed_enabled" or "installed_disabled" or "upgrade_available"))
         {
             var menu = new MenuFlyout();
-            if (plugin.State == "upgrade_available" && current.Enabled is { } enabled)
+            if (plugin.State == "upgrade_available")
             {
-                var on = enabled.Contains(plugin.Id);
-                menu.Items.Add(CreateMenuItem(plugin, on ? "disable" : "enable", on ? "关闭" : "开启"));
+                if (appWindow)
+                    menu.Items.Add(CreateMenuItem(plugin, "upgrade", "升级"));
+                else if (current.Enabled is { } enabled)
+                {
+                    var on = enabled.Contains(plugin.Id);
+                    menu.Items.Add(CreateMenuItem(plugin, on ? "disable" : "enable", on ? "关闭" : "开启"));
+                }
             }
 
-            if (plugin.Id == "foreground-perception" && plugin.Details?.Process is null &&
-                current.Items?.FirstOrDefault(item => item.Id == "window-perception") is { } legacy)
-            {
-                var legacyMenu = new MenuFlyoutSubItem { Text = "旧版窗口摘要" };
-                if (legacy.State == "not_installed")
-                    legacyMenu.Items.Add(CreateMenuItem(legacy, "install", "安装"));
-                else
-                {
-                    var on = current.Enabled?.Contains(legacy.Id) == true;
-                    legacyMenu.Items.Add(CreateMenuItem(legacy, on ? "disable" : "enable", on ? "关闭" : "开启"));
-                    if (legacy.State == "upgrade_available")
-                        legacyMenu.Items.Add(CreateMenuItem(legacy, "upgrade", "升级"));
-                    legacyMenu.Items.Add(CreateMenuItem(legacy, "uninstall", "卸载"));
-                }
-                menu.Items.Add(legacyMenu);
-            }
             menu.Items.Add(CreateMenuItem(plugin, "uninstall", "卸载"));
             var badge = new DropDownButton { Content = state, Flyout = menu,
                 HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
@@ -259,7 +274,7 @@ public sealed partial class PluginStorePage : UserControl
                 HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center });
         }
 
-        if (operation is not null && label is not null)
+        if (current.CanManage && operation is not null && label is not null)
         {
             var action = new Button { Content = label, HorizontalAlignment = HorizontalAlignment.Right };
             AutomationProperties.SetName(action, $"{label}{name}");
@@ -324,7 +339,6 @@ public sealed partial class PluginStorePage : UserControl
     }
 
     private static string NameOf(PluginCard plugin) =>
-        plugin.Id == "foreground-perception" && plugin.Name == "前台应用" ? "应用及窗口感知" :
         string.IsNullOrWhiteSpace(plugin.Name) ? plugin.Id : plugin.Name;
 
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;

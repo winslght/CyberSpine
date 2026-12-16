@@ -1303,7 +1303,15 @@ where
                     if let Some(reply_to) = reply_to {
                         let mut reply = plugin_host.as_ref().map_or_else(
                             || Reply::failed(Failure::Unavailable),
-                            |host| host.inventory(|id| applied.state(id), true),
+                            |host| {
+                                host.store_inventory(|id| {
+                                    #[cfg(windows)]
+                                    if id == plugins::WINDOW && !screen.switch_ready() {
+                                        return None;
+                                    }
+                                    applied.state(id)
+                                })
+                            },
                         );
                         reply.error = request_error.or(reply.error);
                         let _ = reply_to.send(reply);

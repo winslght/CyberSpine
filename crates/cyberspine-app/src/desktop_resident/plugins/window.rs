@@ -80,6 +80,10 @@ impl ScreenRuntime {
         quiescent
     }
 
+    pub(in super::super) fn switch_ready(&self) -> bool {
+        !self.enabled || self.ledger.is_some()
+    }
+
     pub(in super::super) fn availability(&self) -> Option<bool> {
         match *self.cache.lock().ok()? {
             ScreenStatus::Observed { .. } => Some(true),

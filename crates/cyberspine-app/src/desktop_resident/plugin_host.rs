@@ -1,7 +1,7 @@
 //! Local perception packages and their persisted lifecycle.
 mod process;
 
-use super::plugins::{FOREGROUND, WINDOW};
+use super::plugins::{APP_WINDOW, APP_WINDOW_NAME, FOREGROUND, WINDOW};
 use cyberspine_core::plugin::{Body, PROTOCOL, Priority, Signal, valid_id};
 use cyberspine_ipc::{
     plugins::{
@@ -131,8 +131,18 @@ impl Manifest {
 struct Installed {
     manifest: Manifest,
     enabled: bool,
+    // Old installs could have a saved window switch that was dormant under v2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    window_with_process: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<Reason>,
+}
+
+struct Change {
+    id: &'static str,
+    next: Option<Installed>,
+    generation: u64,
+    replaces_package: bool,
 }
 
 struct Slot {
@@ -203,6 +213,7 @@ impl PluginHost {
                             Some(Installed {
                                 manifest: bundled.clone(),
                                 enabled: PluginState::enabled(initial),
+                                window_with_process: false,
                                 stopped: None,
                             })
                         }
@@ -285,19 +296,28 @@ impl PluginHost {
     }
 
     pub(super) fn change(&mut self, command: Command) -> Result<(), Failure> {
-        let id = command.id.as_str();
-        if !valid_id(id) {
-            return Err(Failure::UnknownPlugin);
+        if command.id == APP_WINDOW {
+            return self.change_app_window(command.operation);
         }
-        let slot = self.slots.get(id).ok_or(Failure::UnknownPlugin)?;
+        let (&id, _) = self
+            .slots
+            .get_key_value(command.id.as_str())
+            .ok_or(Failure::UnknownPlugin)?;
+        let change = self.plan(id, command.operation)?;
+        self.commit_changes(change.into_iter().collect())
+    }
+
+    fn plan(&self, id: &'static str, operation: Operation) -> Result<Option<Change>, Failure> {
+        let slot = &self.slots[id];
         let installed = slot.installed.as_ref();
-        let next = match command.operation {
+        let next = match operation {
             Operation::Install if installed.is_some() => return Err(Failure::AlreadyInstalled),
             Operation::Install => Some(Installed {
                 manifest: self
                     .local_package(id)?
                     .unwrap_or_else(|| slot.bundled.clone()),
                 enabled: false,
+                window_with_process: false,
                 stopped: None,
             }),
             Operation::Uninstall => {
@@ -306,11 +326,12 @@ impl PluginHost {
             }
             Operation::Enable | Operation::Disable => {
                 let mut next = installed.cloned().ok_or(Failure::NotInstalled)?;
-                let enabled = command.operation == Operation::Enable;
+                let enabled = operation == Operation::Enable;
                 if next.enabled == enabled {
-                    return Ok(());
+                    return Ok(None);
                 }
                 next.enabled = enabled;
+                next.window_with_process = false;
                 next.stopped = None;
                 Some(next)
             }
@@ -323,50 +344,136 @@ impl PluginHost {
                 Some(Installed {
                     manifest,
                     enabled: false,
+                    window_with_process: false,
                     stopped: None,
                 })
             }
         };
-        let generation = slot.generation.checked_add(1).ok_or(Failure::Storage)?;
-        let replaces_package = matches!(
-            command.operation,
-            Operation::Install | Operation::Upgrade | Operation::Uninstall
-        );
-        let previous_dir = installed
-            .filter(|item| item.manifest.entry.is_some())
-            .map(|item| self.package_path(&item.manifest));
-        let new_dir = if replaces_package {
-            next.as_ref()
-                .filter(|item| item.manifest.entry.is_some())
-                .map(|item| self.stage(&item.manifest))
-                .transpose()?
-        } else {
-            None
-        };
-        if let Err(error) = self.save(id, next.as_ref()) {
-            if let Some(path) = new_dir {
+        Ok(Some(self.next_change(
+            id,
+            next,
+            matches!(
+                operation,
+                Operation::Install | Operation::Upgrade | Operation::Uninstall
+            ),
+        )?))
+    }
+
+    fn next_change(
+        &self,
+        id: &'static str,
+        next: Option<Installed>,
+        replaces_package: bool,
+    ) -> Result<Change, Failure> {
+        Ok(Change {
+            id,
+            next,
+            generation: self.slots[id]
+                .generation
+                .checked_add(1)
+                .ok_or(Failure::Storage)?,
+            replaces_package,
+        })
+    }
+
+    fn change_app_window(&mut self, operation: Operation) -> Result<(), Failure> {
+        let mut changes = Vec::new();
+        let mut upgrading = false;
+        for id in [FOREGROUND, WINDOW] {
+            let slot = &self.slots[id];
+            let change = match (operation, &slot.installed) {
+                (Operation::Enable, installed) => {
+                    // When repairing an old partial install, only use built-in
+                    // collectors for the missing pieces. Install is where the
+                    // user sees and accepts any local process package.
+                    let mut next = installed.clone().unwrap_or_else(|| Installed {
+                        manifest: slot.bundled.clone(),
+                        enabled: false,
+                        window_with_process: false,
+                        stopped: None,
+                    });
+                    let window_with_process = id == WINDOW && self.uses_process();
+                    if next.enabled && next.window_with_process == window_with_process {
+                        continue;
+                    }
+                    next.enabled = true;
+                    next.window_with_process = window_with_process;
+                    next.stopped = None;
+                    Some(self.next_change(id, Some(next), installed.is_none())?)
+                }
+                (Operation::Disable | Operation::Uninstall | Operation::Upgrade, None)
+                | (Operation::Install, Some(_)) => None,
+                (Operation::Upgrade, Some(_)) => match self.plan(id, Operation::Upgrade) {
+                    Ok(change) => {
+                        upgrading = true;
+                        change
+                    }
+                    Err(Failure::NoUpgrade) => self.plan(id, Operation::Disable)?,
+                    Err(error) => return Err(error),
+                },
+                _ => self.plan(id, operation)?,
+            };
+            changes.extend(change);
+        }
+        if operation == Operation::Upgrade && !upgrading {
+            return Err(Failure::NoUpgrade);
+        }
+        self.commit_changes(changes)
+    }
+
+    fn commit_changes(&mut self, changes: Vec<Change>) -> Result<(), Failure> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut staged = Vec::new();
+        let persist = (|| {
+            for change in &changes {
+                if change.replaces_package
+                    && let Some(next) = change
+                        .next
+                        .as_ref()
+                        .filter(|item| item.manifest.entry.is_some())
+                {
+                    staged.push(self.stage(&next.manifest)?);
+                }
+            }
+            let transaction = self.db.transaction().map_err(|_| Failure::Storage)?;
+            for change in &changes {
+                Self::save(&transaction, change.id, change.next.as_ref())?;
+            }
+            transaction.commit().map_err(|_| Failure::Storage)
+        })();
+        if let Err(error) = persist {
+            for path in staged {
                 let _ = fs::remove_dir_all(path);
             }
             return Err(error);
         }
-        if id == FOREGROUND {
-            self.process
-                .stop(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
+
+        for change in changes {
+            let id = change.id;
+            if id == FOREGROUND {
+                self.stop_process(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
+            }
+            if change.replaces_package
+                && let Some(previous) = self.slots[id]
+                    .installed
+                    .as_ref()
+                    .filter(|item| item.manifest.entry.is_some())
+            {
+                let _ = fs::remove_dir_all(self.package_path(&previous.manifest));
+            }
+            let slot = self.slots.get_mut(id).expect("existing plugin");
+            slot.installed = change.next;
+            slot.generation = change.generation;
+            slot.latest = None;
+            slot.last_sequence = 0;
         }
-        if replaces_package && let Some(path) = previous_dir {
-            let _ = fs::remove_dir_all(path);
-        }
-        let slot = self.slots.get_mut(id).expect("existing plugin");
-        slot.installed = next;
-        slot.generation = generation;
-        slot.latest = None;
-        slot.last_sequence = 0;
         Ok(())
     }
 
-    fn save(&self, id: &str, installed: Option<&Installed>) -> Result<(), Failure> {
-        let rows = self
-            .db
+    fn save(db: &Connection, id: &str, installed: Option<&Installed>) -> Result<(), Failure> {
+        let rows = db
             .execute(
                 "UPDATE plugin_v1 SET installed = ?2 WHERE id = ?1",
                 params![id, encode(installed)?],
@@ -467,7 +574,7 @@ impl PluginHost {
                 next.enabled = false;
                 next.stopped = Some(reason);
                 slot.installed = Some(next.clone());
-                if self.save(FOREGROUND, Some(&next)).is_err() {
+                if Self::save(&self.db, FOREGROUND, Some(&next)).is_err() {
                     eprintln!("plugin_host could not save disabled state after process failure");
                 }
                 None
@@ -476,15 +583,13 @@ impl PluginHost {
     }
 
     fn state(&self, id: &str) -> PluginState {
-        if id == WINDOW && self.uses_process() {
-            return if self.slots[id].installed.is_some() {
-                PluginState::InstalledDisabled
-            } else {
-                PluginState::NotInstalled
-            };
-        }
         match &self.slots[id].installed {
-            Some(installed) if installed.enabled => PluginState::InstalledEnabled,
+            Some(installed)
+                if installed.enabled
+                    && (id != WINDOW || installed.window_with_process || !self.uses_process()) =>
+            {
+                PluginState::InstalledEnabled
+            }
             Some(_) => PluginState::InstalledDisabled,
             None => PluginState::NotInstalled,
         }
@@ -567,7 +672,7 @@ impl PluginHost {
                 };
                 let stopped = installed.and_then(|item| item.stopped);
                 let notice = stopped
-                    .map(|reason| format!("已自动关闭。{}", reason.notice()))
+                    .map(|reason| format!("前台应用读取已停止。{}", reason.notice()))
                     .or_else(|| self.process.notice.map(|reason| reason.notice().into()));
                 if process.is_some() || upgrade_process.is_some() || notice.is_some() {
                     reply.details.insert(
@@ -581,6 +686,68 @@ impl PluginHost {
                 }
             }
         }
+        reply
+    }
+
+    pub(super) fn store_inventory(&self, applied: impl Fn(&str) -> Option<PluginState>) -> Reply {
+        let foreground_state = applied(FOREGROUND).filter(|state| {
+            *state != PluginState::InstalledEnabled || !self.uses_process() || self.process.ready()
+        });
+        let window_state = applied(WINDOW);
+        let mut reply = self.inventory(
+            |id| match id {
+                FOREGROUND => foreground_state.or_else(|| Some(self.state(id))),
+                WINDOW => window_state.or_else(|| Some(self.state(id))),
+                _ => applied(id),
+            },
+            true,
+        );
+        let [foreground, window] = reply.plugins.as_slice() else {
+            return Reply::failed(Failure::Unavailable);
+        };
+        if foreground_state.is_none() || window_state.is_none() {
+            // Keep the card actionable while runtime state cannot be confirmed.
+            reply.error = Some(Failure::Busy);
+            reply.enabled.retain(|id| match id.as_str() {
+                FOREGROUND => foreground_state.is_some(),
+                WINDOW => window_state.is_some(),
+                _ => true,
+            });
+        }
+        let state = if [foreground, window]
+            .iter()
+            .all(|item| item.state == PluginState::NotInstalled)
+        {
+            PluginState::NotInstalled
+        } else if [foreground, window]
+            .iter()
+            .any(|item| item.state == PluginState::UpgradeAvailable)
+        {
+            PluginState::UpgradeAvailable
+        } else if [FOREGROUND, WINDOW]
+            .iter()
+            .all(|id| reply.enabled.iter().any(|enabled| enabled == id))
+        {
+            PluginState::InstalledEnabled
+        } else {
+            PluginState::InstalledDisabled
+        };
+        let description = "记录正在使用的应用，读取当前窗口的摘要。";
+        if let Some(mut details) = reply.details.remove(FOREGROUND) {
+            if foreground.state == PluginState::NotInstalled && state != PluginState::NotInstalled {
+                details.process = None;
+            }
+            reply.details.insert(APP_WINDOW.into(), details);
+        }
+        reply.plugins = vec![PerceptionPlugin {
+            id: APP_WINDOW.into(),
+            name: APP_WINDOW_NAME.into(),
+            description: description.into(),
+            icon: "apps".into(),
+            version: foreground.version.clone(),
+            category: "perception".into(),
+            state,
+        }];
         reply
     }
 
@@ -865,6 +1032,58 @@ mod tests {
         assert_eq!(open().state(FOREGROUND), PluginState::NotInstalled);
     }
 
+    #[test]
+    fn app_window_switch_recovers_partial_state_and_rolls_back_both_on_save_error() {
+        let scratch = Scratch::new();
+        let adapters = Selection::for_platform(true, false, true).registered();
+        let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
+        let change = |host: &mut PluginHost, operation| {
+            host.change(Command {
+                id: APP_WINDOW.into(),
+                operation,
+            })
+        };
+        let read = |host: &PluginHost| {
+            let selection = Selection::for_host(host, 1000);
+            host.store_inventory(|id| selection.state(id))
+        };
+        let initial = read(&host);
+        assert_eq!(initial.plugins.len(), 1);
+        assert_eq!(initial.plugins[0].id, APP_WINDOW);
+        assert_eq!(initial.enabled, [FOREGROUND]);
+
+        let pending = host.store_inventory(|id| (id == FOREGROUND).then(|| host.state(id)));
+        assert_eq!(pending.error, Some(Failure::Busy));
+        assert_eq!(pending.plugins.len(), 1);
+        assert_eq!(pending.enabled, [FOREGROUND]);
+
+        change(&mut host, Operation::Disable).unwrap();
+        assert!(read(&host).enabled.is_empty());
+        change(&mut host, Operation::Enable).unwrap();
+        assert_eq!(read(&host).enabled, [FOREGROUND, WINDOW]);
+        host.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_window BEFORE UPDATE ON plugin_v1
+             WHEN NEW.id = 'window-perception'
+             BEGIN SELECT RAISE(ABORT, 'test storage error'); END;",
+            )
+            .unwrap();
+        assert_eq!(change(&mut host, Operation::Disable), Err(Failure::Storage));
+        assert_eq!(read(&host).enabled, [FOREGROUND, WINDOW]);
+        drop(host);
+
+        let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
+        assert_eq!(read(&host).enabled, [FOREGROUND, WINDOW]);
+        change(&mut host, Operation::Disable).unwrap();
+        assert!(read(&host).enabled.is_empty());
+        drop(host);
+        assert!(
+            read(&PluginHost::open(&scratch.0, &adapters).unwrap())
+                .enabled
+                .is_empty()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn resident_applies_changes_over_authenticated_ipc_and_persists_upgrade() {
@@ -897,11 +1116,14 @@ mod tests {
         };
         exercise(&|client| {
             let list = client.plugins(None).unwrap();
+            assert_eq!(list.plugins.len(), 1);
+            assert_eq!(list.plugins[0].id, APP_WINDOW);
+            assert_eq!(list.plugins[0].name, APP_WINDOW_NAME);
             assert_eq!(list.plugins[0].state, PluginState::NotInstalled);
             let update = |operation, expected| {
                 let reply = client
                     .plugins(Some(Command {
-                        id: FOREGROUND.into(),
+                        id: APP_WINDOW.into(),
                         operation,
                     }))
                     .unwrap();
@@ -910,8 +1132,15 @@ mod tests {
                 reply
             };
             update(Operation::Install, PluginState::InstalledDisabled);
-            update(Operation::Enable, PluginState::InstalledEnabled);
-            update(Operation::Disable, PluginState::InstalledDisabled);
+            assert_eq!(
+                update(Operation::Enable, PluginState::InstalledEnabled).enabled,
+                [FOREGROUND, WINDOW]
+            );
+            assert!(
+                update(Operation::Disable, PluginState::InstalledDisabled)
+                    .enabled
+                    .is_empty()
+            );
             manifest(root, FOREGROUND, 12, true);
             assert_eq!(
                 client.plugins(None).unwrap().plugins[0].state,
@@ -927,7 +1156,7 @@ mod tests {
             assert_eq!(list.plugins[0].version, "0.0.1.12");
             let reply = client
                 .plugins(Some(Command {
-                    id: FOREGROUND.into(),
+                    id: APP_WINDOW.into(),
                     operation: Operation::Uninstall,
                 }))
                 .unwrap();
@@ -951,24 +1180,28 @@ mod tests {
             exercise(&|client| {
                 let list = client.plugins(None).unwrap();
                 assert_eq!(
-                    list.details[FOREGROUND].process.as_ref().unwrap().entry,
+                    list.details[APP_WINDOW].process.as_ref().unwrap().entry,
                     "Python 3 · foreground.py"
                 );
                 for operation in [Operation::Install, Operation::Enable] {
                     let reply = client
                         .plugins(Some(Command {
-                            id: FOREGROUND.into(),
+                            id: APP_WINDOW.into(),
                             operation,
                         }))
                         .unwrap();
-                    assert_eq!(reply.error, None);
+                    assert_eq!(
+                        reply.error,
+                        (operation == Operation::Enable).then_some(Failure::Busy)
+                    );
                 }
                 let deadline = Instant::now() + Duration::from_secs(8);
                 loop {
                     let list = client.plugins(None).unwrap();
                     let card = &list.plugins[0];
-                    if let Some(reason) = list.details[FOREGROUND].notice.as_deref() {
+                    if let Some(reason) = list.details[APP_WINDOW].notice.as_deref() {
                         assert_eq!(card.state, PluginState::InstalledDisabled);
+                        assert_eq!(list.enabled, [WINDOW]);
                         assert!(reason.contains(Reason::UnsupportedPlatform.notice()));
                         break;
                     }
@@ -982,12 +1215,20 @@ mod tests {
                 let list = client.plugins(None).unwrap();
                 assert_eq!(list.plugins[0].state, PluginState::InstalledDisabled);
                 assert!(
-                    list.details[FOREGROUND]
+                    list.details[APP_WINDOW]
                         .notice
                         .as_deref()
                         .unwrap()
                         .contains(Reason::UnsupportedPlatform.notice())
                 );
+                let stopped = client
+                    .plugins(Some(Command {
+                        id: APP_WINDOW.into(),
+                        operation: Operation::Disable,
+                    }))
+                    .unwrap();
+                assert_eq!(stopped.error, None);
+                assert!(stopped.enabled.is_empty());
             });
         }
     }

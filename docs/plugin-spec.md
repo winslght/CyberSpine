@@ -1,6 +1,6 @@
 # CyberSpine 本地插件规范 v2
 
-resident 是插件的唯一宿主。v2 包通过子进程供数。v1 声明式包仍沿用已登记的宿主适配器、历史和审批。当前商店为「应用及窗口感知」提供一个包位，ID 沿用 `foreground-perception`。
+resident 是插件的唯一宿主。v2 包通过子进程供数。v1 声明式包仍沿用已登记的宿主适配器、历史和审批。商店用一张「应用及窗口感知」卡片管理前台应用和窗口摘要。安装目录及插件协议继续使用各自的 ID。
 
 ## v1 声明式目录包
 
@@ -59,9 +59,9 @@ Windows 根目录是 `%LOCALAPPDATA%\CyberSpine`。把下面的 UTF-8 JSON 保�
 
 `cyberspine_plugin_list_v1(output, capacity)` 浏览。
 
-`cyberspine_plugin_change_v1(input, length, output, capacity)` 接收 UTF-8 JSON，例 `{"id":"foreground-perception","operation":"disable"}`。操作枚举为 `install`、`uninstall`、`enable`、`disable`、`upgrade`。请求最多 512 字节，输出缓冲区至少 16 KiB。正数为 UTF-8 字节数，无终止 NUL，负数为桥入参或内部错误。输出容量在发送操作前验证。
+`cyberspine_plugin_change_v1(input, length, output, capacity)` 接收 UTF-8 JSON，例 `{"id":"app-window-perception","operation":"disable"}`。操作枚举为 `install`、`uninstall`、`enable`、`disable`、`upgrade`。请求最多 512 字节，输出缓冲区至少 16 KiB。正数为 UTF-8 字节数，无终止 NUL，负数为桥入参或内部错误。输出容量在发送操作前验证。
 
-JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` 和 `notice`。每张卡片含 `id,name,description,icon,version,category,state`，四种状态为 `installed_enabled`、`installed_disabled`、`not_installed`、`upgrade_available`。顶层可选 `details` 按 ID 提供 `process`、`upgrade_process` 及 `notice`，两个进程说明各含 `entry` 和 `permissions`。有新版时 `version` 是当前已安装版本，`enabled` 顶层数组给出实际已启用的 ID，包括有新版的卡片。旧概览继续返回应用到采集入口的状态。读操作不修改状态，安装和升级只能由已认证的 UI 通道发起。桥不写文件或猜测开关。扫描在退出时可返回 `busy`，随后读回收敛的状态。旧 resident 无管理接口时，桥返回 `connected:false`，316 可回读旧概览。
+JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` 和 `notice`。每张卡片含 `id,name,description,icon,version,category,state`，四种状态为 `installed_enabled`、`installed_disabled`、`not_installed`、`upgrade_available`。商店清单用 `app-window-perception` 这张卡表示 `foreground-perception` 和 `window-perception`。顶层可选 `details` 按卡片 ID 提供 `process`、`upgrade_process` 及 `notice`，两个进程说明各含 `entry` 和 `permissions`。`version` 沿用前台应用包的版本，`enabled` 顶层数组给出实际已启用的采集 ID，包括有新版的情况。旧概览继续返回应用到采集入口的状态。读操作不修改状态，安装和升级只能由已认证的 UI 通道发起。桥不写文件或猜测开关。两个 ID 的启停设置一起提交。`enabled` 有两个成员时显示「已开启」，只有一个时显示「部分已开启」，提供「全部关闭」。如果尚未确认实际开关状态，回复可以带卡片和 `busy`，显示「采集状态未确认」并保留「全部关闭」。旧 resident 无管理接口时，桥返回 `connected:false`，316 可回读旧概览。
 
 ## v2 进程目录包
 
@@ -70,7 +70,7 @@ JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` �
 - 入口是相对包根的普通文件，最多 160 字节。路径各段只用英文字母、数字、点、下划线和连字符，以正斜杠分段，拒绝以点开头或以点结尾的段、空段、链接和重解析点。参数按数组原样传递，最多 8 个，每项最多 128 UTF-8 字节且无控制字符。省略 `interpreter` 时直接运行入口，例如 Windows 上的 `.exe` 或 Linux 上可执行的程序。程序可以用任何语言实现，运行时可随包提供。指定 `python3` 时，宿主用自己 PATH 里的绝对目录查找 `python.exe` 或 `python3`，以绝对路径启动，附加 `-I -u`、脚本绝对路径及声明的参数。宿主按参数数组启动，整个过程不调用 shell。
 - 这个槽位支持的权限组合是读取前台应用、无窗口标题、无网络。能力由 `category` 及 `foreground_app` 声明。商店在装前、升级前和开启前展示入口和权限。插件是你自己装的本地程序，会以你的账户权限运行。声明告诉你程序按约定会做什么，系统没有用它限制程序能做什么。只安装你信任的包。插件不许绕过批准打开应用、文件、目录或链接，反射授权继续走上面的 v1 规则。
 - 安装和升级将目录复制到 `plugin-installed/<id>-<version>`，拒绝普通文件和普通目录以外的内容。最多 512 个条目、8 层目录和 64 MiB 普通文件内容。已装副本独立于目录来源，升级同一 ID 要求发布版本升高，v1 可以升到 v2。安装和升级完成时关闭，由你再开启。卸载删除已安装的副本，保留目录来源和活动记录。包的工作目录是已安装的包根。子进程环境清空，仅在 Windows 保留 `SystemRoot` 和 `WINDIR`。包内参数也不得包含凭据。
-- 商店用原 `foreground-perception` ID 显示一张卡，沿用前台应用的已安装状态和历史。旧 `window-perception` 保留 v1 接口与已保存的配置，v1 卡的菜单可管理「旧版窗口摘要」。安装 v2 后，v1 窗口摘要在 v2 包占用该槽期间暂停。卸载 v2 后恢复原有窗口摘要设置。应用及窗口感知 v2 通过前台窗口定位进程，事件只带现有活动记录的应用可执行文件名 `app`。进程 ID、窗口句柄和绝对路径仅供窗口识别，且不发给宿主。参考包不读窗口标题，避免采集活动记录原来没有的字段。
+- 从旧配置恢复时，v2 占用期间原本暂停的窗口摘要继续暂停。晋宇开启整张卡片后，前台应用和窗口摘要一起启用。开启时缺少的成员使用随程序提供的版本。安装、升级和卸载通过同一张卡片操作，升级完成后两项都关闭。应用及窗口感知 v2 通过前台窗口定位进程，事件只带现有活动记录的应用可执行文件名 `app`。进程 ID、窗口句柄和绝对路径仅供窗口识别，且不发给宿主。参考包不读窗口标题，避免采集活动记录原来没有的字段。
 
 ## 子进程信号 v2
 
