@@ -185,6 +185,9 @@ fn receive(listener: &TcpListener) -> (TcpStream, Vec<u8>) {
             Err(error) => panic!("loopback server could not accept request: {error}"),
         }
     };
+    // Windows accepted sockets inherit the listener nonblocking mode;
+    // without this the stalled-response read returns WouldBlock at once.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

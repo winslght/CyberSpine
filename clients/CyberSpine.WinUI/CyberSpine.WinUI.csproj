@@ -35,14 +35,16 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="[2.7.2]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="[2.7.2]" />
   </ItemGroup>
-  <!-- WinUI 2.7.2 registers loose XBFs for build output. Include them in publish using the same target paths. -->
+  <!-- WinUI 2.7.2 registers loose XBFs for build output. Include them in publish using the same target paths.
+       Do not gate on _SupportXbfAsEmbedFileResources: it is true with the pinned SDK and
+       gating on it dropped every XBF from the package (CI windows-package failure). -->
   <Target Name="PublishCyberSpineXaml"
           BeforeTargets="ComputeFilesToPublish"
           DependsOnTargets="AddProcessedXamlFilesToCopyLocal"
           Condition="'$(CyberSpinePackage)' == 'true'">
     <ItemGroup>
       <ResolvedFileToPublish Include="@(_ProcessedXamlFilesToCopyLocalWithTargetPath)"
-                             Condition="'%(_ProcessedXamlFilesToCopyLocalWithTargetPath.Extension)' == '.xbf' and '$(_SupportXbfAsEmbedFileResources)' != 'true'">
+                             Condition="'%(_ProcessedXamlFilesToCopyLocalWithTargetPath.Extension)' == '.xbf'">
         <RelativePath>%(_ProcessedXamlFilesToCopyLocalWithTargetPath.TargetPath)</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       </ResolvedFileToPublish>
