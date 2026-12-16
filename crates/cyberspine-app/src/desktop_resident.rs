@@ -4479,7 +4479,13 @@ mod tests {
             assert_eq!(reviews.start_trial(2), TrialReply::Busy);
             let card = reviews.confirmation(2).unwrap().unwrap();
             let trial = card.trial.unwrap();
-            assert_eq!(trial.path, entry.path.to_str().unwrap());
+            // The card shows the canonical path (verbatim prefix
+            // stripped); the raw temp path may differ on runners whose
+            // TEMP contains short names or junctions.
+            let canonical = entry.path.canonicalize().unwrap();
+            let canonical = canonical.to_str().unwrap();
+            let expected_path = canonical.strip_prefix(r"\\?\").unwrap_or(canonical);
+            assert_eq!(trial.path, expected_path);
             let deadline = trial.expires_at_ms;
             let id = card.confirmation.review.identity.proposal_id;
             assert!(calls.lock().unwrap().is_empty());
