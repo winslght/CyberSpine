@@ -7,49 +7,51 @@
             <Setter Property="Background" Value="{ThemeResource AppCardBrush}"/>
             <Setter Property="BorderBrush" Value="{ThemeResource AppCardStrokeBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="8"/>
-            <Setter Property="Padding" Value="14"/>
+            <Setter Property="CornerRadius" Value="12"/>
         </Style>
-        <Style x:Key="PluginBadge" TargetType="Border">
+        <Style x:Key="PluginDetailsButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="CornerRadius" Value="11,11,0,0"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Padding" Value="16"/>
+        </Style>
+        <Style x:Key="PluginIconTile" TargetType="Border">
             <Setter Property="Background" Value="{ThemeResource AppSurfaceBrush}"/>
             <Setter Property="BorderBrush" Value="{ThemeResource AppCardStrokeBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="5"/>
-            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="CornerRadius" Value="12"/>
+            <Setter Property="Width" Value="56"/>
+            <Setter Property="Height" Value="56"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+        </Style>
+        <Style x:Key="PluginAccentIcon" TargetType="FontIcon">
+            <Setter Property="Foreground" Value="{ThemeResource ActivityAccentBrush}"/>
         </Style>
         <Style x:Key="PluginSecondary" TargetType="TextBlock">
             <Setter Property="Foreground" Value="{ThemeResource AppSecondaryBrush}"/>
             <Setter Property="TextWrapping" Value="Wrap"/>
         </Style>
-        <Style x:Key="PluginSection" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="17"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
+        <Style x:Key="PluginFooter" TargetType="Border">
+            <Setter Property="BorderBrush" Value="{ThemeResource AppCardStrokeBrush}"/>
+            <Setter Property="BorderThickness" Value="0,1,0,0"/>
+            <Setter Property="Padding" Value="16,8,16,8"/>
+            <Setter Property="MinHeight" Value="54"/>
         </Style>
     </UserControl.Resources>
-    <StackPanel x:Name="StoreBody" Spacing="16" SizeChanged="StoreSizeChanged">
+    <StackPanel Spacing="16" SizeChanged="StoreSizeChanged">
         <StackPanel Orientation="Horizontal" Spacing="10">
             <Button x:Name="PluginRefreshButton" Content="刷新" Click="RefreshClicked"
-                    AutomationProperties.Name="刷新插件清单"/>
+                    AutomationProperties.Name="刷新插件状态"/>
             <ProgressRing x:Name="PluginProgress" Width="18" Height="18" Visibility="Collapsed"
-                          AutomationProperties.Name="正在读取插件状态"/>
+                          AutomationProperties.Name="正在更新插件状态"/>
         </StackPanel>
         <InfoBar x:Name="PluginStatus" IsClosable="False"/>
         <InfoBar x:Name="OperationFeedback" Severity="Error"/>
-        <StackPanel x:Name="Catalog" Spacing="18" Visibility="Collapsed">
-            <StackPanel Spacing="8">
-                <TextBlock Text="已安装" Style="{StaticResource PluginSection}" AutomationProperties.HeadingLevel="Level2"/>
-                <Grid x:Name="InstalledCards" ColumnSpacing="12" RowSpacing="12"/>
-                <TextBlock x:Name="NoInstalled" Text="还没安装插件" Style="{StaticResource PluginSecondary}"/>
-            </StackPanel>
-            <StackPanel Spacing="8">
-                <TextBlock Text="浏览" Style="{StaticResource PluginSection}" AutomationProperties.HeadingLevel="Level2"/>
-                <Grid x:Name="BrowseCards" ColumnSpacing="12" RowSpacing="12"/>
-                <TextBlock x:Name="NoAvailable" Text="暂无可安装的插件" Style="{StaticResource PluginSecondary}"/>
-            </StackPanel>
-            <StackPanel x:Name="UnknownSection" Spacing="8" Visibility="Collapsed">
-                <TextBlock Text="状态未知" Style="{StaticResource PluginSection}" AutomationProperties.HeadingLevel="Level2"/>
-                <Grid x:Name="UnknownCards" ColumnSpacing="12" RowSpacing="12"/>
-            </StackPanel>
+        <StackPanel x:Name="Catalog" Visibility="Collapsed">
+            <Grid x:Name="Cards" ColumnSpacing="12" RowSpacing="12"/>
+            <TextBlock x:Name="EmptyCatalog" Text="当前没有可显示的插件。" Style="{StaticResource PluginSecondary}"/>
         </StackPanel>
     </StackPanel>
 </UserControl>

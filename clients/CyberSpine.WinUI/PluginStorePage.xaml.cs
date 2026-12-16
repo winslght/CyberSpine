@@ -2,6 +2,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace CyberSpine.WinUI;
@@ -9,7 +10,7 @@ namespace CyberSpine.WinUI;
 public sealed partial class PluginStorePage : UserControl
 {
     private readonly DispatcherQueueTimer poll;
-    private readonly List<Button> cardButtons = [];
+    private readonly List<Control> pluginActions = [];
     private PluginInventory? inventory;
     private Task? refresh;
     private bool active;
@@ -73,7 +74,7 @@ public sealed partial class PluginStorePage : UserControl
             return;
 
         changing = true;
-        UpdateButtons();
+        UpdateControls();
         try
         {
             if (refresh is { } pending)
@@ -109,7 +110,7 @@ public sealed partial class PluginStorePage : UserControl
         finally
         {
             changing = false;
-            UpdateButtons();
+            UpdateControls();
             if (active && Catalog.Visibility == Visibility.Collapsed)
                 _ = RefreshAsync();
         }
@@ -135,29 +136,16 @@ public sealed partial class PluginStorePage : UserControl
             || !(previous.Enabled ?? []).SequenceEqual(current.Enabled ?? [])
             || (previous.Enabled is null) != (current.Enabled is null)))
         {
-            InstalledCards.Children.Clear();
-            BrowseCards.Children.Clear();
-            UnknownCards.Children.Clear();
-            cardButtons.Clear();
-
+            Cards.Children.Clear();
+            pluginActions.Clear();
             foreach (var plugin in items)
-            {
-                var target = plugin.State switch
-                {
-                    "installed_enabled" or "installed_disabled" or "upgrade_available" => InstalledCards,
-                    "not_installed" => BrowseCards,
-                    _ => UnknownCards,
-                };
-                target.Children.Add(CreateCard(plugin, current));
-            }
+                Cards.Children.Add(CreateCard(plugin, current));
 
             ArrangeCards();
-            NoInstalled.Visibility = Show(InstalledCards.Children.Count == 0);
-            NoAvailable.Visibility = Show(BrowseCards.Children.Count == 0);
-            UnknownSection.Visibility = Show(UnknownCards.Children.Count > 0);
+            EmptyCatalog.Visibility = Show(items.Length == 0);
         }
 
-        UpdateButtons();
+        UpdateControls();
     }
 
     private void SetStatus(string? message, InfoBarSeverity severity)
@@ -167,11 +155,11 @@ public sealed partial class PluginStorePage : UserControl
         PluginStatus.IsOpen = message is not null;
     }
 
-    private void UpdateButtons()
+    private void UpdateControls()
     {
         var actionsAvailable = !changing && inventory?.CanManage == true;
-        foreach (var button in cardButtons)
-            button.IsEnabled = actionsAvailable;
+        foreach (var action in pluginActions)
+            action.IsEnabled = actionsAvailable;
 
         PluginRefreshButton.IsEnabled = !changing && refresh is null;
         PluginProgress.IsActive = changing;
@@ -180,133 +168,216 @@ public sealed partial class PluginStorePage : UserControl
 
     private Border CreateCard(PluginCard plugin, PluginInventory current)
     {
-        var (state, operation, label) = plugin.State switch
-        {
-            "installed_enabled" => ("已开启", "disable", "关闭"),
-            "installed_disabled" => ("已关闭", "enable", "开启"),
-            "not_installed" => ("未安装", "install", "安装"),
-            "upgrade_available" => ("可升级", "upgrade", "升级"),
-            _ => ("状态未知", null, null),
-        };
-
-        var appWindow = plugin.Id == PluginCard.AppWindow;
-        if (appWindow && current.ConfirmingSwitches)
-        {
-            (state, operation, label) = ("采集状态未确认", "disable", "全部关闭");
-        }
-        else if (appWindow && plugin.State is ("installed_enabled" or "installed_disabled" or "upgrade_available"))
-        {
-            var foreground = current.Enabled?.Contains(PluginCard.Foreground) == true;
-            var window = current.Enabled?.Contains(PluginCard.Window) == true;
-            (state, operation, label) = current.Enabled is null
-                ? ("状态未知", null, null)
-                : (foreground, window) switch
-                {
-                    (true, true) => ("已开启", "disable", "关闭"),
-                    (false, false) => ("已关闭", "enable", "开启"),
-                    _ => ("部分已开启", "disable", "全部关闭"),
-                };
-        }
-
         var name = NameOf(plugin);
-        var icon = plugin.Icon switch
+        var (state, isOn, canTurnOff) = SwitchState(plugin, current);
+        var symbol = plugin.Icon switch
         {
             "window" => Symbol.OpenPane,
             "apps" => Symbol.AllApps,
             _ => Symbol.Library,
         };
-        var category = plugin.Category == "perception" ? "感知" : plugin.Category;
-        var metadata = appWindow
-            ? (plugin.State == "upgrade_available" ? "有新版" : "")
-            : string.Join(" · ", new[] { plugin.Version, category }.Where(text => !string.IsNullOrWhiteSpace(text)));
-
-        var content = new Grid { RowSpacing = 6 };
-        content.RowDefinitions.Add(new());
-        content.RowDefinitions.Add(new() { Height = GridLength.Auto });
-
-        var details = new StackPanel { Spacing = 5 };
-        details.Children.Add(new SymbolIcon { Symbol = icon, HorizontalAlignment = HorizontalAlignment.Left });
-        details.Children.Add(new TextBlock { Text = name, FontSize = 17, FontWeight = FontWeights.SemiBold,
-            TextWrapping = TextWrapping.Wrap });
-        if (!string.IsNullOrWhiteSpace(plugin.Description))
-            details.Children.Add(new TextBlock { Text = plugin.Description, TextWrapping = TextWrapping.Wrap });
-        if (metadata.Length > 0)
-            details.Children.Add(new TextBlock { Text = metadata, Style = (Style)Resources["PluginSecondary"] });
-        if (plugin.Details?.Process is { } process)
-            details.Children.Add(ProcessDetails(process));
-        if (plugin.Details?.UpgradeProcess is { } upgrade)
-            details.Children.Add(ProcessDetails(upgrade, "升级后 "));
-        if (plugin.Details?.Notice is { } notice)
-            details.Children.Add(new TextBlock { Text = notice, TextWrapping = TextWrapping.Wrap });
-        content.Children.Add(details);
-
-        var footer = new Grid { ColumnSpacing = 8, Margin = new(0, 4, 0, 0) };
-        footer.ColumnDefinitions.Add(new());
-        footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        Grid.SetRow(footer, 1);
-
-        if (current.CanManage && !current.ConfirmingSwitches &&
-            plugin.State is ("installed_enabled" or "installed_disabled" or "upgrade_available"))
+        var icon = new FontIcon
         {
-            var menu = new MenuFlyout();
-            if (plugin.State == "upgrade_available")
-            {
-                if (appWindow)
-                    menu.Items.Add(CreateMenuItem(plugin, "upgrade", "升级"));
-                else if (current.Enabled is { } enabled)
-                {
-                    var on = enabled.Contains(plugin.Id);
-                    menu.Items.Add(CreateMenuItem(plugin, on ? "disable" : "enable", on ? "关闭" : "开启"));
-                }
-            }
+            Glyph = char.ConvertFromUtf32((int)symbol),
+            FontSize = 28,
+            Style = (Style)Resources["PluginAccentIcon"],
+        };
+        var preview = new StackPanel { Spacing = 8 };
+        preview.Children.Add(new Border { Child = icon, Style = (Style)Resources["PluginIconTile"] });
+        preview.Children.Add(new TextBlock
+        {
+            Text = name, FontSize = 20, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
+        });
+        var description = plugin.Id == PluginCard.AppWindow
+            ? "记录你用了哪些应用、用了多久，并读取当前窗口的简要内容。"
+            : plugin.Description;
+        if (!string.IsNullOrWhiteSpace(description))
+            preview.Children.Add(new TextBlock { Text = description, Style = (Style)Resources["PluginSecondary"] });
+        var detailsLabel = plugin.State switch
+        {
+            "not_installed" when current.CanManage => "查看详情和安装选项",
+            "upgrade_available" => "查看详情 · 有新版",
+            _ => "查看详情",
+        };
+        preview.Children.Add(new TextBlock
+        {
+            Text = detailsLabel, Margin = new(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap,
+        });
 
-            menu.Items.Add(CreateMenuItem(plugin, "uninstall", "卸载"));
-            var badge = new DropDownButton { Content = state, Flyout = menu,
-                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
-            AutomationProperties.SetName(badge, $"{name}，{state}，更多操作");
-            footer.Children.Add(badge);
-            cardButtons.Add(badge);
+        var details = new Button
+        {
+            Content = preview,
+            Style = (Style)Resources["PluginDetailsButton"],
+            Flyout = CreateDetails(plugin, current),
+        };
+        AutomationProperties.SetName(details, $"{name}，{detailsLabel}");
+        AutomationProperties.SetHelpText(details, description);
+
+        var footer = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        if (isOn is bool enabled)
+        {
+            footer.Children.Add(CreateSwitch(plugin, enabled));
         }
         else
         {
-            footer.Children.Add(new Border { Child = new TextBlock { Text = state },
-                Style = (Style)Resources["PluginBadge"],
-                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center });
+            var status = new TextBlock { Text = state, Style = (Style)Resources["PluginSecondary"] };
+            AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+            footer.Children.Add(status);
+            if (canTurnOff && current.CanManage)
+                footer.Children.Add(CreateAction(plugin, "disable", "全部关闭"));
         }
 
-        if (current.CanManage && operation is not null && label is not null)
-        {
-            var action = new Button { Content = label, HorizontalAlignment = HorizontalAlignment.Right };
-            AutomationProperties.SetName(action, $"{label}{name}");
-            action.Click += async (_, _) => await ChangeAsync(plugin, operation, label);
-            Grid.SetColumn(action, 1);
-            footer.Children.Add(action);
-            cardButtons.Add(action);
-        }
-
-        content.Children.Add(footer);
+        var content = new Grid();
+        content.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        content.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        content.Children.Add(details);
+        var footerBorder = new Border { Child = footer, Style = (Style)Resources["PluginFooter"] };
+        Grid.SetRow(footerBorder, 1);
+        content.Children.Add(footerBorder);
         return new Border { Child = content, Style = (Style)Resources["PluginCard"] };
     }
 
-    private static TextBlock ProcessDetails(PluginProcess process, string prefix = "")
+    private static (string Label, bool? IsOn, bool CanTurnOff) SwitchState(PluginCard plugin, PluginInventory current)
     {
-        var permissions = process.Permissions;
-        var disclosure = permissions.ForegroundApp ? "读取前台应用" : "不读取前台应用";
-        disclosure += permissions.WindowTitle ? "，读取窗口标题" : "，不读取窗口标题";
-        disclosure += permissions.Network ? "，使用网络" : "，声明不使用网络";
-        return new TextBlock
+        if (plugin.Id == PluginCard.AppWindow && current.ConfirmingSwitches)
+            return ("采集状态未确认", null, true);
+
+        if (plugin.State == "not_installed")
+            return ("未安装", null, false);
+        if (!IsInstalled(plugin))
+            return ("状态未知", null, false);
+
+        if (plugin.Id == PluginCard.AppWindow)
         {
-            Text = $"{prefix}{process.Entry} · {disclosure}。本地程序会以你的账户运行。",
-            TextWrapping = TextWrapping.Wrap,
+            if (current.Enabled is not { } enabled)
+                return ("状态未知", null, false);
+            return (enabled.Contains(PluginCard.Foreground), enabled.Contains(PluginCard.Window)) switch
+            {
+                (true, true) => ("已开启", true, false),
+                (false, false) => ("已关闭", false, false),
+                _ => ("部分已开启", null, true),
+            };
+        }
+
+        return plugin.State switch
+        {
+            "installed_enabled" => ("已开启", true, false),
+            "installed_disabled" => ("已关闭", false, false),
+            "upgrade_available" when current.Enabled is { } enabled && enabled.Contains(plugin.Id)
+                => ("已开启", true, false),
+            "upgrade_available" when current.Enabled is not null => ("已关闭", false, false),
+            _ => ("状态未知", null, false),
         };
     }
 
-    private MenuFlyoutItem CreateMenuItem(PluginCard plugin, string operation, string label)
+    private ToggleSwitch CreateSwitch(PluginCard plugin, bool enabled)
     {
-        var item = new MenuFlyoutItem { Text = label };
-        AutomationProperties.SetName(item, $"{label}{NameOf(plugin)}");
-        item.Click += async (_, _) => await ChangeAsync(plugin, operation, label);
-        return item;
+        var toggle = new ToggleSwitch { IsOn = enabled, OnContent = "已开启", OffContent = "已关闭" };
+        AutomationProperties.SetName(toggle, $"{NameOf(plugin)}开关");
+        toggle.Toggled += async (_, _) =>
+        {
+            if (toggle.IsOn == enabled)
+                return;
+
+            // Keep showing the last confirmed state until the resident replies.
+            toggle.IsOn = enabled;
+            await ChangeAsync(plugin, enabled ? "disable" : "enable", enabled ? "关闭" : "开启");
+        };
+        pluginActions.Add(toggle);
+        return toggle;
+    }
+
+    private Flyout CreateDetails(PluginCard plugin, PluginInventory current)
+    {
+        var body = new StackPanel { Spacing = 12 };
+        var title = new TextBlock
+        {
+            Text = NameOf(plugin), FontSize = 18, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
+        };
+        AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level2);
+        body.Children.Add(title);
+
+        if (plugin.Id == PluginCard.AppWindow)
+        {
+            body.Children.Add(DetailSection("记录什么",
+                "记录你正在用哪个应用、开始和结束的时间。窗口摘要可能包含窗口标题、按钮等控件的类型和少量可见文字。"));
+            body.Children.Add(DetailSection("数据存在哪",
+                """
+                存在这台电脑的个人资料目录。
+                应用使用记录
+                %LOCALAPPDATA%\CyberSpine\daily-counts\activity.db
+                窗口摘要
+                %LOCALAPPDATA%\CyberSpine\screen-uia.db
+                """));
+            body.Children.Add(DetailSection("关掉会停什么",
+                "停止识别正在使用的应用和读取窗口摘要，也会停止这个插件启动的应用采集程序。已有记录按原来的规则保留。"));
+        }
+        else if (!string.IsNullOrWhiteSpace(plugin.Description))
+        {
+            body.Children.Add(DetailSection("用途", plugin.Description));
+        }
+
+        if (plugin.Details?.Process is { } process)
+            body.Children.Add(DetailSection("本地采集程序", DescribeProcess(process)));
+        if (plugin.Details?.UpgradeProcess is { } upgrade)
+            body.Children.Add(DetailSection("升级后的本地采集程序", DescribeProcess(upgrade)));
+        if (plugin.Details?.Notice is { } notice)
+            body.Children.Add(new TextBlock { Text = notice, TextWrapping = TextWrapping.Wrap });
+
+        var flyout = new Flyout
+        {
+            Content = new ScrollViewer
+            {
+                Content = body,
+                MaxWidth = 340,
+                MaxHeight = 420,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            },
+        };
+        if (current.CanManage && !current.ConfirmingSwitches)
+        {
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            if (plugin.State == "not_installed")
+                actions.Children.Add(CreateAction(plugin, "install", "安装", flyout));
+            if (plugin.State == "upgrade_available")
+                actions.Children.Add(CreateAction(plugin, "upgrade", "升级", flyout));
+            if (IsInstalled(plugin))
+                actions.Children.Add(CreateAction(plugin, "uninstall", "卸载", flyout));
+            if (actions.Children.Count > 0)
+                body.Children.Add(actions);
+        }
+
+        return flyout;
+    }
+
+    private static StackPanel DetailSection(string heading, string text)
+    {
+        var section = new StackPanel { Spacing = 4 };
+        section.Children.Add(new TextBlock { Text = heading, FontWeight = FontWeights.SemiBold });
+        section.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap });
+        return section;
+    }
+
+    private static string DescribeProcess(PluginProcess process)
+    {
+        var permissions = process.Permissions;
+        var foreground = permissions.ForegroundApp ? "读取前台应用" : "不读取前台应用";
+        var window = permissions.WindowTitle ? "读取窗口标题" : "不读取窗口标题";
+        var network = permissions.Network ? "使用网络" : "声明不使用网络";
+        return $"{process.Entry}：{foreground}，{window}，{network}。本地程序会以你的账户运行。";
+    }
+
+    private Button CreateAction(PluginCard plugin, string operation, string label, Flyout? flyout = null)
+    {
+        var button = new Button { Content = label };
+        AutomationProperties.SetName(button, $"{label}{NameOf(plugin)}");
+        button.Click += async (_, _) =>
+        {
+            flyout?.Hide();
+            await ChangeAsync(plugin, operation, label);
+        };
+        pluginActions.Add(button);
+        return button;
     }
 
     private void StoreSizeChanged(object sender, SizeChangedEventArgs args)
@@ -321,22 +392,22 @@ public sealed partial class PluginStorePage : UserControl
 
     private void ArrangeCards()
     {
-        foreach (var grid in new[] { InstalledCards, BrowseCards, UnknownCards })
+        Cards.ColumnDefinitions.Clear();
+        Cards.RowDefinitions.Clear();
+        for (var i = 0; i < columns; i++)
+            Cards.ColumnDefinitions.Add(new() { MaxWidth = 340 });
+        for (var i = 0; i < Cards.Children.Count; i++)
         {
-            grid.ColumnDefinitions.Clear();
-            grid.RowDefinitions.Clear();
-            for (var i = 0; i < columns; i++)
-                grid.ColumnDefinitions.Add(new());
-            for (var i = 0; i < grid.Children.Count; i++)
-            {
-                if (i % columns == 0)
-                    grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-                var card = (Border)grid.Children[i];
-                Grid.SetRow(card, i / columns);
-                Grid.SetColumn(card, i % columns);
-            }
+            if (i % columns == 0)
+                Cards.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            var card = (Border)Cards.Children[i];
+            Grid.SetRow(card, i / columns);
+            Grid.SetColumn(card, i % columns);
         }
     }
+
+    private static bool IsInstalled(PluginCard plugin) =>
+        plugin.State is "installed_enabled" or "installed_disabled" or "upgrade_available";
 
     private static string NameOf(PluginCard plugin) =>
         string.IsNullOrWhiteSpace(plugin.Name) ? plugin.Id : plugin.Name;
