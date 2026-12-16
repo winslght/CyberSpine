@@ -13,7 +13,7 @@ internal static class DialogueTranscript
     {
         if (waitingForConfirmation)
             return "等你确认…";
-        if (state.Preference != "codex")
+        if (state.Preference == "deepseek")
             return state.Busy ? "正在想…" : null;
 
         return state.CodexStatus switch

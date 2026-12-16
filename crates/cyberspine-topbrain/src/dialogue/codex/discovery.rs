@@ -32,17 +32,32 @@ pub(super) struct Candidate {
 }
 
 pub(super) fn candidates() -> Vec<Result<Candidate, ChatError>> {
+    let bundled = bundled_dirs(
+        env::var_os(HARNESS_DIR_ENV),
+        env::current_exe().ok().as_deref(),
+    );
     ordered_candidates(
         desktop_binaries(profile_home().as_deref()),
         env::var_os("PATH"),
-        env::var_os(HARNESS_DIR_ENV),
+        bundled,
     )
+}
+
+fn bundled_dirs(configured: Option<OsString>, executable: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = configured.into_iter().map(PathBuf::from).collect();
+    if let Some(parent) = executable.and_then(Path::parent) {
+        let sibling = parent.join("codex");
+        if !dirs.contains(&sibling) {
+            dirs.push(sibling);
+        }
+    }
+    dirs
 }
 
 fn ordered_candidates(
     apps: Vec<PathBuf>,
     path: Option<OsString>,
-    bundled: Option<OsString>,
+    bundled: Vec<PathBuf>,
 ) -> Vec<Result<Candidate, ChatError>> {
     let path_binaries = path
         .as_ref()
@@ -63,8 +78,8 @@ fn ordered_candidates(
             }
         }
     }
-    if let Some(dir) = bundled {
-        candidates.push(staged_harness(Path::new(&dir)).map(|bin| Candidate {
+    for dir in bundled {
+        candidates.push(staged_harness(&dir).map(|bin| Candidate {
             bin,
             source: Source::Bundled,
         }));
@@ -228,6 +243,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovers_an_explicit_then_adjacent_bundled_directory() {
+        let root = env::temp_dir();
+        let executable = root.join("runtime/CyberSpineResident.exe");
+        let adjacent = root.join("runtime/codex");
+        let explicit = root.join("custom-codex");
+        assert_eq!(
+            bundled_dirs(Some(explicit.clone().into_os_string()), Some(&executable)),
+            vec![explicit, adjacent.clone()]
+        );
+        assert_eq!(
+            bundled_dirs(None, Some(&executable)),
+            vec![adjacent.clone()]
+        );
+        assert_eq!(
+            bundled_dirs(Some(adjacent.clone().into_os_string()), Some(&executable)),
+            vec![adjacent]
+        );
+    }
+
+    #[test]
     fn parses_codex_versions_and_bounds_wire_output() {
         for (line, parsed) in [
             ("codex-cli 0.178.0\r\n", Some("0.178.0")),
@@ -281,7 +316,7 @@ mod tests {
             temp.0.join("second"),
         ])
         .unwrap();
-        let results: Vec<_> = ordered_candidates(vec![app.clone()], Some(path), Some(stage.into()))
+        let results: Vec<_> = ordered_candidates(vec![app.clone()], Some(path), vec![stage])
             .into_iter()
             .map(|item| {
                 let candidate = item.unwrap();
@@ -297,6 +332,6 @@ mod tests {
                 (bundled, Source::Bundled),
             ]
         );
-        assert!(ordered_candidates(Vec::new(), Some(".".into()), None).is_empty());
+        assert!(ordered_candidates(Vec::new(), Some(".".into()), Vec::new()).is_empty());
     }
 }

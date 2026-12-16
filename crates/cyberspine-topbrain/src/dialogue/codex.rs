@@ -25,6 +25,7 @@ use session_temp::SessionTemp;
 
 pub const HARNESS_DIR_ENV: &str = "CYBERSPINE_HARNESS_DIR";
 pub const MODEL_ENV: &str = "CYBERSPINE_CODEX_MODEL";
+pub const QUERY_APP_USAGE_TOOL: &str = "query_app_usage";
 pub const OPEN_WORKSPACE_TOOL: &str = "open_registered_workspace";
 const POLL: Duration = Duration::from_millis(25);
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -35,7 +36,13 @@ const HARNESS_FILE: &str = if cfg!(windows) {
     "cyberspine-codex-app-server"
 };
 
-const QUERY_APP_USAGE_TOOL: &str = "query_app_usage";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordTool {
+    TodayActivity,
+    AfternoonActivity,
+    RecentJudgements,
+    AppUsage(AppUsageQuery),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppUsageQuery {
@@ -43,12 +50,31 @@ pub struct AppUsageQuery {
     pub range: Option<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordTool {
-    TodayActivity,
-    AfternoonActivity,
-    RecentJudgements,
-    AppUsage(AppUsageQuery),
+impl AppUsageQuery {
+    fn from_arguments(args: &serde_json::Map<String, Value>) -> Option<Self> {
+        let app = args.get("app")?.as_str()?.trim();
+        if app.is_empty() || app.len() > 128 || app.chars().any(char::is_control) {
+            return None;
+        }
+        let range = match (args.get("start"), args.get("end"), args.len()) {
+            (None, None, 1) => None,
+            (Some(start), Some(end), 3) => {
+                let (start, end) = (start.as_str()?, end.as_str()?);
+                if ![start, end]
+                    .iter()
+                    .all(|time| matches!(time.len(), 16 | 19))
+                {
+                    return None;
+                }
+                Some((start.to_owned(), end.to_owned()))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            app: app.to_owned(),
+            range,
+        })
+    }
 }
 
 impl RecordTool {
@@ -64,25 +90,8 @@ impl RecordTool {
                 _ => None,
             },
             ("read_recent_judgements", 0) => Some(Self::RecentJudgements),
-            (QUERY_APP_USAGE_TOOL, len @ (1 | 3)) => {
-                let app = arguments.get("app")?.as_str()?;
-                if app.trim().is_empty() || app.len() > 128 {
-                    return None;
-                }
-                let range = if len == 3 {
-                    let start = arguments.get("start")?.as_str()?;
-                    let end = arguments.get("end")?.as_str()?;
-                    if start.len() > 19 || end.len() > 19 {
-                        return None;
-                    }
-                    Some((start.to_owned(), end.to_owned()))
-                } else {
-                    None
-                };
-                Some(Self::AppUsage(AppUsageQuery {
-                    app: app.to_owned(),
-                    range,
-                }))
+            (QUERY_APP_USAGE_TOOL, _) => {
+                AppUsageQuery::from_arguments(arguments).map(Self::AppUsage)
             }
             _ => None,
         }
@@ -865,6 +874,18 @@ impl CodexSession {
                 continue;
             }
             if msg.get("id").is_some() && msg.get("method").is_some() {
+                // Bind a call that arrives before the ack to the accepted turn
+                // before any resident lookup. Other server requests still get
+                // their immediate decline response.
+                if turn_id.is_none()
+                    && msg["method"] == "item/tool/call"
+                    && msg["params"]["tool"] == QUERY_APP_USAGE_TOOL
+                    && msg["params"]["threadId"].as_str() == Some(&self.thread_id)
+                    && before_ack.len() < 64
+                {
+                    before_ack.push_back(msg);
+                    continue;
+                }
                 let result = self.answer_request(
                     &msg,
                     turn_id.as_deref(),

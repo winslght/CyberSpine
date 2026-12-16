@@ -12,7 +12,7 @@ public sealed partial class MainWindow : Window
 {
     private static readonly DialogueBackendOption[] BackendOptions =
     [
-        new("自动（使用 DeepSeek）", "auto"),
+        new("自动（使用 Codex）", "auto"),
         new("DeepSeek", "deepseek"),
         new("用 Codex 对话，按需要查记录", "codex"),
     ];
@@ -276,7 +276,7 @@ public sealed partial class MainWindow : Window
         var state = reply is { Connected: true } ? reply.State : null;
         dialogueConnected = state is not null;
         Settings.RenderDeepSeekKeyStatus(state?.DeepseekKeyStatus);
-        var needsDeepSeekKey = state is { Preference: "auto" or "deepseek", DeepseekReady: false };
+        var needsDeepSeekKey = state is { Preference: "deepseek", DeepseekReady: false };
         DialogueKeySettingsButton.Visibility = Show(dialogueConnected && needsDeepSeekKey);
         if (reply?.SendReply is not null || reply?.Notice is not null)
             localDialogueError = reply?.Notice;
@@ -348,7 +348,7 @@ public sealed partial class MainWindow : Window
         dialogueTimer.Stop();
         if (closing.IsCancellationRequested || DialoguePage.Visibility != Visibility.Visible)
             return;
-        if (!dialogueBusy && dialogueConnected && BackendSelector.SelectedItem is not DialogueBackendOption { Value: "codex" })
+        if (!dialogueBusy && dialogueConnected && BackendSelector.SelectedItem is not DialogueBackendOption { Value: "auto" or "codex" })
             return;
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(dialogueBusy ? 350 : 1500);
         dialogueTimer.Start();
@@ -365,7 +365,7 @@ public sealed partial class MainWindow : Window
 
     private void RenderCodexStatus(DialogueState? state, string? notice)
     {
-        var selected = BackendSelector.SelectedItem is DialogueBackendOption { Value: "codex" };
+        var selected = BackendSelector.SelectedItem is DialogueBackendOption { Value: "auto" or "codex" };
         DialogueCodexStatus.Visibility = Show(selected);
         if (!selected)
             return;
@@ -408,7 +408,7 @@ public sealed partial class MainWindow : Window
     private static string Destination(string? backend) => backend switch
     {
         "deepseek" => "发往 DeepSeek 云端（api.deepseek.com）",
-        "codex" => "发往查记录模式配置的模型服务（由本机转交）",
+        "codex" => "发往 Codex（由本机转交）",
         _ => "当前没有可用的对话服务",
     };
 
