@@ -22,16 +22,17 @@ public sealed partial class MainWindow
     private Live? overviewSnapshotLive;
     private string? currentSituation;
 
-    private void RenderOverviewCards(Snapshot? snapshot)
+    private void RenderOverviewCards(Snapshot? snapshot, DateTime? snapshotDay = null)
     {
         overviewSnapshotLive = snapshot?.Live;
-        overviewActivity = snapshot?.ActivityPreview;
+        overviewActivityDay = snapshotDay.GetValueOrDefault();
+        overviewActivity = snapshotDay == BeijingDay() ? snapshot?.ActivityPreview : null;
         UpdateOverviewActivityNotice();
 
         var apps = overviewActivity?.Apps ?? [];
         var longest = Math.Max(1UL, apps.Select(app => app.DurationMs).DefaultIfEmpty().Max());
-        SetOverviewRows(OverviewAppBars, apps.Select(app => new OverviewBar(
-            $"{app.App} · {ActivityDuration(app.DurationMs)}", app.DurationMs, longest)).ToArray());
+        SetOverviewRows(OverviewAppBars, apps.Select(app =>
+            UsageBasis(app.App, app.DurationMs, longest, "active", app.App)).ToArray());
 
         var periods = overviewActivity?.Recent ?? [];
         SetOverviewRows(OverviewPeriods, periods.Select(item => ToActivityPeriod(item, "recorded")).ToArray());
@@ -71,6 +72,8 @@ public sealed partial class MainWindow
             : days.Length > 0 ? "按天统计（北京时间）。" : WeeklyLine.Text;
         if (bars.Any(bar => bar.HasValue && bar.Label.Contains("判断99+轮", StringComparison.Ordinal)))
             WeeklyNotice.Text += " 99+ 按 99 画。";
+        if (days.Length > 0)
+            WeeklyNotice.Text += " 这里只有次数，暂时看不到每天的判断记录。";
         SetOverviewRows(WeeklyDays, bars);
     }
 
@@ -118,7 +121,7 @@ public sealed partial class MainWindow
             return int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var count)
                 ? (int?)count : null;
         }).ToArray();
-        int scale = Math.Max(1, counts.Max() ?? 0);
+        int scale = Math.Max(1, counts.DefaultIfEmpty().Max() ?? 0);
         return days.Select((day, index) => new OverviewBar(day, counts[index] ?? 0, scale,
             counts[index].HasValue)).ToArray();
     }

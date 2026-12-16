@@ -163,6 +163,7 @@ public sealed partial class MainWindow : Window
                     return;
                 ShowReviewFeedback(reply.Message, reply.Basis);
             }
+            var snapshotDay = BeijingDay();
             var snapshotTask = Task.Run(ResidentClient.Read);
             var revision = dialogueRevision;
             var sequence = ++dialogueReadSequence;
@@ -175,7 +176,7 @@ public sealed partial class MainWindow : Window
                 startupError = null;
                 Settings.SetStartupError(null);
             }
-            Render(startupError is null ? result : result with { Error = startupError });
+            Render(startupError is null ? result : result with { Error = startupError }, snapshotDay);
             ApplyDialogueRead(await dialogueTask, revision, sequence);
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
         }
@@ -212,7 +213,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Render(ReadResult result)
+    private void Render(ReadResult result, DateTime snapshotDay)
     {
         var connected = liveConnected ?? (result.Data is { Connected: true });
         var data = connected ? result.Data : null;
@@ -226,7 +227,7 @@ public sealed partial class MainWindow : Window
             Connection.Message = message;
         Connection.Severity = connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
 
-        RenderOverviewCards(data);
+        RenderOverviewCards(data, snapshotDay);
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
         RenderReviews(data?.Reviews, data?.Receipts);
@@ -691,6 +692,8 @@ public sealed partial class MainWindow : Window
         Scroll.Visibility = Show(!isDialogue);
         HomePage.Visibility = Show(item.Tag is "home");
         HistoryPage.Visibility = Show(item.Tag is "history");
+        if (item.Tag is not "history")
+            pendingActivityDrill = null;
         JudgementPage.Visibility = Show(item.Tag is "judgements");
         ReviewPage.Visibility = Show(item.Tag is "reviews");
         var showPlugins = item.Tag is "plugins";

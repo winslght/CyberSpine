@@ -31,9 +31,22 @@
                 </DataTemplate>
                 <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
                 <DataTemplate x:Key="ActivityBasis" x:DataType="local:ActivityBasis">
-                    <HyperlinkButton Click="ActivityBasisClicked" HorizontalAlignment="Stretch">
-                        <TextBlock Text="{x:Bind Label}" TextWrapping="Wrap"/>
-                    </HyperlinkButton>
+                    <Grid Margin="0,2">
+                        <Button Click="ActivityBasisClicked" Visibility="{x:Bind ActionVisibility}"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                AutomationProperties.Name="{x:Bind ActionName}">
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="{x:Bind Label}" TextWrapping="Wrap"
+                                           AutomationProperties.AccessibilityView="Raw"/>
+                                <ProgressBar Value="{x:Bind Percent}" Visibility="{x:Bind BarVisibility}" Height="5"
+                                             IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw"/>
+                            </StackPanel>
+                        </Button>
+                        <StackPanel Visibility="{x:Bind EmptyVisibility}" Padding="12,6">
+                            <TextBlock Text="{x:Bind Label}" TextWrapping="Wrap"/>
+                            <TextBlock Text="{x:Bind EmptyNotice}" Style="{StaticResource Muted}"/>
+                        </StackPanel>
+                    </Grid>
                 </DataTemplate>
                 <DataTemplate x:Key="PeriodRow" x:DataType="local:PeriodRow">
                     <Grid Padding="0,10" ColumnSpacing="12">
@@ -246,7 +259,7 @@
                                 </Expander.Header>
                                 <StackPanel Spacing="8">
                                     <TextBlock x:Name="OverviewActivityNotice" Style="{StaticResource Muted}"/>
-                                    <ItemsControl x:Name="OverviewAppBars" ItemTemplate="{StaticResource OverviewBar}"/>
+                                    <ItemsControl x:Name="OverviewAppBars" ItemTemplate="{StaticResource ActivityBasis}"/>
                                     <StackPanel x:Name="OverviewRecentActivity" Spacing="4" Visibility="Collapsed">
                                         <TextBlock Text="最近的时段（北京时间）" FontWeight="SemiBold"/>
                                         <ItemsControl x:Name="OverviewPeriods" ItemTemplate="{StaticResource PeriodRow}"/>
@@ -311,17 +324,21 @@
                             <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
                             <Border x:Name="HistorySummary" Style="{StaticResource Card}" Visibility="Collapsed">
                                 <StackPanel Spacing="4">
-                                    <TextBlock Text="用时（点数字看时段）" Style="{StaticResource Section}"
+                                    <TextBlock Text="用时（点开看时段）" Style="{StaticResource Section}"
                                                AutomationProperties.HeadingLevel="Level2"/>
                                     <ItemsControl x:Name="ActivityTotals" ItemTemplate="{StaticResource ActivityBasis}"/>
                                     <TextBlock x:Name="ActivityMoreApps" Style="{StaticResource Muted}" Visibility="Collapsed"
-                                               Text="这里只列用时最长的 5 个应用。完整名单可在全部记录里核对。"/>
+                                               Text="这里只列用时最长的 5 个应用。完整名单可在全部时段里核对。"/>
                                 </StackPanel>
                             </Border>
                             <Border x:Name="HistoryPeriods" Style="{StaticResource Card}" Visibility="Collapsed">
                                 <StackPanel Spacing="4">
-                                    <TextBlock x:Name="PeriodHeading" Style="{StaticResource Section}" TextWrapping="Wrap"
-                                               AutomationProperties.HeadingLevel="Level2"/>
+                                    <ContentControl x:Name="PeriodTitle" IsTabStop="True" UseSystemFocusVisuals="True"
+                                                    HorizontalContentAlignment="Stretch"
+                                                    AutomationProperties.Name="{Binding Text, ElementName=PeriodHeading}"
+                                                    AutomationProperties.HeadingLevel="Level2">
+                                        <TextBlock x:Name="PeriodHeading" Style="{StaticResource Section}" TextWrapping="Wrap"/>
+                                    </ContentControl>
                                     <TextBlock x:Name="PeriodNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button x:Name="ActivityPrevious" Content="上一页" Click="ActivityPreviousClicked"/>
