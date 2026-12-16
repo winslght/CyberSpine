@@ -127,7 +127,6 @@ internal static class ResidentStartup
             CreateNoWindow = true,
         };
         // With no sensing arguments, the tray uses the same resident defaults as --launch.
-        start.Environment["CYBERSPINE_TRAY_STATUS_WINDOW"] = "winui";
         return Process.Start(start);
     }
 }

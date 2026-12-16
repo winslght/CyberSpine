@@ -3,7 +3,6 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
-    process::Child,
     ptr::{null, null_mut},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -16,7 +15,7 @@ use cyberspine_ipc::{
     windows::{Client, read_ui_token, resident_image_verifier},
 };
 use tray_icon::{
-    Icon, TrayIconEvent,
+    Icon, MouseButton, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
 use windows_sys::Win32::{
@@ -37,13 +36,13 @@ use crate::{
     host::{HostIcon, LaunchAvailability, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
-    status_window::{PublishedStatus, STATUS_WINDOW_SETTING, StatusWindow, StatusWindowReading},
+    status_window::{PublishedStatus, STATUS_WINDOW_SETTING, WindowPreference},
 };
 
 use super::{
     create_icon, diagnostics,
     lifecycle::{self, ProcessJob},
-    status_window,
+    status_window::WindowLauncher,
 };
 
 const PAUSING_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -63,33 +62,8 @@ pub(super) fn run(
         .map_err(|error| format!("Cannot create desktop process job ({})", error.kind()))?;
     let image = resident_launch::sibling_launcher(tray_image);
     let setting = std::env::var_os(STATUS_WINDOW_SETTING);
-    let selection = StatusWindow::from_setting(setting.as_deref());
-    let status_window = selection.as_ref().copied().unwrap_or_else(|_| {
-        diagnostics::record(
-            &log,
-            format_args!("Invalid {STATUS_WINDOW_SETTING}; using the GPUI status window"),
-        );
-        StatusWindow::default()
-    });
-    let window_image = status_window.sibling_of(tray_image);
-    let window_name = status_window.executable();
-    let status_entry = |available, failure| {
-        let mut entry = crate::open_status_window_entry(available);
-        if !available && status_window == StatusWindow::WinUi {
-            entry.label = "打开状态窗口（缺少 WinUI 程序或无法访问）";
-        } else if available && let Some(reason) = failure {
-            entry.label = reason;
-        }
-        entry
-    };
-    let log_missing_window = || {
-        diagnostics::record(
-            &log,
-            format_args!(
-                "Status window unavailable: missing or inaccessible sibling {window_name}"
-            ),
-        );
-    };
+    let preference = WindowPreference::from_setting(setting.as_deref());
+    let mut window = WindowLauncher::new(preference, tray_image);
     // SAFETY: the name is NUL-terminated. A zero-size query copies no key data.
     let key_configured =
         unsafe { GetEnvironmentVariableW(windows_sys::w!("DEEPSEEK_API_KEY"), null_mut(), 0) > 1 };
@@ -99,11 +73,6 @@ pub(super) fn run(
         "DeepSeek · 未连接（未配置密钥）"
     };
     diagnostics::record(&log, format_args!("Tray starting. {deepseek}"));
-    diagnostics::record(&log, format_args!("Status window selected: {window_name}"));
-    let mut window_available = window_image.is_file();
-    if !window_available {
-        log_missing_window();
-    }
     let start = || {
         let resident_log = diagnostics::open(diagnostics::RESIDENT_LOG).map_err(|error| {
             diagnostics::record(
@@ -141,8 +110,8 @@ pub(super) fn run(
     let initial = initial_read.view_at(now);
     let (control_label, request) = initial_read.control_entry(now);
     let displayed_request = Arc::new(Mutex::new(request));
-    let [_, _, quit] = initial.entries(window_available);
-    let open = status_entry(window_available, None);
+    let (mut window_reading, open) = window.status();
+    let [_, _, quit] = initial.entries(open.enabled());
     let quit_item = MenuItem::new(quit.label, quit.enabled(), None);
     let open_item = MenuItem::new(open.label, open.enabled(), None);
     let control_item = MenuItem::new(control_label, false, None);
@@ -169,8 +138,7 @@ pub(super) fn run(
         session_tooltip(false),
         menu.clone(),
     )?;
-    let publish_window = |available, report_error| {
-        let reading = StatusWindowReading::from_check(&selection, available);
+    let publish_window = |reading, report_error| {
         PublishedStatus::new(reading)
             .inspect_err(|error| {
                 if report_error {
@@ -185,7 +153,11 @@ pub(super) fn run(
             })
             .ok()
     };
-    let mut published_window = publish_window(window_available, true);
+    diagnostics::record(
+        &log,
+        format_args!("Tray window preference: {preference:?}; choice: {window_reading:?}"),
+    );
+    let mut published_window = publish_window(window_reading, true);
 
     let refreshed = Arc::new(event()?);
     let quit = Arc::new(event()?);
@@ -259,6 +231,7 @@ pub(super) fn run(
     // told apart from a click that never reached the tray window. Hover
     // events are dropped instead of accumulating in tray-icon's queue.
     let click_log = log.try_clone()?;
+    let double_click_window = Arc::clone(&open_window);
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
         TrayIconEvent::Click {
             button,
@@ -269,7 +242,10 @@ pub(super) fn run(
             format_args!("Tray click: {button:?} {button_state:?}"),
         ),
         TrayIconEvent::DoubleClick { button, .. } => {
-            diagnostics::record(&click_log, format_args!("Tray double click: {button:?}"))
+            diagnostics::record(&click_log, format_args!("Tray double click: {button:?}"));
+            if button == MouseButton::Left {
+                signal(&double_click_window);
+            }
         }
         _ => {}
     }));
@@ -331,13 +307,11 @@ pub(super) fn run(
         let mut shown = Some(initial);
         let mut attempted = initial;
         let mut status_refreshed = false;
-        let mut open_failure = None;
         let mut shown_open = open;
         let mut shown_control = ((control_label, request), None);
         let mut shown_launch = initial_launch;
         let mut launch_visible = true;
         let mut duplicate_notice = false;
-        let mut ui_child: Option<Child> = None;
         loop {
             let (read, notice) = *latest.lock().unwrap();
             let now = Instant::now();
@@ -412,7 +386,7 @@ pub(super) fn run(
                 handles.push(child.as_raw_handle());
                 WAIT_OBJECT_0 + handles.len() as u32 - 1
             });
-            let ui_index = ui_child.as_ref().map(|child| {
+            let ui_index = window.child().map(|child| {
                 handles.push(child.as_raw_handle());
                 WAIT_OBJECT_0 + handles.len() as u32 - 1
             });
@@ -455,24 +429,8 @@ pub(super) fn run(
                 diagnostics::record(&log, format_args!("Resident stopped: {reason} ({code:?})"));
                 launch.launcher_exited(reason);
             }
-            if ui_index == Some(wake) {
-                let mut child = ui_child.take().expect("waited status window");
-                let code = child.wait().ok().and_then(|status| status.code());
-                open_failure = match (status_window, code) {
-                    (_, Some(0)) => None,
-                    (StatusWindow::Gpui, Some(20)) => Some("重试打开状态窗口（窗口创建失败）"),
-                    (StatusWindow::Gpui, Some(21)) => {
-                        Some("重试打开状态窗口（状态读取线程启动失败）")
-                    }
-                    _ => Some("重试打开状态窗口（进程异常退出）"),
-                };
-                if let Some(reason) = open_failure {
-                    diagnostics::record(
-                        &log,
-                        format_args!("Status window stopped: {window_name} {reason} ({code:?})"),
-                    );
-                }
-            }
+            let ui_exited = ui_index == Some(wake);
+            let window_failed = ui_exited && window.child_exited(&job, &log);
             let next_autostart = if status_refreshed {
                 AutostartMenu::read(&registration, Some(autostart))
             } else if wake == WAIT_OBJECT_0 + 4
@@ -492,42 +450,28 @@ pub(super) fn run(
                 duplicate_notice = false;
                 let _ = tray.set_tooltip(Some(session_tooltip(false)));
             }
-            if status_refreshed || opening || ui_index == Some(wake) {
-                let available = window_image.is_file();
-                let availability_changed = window_available != available;
-                if window_available && !available {
-                    log_missing_window();
-                }
-                window_available = available;
-                if opening && ui_child.is_none() && available {
-                    match status_window::open(&window_image, &job) {
-                        Ok(child) => {
-                            ui_child = child;
-                            open_failure = None;
-                        }
-                        Err(error) => {
-                            open_failure = Some("重试打开状态窗口（无法启动程序）");
-                            diagnostics::record(
-                                &log,
-                                format_args!(
-                                    "Cannot open sibling {window_name} ({})",
-                                    error.kind()
-                                ),
-                            );
-                        }
-                    }
-                }
-                let entry = status_entry(available, open_failure);
+            let open_attempted = opening && window.open_requested(&job, &log);
+            if status_refreshed || opening || ui_exited {
+                let (reading, entry) = window.status();
                 if entry != shown_open {
                     open_item.set_text(entry.label);
                     open_item.set_enabled(entry.enabled());
                     shown_open = entry;
                 }
-                if availability_changed {
+                let changed = reading != window_reading;
+                if changed {
+                    diagnostics::record(&log, format_args!("Tray window choice: {reading:?}"));
+                    window_reading = reading;
                     drop(published_window.take());
                 }
                 if published_window.is_none() {
-                    published_window = publish_window(available, availability_changed);
+                    published_window = publish_window(reading, changed);
+                }
+                if (open_attempted || window_failed) && reading.target().is_none() {
+                    diagnostics::show_window_error(&format!(
+                        "{}。\n日志 %LOCALAPPDATA%\\CyberSpine\\logs\\tray.log",
+                        entry.label
+                    ));
                 }
             }
             if wake == WAIT_OBJECT_0 + handle_count {

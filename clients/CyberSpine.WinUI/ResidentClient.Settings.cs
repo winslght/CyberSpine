@@ -33,6 +33,15 @@ internal enum TrayWindowReading
     DefaultGpuiMissing = 4,
     ExplicitWinUiMissing = 5,
     InvalidSettingGpuiMissing = 6,
+    DefaultWinUi = 7,
+    InvalidSettingWinUi = 8,
+    ExplicitGpui = 9,
+    ExplicitGpuiMissing = 10,
+    WinUiMissingUseGpui = 11,
+    WinUiFailedUseGpui = 12,
+    WinUiMissingNoGpui = 13,
+    WinUiFailedNoGpui = 14,
+    ExplicitGpuiFailed = 15,
 }
 
 internal static partial class ResidentClient

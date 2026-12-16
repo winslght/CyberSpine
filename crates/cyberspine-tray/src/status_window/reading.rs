@@ -18,7 +18,7 @@ use windows_sys::Win32::{
 
 use super::StatusWindowReading;
 
-const EVENTS: [(StatusWindowReading, PCWSTR); 6] = {
+const EVENTS: [(StatusWindowReading, PCWSTR); 15] = {
     use StatusWindowReading::*;
     [
         (
@@ -44,6 +44,42 @@ const EVENTS: [(StatusWindowReading, PCWSTR); 6] = {
         (
             InvalidSettingGpuiMissing,
             w!(r"Local\CyberSpine.TrayWindow.v1.InvalidSettingGpuiMissing"),
+        ),
+        (
+            DefaultWinUi,
+            w!(r"Local\CyberSpine.TrayWindow.v1.DefaultWinUi"),
+        ),
+        (
+            InvalidSettingWinUi,
+            w!(r"Local\CyberSpine.TrayWindow.v1.InvalidSettingWinUi"),
+        ),
+        (
+            ExplicitGpui,
+            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpui"),
+        ),
+        (
+            ExplicitGpuiMissing,
+            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpuiMissing"),
+        ),
+        (
+            WinUiMissingUseGpui,
+            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiMissingUseGpui"),
+        ),
+        (
+            WinUiFailedUseGpui,
+            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiFailedUseGpui"),
+        ),
+        (
+            WinUiMissingNoGpui,
+            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiMissingNoGpui"),
+        ),
+        (
+            WinUiFailedNoGpui,
+            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiFailedNoGpui"),
+        ),
+        (
+            ExplicitGpuiFailed,
+            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpuiFailed"),
         ),
     ]
 };

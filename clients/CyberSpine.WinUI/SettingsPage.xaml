@@ -39,7 +39,7 @@
                            AutomationProperties.HeadingLevel="Level2" />
                 <TextBlock x:Name="TrayWindowStatus" Style="{StaticResource SettingsStatus}" Text="正在读取" />
                 <TextBlock Style="{StaticResource SettingsStatus}"
-                           Text="以托盘启动时读到的设置为准。要切到 WinUI，在 Windows 环境变量里把 CYBERSPINE_TRAY_STATUS_WINDOW 设为 winui。要切回 GPUI，移除这个变量。改完退出托盘，再从资源管理器打开托盘程序。" />
+                           Text="托盘默认打开新版界面。想用旧版，在 Windows 环境变量中将 CYBERSPINE_TRAY_STATUS_WINDOW 设为 gpui。要恢复默认，删除这个变量。改完请退出并重新打开托盘。" />
             </StackPanel>
         </Border>
         <InfoBar x:Name="SettingsConnection" IsOpen="True" IsClosable="False" Title="正在连接后台" />

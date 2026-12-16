@@ -1,5 +1,6 @@
 use std::{
     ffi::OsString,
+    fs::File,
     io,
     mem::size_of,
     os::windows::{
@@ -32,9 +33,147 @@ use windows_sys::{
     core::w,
 };
 
-use crate::status_window::launch_command;
+use crate::{
+    MenuEntry, open_status_window_entry,
+    status_window::{StatusWindow, StatusWindowReading, WindowPreference, launch_command},
+};
 
-pub(super) fn open(image: &Path, job: &super::lifecycle::ProcessJob) -> io::Result<Option<Child>> {
+use super::{diagnostics, lifecycle::ProcessJob};
+
+pub(super) struct WindowLauncher {
+    preference: WindowPreference,
+    winui: PathBuf,
+    gpui: PathBuf,
+    child: Option<(StatusWindow, Child)>,
+    winui_failed: bool,
+    gpui_failure: Option<&'static str>,
+}
+
+impl WindowLauncher {
+    pub(super) fn new(preference: WindowPreference, tray: &Path) -> Self {
+        Self {
+            preference,
+            winui: StatusWindow::WinUi.sibling_of(tray),
+            gpui: StatusWindow::Gpui.sibling_of(tray),
+            child: None,
+            winui_failed: false,
+            gpui_failure: None,
+        }
+    }
+
+    pub(super) fn status(&self) -> (StatusWindowReading, MenuEntry) {
+        use StatusWindowReading::*;
+
+        let (winui, gpui) = (self.winui.is_file(), self.gpui.is_file());
+        let reading =
+            self.preference
+                .resolve(winui, gpui, self.winui_failed, self.gpui_failure.is_some());
+        // A failed launch can be retried as long as a candidate is present.
+        let retryable = self
+            .preference
+            .resolve(winui, gpui, false, false)
+            .target()
+            .is_some();
+        let mut entry = open_status_window_entry(retryable);
+        entry.label = match reading {
+            WinUiMissingUseGpui => "打开旧界面（找不到新版界面程序）",
+            WinUiFailedUseGpui => "打开状态窗口（上次改用旧界面）",
+            WinUiMissingNoGpui => "无法打开界面（新版程序缺失，旧界面也打不开）",
+            WinUiFailedNoGpui => "重试打开状态窗口（两套界面都打不开）",
+            ExplicitGpuiFailed => self.gpui_failure.unwrap_or(entry.label),
+            _ => entry.label,
+        };
+        (reading, entry)
+    }
+
+    pub(super) fn child(&self) -> Option<&Child> {
+        self.child.as_ref().map(|(_, child)| child)
+    }
+
+    pub(super) fn open_requested(&mut self, job: &ProcessJob, log: &File) -> bool {
+        if self.child.is_some() {
+            return false;
+        }
+        self.winui_failed = false;
+        self.gpui_failure = None;
+        self.open_selected(job, log);
+        true
+    }
+
+    pub(super) fn child_exited(&mut self, job: &ProcessJob, log: &File) -> bool {
+        let (window, mut child) = self.child.take().expect("waited status window");
+        let code = child.wait().ok().and_then(|status| status.code());
+        if code == Some(0) {
+            return false;
+        }
+        diagnostics::record(
+            log,
+            format_args!("Status window stopped: {} ({code:?})", window.executable()),
+        );
+        match window {
+            StatusWindow::WinUi => {
+                self.winui_failed = true;
+                self.open_selected(job, log);
+            }
+            StatusWindow::Gpui => {
+                self.gpui_failure = Some(match code {
+                    Some(20) => "重试打开状态窗口（窗口创建失败）",
+                    Some(21) => "重试打开状态窗口（状态读取线程启动失败）",
+                    _ => "重试打开状态窗口（进程异常退出）",
+                });
+            }
+        }
+        true
+    }
+
+    fn open_selected(&mut self, job: &ProcessJob, log: &File) {
+        if let Some(window) = self.status().0.target()
+            && !self.try_open(window, job, log)
+            && window == StatusWindow::WinUi
+            // Reuse the same decision for the fallback and the settings reading.
+            && let Some(fallback) = self.status().0.target()
+        {
+            self.try_open(fallback, job, log);
+        }
+    }
+
+    fn try_open(&mut self, window: StatusWindow, job: &ProcessJob, log: &File) -> bool {
+        let image = match window {
+            StatusWindow::WinUi => &self.winui,
+            StatusWindow::Gpui => &self.gpui,
+        };
+        diagnostics::record(
+            log,
+            format_args!("Opening status window: {}", window.executable()),
+        );
+        match open(image, job) {
+            Ok(child) => {
+                self.child = child.map(|child| (window, child));
+                true
+            }
+            Err(error) => {
+                diagnostics::record(
+                    log,
+                    format_args!(
+                        "Cannot open sibling {} ({}, OS error {:?})",
+                        window.executable(),
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                match window {
+                    StatusWindow::WinUi => self.winui_failed = true,
+                    StatusWindow::Gpui => {
+                        self.gpui_failure = Some("重试打开状态窗口（无法启动旧界面）")
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn open(image: &Path, job: &ProcessJob) -> io::Result<Option<Child>> {
     // Serialize the check and spawn across tray hosts in this Windows session.
     // SAFETY: the UTF-16 name is NUL-terminated; attributes may be NULL.
     let lock = unsafe { CreateMutexW(null(), 0, w!(r"Local\CyberSpine.StatusWindowLaunch")) };

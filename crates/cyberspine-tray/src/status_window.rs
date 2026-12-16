@@ -1,7 +1,6 @@
 #[cfg(any(feature = "native-tray", test))]
 use std::{
     ffi::OsStr,
-    io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,46 +19,102 @@ pub(crate) const STATUS_WINDOW_SETTING: &str = "CYBERSPINE_TRAY_STATUS_WINDOW";
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusWindowReading {
+    // Legacy values are still read from older Windows trays.
+    #[cfg(windows)]
     DefaultGpui = 1,
     ExplicitWinUi = 2,
+    #[cfg(windows)]
     InvalidSettingGpui = 3,
+    #[cfg(windows)]
     DefaultGpuiMissing = 4,
+    #[cfg(windows)]
     ExplicitWinUiMissing = 5,
+    #[cfg(windows)]
     InvalidSettingGpuiMissing = 6,
+    DefaultWinUi = 7,
+    InvalidSettingWinUi = 8,
+    ExplicitGpui = 9,
+    ExplicitGpuiMissing = 10,
+    WinUiMissingUseGpui = 11,
+    WinUiFailedUseGpui = 12,
+    WinUiMissingNoGpui = 13,
+    WinUiFailedNoGpui = 14,
+    ExplicitGpuiFailed = 15,
 }
 
 #[cfg(any(feature = "native-tray", test))]
-impl StatusWindowReading {
-    pub(crate) fn from_check(selection: &io::Result<StatusWindow>, available: bool) -> Self {
-        match (selection, available) {
-            (Ok(StatusWindow::Gpui), true) => Self::DefaultGpui,
-            (Ok(StatusWindow::WinUi), true) => Self::ExplicitWinUi,
-            (Err(_), true) => Self::InvalidSettingGpui,
-            (Ok(StatusWindow::Gpui), false) => Self::DefaultGpuiMissing,
-            (Ok(StatusWindow::WinUi), false) => Self::ExplicitWinUiMissing,
-            (Err(_), false) => Self::InvalidSettingGpuiMissing,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowPreference {
+    Default,
+    WinUi,
+    Gpui,
+    Invalid,
+}
+
+#[cfg(any(feature = "native-tray", test))]
+impl WindowPreference {
+    pub(crate) fn from_setting(setting: Option<&OsStr>) -> Self {
+        match setting {
+            None => Self::Default,
+            Some(value) if value == "winui" => Self::WinUi,
+            Some(value) if value == "gpui" => Self::Gpui,
+            Some(_) => Self::Invalid,
+        }
+    }
+
+    pub(crate) fn resolve(
+        self,
+        winui_present: bool,
+        gpui_present: bool,
+        winui_failed: bool,
+        gpui_failed: bool,
+    ) -> StatusWindowReading {
+        use StatusWindowReading::*;
+
+        let winui_choice = match self {
+            Self::Default => DefaultWinUi,
+            Self::WinUi => ExplicitWinUi,
+            Self::Invalid => InvalidSettingWinUi,
+            Self::Gpui => {
+                return match (gpui_present, gpui_failed) {
+                    (false, _) => ExplicitGpuiMissing,
+                    (true, true) => ExplicitGpuiFailed,
+                    (true, false) => ExplicitGpui,
+                };
+            }
+        };
+        match (winui_present, winui_failed, gpui_present && !gpui_failed) {
+            (false, _, true) => WinUiMissingUseGpui,
+            (false, _, false) => WinUiMissingNoGpui,
+            (true, true, true) => WinUiFailedUseGpui,
+            (true, true, false) => WinUiFailedNoGpui,
+            (true, false, _) => winui_choice,
         }
     }
 }
 
 #[cfg(any(feature = "native-tray", test))]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+impl StatusWindowReading {
+    pub(crate) fn target(self) -> Option<StatusWindow> {
+        use StatusWindowReading::*;
+
+        match self {
+            DefaultWinUi | ExplicitWinUi | InvalidSettingWinUi => Some(StatusWindow::WinUi),
+            ExplicitGpui | WinUiMissingUseGpui | WinUiFailedUseGpui => Some(StatusWindow::Gpui),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(feature = "native-tray", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StatusWindow {
-    #[default]
     Gpui,
     WinUi,
 }
 
 #[cfg(any(feature = "native-tray", test))]
 impl StatusWindow {
-    pub(crate) fn from_setting(setting: Option<&OsStr>) -> io::Result<Self> {
-        match setting {
-            None => Ok(Self::default()),
-            Some(setting) if setting == "winui" => Ok(Self::WinUi),
-            Some(_) => Err(io::ErrorKind::InvalidInput.into()),
-        }
-    }
-
     pub(crate) fn executable(self) -> &'static str {
         match self {
             Self::Gpui => "cyberspine-ui-preview.exe",
@@ -93,34 +148,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_opt_in_selects_winui() {
-        assert_eq!(
-            StatusWindow::from_setting(None).unwrap(),
-            StatusWindow::Gpui
-        );
-        assert_eq!(
-            StatusWindow::from_setting(Some(OsStr::new("winui"))).unwrap(),
-            StatusWindow::WinUi
-        );
-        for value in ["", "WinUI", "winui ", "other.exe"] {
-            let error = StatusWindow::from_setting(Some(OsStr::new(value))).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    fn tray_and_settings_share_the_preference_and_availability_matrix() {
+        use StatusWindow::{Gpui, WinUi};
+        use StatusWindowReading::*;
+
+        for (setting, winui, gpui, reading, target) in [
+            (None, true, true, DefaultWinUi, Some(WinUi)),
+            (Some("winui"), true, true, ExplicitWinUi, Some(WinUi)),
+            (Some("gpui"), true, true, ExplicitGpui, Some(Gpui)),
+            (None, false, true, WinUiMissingUseGpui, Some(Gpui)),
+            (Some("winui"), false, true, WinUiMissingUseGpui, Some(Gpui)),
+            (Some("gpui"), false, true, ExplicitGpui, Some(Gpui)),
+            (Some("gpui"), true, false, ExplicitGpuiMissing, None),
+            (Some("WinUI"), true, true, InvalidSettingWinUi, Some(WinUi)),
+            (None, false, false, WinUiMissingNoGpui, None),
+        ] {
+            let preference = WindowPreference::from_setting(setting.map(OsStr::new));
+            let decision = preference.resolve(winui, gpui, false, false);
+            assert_eq!(decision, reading, "{setting:?}");
+            assert_eq!(decision.target(), target, "{setting:?}");
         }
     }
 
     #[test]
-    fn reading_reports_the_selected_window_and_its_availability() {
+    fn launch_failure_falls_back_without_changing_the_preference() {
         use StatusWindowReading::*;
 
-        for (setting, present, missing) in [
-            (None, DefaultGpui, DefaultGpuiMissing),
-            (Some("winui"), ExplicitWinUi, ExplicitWinUiMissing),
-            (Some("WinUI"), InvalidSettingGpui, InvalidSettingGpuiMissing),
-        ] {
-            let selection = StatusWindow::from_setting(setting.map(OsStr::new));
-            assert_eq!(StatusWindowReading::from_check(&selection, true), present);
-            assert_eq!(StatusWindowReading::from_check(&selection, false), missing);
-        }
+        let preference = WindowPreference::from_setting(Some(OsStr::new("winui")));
+        let failed = preference.resolve(true, true, true, false);
+        assert_eq!(failed, WinUiFailedUseGpui);
+        assert_eq!(failed.target(), Some(StatusWindow::Gpui));
+        assert_eq!(
+            preference.resolve(true, false, true, false),
+            WinUiFailedNoGpui
+        );
+        assert_eq!(
+            preference.resolve(true, true, true, true),
+            WinUiFailedNoGpui
+        );
+        assert_eq!(
+            preference.resolve(false, true, false, true),
+            WinUiMissingNoGpui
+        );
+        assert_eq!(preference.resolve(true, true, false, false), ExplicitWinUi);
+
+        let preference = WindowPreference::from_setting(Some(OsStr::new("gpui")));
+        let failed = preference.resolve(true, true, false, true);
+        assert_eq!(failed, ExplicitGpuiFailed);
+        assert_eq!(failed.target(), None);
     }
 
     #[test]
@@ -129,7 +204,7 @@ mod tests {
             .join("CyberSpine with spaces")
             .join("cyberspine-tray.exe");
         for (window, executable) in [
-            (StatusWindow::default(), "cyberspine-ui-preview.exe"),
+            (StatusWindow::Gpui, "cyberspine-ui-preview.exe"),
             (StatusWindow::WinUi, "CyberSpine.exe"),
         ] {
             let image = window.sibling_of(&tray);

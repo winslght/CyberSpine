@@ -93,10 +93,11 @@ pub(super) fn fatal(message: &str) {
     } else {
         "无法写入托盘日志"
     };
-    let text: Vec<u16> = format!("CyberSpine 托盘启动或运行失败。{message}\n{hint}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    show_window_error(&format!("CyberSpine 托盘启动或运行失败。{message}\n{hint}"));
+}
+
+pub(super) fn show_window_error(message: &str) {
+    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
     // SAFETY: both strings are NUL-terminated and live for the call.
     unsafe {
         MessageBoxW(

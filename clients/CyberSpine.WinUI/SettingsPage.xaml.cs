@@ -322,11 +322,20 @@ public sealed partial class SettingsPage : UserControl
         SetText(TrayWindowStatus, snapshot.TrayWindow switch
         {
             TrayWindowReading.DefaultGpui => "GPUI（旧界面）。托盘启动时没有收到切换设置，沿用默认。",
-            TrayWindowReading.ExplicitWinUi => "WinUI（新版界面）。托盘启动时收到了切换设置。",
+            TrayWindowReading.ExplicitWinUi => "新版界面（WinUI）。你在 Windows 设置中选了新版。",
             TrayWindowReading.InvalidSettingGpui => "GPUI（旧界面）。托盘收到的切换值无效，沿用默认。",
             TrayWindowReading.DefaultGpuiMissing => "托盘默认选 GPUI。同目录的程序缺失或无法访问，无法打开。",
             TrayWindowReading.ExplicitWinUiMissing => "托盘按设置选了 WinUI。同目录的程序缺失或无法访问，无法打开。",
             TrayWindowReading.InvalidSettingGpuiMissing => "切换值无效，托盘沿用 GPUI。同目录的程序缺失或无法访问，无法打开。",
+            TrayWindowReading.DefaultWinUi => "新版界面（WinUI）。托盘默认打开新版。",
+            TrayWindowReading.InvalidSettingWinUi => "新版界面（WinUI）。切换设置的值无效，托盘用了默认选项。",
+            TrayWindowReading.ExplicitGpui => "旧界面（GPUI）。你在 Windows 设置中选了旧版。",
+            TrayWindowReading.ExplicitGpuiMissing => "你选了旧界面（GPUI），但同目录的程序缺失或无法访问。",
+            TrayWindowReading.WinUiMissingUseGpui => "旧界面（GPUI）。新版程序缺失或无法访问，托盘改用旧界面。",
+            TrayWindowReading.WinUiFailedUseGpui => "上次改用旧界面（GPUI），因为新版启动失败或进程异常退出。下次打开会再试新版。",
+            TrayWindowReading.WinUiMissingNoGpui => "新版程序缺失或无法访问，旧界面也打不开。请查看托盘日志。",
+            TrayWindowReading.WinUiFailedNoGpui => "新版启动失败或进程异常退出，旧界面也打不开。请查看托盘日志。",
+            TrayWindowReading.ExplicitGpuiFailed => "你选了旧界面（GPUI），但打开失败。请查看托盘日志。",
             _ => "读不到托盘的选择。请确认新版托盘正在运行。",
         });
     }
