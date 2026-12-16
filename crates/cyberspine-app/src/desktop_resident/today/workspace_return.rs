@@ -151,7 +151,7 @@ fn offer(
     target: usize,
 ) -> Result<&'static str, Error> {
     if reviews
-        .current_review(now)?
+        .current_review_for_target(now, target)?
         .is_some_and(|review| matches!(review.status, Status::Pending { .. }))
     {
         return Ok("已有待确认的建议，这次未再询问。");
@@ -165,7 +165,7 @@ fn offer(
         )? {
             Offer::Pending
                 if reviews
-                    .confirmation(now)?
+                    .confirmation_for_target(now, target)?
                     .is_some_and(|view| view.blocked.is_none()) =>
             {
                 "待确认的建议：打开已登记的工作目录。"
@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn unlock_and_return_preserve_the_first_pending_card() {
+    fn unlock_and_return_keep_both_pending_cards_in_either_order() {
         for unlock_first in [true, false] {
             let scratch = Scratch::new();
             let notes = scratch.register_directory();
@@ -322,31 +322,53 @@ mod tests {
                 let target = reviews.resume_target("terminal.exe").unwrap();
                 offer(&mut reviews, now.unix_ms, tick, target).unwrap()
             };
-            let card = || {
+            let cards = || {
                 let mut reviews = reviews.lock().unwrap();
-                let view = reviews.confirmation(now.unix_ms).unwrap().unwrap();
-                (
-                    view.confirmation.review.identity.proposal_id,
-                    view.confirmation.display_name.unwrap().to_owned(),
-                    view.details,
-                )
+                reviews
+                    .confirmations(now.unix_ms)
+                    .unwrap()
+                    .into_iter()
+                    .map(|view| {
+                        (
+                            view.confirmation.review.identity.proposal_id,
+                            view.confirmation.display_name.unwrap().to_owned(),
+                            view.details,
+                        )
+                    })
+                    .collect::<Vec<_>>()
             };
             if unlock_first {
                 assert!(matches!(unlock(), WorkspaceResumeReply::Ready { .. }));
-                let first = card();
-                assert_eq!(first.1, "Workspace");
-                assert_eq!(first.2.reason, cyberspine_ipc::ReviewReason::Unlock);
-                assert_eq!(first.2.expires_at_ms, now.unix_ms + 60_000);
-                app_return();
-                assert_eq!(card(), first);
             } else {
-                app_return();
-                let first = card();
-                assert_eq!(first.1, "Terminal files");
-                assert_eq!(first.2.reason, cyberspine_ipc::ReviewReason::AppReturn);
-                assert_eq!(unlock(), WorkspaceResumeReply::AlreadyPending);
-                assert_eq!(card(), first);
+                assert!(app_return().starts_with("待确认的建议"));
             }
+            let first = cards().pop().unwrap();
+            if unlock_first {
+                assert!(app_return().starts_with("待确认的建议"));
+            } else {
+                assert!(matches!(unlock(), WorkspaceResumeReply::Ready { .. }));
+            }
+            let both = cards();
+            assert_eq!(both.len(), 2);
+            assert_eq!(both[0], first);
+            assert_ne!(both[0].0, both[1].0);
+            let unlock_card = &both[usize::from(!unlock_first)];
+            assert_eq!(unlock_card.1, "Workspace");
+            assert_eq!(unlock_card.2.reason, cyberspine_ipc::ReviewReason::Unlock);
+            let return_card = &both[usize::from(unlock_first)];
+            assert_eq!(return_card.1, "Terminal files");
+            assert_eq!(
+                return_card.2.reason,
+                cyberspine_ipc::ReviewReason::AppReturn
+            );
+            assert!(
+                both.iter()
+                    .all(|card| card.2.expires_at_ms == now.unix_ms + 60_000)
+            );
+
+            assert_eq!(unlock(), WorkspaceResumeReply::AlreadyPending);
+            assert!(app_return().starts_with("已有待确认的建议"));
+            assert_eq!(cards(), both);
         }
     }
 

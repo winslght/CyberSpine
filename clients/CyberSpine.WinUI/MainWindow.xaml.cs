@@ -38,7 +38,6 @@ public sealed partial class MainWindow : Window
     private string? localDialogueError;
     private DecisionRow[] decisionRows = [];
     private JudgementCard[] judgementCards = [];
-    private PendingReview? pendingReview;
     private DialogueMessageRow[] dialogueRows = [];
 
     public MainWindow()
@@ -110,18 +109,20 @@ public sealed partial class MainWindow : Window
             await ReadTodayAsync();
     }
 
-    private async void ApproveClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Approve);
-    private async void IgnoreClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Ignore);
-    private async void RejectClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Reject);
+    private async void ApproveClicked(object sender, RoutedEventArgs args) => await SubmitAsync(sender, ReviewDecision.Approve);
+    private async void IgnoreClicked(object sender, RoutedEventArgs args) => await SubmitAsync(sender, ReviewDecision.Ignore);
+    private async void RejectClicked(object sender, RoutedEventArgs args) => await SubmitAsync(sender, ReviewDecision.Reject);
 
     private async void StartTrialClicked(object sender, RoutedEventArgs args) => await RefreshAsync(startTrial: true);
 
-    private Task SubmitAsync(ReviewDecision decision)
+    private Task SubmitAsync(object sender, ReviewDecision decision)
     {
-        if (pendingReview is not { } review ||
-            (decision == ReviewDecision.Approve && !CanApprove(review)) ||
-            (decision == ReviewDecision.Reject && review.Trial is not null))
+        if (sender is not FrameworkElement { DataContext: ReviewRow row } ||
+            !row.CanDecide ||
+            (decision == ReviewDecision.Approve && !row.CanApprove) ||
+            (decision == ReviewDecision.Reject && row.Review.Trial is not null))
             return Task.CompletedTask;
+        var review = row.Review;
         if (review.Details is { } details && details.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
         {
             ShowReviewFeedback("这条建议已失效。");
@@ -140,7 +141,7 @@ public sealed partial class MainWindow : Window
         timer.Stop();
         refreshing = true;
         RefreshButton.IsEnabled = StartTrialButton.IsEnabled = false;
-        SetReviewButtons(false);
+        ReviewCards.IsEnabled = false;
         try
         {
             if (startTrial)
@@ -186,7 +187,7 @@ public sealed partial class MainWindow : Window
             if (!closing.IsCancellationRequested)
             {
                 RefreshButton.IsEnabled = StartTrialButton.IsEnabled = true;
-                SetReviewButtons(true);
+                ReviewCards.IsEnabled = true;
                 timer.Interval = TimeSpan.FromSeconds(failures switch { 0 => 5, 1 => 8, 2 => 16, _ => 30 });
                 timer.Start();
             }
@@ -618,47 +619,17 @@ public sealed partial class MainWindow : Window
 
     private void RenderReviews(PendingReview[]? reviews, WorkspaceReceipt[]? receipts)
     {
-        // The resident keeps one current workspace suggestion.
-        pendingReview = reviews is [{ ActionKind: "open_workspace" } item] ? item : null;
-        ReviewCard.Visibility = Show(pendingReview is not null);
-        ReviewNotice.Visibility = Show(pendingReview is null);
-        ReviewNotice.Text = reviews is [] ? "没有待确认的建议" : "暂时无法读取待确认建议";
-        if (pendingReview is { } review)
-        {
-            var target = review.Trial?.Path ?? review.TargetLabel;
-            ReviewTitle.Text = target is null ? "打开工作区" : $"打开工作区「{target}」";
-            ReviewReason.Text = review.Details?.Reason switch
-            {
-                "unlock" => "锁屏前，你在这个工作区关联的应用里连续停留了至少一分钟。",
-                "app_return" => "你刚切回之前用过一段时间的应用，可以接着用这个工作区。",
-                "foreground_activity" => "你刚切换了应用，后台建议打开已登记的工作区。",
-                "model_advice" => "AI 根据刚才的应用切换，建议打开已登记的工作区。",
-                "trial" => "你发起了试用，可以确认资源管理器能否打开这个文件夹。",
-                "dialogue_request" => "你在对话里请求打开这个已登记的工作区。",
-                _ => "暂时无法读取建议原因。",
-            };
-            ReviewDeadline.Text = review.Details is { } details
-                ? $"{Time(details.ExpiresAtMs, true)} 到期（北京时间）" : "暂时无法读取到期时间";
-            ReviewBlocked.Text = target is null ? "无法核对要打开的文件夹。" : "后台暂时不允许打开这个工作区。";
-            ReviewBlocked.Visibility = Show(!CanApprove(review));
-            RejectButton.Visibility = Show(review.Trial is null);
-        }
+        var cards = reviews?.Select(ReviewRow.Create).ToArray() ?? [];
+        if (ReviewCards.ItemsSource is not ReviewRow[] previousCards || !previousCards.SequenceEqual(cards))
+            ReviewCards.ItemsSource = cards;
+        ReviewNotice.Visibility = Show(cards.Length == 0);
+        ReviewNotice.Text = reviews is null ? "暂时无法读取待确认建议" : "没有待确认的建议";
 
         var rows = receipts?.Select(item => $"{Time(item.AtMs, true)}（北京时间） · {item.Text}").ToArray() ?? [];
         if (Receipts.ItemsSource is not string[] previous || !previous.SequenceEqual(rows))
             Receipts.ItemsSource = rows;
         ReceiptNotice.Visibility = Show(rows.Length == 0);
         ReceiptNotice.Text = receipts is null ? "暂时无法读取打开记录" : "还没有打开记录";
-    }
-
-    private static bool CanApprove(PendingReview review) =>
-        review.ApproveEnabled && (review.Trial?.Path ?? review.TargetLabel) is { Length: > 0 }
-        && review.Details is not null;
-
-    private void SetReviewButtons(bool ready)
-    {
-        ApproveButton.IsEnabled = ready && pendingReview is { } review && CanApprove(review);
-        IgnoreButton.IsEnabled = RejectButton.IsEnabled = ready && pendingReview is not null;
     }
 
     private void ShowReviewFeedback(string message, string? basis = null)
@@ -746,4 +717,45 @@ public sealed partial class MainWindow : Window
     }
 
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+}
+
+internal sealed record ReviewRow(PendingReview Review, string Title, string Reason, string Deadline, string Blocked)
+{
+    public bool CanDecide => Review.ActionKind == "open_workspace";
+    public bool CanApprove => CanDecide && Blocked.Length == 0;
+    public Visibility ActionsVisibility => CanDecide ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility RejectVisibility => Review.Trial is null ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility BlockedVisibility => Blocked.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+
+    internal static ReviewRow Create(PendingReview review)
+    {
+        var target = review.Trial?.Path ?? review.TargetLabel;
+        var title = review.ActionKind switch
+        {
+            "open_workspace" => string.IsNullOrEmpty(target) ? "打开工作区" : $"打开工作区「{target}」",
+            { Length: > 0 } kind => $"建议做这件事：{kind}",
+            _ => "后台没有说明建议做什么。",
+        };
+        var reason = review.Details?.Reason switch
+        {
+            "unlock" => "锁屏前，你在这个工作区关联的应用里连续停留了至少一分钟。",
+            "app_return" => "你刚切回之前用过一段时间的应用，可以接着用这个工作区。",
+            "foreground_activity" => "你刚切换了应用，后台建议打开已登记的工作区。",
+            "model_advice" => "AI 根据刚才的应用切换，建议打开已登记的工作区。",
+            "trial" => "你发起了试用，可以确认资源管理器能否打开这个文件夹。",
+            "dialogue_request" => "你在对话里请求打开这个已登记的工作区。",
+            { Length: > 0 } original => $"建议原因：{original}",
+            _ => "后台没有说明建议原因。",
+        };
+        var deadline = review.Details is { } details
+            ? $"{MainWindow.Time(details.ExpiresAtMs, true)} 到期（北京时间）" : "暂时无法读取到期时间";
+        var blocked = review.ActionKind switch
+        {
+            "open_workspace" when string.IsNullOrEmpty(target) => "无法核对要打开的文件夹。",
+            "open_workspace" when !review.ApproveEnabled || review.Details is null => "后台暂时不允许打开这个工作区。",
+            "open_workspace" => string.Empty,
+            _ => "这个版本暂时处理不了这条建议。",
+        };
+        return new(review, title, reason, deadline, blocked);
+    }
 }

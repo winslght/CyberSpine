@@ -382,20 +382,28 @@
                                        AutomationProperties.LiveSetting="Polite" Visibility="Collapsed"/>
                             <TextBlock x:Name="ReviewNotice" Text="正在读取待确认建议" Style="{StaticResource Muted}"/>
                             <InfoBar x:Name="ReviewFeedback" IsClosable="True"/>
-                            <Border x:Name="ReviewCard" Style="{StaticResource Card}" Visibility="Collapsed">
-                                <StackPanel Spacing="8">
-                                    <TextBlock x:Name="ReviewTitle" Style="{StaticResource Section}" TextWrapping="Wrap"
-                                               AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="ReviewReason" TextWrapping="Wrap"/>
-                                    <TextBlock x:Name="ReviewDeadline" Style="{StaticResource Muted}"/>
-                                    <TextBlock x:Name="ReviewBlocked" Style="{StaticResource Muted}" Visibility="Collapsed"/>
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button x:Name="ApproveButton" Content="批准打开" Style="{StaticResource AccentButtonStyle}" Click="ApproveClicked"/>
-                                        <Button x:Name="IgnoreButton" Content="忽略" Click="IgnoreClicked"/>
-                                        <Button x:Name="RejectButton" Content="拒绝" Click="RejectClicked"/>
-                                    </StackPanel>
-                                </StackPanel>
-                            </Border>
+                            <ItemsControl x:Name="ReviewCards">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:ReviewRow">
+                                        <Border Style="{StaticResource Card}" Margin="0,0,0,8">
+                                            <StackPanel Spacing="8">
+                                                <TextBlock Text="{x:Bind Title}" Style="{StaticResource Section}" TextWrapping="Wrap"
+                                                           AutomationProperties.HeadingLevel="Level2"/>
+                                                <TextBlock Text="{x:Bind Reason}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{x:Bind Deadline}" Style="{StaticResource Muted}"/>
+                                                <TextBlock Text="{x:Bind Blocked}" Style="{StaticResource Muted}"
+                                                           Visibility="{x:Bind BlockedVisibility}"/>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" Visibility="{x:Bind ActionsVisibility}">
+                                                    <Button Content="批准打开" Style="{StaticResource AccentButtonStyle}"
+                                                            IsEnabled="{x:Bind CanApprove}" Click="ApproveClicked"/>
+                                                    <Button Content="忽略" Click="IgnoreClicked"/>
+                                                    <Button Content="拒绝" Visibility="{x:Bind RejectVisibility}" Click="RejectClicked"/>
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
                             <Border x:Name="ReviewReceipts" Style="{StaticResource Card}">
                                 <StackPanel Spacing="8">
                                     <TextBlock Text="最近打开记录" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>

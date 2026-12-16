@@ -120,7 +120,7 @@ fn propose(
     };
 
     if reviews
-        .current_review(now)
+        .current_review_for_target(now, target)
         .map_err(|_| DismissalFailure::Unavailable)?
         .is_some_and(|review| matches!(review.status, Status::Pending { .. }))
     {
@@ -138,7 +138,7 @@ fn propose(
         Offer::WorkspaceUnavailable => return Ok(WorkspaceUnavailable),
     }
     let Some(view) = reviews
-        .confirmation(now)
+        .confirmation_for_target(now, target)
         .map_err(|_| DismissalFailure::Unavailable)?
         .filter(|view| matches!(view.confirmation.review.status, Status::Pending { .. }))
     else {

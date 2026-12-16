@@ -10,8 +10,8 @@ use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
-    JudgementRound, MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason, TrialReply, TrialTarget,
-    valid_trial_path,
+    JudgementRound, MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason,
+    TrialReply, TrialTarget, valid_trial_path,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -115,7 +115,6 @@ pub enum DialogueOffer {
 
 struct WorkspaceDismissal {
     proposal_id: u128,
-    target: usize,
     until_tick: i64,
     rejection: bool,
 }
@@ -131,6 +130,8 @@ struct Target {
     action: OpenWorkspace,
     workspace: Result<(PathBuf, WorkspaceIdentity), WorkspaceBlocked>,
     executor: Option<Executor<Box<dyn Opener + Send>>>,
+    last_expired_proposal_id: Option<u128>,
+    dismissal: Option<WorkspaceDismissal>,
 }
 
 /// Owned by the desktop resident. The challenge and resolved path stay local.
@@ -139,9 +140,7 @@ pub struct WorkspaceReviews {
     targets: Vec<Target>,
     review_policy: Policy,
     receipt_audit: ReceiptAudit,
-    pending: Option<Pending>,
-    last_expired_proposal_id: Option<u128>,
-    dismissal: Option<WorkspaceDismissal>,
+    pending: Vec<Pending>,
     dispatch_cancel: Option<Cancellation>,
 }
 
@@ -263,6 +262,8 @@ impl WorkspaceReviews {
                 action,
                 workspace,
                 executor,
+                last_expired_proposal_id: None,
+                dismissal: None,
             });
         }
         Ok(Self {
@@ -270,9 +271,7 @@ impl WorkspaceReviews {
             targets,
             review_policy,
             receipt_audit: ReceiptAudit::open(path)?,
-            pending: None,
-            last_expired_proposal_id: None,
-            dismissal: None,
+            pending: Vec::new(),
             dispatch_cancel: None,
         })
     }
@@ -356,7 +355,7 @@ impl WorkspaceReviews {
             Offer::Skipped => return Ok(DialogueOffer::Busy),
             Offer::WorkspaceUnavailable => return Ok(DialogueOffer::WorkspaceUnavailable),
         }
-        let pending = self.pending.as_mut().ok_or(Error::Unavailable)?;
+        let pending = self.pending.last_mut().expect("new dialogue review");
         pending.dialogue = Some(DialogueReview {
             until,
             cancel,
@@ -379,20 +378,26 @@ impl WorkspaceReviews {
     }
 
     pub fn cancel_dialogue(&mut self, id: u128, now: i64) {
-        if let Some(pending) = self.pending.as_ref()
-            && pending.proposal_id == id
-            && pending.dialogue.is_some()
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.proposal_id == id && pending.dialogue.is_some())
         {
-            let _ = self.close_dialogue(now, DialogueOutcome::Cancelled);
+            let _ = self.close_dialogue(index, now, DialogueOutcome::Cancelled);
         }
     }
 
-    fn close_dialogue(&mut self, now: i64, outcome: DialogueOutcome) -> Result<(), Error> {
-        let pending = self.pending.take().expect("active dialogue review");
+    fn close_dialogue(
+        &mut self,
+        index: usize,
+        now: i64,
+        outcome: DialogueOutcome,
+    ) -> Result<(), Error> {
+        let pending = self.pending.remove(index);
         let dialogue = pending.dialogue.expect("dialogue review");
         let expired = now >= pending.expires;
         if expired || matches!(outcome, DialogueOutcome::TimedOut(_)) {
-            self.last_expired_proposal_id = Some(pending.proposal_id);
+            self.targets[pending.target].last_expired_proposal_id = Some(pending.proposal_id);
         }
         let _ = dialogue.outcome.send(outcome);
         // The live challenge is gone. Let the ledger expire it using real wall
@@ -406,37 +411,37 @@ impl WorkspaceReviews {
     }
 
     pub fn expire(&mut self, now: i64) -> Result<(), Error> {
-        if let Some(pending) = &self.pending
-            && let Some(dialogue) = &pending.dialogue
-        {
-            if dialogue.cancel.is_cancelled() {
-                return self.close_dialogue(now, DialogueOutcome::Cancelled);
+        for index in (0..self.pending.len()).rev() {
+            let pending = &self.pending[index];
+            if let Some(dialogue) = &pending.dialogue {
+                if dialogue.cancel.is_cancelled() {
+                    self.close_dialogue(index, now, DialogueOutcome::Cancelled)?;
+                    continue;
+                }
+                if now >= pending.expires || Instant::now() >= dialogue.until {
+                    self.close_dialogue(index, now, DialogueOutcome::TimedOut(now))?;
+                    continue;
+                }
             }
-            if now >= pending.expires || Instant::now() >= dialogue.until {
-                return self.close_dialogue(now, DialogueOutcome::TimedOut(now));
+            if now < pending.expires {
+                continue;
+            }
+            let id = pending.proposal_id;
+            let trial = pending.trial.is_some();
+            if trial {
+                self.receipt_audit
+                    .prepare()
+                    .map_err(|_| Error::Unavailable)?;
+                self.book.advance(now).map_err(dismissal_error)?;
+                self.book.drain_events();
+            }
+            let pending = self.pending.remove(index);
+            self.targets[pending.target].last_expired_proposal_id = Some(id);
+            if trial {
+                self.record_skip(id, now, ExecutionFailure::TimedOut)
+                    .map_err(|_| Error::Unavailable)?;
             }
         }
-        let Some(pending) = self
-            .pending
-            .as_ref()
-            .filter(|pending| now >= pending.expires)
-        else {
-            return Ok(());
-        };
-        let id = pending.proposal_id;
-        if pending.trial.is_some() {
-            self.receipt_audit
-                .prepare()
-                .map_err(|_| Error::Unavailable)?;
-            self.book.advance(now).map_err(dismissal_error)?;
-            self.book.drain_events();
-            let result = self.record_skip(id, now, ExecutionFailure::TimedOut);
-            self.pending = None;
-            self.last_expired_proposal_id = Some(id);
-            return result.map_err(|_| Error::Unavailable);
-        }
-        self.pending = None;
-        self.last_expired_proposal_id = Some(id);
         Ok(())
     }
 
@@ -498,7 +503,7 @@ impl WorkspaceReviews {
         let result = self.offer_resume(now, tick, target, reason)?;
         if matches!(result, Offer::Pending) {
             self.pending
-                .as_mut()
+                .last_mut()
                 .expect("new suggestion")
                 .automatic_suggestion = true;
         }
@@ -506,24 +511,22 @@ impl WorkspaceReviews {
     }
 
     pub fn withdraw_automatic_suggestion(&mut self, now: i64) {
-        let Some(pending) = self
-            .pending
-            .as_ref()
-            .filter(|pending| pending.automatic_suggestion && now < pending.expires)
-        else {
-            return;
-        };
-        if self
-            .book
-            .workspace_review(&pending.challenge, now)
-            .is_ok_and(|review| matches!(review.status, Status::Closed(_)))
-        {
-            return;
+        for index in (0..self.pending.len()).rev() {
+            let pending = &self.pending[index];
+            if !pending.automatic_suggestion
+                || now >= pending.expires
+                || self
+                    .book
+                    .workspace_review(&pending.challenge, now)
+                    .is_ok_and(|review| matches!(review.status, Status::Closed(_)))
+            {
+                continue;
+            }
+            let pending = self.pending.remove(index);
+            // Remove the live challenge even when the ledger cannot close it.
+            let _ = self.book.dismiss(&pending.challenge, now);
+            self.book.drain_events();
         }
-        let pending = self.pending.take().expect("automatic suggestion");
-        // Remove the live challenge even when the ledger cannot close it.
-        let _ = self.book.dismiss(&pending.challenge, now);
-        self.book.drain_events();
     }
 
     fn offer(
@@ -541,13 +544,16 @@ impl WorkspaceReviews {
         let Some(reason) = reason else {
             return Ok(Offer::Skipped);
         };
+        let entry = self.targets.get(target).ok_or(Error::Unavailable)?;
         if (trial_path.is_none()
-            && self
+            && entry
                 .dismissal
                 .as_ref()
-                .is_some_and(|record| record.target == target && tick < record.until_tick))
+                .is_some_and(|record| tick < record.until_tick))
             || self.receipt_audit.legacy_scope_busy(now)
-            || self.pending.is_some()
+            || self.pending.len() >= MAX_PENDING_REVIEW_ITEMS
+            // A decided ordinary review still reserves its own scope until the original expiry.
+            || self.pending.iter().any(|pending| pending.target == target)
         {
             return Ok(Offer::Skipped);
         }
@@ -558,7 +564,6 @@ impl WorkspaceReviews {
         };
         let id = ProposalId(id);
         let nonce = random_id()?;
-        let entry = self.targets.get(target).ok_or(Error::Unavailable)?;
         let blocked = check_workspace(&entry.workspace).err();
         if (entry.app.is_some() || trial_path.is_some()) && blocked.is_some() {
             return Ok(Offer::WorkspaceUnavailable);
@@ -572,7 +577,7 @@ impl WorkspaceReviews {
         self.book.drain_events();
         match result {
             Ok(challenge) => {
-                self.pending = Some(Pending {
+                self.pending.push(Pending {
                     proposal_id: id.0,
                     target,
                     expires,
@@ -595,31 +600,71 @@ impl WorkspaceReviews {
         }
     }
 
-    /// Read the resident's current card and recheck the registered directory.
-    /// Once blocked, a pending review stays blocked for its lifetime.
+    /// Read the first held card for callers that inspect a single review.
     pub fn confirmation(&mut self, now: i64) -> Result<Option<WorkspaceReviewView<'_>>, Error> {
+        self.expire_special_reviews(now)?;
+        self.pending
+            .first_mut()
+            .map(|pending| {
+                let target = &self.targets[pending.target];
+                Self::review_view(&self.book, target, pending, now)
+            })
+            .transpose()
+    }
+
+    pub fn confirmation_for_target(
+        &mut self,
+        now: i64,
+        target: usize,
+    ) -> Result<Option<WorkspaceReviewView<'_>>, Error> {
+        self.expire_special_reviews(now)?;
+        self.pending
+            .iter_mut()
+            .find(|pending| pending.target == target)
+            .map(|pending| Self::review_view(&self.book, &self.targets[target], pending, now))
+            .transpose()
+    }
+
+    pub fn confirmations(&mut self, now: i64) -> Result<Vec<WorkspaceReviewView<'_>>, Error> {
+        self.expire_special_reviews(now)?;
+        self.pending
+            .iter_mut()
+            .map(|pending| {
+                let target = &self.targets[pending.target];
+                Self::review_view(&self.book, target, pending, now)
+            })
+            .collect()
+    }
+
+    fn expire_special_reviews(&mut self, now: i64) -> Result<(), Error> {
         if self
             .pending
-            .as_ref()
-            .is_some_and(|pending| pending.trial.is_some() || pending.dialogue.is_some())
+            .iter()
+            .any(|pending| pending.trial.is_some() || pending.dialogue.is_some())
         {
             self.expire(now)?;
         }
-        let Some(pending) = &mut self.pending else {
-            return Ok(None);
-        };
-        let mut confirmation = self
-            .book
+        Ok(())
+    }
+
+    /// Once blocked, a pending review stays blocked for its lifetime.
+    fn review_view<'a>(
+        book: &'a ApprovalBook,
+        target: &Target,
+        pending: &'a mut Pending,
+        now: i64,
+    ) -> Result<WorkspaceReviewView<'a>, Error> {
+        let mut confirmation = book
             .workspace_confirmation(&pending.challenge, now)
             .map_err(|_| Error::Unavailable)?;
         if matches!(confirmation.review.status, Status::Pending { .. }) && pending.blocked.is_none()
         {
-            pending.blocked = check_workspace(&self.targets[pending.target].workspace).err();
+            pending.blocked = check_workspace(&target.workspace).err();
         }
         if pending.blocked.is_some() {
             confirmation.display_name = None;
         }
-        Ok(Some(WorkspaceReviewView {
+        Ok(WorkspaceReviewView {
             confirmation,
             blocked: pending.blocked,
             trial: pending.trial.as_ref(),
@@ -627,7 +672,7 @@ impl WorkspaceReviews {
                 reason: pending.reason,
                 expires_at_ms: pending.expires,
             },
-        }))
+        })
     }
 
     /// Accept the explicit confirmation of the exact resident-held proposal.
@@ -645,22 +690,17 @@ impl WorkspaceReviews {
         use ApprovalFailure::{Blocked, ClosedProposal, ExpiredProposal, Unavailable};
 
         let start = Instant::now();
-        if self.pending.as_ref().is_some_and(|pending| {
-            pending.proposal_id == id && (pending.trial.is_some() || pending.dialogue.is_some())
-        }) {
-            self.expire(now).map_err(|_| Unavailable)?;
-        }
-        if self
+        self.expire_special_reviews(now).map_err(|_| Unavailable)?;
+        let Some(index) = self
             .pending
-            .as_ref()
-            .is_none_or(|pending| pending.proposal_id != id)
-        {
+            .iter()
+            .position(|pending| pending.proposal_id == id)
+        else {
             return Err(self.receipt_audit.inactive_proposal(id, now)?);
-        }
-        let view = self
-            .confirmation(now)
-            .map_err(|_| Unavailable)?
-            .ok_or(Unavailable)?;
+        };
+        let pending = &mut self.pending[index];
+        let view = Self::review_view(&self.book, &self.targets[pending.target], pending, now)
+            .map_err(|_| Unavailable)?;
         let remaining = match view.confirmation.review.status {
             Status::Pending { remaining } => remaining,
             Status::Closed(Outcome::Expired) => return Err(ExpiredProposal),
@@ -671,7 +711,6 @@ impl WorkspaceReviews {
         }
         // Recover a delayed write before allowing any further external action.
         self.receipt_audit.prepare()?;
-        let pending = self.pending.as_ref().ok_or(Unavailable)?;
         let trial = pending.trial.is_some();
         let dialogue = pending.dialogue.as_ref();
         let remaining = dialogue.map_or(remaining, |review| {
@@ -733,7 +772,7 @@ impl WorkspaceReviews {
                 .map_err(|reason| execution_failure(reason, &target.workspace)),
         };
         let finished = if trial || dialogue.is_some() {
-            self.pending.take()
+            Some(self.pending.remove(index))
         } else {
             None
         };
@@ -756,19 +795,35 @@ impl WorkspaceReviews {
         self.receipt_audit.recent()
     }
 
-    /// Read the checked review for the challenge held by this resident.
+    /// Read the checked review for the first held challenge.
     pub fn current_review(&self, now: i64) -> Result<Option<WorkspaceReview>, Error> {
         self.pending
-            .as_ref()
+            .first()
+            .map(|pending| self.book.workspace_review(&pending.challenge, now))
+            .transpose()
+            .map_err(dismissal_error)
+    }
+
+    pub fn current_review_for_target(
+        &self,
+        now: i64,
+        target: usize,
+    ) -> Result<Option<WorkspaceReview>, Error> {
+        self.pending
+            .iter()
+            .find(|pending| pending.target == target)
             .map(|pending| self.book.workspace_review(&pending.challenge, now))
             .transpose()
             .map_err(dismissal_error)
     }
 
     pub fn dismissal_cooldown_active(&self, tick: i64) -> bool {
-        self.dismissal
-            .as_ref()
-            .is_some_and(|record| tick < record.until_tick)
+        self.targets.iter().any(|target| {
+            target
+                .dismissal
+                .as_ref()
+                .is_some_and(|record| tick < record.until_tick)
+        })
     }
 
     /// Called under the resident lock when the dispatcher reserves a foreground consult.
@@ -804,18 +859,13 @@ impl WorkspaceReviews {
     ) -> Result<bool, DismissalFailure> {
         use DismissalFailure::{Denied, ExpiredProposal, Unavailable, UnknownProposal};
 
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.trial.is_some() || pending.dialogue.is_some())
-        {
-            self.expire(now).map_err(|_| Unavailable)?;
-        }
+        self.expire_special_reviews(now).map_err(|_| Unavailable)?;
 
         if let Some(record) = self
-            .dismissal
-            .as_ref()
-            .filter(|record| tick < record.until_tick && record.proposal_id == proposal_id)
+            .targets
+            .iter()
+            .filter_map(|target| target.dismissal.as_ref())
+            .find(|record| tick < record.until_tick && record.proposal_id == proposal_id)
         {
             return if record.rejection == rejection {
                 Ok(false)
@@ -823,14 +873,19 @@ impl WorkspaceReviews {
                 Err(Denied)
             };
         }
-        if self.last_expired_proposal_id == Some(proposal_id) {
+        if self
+            .targets
+            .iter()
+            .any(|target| target.last_expired_proposal_id == Some(proposal_id))
+        {
             return Err(ExpiredProposal);
         }
-        let pending = self
+        let index = self
             .pending
-            .as_ref()
-            .filter(|pending| pending.proposal_id == proposal_id)
+            .iter()
+            .position(|pending| pending.proposal_id == proposal_id)
             .ok_or(UnknownProposal)?;
+        let pending = &self.pending[index];
         if now >= pending.expires {
             return Err(ExpiredProposal);
         }
@@ -863,9 +918,8 @@ impl WorkspaceReviews {
             _ => Unavailable,
         })?;
         self.book.drain_events();
-        self.dismissal = Some(WorkspaceDismissal {
+        self.targets[pending.target].dismissal = Some(WorkspaceDismissal {
             proposal_id,
-            target: pending.target,
             until_tick,
             rejection,
         });
@@ -873,7 +927,7 @@ impl WorkspaceReviews {
             cancel.cancel();
         }
         if pending.dialogue.is_some() {
-            let pending = self.pending.take().expect("declined dialogue review");
+            let pending = self.pending.remove(index);
             let _ = pending.dialogue.expect("dialogue review").outcome.send(
                 DialogueOutcome::Declined {
                     at_ms: now,
@@ -881,7 +935,7 @@ impl WorkspaceReviews {
                 },
             );
         } else if trial {
-            self.pending = None;
+            self.pending.remove(index);
             self.record_skip(proposal_id, now, ExecutionFailure::Ignored)
                 .map_err(|_| Unavailable)?;
         }

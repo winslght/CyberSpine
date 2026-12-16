@@ -646,34 +646,36 @@ where
 
     fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
         self.with_live_reviews(|reviews, now| {
-            let current = reviews
-                .confirmation(now)
+            let cards = reviews
+                .confirmations(now)
                 .map_err(|_| DismissalFailure::Unavailable)?;
-            // WorkspaceReviews holds at most one review, within the feed limit.
-            let Some(card) = current else {
-                return Ok(Vec::new());
-            };
-            let review = card.confirmation.review;
-            let Status::Pending { remaining } = review.status else {
-                return Ok(Vec::new());
-            };
-            Ok(vec![PendingReviewItem {
-                proposal_id: review.identity.proposal_id,
-                trial: card.trial.cloned(),
-                details: Some(card.details),
-                target_label: card
-                    .confirmation
-                    .display_name
-                    .filter(|label| label.len() <= cyberspine_ipc::MAX_REVIEW_LABEL_BYTES)
-                    .map(str::to_owned),
-                approve_enabled: card.blocked.is_none() && card.confirmation.display_name.is_some(),
-                action_kind: DismissalActionKind::OpenWorkspace,
-                expiry_bucket: if remaining <= Duration::from_secs(60) {
-                    ReviewExpiryBucket::OneMinuteOrLess
-                } else {
-                    ReviewExpiryBucket::OverOneMinute
-                },
-            }])
+            Ok(cards
+                .into_iter()
+                .filter_map(|card| {
+                    let review = card.confirmation.review;
+                    let Status::Pending { remaining } = review.status else {
+                        return None;
+                    };
+                    Some(PendingReviewItem {
+                        proposal_id: review.identity.proposal_id,
+                        trial: card.trial.cloned(),
+                        details: Some(card.details),
+                        target_label: card
+                            .confirmation
+                            .display_name
+                            .filter(|label| label.len() <= cyberspine_ipc::MAX_REVIEW_LABEL_BYTES)
+                            .map(str::to_owned),
+                        approve_enabled: card.blocked.is_none()
+                            && card.confirmation.display_name.is_some(),
+                        action_kind: DismissalActionKind::OpenWorkspace,
+                        expiry_bucket: if remaining <= Duration::from_secs(60) {
+                            ReviewExpiryBucket::OneMinuteOrLess
+                        } else {
+                            ReviewExpiryBucket::OverOneMinute
+                        },
+                    })
+                })
+                .collect())
         })
         .ok()
     }
@@ -3012,6 +3014,107 @@ mod tests {
                 scope.spawn(|| server.serve_one(&provider).unwrap());
                 request(&ui)
             })
+        }
+
+        #[test]
+        fn pending_workspace_feed_decisions_and_cooldowns_are_independent() {
+            use cyberspine_app::workspace_review::{Offer, WorkspaceBinding};
+            use cyberspine_ipc::ReviewReason;
+
+            let scratch = Scratch::new();
+            let bindings = ["Editor", "Terminal", "Notes"].map(|name| {
+                let path = scratch.0.join(name);
+                std::fs::create_dir(&path).unwrap();
+                WorkspaceBinding {
+                    app: format!("{name}.exe"),
+                    registration: WorkspaceRegistration {
+                        display_name: name.into(),
+                        path,
+                    },
+                }
+            });
+            let expected = bindings[1].registration.path.canonicalize().unwrap();
+            let opened = Arc::new(Mutex::new(Vec::new()));
+            let reviews = Arc::new(Mutex::new(
+                WorkspaceReviews::open_for_resume_with_opener(
+                    &scratch.0.join("approvals.db"),
+                    &bindings,
+                    false,
+                    || CountingOpener(opened.clone(), Ok(())),
+                )
+                .unwrap(),
+            ));
+            let host = Arc::new(Mutex::new(
+                Host::start_with_desktop(
+                    at(0),
+                    vec![],
+                    Samples(VecDeque::new()),
+                    PollSelection {
+                        foreground: true,
+                        idle: true,
+                    },
+                )
+                .unwrap(),
+            ));
+            let offer = |ms, tick, target| {
+                reviews
+                    .lock()
+                    .unwrap()
+                    .offer_resume(at(ms).unix_ms, tick, target, ReviewReason::Unlock)
+                    .unwrap()
+            };
+            let feed = |ms| {
+                gate2_exchange_with(&host, &reviews, ms, |ui| ui.detailed_pending_reviews())
+                    .unwrap()
+            };
+
+            for target in 0..bindings.len() {
+                assert!(matches!(offer(1_000, 1_000, target), Offer::Pending));
+            }
+            let cards = feed(1_000);
+            let [editor, terminal, notes] = cards.as_slice() else {
+                panic!("expected three pending suggestions, got {cards:?}");
+            };
+            assert_eq!(editor.target_label.as_deref(), Some("Editor"));
+            assert_eq!(terminal.target_label.as_deref(), Some("Terminal"));
+            let reject = |ms, proposal_id| {
+                gate2_exchange_with(&host, &reviews, ms, |ui| {
+                    ui.reject_review(DismissalRequest {
+                        proposal_id,
+                        timestamp_ms: at(ms).unix_ms,
+                        action_kind: DismissalActionKind::OpenWorkspace,
+                    })
+                })
+            };
+            assert_eq!(reject(2_000, editor.proposal_id), Some(DismissalReply::Ack));
+            assert_eq!(feed(2_000), [terminal.clone(), notes.clone()]);
+            assert_eq!(reject(3_000, notes.proposal_id), Some(DismissalReply::Ack));
+            assert_eq!(reject(3_001, editor.proposal_id), Some(DismissalReply::Ack));
+            assert_eq!(feed(3_001), [terminal.clone()]);
+            assert!(opened.lock().unwrap().is_empty());
+
+            let receipt = gate2_exchange_with(&host, &reviews, 4_000, |ui| {
+                ui.approve(terminal.proposal_id)
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(receipt.proposal_id, terminal.proposal_id);
+            assert_eq!(receipt.result, Ok(()));
+            assert_eq!(*opened.lock().unwrap(), [expected]);
+            assert!(feed(4_000).is_empty());
+
+            // The wall clock has already passed both ledger cooldowns. Each
+            // target must still respect its own monotonic 60-second boundary.
+            assert!(matches!(offer(70_000, 61_999, 0), Offer::Skipped));
+            assert!(matches!(offer(70_000, 62_000, 0), Offer::Pending));
+            assert!(matches!(offer(70_000, 62_999, 2), Offer::Skipped));
+            assert_eq!(feed(70_000).len(), 1);
+            assert!(matches!(offer(71_000, 63_000, 2), Offer::Pending));
+            let new_cards = feed(71_000);
+            assert_eq!(new_cards.len(), 2);
+            assert_ne!(new_cards[0].proposal_id, editor.proposal_id);
+            assert_ne!(new_cards[1].proposal_id, notes.proposal_id);
+            assert_eq!(feed(130_000), [new_cards[1].clone()]);
         }
 
         #[test]
