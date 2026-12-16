@@ -107,8 +107,8 @@ fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
         ),
         ReceiptUnavailable => return "后台未能确认结果已保存，请查看打开记录和资源管理器。".into(),
         WinUiNotEnabled => (
-            "尚未手动启用这里的批准，未打开文件夹。",
-            "后台启动时需要指定这套 WinUI 客户端的安装位置。",
+            "后台无法确定配套 WinUI 客户端的位置，未打开文件夹。",
+            "后台默认使用同目录的 CyberSpine.WinUI.exe。开发环境另指定位置时，需要使用完整路径。",
         ),
         RequesterUnverified => (
             "无法确认请求来自已指定的客户端，未打开文件夹。",

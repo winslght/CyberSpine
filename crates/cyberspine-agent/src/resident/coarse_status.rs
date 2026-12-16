@@ -27,8 +27,9 @@ impl PendingReviews {
 
     fn count_up_to_two(&self, now: i64) -> Result<usize, Error> {
         let mut proposals = BTreeMap::new();
-        // The ledger verifies its audit chain and approval checkpoint. Project
-        // its review state at read time so expiry needs no write or timer.
+        // This is also the workspace approval book's ledger, including WinUI
+        // trials. Count each pending proposal here once. The verified ledger
+        // lets us project expiry at read time without a write or timer.
         for record in self.0.records()? {
             if record.at_ms > now {
                 return Err(Error::Unavailable);

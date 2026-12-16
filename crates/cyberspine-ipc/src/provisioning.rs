@@ -37,6 +37,20 @@ pub(super) fn read_token(mut input: impl Read) -> io::Result<Token> {
 }
 
 #[cfg(any(windows, test))]
+pub(super) fn winui_review_image(
+    override_image: Option<PathBuf>,
+    resident_image: impl FnOnce() -> io::Result<PathBuf>,
+) -> Option<PathBuf> {
+    const WINUI_EXE: &str = "CyberSpine.WinUI.exe";
+    let image = match override_image {
+        Some(image) => image,
+        None => resident_image().ok()?.with_file_name(WINUI_EXE),
+    };
+    (image.is_absolute() && image.file_name().is_some_and(|name| name == WINUI_EXE))
+        .then_some(image)
+}
+
+#[cfg(any(windows, test))]
 pub(super) fn check_server_image(expected: &Path, image: io::Result<PathBuf>) -> io::Result<()> {
     // Compare the spelling as reported by the OS, without following aliases
     // or applying case folding on a potentially case-sensitive directory.
@@ -73,6 +87,41 @@ mod tests {
             assert!(error.get_ref().is_none());
         }
         assert!(read_token(&bytes[..32]).is_ok_and(|token| token == bytes[..32]));
+    }
+
+    #[test]
+    fn winui_image_defaults_to_resident_sibling_with_exact_os_spelling() {
+        let root = std::env::current_dir().unwrap();
+        let expected = winui_review_image(None, || Ok(root.join("cyberspine.exe"))).unwrap();
+        assert_eq!(expected, root.join("CyberSpine.WinUI.exe"));
+        assert!(check_server_image(&expected, Ok(expected.clone())).is_ok());
+        for image in [
+            root.join("cyberspine.winui.exe"),
+            root.join("./CyberSpine.WinUI.exe"),
+            root.join("other/CyberSpine.WinUI.exe"),
+        ] {
+            assert!(check_server_image(&expected, Ok(image)).is_err());
+        }
+        assert!(winui_review_image(None, || Err(io::ErrorKind::NotFound.into())).is_none());
+    }
+
+    #[test]
+    fn winui_override_is_authoritative_even_when_invalid() {
+        let root = std::env::current_dir().unwrap();
+        let trusted = root.join("dev/CyberSpine.WinUI.exe");
+        let unused = || panic!("an explicit override must not try the bundled image");
+        assert_eq!(
+            winui_review_image(Some(trusted.clone()), unused),
+            Some(trusted)
+        );
+        for invalid in [
+            PathBuf::new(),
+            PathBuf::from("CyberSpine.WinUI.exe"),
+            root.join("dev/other.exe"),
+            root.join("dev/cyberspine.winui.exe"),
+        ] {
+            assert!(winui_review_image(Some(invalid), unused).is_none());
+        }
     }
 
     #[test]

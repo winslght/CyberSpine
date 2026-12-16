@@ -5,14 +5,13 @@ use crate::{
     ApprovalFailure::{self, *},
     PeerIdentity,
     approval::focus,
-    provisioning::check_server_image,
+    provisioning::{check_server_image, winui_review_image},
 };
 use cyberspine_sensing::desktop::{ForegroundWindow, session_locked};
 use std::{
     io,
     mem::MaybeUninit,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::PathBuf,
     ptr::null_mut,
 };
 use windows_sys::Win32::{
@@ -42,19 +41,11 @@ pub(super) fn prepare<'a>(
         ApprovalClient::Legacy => std::env::current_exe()
             .map_err(|_| RequesterUnverified)?
             .with_file_name("cyberspine-ui-preview.exe"),
-        ApprovalClient::WinUi { .. } => {
-            let path = std::env::var_os("CYBERSPINE_WINUI_REVIEW_IMAGE")
-                .map(PathBuf::from)
-                .ok_or(WinUiNotEnabled)?;
-            if !path.is_absolute()
-                || path
-                    .file_name()
-                    .is_none_or(|name| name != "CyberSpine.WinUI.exe")
-            {
-                return Err(WinUiNotEnabled);
-            }
-            path
-        }
+        ApprovalClient::WinUi { .. } => winui_review_image(
+            std::env::var_os("CYBERSPINE_WINUI_REVIEW_IMAGE").map(Into::into),
+            std::env::current_exe,
+        )
+        .ok_or(WinUiNotEnabled)?,
     };
     let pid = peer.facts.pid.ok_or(RequesterUnverified)?;
     // SAFETY: no borrowed pointers. A non-null result is a new owned handle.

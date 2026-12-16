@@ -32,9 +32,14 @@ $resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\release\cyberspine
 
 ## 手动试用工作区批准
 
-WinUI 批准默认关闭。构建 WinUI 后，在启动 Rust 后台的 PowerShell 中，把
-`CYBERSPINE_WINUI_REVIEW_IMAGE` 设为本次构建的 `CyberSpine.WinUI.exe` 完整路径。
-退出旧后台后，从设置了该变量的 PowerShell 启动同版本后台，再用上一节的 `-ResidentImage` 命令连接。单独启动的托盘仍按它收到的环境设置选择界面。
+从同一构建的输出目录双击 `CyberSpine.WinUI.exe`，后台默认信任其自身同目录下的
+`CyberSpine.WinUI.exe` 映像路径，无需设置环境变量。试用需要恰好一个已登记且可用的
+工作区。在「待确认」发起试用后，托盘菜单也会显示这条待确认。请从可信的安装目录
+运行配套程序，并限制其他用户对该目录的写入。
+
+如果开发时从其他目录手动启动后台，可在**启动后台**的 PowerShell 中用
+`CYBERSPINE_WINUI_REVIEW_IMAGE` 指定本次构建的 `CyberSpine.WinUI.exe` 完整路径，
+再以 `-ResidentImage` 连接该后台。
 
 在本机解锁的桌面打开 WinUI「待确认」，切到窗口前台后点「批准打开」。后台会在
 接受批准前和发出打开请求前向 Windows 核对登录、输入桌面及请求窗口。被拦截时可点

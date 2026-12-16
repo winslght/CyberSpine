@@ -1026,6 +1026,7 @@ where
     let start = Instant::now();
     let control = Arc::new(Control::new(host.clone(), start)?);
     let observe = || Some((clock()?, session()));
+    // The tray's coarse count reads the same approval ledger as WorkspaceReviews.
     let provider =
         ResidentController::read_running_provider_with_approvals(&host, approvals, observe)?;
     let judgement_mode = judgement_approval.is_some();
@@ -1850,6 +1851,62 @@ mod tests {
             );
             let ui = Client::open_ui(&scratch.0).unwrap();
             exchange(&server, || ui.daily_focus())
+        }
+
+        #[test]
+        fn trial_card_counts_once_in_the_tray_status_until_expiry() {
+            use cyberspine_ipc::TrialReply;
+            use cyberspine_mcp::PendingProposalCountBucket::{One, Zero};
+
+            let scratch = Scratch::new();
+            let path = scratch.0.join("approvals.db");
+            let entry = scratch.register_directory();
+            let reviews = WorkspaceReviews::open(&path, &[entry]).unwrap();
+            let host = Arc::new(Mutex::new(
+                Host::start_with_desktop(
+                    at(0),
+                    vec![],
+                    Samples(VecDeque::new()),
+                    PollSelection {
+                        foreground: true,
+                        idle: true,
+                    },
+                )
+                .unwrap(),
+            ));
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let time = Arc::clone(&elapsed);
+            let observe = move || Some((at(time.load(Ordering::Relaxed)), Session::Unlocked));
+            let provider = Host::read_running_provider_with_approvals(
+                &host,
+                Some(PendingReviews::open(&path).unwrap()),
+                observe.clone(),
+            )
+            .unwrap();
+            let server = attach_desktop_providers(
+                endpoint(&scratch),
+                host.clone(),
+                Some(Arc::new(Mutex::new(reviews))),
+                observe,
+                || 0,
+                Arc::default(),
+            );
+            let ui = Client::open_ui(&scratch.0).unwrap();
+
+            exchange_status(&server, &provider, || {
+                let count = || {
+                    ui.ui_resident_status_with_control()
+                        .unwrap()
+                        .pending_proposal_count_bucket
+                };
+                assert!(matches!(count(), Zero));
+                assert_eq!(ui.start_confirmation_trial(), Some(TrialReply::Started));
+                assert_eq!(ui.pending_reviews().unwrap().len(), 1);
+                assert!(matches!(count(), One));
+                elapsed.store(REVIEW_MS, Ordering::Relaxed);
+                assert!(matches!(count(), Zero));
+                assert!(ui.pending_reviews().unwrap().is_empty());
+            });
         }
 
         #[test]
