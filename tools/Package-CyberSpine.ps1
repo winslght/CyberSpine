@@ -17,6 +17,12 @@ $versionFormat = "yyyy-MM-dd'T'HH:mm:sszzz"
 $manifestPath = 'runtime/SHA256SUMS.txt'
 $codexDirectory = 'runtime/codex'
 $codexExecutable = "$codexDirectory/cyberspine-codex-app-server.exe"
+# Match these pins to the verified OpenAI archive. This version exceeds the 0.178.0
+# dialogue minimum. Windows CI also checks the isolated-tools handshake.
+$codexTag = 'rust-v0.180.0-alpha.2'
+$codexExecutableHash = '767505E219BA998D77089FF7A05C8B6003EABD807D9F5D7DC9C6DC79277F443F'
+$codexLicenseHash = 'D17F227E4DF5DA1600391338865CE0F3055211760A36688F816941D58232D8DC'
+$codexNoticeHash = '9D71575ECFD9A843FC1677B0EFB08053C6BA9FD686A0DE1A6F5382FD3C220915'
 $codexConfigPath = "$codexDirectory/home/config.toml"
 $codexConfig = @(
     'approval_policy = "on-request"'
@@ -142,6 +148,15 @@ function Assert-Package([string] $Directory) {
         throw "Unexpected settings in $codexConfigPath."
     }
     $checksums = @(Get-PackageChecksums $Directory)
+    foreach ($pin in @(
+        "$codexExecutableHash  $codexExecutable"
+        "$codexLicenseHash  $codexDirectory/LICENSE"
+        "$codexNoticeHash  $codexDirectory/NOTICE"
+    )) {
+        if ($checksums -inotcontains $pin) {
+            throw "Package requires the pinned Codex release $codexTag and its license files."
+        }
+    }
     $recorded = @(Get-Content -LiteralPath (Join-Path $Directory $manifestPath))
     if ($recorded.Count -ne $checksums.Count -or (Compare-Object $checksums $recorded -CaseSensitive)) {
         throw "Package contents do not match $manifestPath."
@@ -217,11 +232,9 @@ function Get-PinnedCodexFile([string] $Url, [string] $Path, [string] $Sha256) {
 }
 
 function Install-PackageCodex([string] $Directory) {
-    # This release echoes isolatedDynamicTools. Keep the tag and hashes together.
-    $tag = 'rust-v0.180.0-alpha.2'
     $asset = 'codex-package-x86_64-pc-windows-msvc.tar.gz'
-    $release = "https://github.com/openai/codex/releases/download/$tag"
-    $source = "https://raw.githubusercontent.com/openai/codex/$tag"
+    $release = "https://github.com/openai/codex/releases/download/$codexTag"
+    $source = "https://raw.githubusercontent.com/openai/codex/$codexTag"
     $work = Join-Path ([IO.Path]::GetTempPath()) "cyberspine-codex-$([Guid]::NewGuid().ToString('N'))"
     [void][IO.Directory]::CreateDirectory($work)
     try {
@@ -234,8 +247,8 @@ function Install-PackageCodex([string] $Directory) {
         $config = Join-Path $Directory $codexConfigPath
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $config))
         Move-Item -LiteralPath (Join-Path $work 'bin/codex.exe') -Destination (Join-Path $Directory $codexExecutable)
-        Get-PinnedCodexFile "$source/LICENSE" (Join-Path $Directory "$codexDirectory/LICENSE") 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc'
-        Get-PinnedCodexFile "$source/NOTICE" (Join-Path $Directory "$codexDirectory/NOTICE") '9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915'
+        Get-PinnedCodexFile "$source/LICENSE" (Join-Path $Directory "$codexDirectory/LICENSE") $codexLicenseHash
+        Get-PinnedCodexFile "$source/NOTICE" (Join-Path $Directory "$codexDirectory/NOTICE") $codexNoticeHash
         Set-Content -LiteralPath $config -Value $codexConfig -Encoding utf8NoBOM
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force
