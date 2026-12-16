@@ -34,6 +34,7 @@ pub enum Failure {
     AlreadyInstalled,
     NoUpgrade,
     Storage,
+    PackageCleanup,
 }
 
 impl Failure {
@@ -42,11 +43,14 @@ impl Failure {
             Self::Unavailable => "读不到后台的插件状态。",
             Self::Busy => "后台正在切换插件，请稍后查看。",
             Self::UnknownPlugin => "找不到这个插件。",
-            Self::InvalidPackage => "本地插件包无法读取或格式不对。",
+            Self::InvalidPackage => {
+                "检查本地插件包失败。请查看 plugin.json、版本号和包内文件。包内不能有链接。"
+            }
             Self::NotInstalled => "请先安装这个插件。",
             Self::AlreadyInstalled => "这个插件已经安装。",
             Self::NoUpgrade => "本地没有更新的版本。",
-            Self::Storage => "保存插件设置失败。",
+            Self::Storage => "后台没能更改插件文件或保存设置。",
+            Self::PackageCleanup => "插件状态已更新，但旧文件没能删干净。",
         }
     }
 }
@@ -66,7 +70,7 @@ pub struct PluginProcess {
     pub permissions: PluginPermissions,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Details {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +81,10 @@ pub struct Details {
     pub notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_member: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -86,6 +94,8 @@ pub struct Reply {
     /// Effective switches, including when a card's state is UpgradeAvailable.
     pub enabled: Vec<String>,
     pub error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operation_applied: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, Details>,
 }
@@ -96,6 +106,7 @@ impl Reply {
             plugins: vec![],
             enabled: vec![],
             error: Some(error),
+            operation_applied: false,
             details: BTreeMap::new(),
         }
     }

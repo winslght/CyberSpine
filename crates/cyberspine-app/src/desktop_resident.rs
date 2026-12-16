@@ -1257,6 +1257,7 @@ where
                         (request.command, Some(request.reply))
                     });
                     let now = clock().ok_or(Error::Unavailable)?;
+                    let changing_plugin = command.is_some();
                     let request_error = command.and_then(|command| match plugin_host.as_mut() {
                         Some(host) => host.change(command).err(),
                         None => Some(Failure::Unavailable),
@@ -1325,6 +1326,7 @@ where
                                 })
                             },
                         );
+                        reply.operation_applied = changing_plugin && request_error.is_none();
                         reply.error = request_error.or(reply.error);
                         let _ = reply_to.send(reply);
                     }

@@ -98,14 +98,30 @@ public sealed partial class PluginStorePage : UserControl
             OperationFeedback.IsOpen = false;
             var result = await Task.Run(() =>
             {
-                var error = ResidentClient.ChangePlugin(new(plugin.Id, operation));
-                return (Error: error, Inventory: ResidentClient.ReadPlugins());
+                var change = ResidentClient.ChangePlugin(new(plugin.Id, operation));
+                return (Change: change, Inventory: ResidentClient.ReadPlugins());
             });
 
             if (active)
                 Render(result.Inventory);
-            if (result.Error is { } error)
+            if (result.Change.Error is { } error)
+            {
                 ShowFailure(label, plugin, error);
+            }
+            else if (result.Change.ConfirmingSwitches)
+            {
+                ShowFeedback("后台已接收操作", "正在确认采集状态，请看卡片上的开关。", InfoBarSeverity.Informational);
+            }
+            else
+            {
+                var message = operation switch
+                {
+                    "install" or "upgrade" => "插件已关闭，打开卡片的开关即可使用。",
+                    "uninstall" => "已删除安装文件，已有活动记录保留。",
+                    _ => "",
+                };
+                ShowFeedback($"已{label}「{NameOf(plugin)}」", message, InfoBarSeverity.Success);
+            }
         }
         finally
         {
@@ -116,10 +132,14 @@ public sealed partial class PluginStorePage : UserControl
         }
     }
 
-    private void ShowFailure(string label, PluginCard plugin, string reason)
+    private void ShowFailure(string label, PluginCard plugin, string reason) =>
+        ShowFeedback($"{label}「{NameOf(plugin)}」时遇到问题", reason, InfoBarSeverity.Warning);
+
+    private void ShowFeedback(string title, string message, InfoBarSeverity severity)
     {
-        OperationFeedback.Title = $"{label}「{NameOf(plugin)}」时遇到问题";
-        OperationFeedback.Message = reason;
+        OperationFeedback.Severity = severity;
+        OperationFeedback.Title = title;
+        OperationFeedback.Message = message;
         OperationFeedback.IsOpen = true;
     }
 
@@ -256,6 +276,8 @@ public sealed partial class PluginStorePage : UserControl
 
         if (plugin.Id == PluginCard.AppWindow)
         {
+            if (plugin.Details?.MissingMember == true)
+                return ("插件文件不全，请安装", null, current.Enabled?.Length > 0);
             if (current.Enabled is not { } enabled)
                 return ("状态未知", null, false);
             return (enabled.Contains(PluginCard.Foreground), enabled.Contains(PluginCard.Window)) switch
@@ -281,7 +303,12 @@ public sealed partial class PluginStorePage : UserControl
     {
         var hasVersion = !string.IsNullOrWhiteSpace(plugin.Version);
         if (IsInstalled(plugin))
-            return hasVersion ? $"已安装 · 版本 {plugin.Version}" : "已安装 · 版本未知";
+        {
+            var installed = hasVersion ? $"已安装 · 版本 {plugin.Version}" : "已安装 · 版本未知";
+            return plugin.Details?.AvailableVersion is { } version
+                ? $"{installed} · 可升级到 {version}"
+                : installed;
+        }
         if (plugin.State == "not_installed")
             return hasVersion && plugin.Details?.PackageError is null
                 ? $"未安装 · 可安装版本 {plugin.Version}"
@@ -298,7 +325,7 @@ public sealed partial class PluginStorePage : UserControl
             return (false, false, false, "后台正在确认开关状态，确认后才能安装、升级或卸载。");
         var installed = IsInstalled(plugin);
         var packageError = plugin.Details?.PackageError;
-        return (packageError is null && plugin.State == "not_installed",
+        return (packageError is null && (plugin.State == "not_installed" || plugin.Details?.MissingMember == true),
             packageError is null && plugin.State == "upgrade_available", installed,
             packageError ?? (installed && plugin.State != "upgrade_available" ? "本地没有更新的版本。" : null));
     }
@@ -332,6 +359,11 @@ public sealed partial class PluginStorePage : UserControl
 
         if (plugin.Id == PluginCard.AppWindow)
         {
+            body.Children.Add(DetailSection("安装和升级",
+                """
+                可用程序自带版本，或把本地插件包放进 %LOCALAPPDATA%\CyberSpine\plugin-catalog，再刷新。
+                商店还不能下载插件。
+                """));
             body.Children.Add(DetailSection("记录什么",
                 "记录你正在用哪个应用、开始和结束的时间。窗口摘要可能包含窗口标题、按钮等控件的类型和少量可见文字。"));
             body.Children.Add(DetailSection("数据存在哪",

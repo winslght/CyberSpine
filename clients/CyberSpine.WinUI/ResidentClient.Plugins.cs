@@ -27,11 +27,13 @@ internal sealed record PluginCard(PerceptionPlugin Plugin, PluginDetails? Detail
 }
 
 internal sealed record PluginDetails(PluginProcess? Process = null, PluginProcess? UpgradeProcess = null,
-    string? Notice = null, string? PackageError = null);
+    string? Notice = null, string? PackageError = null, string? AvailableVersion = null,
+    bool MissingMember = false);
 internal sealed record PluginProcess(string Entry, PluginPermissions Permissions);
 internal sealed record PluginPermissions(bool ForegroundApp, bool WindowTitle, bool Network);
 
 internal sealed record PluginCommand(string Id, string Operation);
+internal sealed record PluginChangeResult(string? Error = null, bool ConfirmingSwitches = false);
 
 internal static partial class ResidentClient
 {
@@ -40,7 +42,7 @@ internal static partial class ResidentClient
 
     private sealed record PluginReply(uint Version, bool Connected, PerceptionPlugin[]? Plugins = null,
         string[]? Enabled = null, string? Error = null, string? Notice = null,
-        Dictionary<string, PluginDetails>? Details = null);
+        Dictionary<string, PluginDetails>? Details = null, bool OperationApplied = false);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_plugin_list_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -82,29 +84,30 @@ internal static partial class ResidentClient
         }
     }
 
-    internal static string? ChangePlugin(PluginCommand command)
+    internal static PluginChangeResult ChangePlugin(PluginCommand command)
     {
         try
         {
             var reply = CallPlugins(command);
             if (!reply.Connected)
-                return "操作时常驻未连上。请刷新查看插件状态。";
-            if (reply.Error is null ||
-                (command.Id == PluginCard.AppWindow && IsConfirmingSwitches(reply)))
-                return null;
-            return PluginFailure(reply);
+                return new("没收到后台对这次操作的确认。请刷新查看插件状态。");
+            if (reply.Error is null)
+                return new();
+            if (reply.OperationApplied && IsConfirmingSwitches(reply))
+                return new(ConfirmingSwitches: true);
+            return new(PluginFailure(reply));
         }
         catch (EntryPointNotFoundException)
         {
-            return PluginsReadOnly;
+            return new(PluginsReadOnly);
         }
         catch (Exception error) when (IsPluginBridgeLoadError(error))
         {
-            return "无法连接常驻。请用配套启动程序重新打开。";
+            return new("无法连接常驻。请用配套启动程序重新打开。");
         }
         catch (JsonException)
         {
-            return "没收到后台对这次操作的确认。请刷新查看插件状态。";
+            return new("没收到后台对这次操作的确认。请刷新查看插件状态。");
         }
     }
 
@@ -153,13 +156,14 @@ internal static partial class ResidentClient
     private static string PluginFailure(PluginReply reply) => reply.Error switch
     {
         "unavailable" => "暂时读不到插件状态，请稍后刷新。",
-        "busy" => "后台正忙，请稍后再试。",
+        "busy" => "后台还没确认这次操作。请刷新查看结果。",
         "unknown_plugin" => "后台找不到这个插件，请刷新清单。",
-        "invalid_package" => "本地插件包无法读取，或格式不对。",
+        "invalid_package" => reply.Notice ?? "检查本地插件包失败。请查看 plugin.json、版本号和包内文件。",
         "not_installed" => "请先安装这个插件。",
         "already_installed" => "这个插件已经安装。",
         "no_upgrade" => "本地没有更新的版本。",
-        "storage" => "后台没能保存插件设置。",
+        "storage" => "后台没能更改插件文件或保存设置。",
+        "package_cleanup" => "插件状态已更新，但旧文件没能删干净。",
         _ => string.IsNullOrWhiteSpace(reply.Notice) ? "后台没有完成这次操作，请稍后再试。" : reply.Notice,
     };
 

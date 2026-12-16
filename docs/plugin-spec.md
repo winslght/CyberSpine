@@ -23,7 +23,8 @@ Windows 根目录是 `%LOCALAPPDATA%\CyberSpine`。把下面的 UTF-8 JSON 保�
 - `name` 最多 120 字节，`description` 最多 240 字节，均为非空单行文本。图标是稳定标识，沿用 ID 字符规则，现有标识为 `apps`、`window`。类别首版为 `perception`。清单上限 2048 字节。拒绝未知字段、重复字段和非普通文件，目录链中的插件目录及清单拒绝符号链接和 Windows 重解析点。
 - `protocol` 精确等于 1。发布版本是 `0.0.1.x`，末段为无前导零的十进制 `u32`，按数字比较。安装使用本地目录或该适配器的随包清单。升级要求同一 ID、同一协议且末段严格增大。宿主把已安装清单持久化，移动或改写来源目录不会改变已安装实例。
 - 安装、升级完成后处于关闭状态，由晋宇确认开启。升级废弃该插件上一代信号、开关和会话缓存，新版使用新的代次。卸载清除已安装副本和在途信号，保留历史账本、拒绝记录、目录来源和可重装条目。其他插件不受影响。
-- `plugins.db` 保存已安装清单和开关，卸载保存空安装记录。首次建库迁移 315 的 `perception-plugins/<id>` 及旧启动默认，此后宿主数据库是状态来源。损坏或无法打开时采集停用，管理报告读不到状态。
+- 把本地包放到 `plugin-catalog/<id>` 后，在商店刷新并选择安装或升级。商店目前不能下载插件。安装会把整个目录复制到 `plugin-installed/<id>-<version>`，沿用下文的目录、文件数和体积限制。随程序提供的声明式版本会在安装目录写入自己的清单。
+- `plugins.db` 记录所选版本、清单和开关。宿主只把实际安装目录存在、清单与记录一致的包视为已安装。目录或清单缺失、被替换时，商店会提示重装，后台停止该包的采集。直接在安装目录放一个新版本不会自动登记。首次建库迁移 315 的 `perception-plugins/<id>` 及旧启动默认，旧版只存于数据库的 v1 清单会一次性落盘。数据库损坏或无法打开时采集停用，管理报告读不到状态。
 
 ## 神经信号 v1
 
@@ -61,7 +62,7 @@ Windows 根目录是 `%LOCALAPPDATA%\CyberSpine`。把下面的 UTF-8 JSON 保�
 
 `cyberspine_plugin_change_v1(input, length, output, capacity)` 接收 UTF-8 JSON，例 `{"id":"app-window-perception","operation":"disable"}`。操作枚举为 `install`、`uninstall`、`enable`、`disable`、`upgrade`。请求最多 512 字节，输出缓冲区至少 16 KiB。正数为 UTF-8 字节数，无终止 NUL，负数为桥入参或内部错误。输出容量在发送操作前验证。
 
-JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` 和 `notice`。每张卡片含 `id,name,description,icon,version,category,state`，四种状态为 `installed_enabled`、`installed_disabled`、`not_installed`、`upgrade_available`。商店清单用 `app-window-perception` 这张卡表示 `foreground-perception` 和 `window-perception`。顶层可选 `details` 按卡片 ID 提供 `process`、`upgrade_process`、`notice` 及 `package_error`。两个进程说明各含 `entry` 和 `permissions`。`package_error` 表示本地包已知有问题，商店显示原因并隐藏受影响的安装或升级入口。`version` 优先取已安装的前台应用包，只有窗口摘要已安装时取窗口摘要版本。未安装时给出候选版本。`enabled` 顶层数组给出后台确认的采集开关，包括有新版的情况。读操作不修改状态，安装和升级只能由已认证的 UI 通道发起。桥不写文件或猜测开关。两个 ID 的启停设置一起提交。旧配置只开一项时两项都暂停，等用户自己开启整张卡。如果尚未确认实际开关状态，回复可以带卡片和 `busy`，显示「采集状态未确认」并保留「全部关闭」。旧 resident 无管理接口时，桥返回 `connected:false`，客户端可回读旧概览并显示只读卡。
+JSON 回复包含 `version: 1`、`connected`、`plugins`、`enabled`、`error` 和 `notice`。每张卡片含 `id,name,description,icon,version,category,state`，四种状态为 `installed_enabled`、`installed_disabled`、`not_installed`、`upgrade_available`。商店清单用 `app-window-perception` 这张卡表示 `foreground-perception` 和 `window-perception`。顶层可选 `details` 按卡片 ID 提供 `process`、`upgrade_process`、`notice`、`package_error`、可升级版本 `available_version` 及缺少成员的标记 `missing_member`。操作回复中的 `operation_applied: true` 表示后台已提交操作，即使采集开关仍在确认。两个进程说明各含 `entry` 和 `permissions`。`package_error` 表示本地包已知有问题，商店显示原因并隐藏受影响的安装或升级入口。`version` 优先取已安装的前台应用包，只有窗口摘要已安装时取窗口摘要版本。未安装时给出候选版本。`enabled` 顶层数组给出后台确认的采集开关，包括有新版的情况。读操作不修改状态，安装和升级只能由已认证的 UI 通道发起。桥不写文件或猜测开关。两个 ID 的启停设置一起提交。旧配置只开一项时两项都暂停，等用户自己开启整张卡。如果尚未确认实际开关状态，回复可以带卡片和 `busy`，显示「采集状态未确认」并保留「全部关闭」。旧 resident 无管理接口时，桥返回 `connected:false`，客户端可回读旧概览并显示只读卡。
 
 ## v2 进程目录包
 

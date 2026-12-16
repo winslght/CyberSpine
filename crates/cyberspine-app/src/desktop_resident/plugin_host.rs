@@ -10,12 +10,14 @@ use cyberspine_ipc::{
     today::{PerceptionPlugin, PluginState},
 };
 use process::{Entry, Reading, Reason, Supervisor, Tick};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::Read,
+    io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
@@ -31,7 +33,7 @@ pub(super) struct AdapterRegistration {
     pub initial: Option<PluginState>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     protocol: u8,
@@ -103,10 +105,6 @@ impl Manifest {
             text.push_str("Python 3 · ");
         }
         text.push_str(&entry.command);
-        for arg in &entry.args {
-            text.push(' ');
-            text.push_str(&serde_json::Value::String(arg.clone()).to_string());
-        }
         Some(PluginProcess {
             entry: text,
             permissions: self.permissions.clone()?,
@@ -143,6 +141,7 @@ struct Change {
     next: Option<Installed>,
     generation: u64,
     replaces_package: bool,
+    copy_local: bool,
 }
 
 struct Slot {
@@ -164,6 +163,7 @@ pub(super) struct PluginHost {
 
 impl PluginHost {
     pub(super) fn open(root: &Path, adapters: &[AdapterRegistration]) -> Result<Self, Failure> {
+        let packages = root.join("plugin-installed");
         let path = root.join("plugins.db");
         if let Ok(meta) = path.symlink_metadata()
             && (!meta.is_file() || !ordinary(&meta))
@@ -177,11 +177,16 @@ impl PluginHost {
         .map_err(|_| Failure::Storage)?;
         db.busy_timeout(Duration::from_millis(250))
             .map_err(|_| Failure::Storage)?;
-        let tx = db.transaction().map_err(|_| Failure::Storage)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Failure::Storage)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS plugin_v1 (id TEXT PRIMARY KEY, installed TEXT)",
         )
         .map_err(|_| Failure::Storage)?;
+        let schema: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|_| Failure::Storage)?;
         let mut slots = BTreeMap::new();
         for adapter in adapters {
             let id = adapter.id;
@@ -195,6 +200,7 @@ impl PluginHost {
                 )
                 .optional()
                 .map_err(|_| Failure::Storage)?;
+            let materialize_legacy = schema == 0 || saved.is_none();
             let installed = match saved {
                 Some(value) => value
                     .map(|json| {
@@ -225,6 +231,22 @@ impl PluginHost {
                     installed
                 }
             };
+            if let Some(item) = &installed {
+                let path = package_path(&packages, &item.manifest);
+                let retired = retired_path(&path);
+                if check_directory(&packages).is_ok()
+                    && check_directory(&retired).is_ok()
+                    && path
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                {
+                    fs::rename(retired, &path).map_err(|_| Failure::Storage)?;
+                }
+                if materialize_legacy && item.manifest.entry.is_none() {
+                    // Older declarative installs held only a manifest in SQLite.
+                    materialize_manifest(&packages, &item.manifest)?;
+                }
+            }
             slots.insert(
                 id,
                 Slot {
@@ -236,10 +258,14 @@ impl PluginHost {
                 },
             );
         }
+        if schema == 0 {
+            tx.pragma_update(None, "user_version", 1)
+                .map_err(|_| Failure::Storage)?;
+        }
         tx.commit().map_err(|_| Failure::Storage)?;
         Ok(Self {
             catalog: root.join("plugin-catalog"),
-            packages: root.join("plugin-installed"),
+            packages,
             process: Supervisor::default(),
             process_revision: None,
             db,
@@ -248,51 +274,23 @@ impl PluginHost {
     }
 
     fn local_package(&self, id: &str) -> Result<Option<Manifest>, Failure> {
-        let directory = |path: &Path| match path.symlink_metadata() {
-            Ok(meta) if meta.is_dir() && ordinary(&meta) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            _ => Err(Failure::InvalidPackage),
-        };
-        if !directory(&self.catalog)? || !directory(&self.catalog.join(id))? {
+        let path = self.catalog.join(id);
+        if !directory_present(&self.catalog).map_err(|_| Failure::InvalidPackage)?
+            || !directory_present(&path).map_err(|_| Failure::InvalidPackage)?
+        {
             return Ok(None);
         }
-        let path = self.catalog.join(id).join("plugin.json");
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let file = options.open(path).map_err(|_| Failure::InvalidPackage)?;
-        let meta = file.metadata().map_err(|_| Failure::InvalidPackage)?;
-        if !meta.is_file() || !ordinary(&meta) || meta.len() > MANIFEST_LIMIT as u64 {
-            return Err(Failure::InvalidPackage);
-        }
-        let mut bytes = Vec::new();
-        file.take(MANIFEST_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Failure::InvalidPackage)?;
-        if bytes.len() > MANIFEST_LIMIT {
-            return Err(Failure::InvalidPackage);
-        }
-        let manifest: Manifest =
-            serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidPackage)?;
-        if !manifest.validate(id) {
-            return Err(Failure::InvalidPackage);
-        }
-        if let Some(entry) = &manifest.entry {
-            entry
-                .program(&self.catalog.join(id))
-                .map_err(|_| Failure::InvalidPackage)?;
-        }
-        Ok(Some(manifest))
+        read_manifest(&path, id)
+            .map(Some)
+            .map_err(|_| Failure::InvalidPackage)
+    }
+
+    fn installed(&self, id: &str) -> Option<&Installed> {
+        let item = self.slots.get(id)?.installed.as_ref()?;
+        let path = package_path(&self.packages, &item.manifest);
+        check_directory(&self.packages).ok()?;
+        check_directory(&path).ok()?;
+        (read_manifest(&path, id).ok()? == item.manifest).then_some(item)
     }
 
     pub(super) fn change(&mut self, command: Command) -> Result<(), Failure> {
@@ -309,19 +307,22 @@ impl PluginHost {
 
     fn plan(&self, id: &'static str, operation: Operation) -> Result<Option<Change>, Failure> {
         let slot = &self.slots[id];
-        let installed = slot.installed.as_ref();
+        let installed = self.installed(id);
+        let mut copy_local = false;
         let next = match operation {
             Operation::Install if installed.is_some() => return Err(Failure::AlreadyInstalled),
-            Operation::Install => Some(Installed {
-                manifest: self
-                    .local_package(id)?
-                    .unwrap_or_else(|| slot.bundled.clone()),
-                enabled: false,
-                window_with_process: false,
-                stopped: None,
-            }),
+            Operation::Install => {
+                let local = self.local_package(id)?;
+                copy_local = local.is_some();
+                Some(Installed {
+                    manifest: local.unwrap_or_else(|| slot.bundled.clone()),
+                    enabled: false,
+                    window_with_process: false,
+                    stopped: None,
+                })
+            }
             Operation::Uninstall => {
-                installed.ok_or(Failure::NotInstalled)?;
+                slot.installed.as_ref().ok_or(Failure::NotInstalled)?;
                 None
             }
             Operation::Enable | Operation::Disable => {
@@ -341,6 +342,7 @@ impl PluginHost {
                     .local_package(id)?
                     .filter(|manifest| is_upgrade(&current.manifest, manifest))
                     .ok_or(Failure::NoUpgrade)?;
+                copy_local = true;
                 Some(Installed {
                     manifest,
                     enabled: false,
@@ -356,6 +358,7 @@ impl PluginHost {
                 operation,
                 Operation::Install | Operation::Upgrade | Operation::Uninstall
             ),
+            copy_local,
         )?))
     }
 
@@ -364,6 +367,7 @@ impl PluginHost {
         id: &'static str,
         next: Option<Installed>,
         replaces_package: bool,
+        copy_local: bool,
     ) -> Result<Change, Failure> {
         Ok(Change {
             id,
@@ -373,6 +377,7 @@ impl PluginHost {
                 .checked_add(1)
                 .ok_or(Failure::Storage)?,
             replaces_package,
+            copy_local,
         })
     }
 
@@ -386,12 +391,14 @@ impl PluginHost {
         let mut upgrading = false;
         for id in [FOREGROUND, WINDOW] {
             let slot = &self.slots[id];
-            let change = match (operation, &slot.installed) {
+            let installed = self.installed(id);
+            let change = match (operation, installed) {
                 (Operation::Enable, installed) => {
-                    // When repairing an old partial install, only use built-in
-                    // collectors for the missing pieces. Install is where the
-                    // user sees and accepts any local process package.
-                    let mut next = installed.clone().unwrap_or_else(|| Installed {
+                    if installed.is_none() && slot.installed.is_some() {
+                        return Err(Failure::NotInstalled);
+                    }
+                    // Preserve legacy partial installs using only bundled adapters.
+                    let mut next = installed.cloned().unwrap_or_else(|| Installed {
                         manifest: slot.bundled.clone(),
                         enabled: false,
                         window_with_process: false,
@@ -404,10 +411,12 @@ impl PluginHost {
                     next.enabled = true;
                     next.window_with_process = window_with_process;
                     next.stopped = None;
-                    Some(self.next_change(id, Some(next), installed.is_none())?)
+                    Some(self.next_change(id, Some(next), installed.is_none(), false)?)
                 }
-                (Operation::Disable | Operation::Uninstall | Operation::Upgrade, None)
-                | (Operation::Install, Some(_)) => None,
+                (Operation::Uninstall, _) if slot.installed.is_none() => None,
+                (Operation::Disable | Operation::Upgrade, None) | (Operation::Install, Some(_)) => {
+                    None
+                }
                 (Operation::Upgrade, Some(_)) => match self.plan(id, Operation::Upgrade) {
                     Ok(change) => {
                         upgrading = true;
@@ -420,61 +429,77 @@ impl PluginHost {
             };
             changes.extend(change);
         }
-        if operation == Operation::Upgrade && !upgrading {
-            return Err(Failure::NoUpgrade);
+        match (operation, changes.is_empty(), upgrading) {
+            (Operation::Upgrade, _, false) => Err(Failure::NoUpgrade),
+            (Operation::Install, true, _) => Err(Failure::AlreadyInstalled),
+            (Operation::Uninstall, true, _) => Err(Failure::NotInstalled),
+            _ => Ok(changes),
         }
-        Ok(changes)
     }
 
     fn commit_changes(&mut self, changes: Vec<Change>) -> Result<(), Failure> {
         if changes.is_empty() {
             return Ok(());
         }
+        if changes.iter().any(|change| change.id == FOREGROUND) {
+            self.stop_process(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
+        }
         let mut staged = Vec::new();
+        let mut retired = Vec::new();
         let persist = (|| {
+            let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+                .map_err(|_| Failure::Storage)?;
             for change in &changes {
-                if change.replaces_package
-                    && let Some(next) = change
-                        .next
-                        .as_ref()
-                        .filter(|item| item.manifest.entry.is_some())
-                {
-                    staged.push(self.stage(&next.manifest)?);
+                if change.replaces_package {
+                    if let Some(previous) = &self.slots[change.id].installed
+                        && let Some(paths) = self.retire(&previous.manifest)?
+                    {
+                        retired.push(paths);
+                    }
+                    if let Some(next) = &change.next {
+                        staged.push(self.stage(&next.manifest, change.copy_local)?);
+                    }
                 }
-            }
-            let transaction = self.db.transaction().map_err(|_| Failure::Storage)?;
-            for change in &changes {
                 Self::save(&transaction, change.id, change.next.as_ref())?;
             }
             transaction.commit().map_err(|_| Failure::Storage)
         })();
         if let Err(error) = persist {
+            let mut recovered = true;
             for path in staged {
-                let _ = fs::remove_dir_all(path);
+                recovered &= remove_package(&path).is_ok();
             }
-            return Err(error);
+            for (path, backup) in retired {
+                recovered &= fs::rename(backup, path).is_ok();
+            }
+            return Err(if recovered { error } else { Failure::Storage });
         }
 
         for change in changes {
-            let id = change.id;
-            if id == FOREGROUND {
-                self.stop_process(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
-            }
-            if change.replaces_package
-                && let Some(previous) = self.slots[id]
-                    .installed
-                    .as_ref()
-                    .filter(|item| item.manifest.entry.is_some())
-            {
-                let _ = fs::remove_dir_all(self.package_path(&previous.manifest));
-            }
-            let slot = self.slots.get_mut(id).expect("existing plugin");
+            let slot = self.slots.get_mut(change.id).expect("existing plugin");
             slot.installed = change.next;
             slot.generation = change.generation;
             slot.latest = None;
             slot.last_sequence = 0;
         }
-        Ok(())
+        let mut removed = true;
+        for (_, backup) in retired {
+            removed &= remove_package(&backup).is_ok();
+        }
+        removed.then_some(()).ok_or(Failure::PackageCleanup)
+    }
+
+    fn retire(&self, manifest: &Manifest) -> Result<Option<(PathBuf, PathBuf)>, Failure> {
+        let path = package_path(&self.packages, manifest);
+        if !directory_present(&self.packages).map_err(|_| Failure::Storage)?
+            || !directory_present(&path).map_err(|_| Failure::Storage)?
+        {
+            return Ok(None);
+        }
+        let backup = retired_path(&path);
+        remove_package(&backup).map_err(|_| Failure::Storage)?;
+        fs::rename(&path, &backup).map_err(|_| Failure::Storage)?;
+        Ok(Some((path, backup)))
     }
 
     fn save(db: &Connection, id: &str, installed: Option<&Installed>) -> Result<(), Failure> {
@@ -487,46 +512,34 @@ impl PluginHost {
         (rows == 1).then_some(()).ok_or(Failure::Storage)
     }
 
-    fn package_path(&self, manifest: &Manifest) -> PathBuf {
-        self.packages
-            .join(format!("{}-{}", manifest.id, manifest.version))
-    }
-
-    fn stage(&self, manifest: &Manifest) -> Result<PathBuf, Failure> {
-        match fs::create_dir(&self.packages) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(Failure::Storage),
-        }
-        check_directory(&self.packages).map_err(|_| Failure::Storage)?;
-        let path = self.package_path(manifest);
-        // This release is not referenced by the current install. A leftover
-        // directory can only be from an interrupted install or uninstall.
-        match fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Failure::Storage),
-        }
+    fn stage(&self, manifest: &Manifest, copy_local: bool) -> Result<PathBuf, Failure> {
+        ensure_package_root(&self.packages)?;
+        let path = package_path(&self.packages, manifest);
+        remove_package(&path).map_err(|_| Failure::Storage)?;
         fs::create_dir(&path).map_err(|_| Failure::Storage)?;
-        let result =
-            process::copy_package(&self.catalog.join(&manifest.id), &path).and_then(|_| {
-                manifest
-                    .entry
-                    .as_ref()
-                    .expect("process package")
-                    .program(&path)
-            });
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&path);
-            return Err(Failure::InvalidPackage);
+        let result = (|| {
+            let id = &manifest.id;
+            if copy_local {
+                check_directory(&self.catalog).map_err(|_| Failure::InvalidPackage)?;
+                process::copy_package(&self.catalog.join(id), &path)
+                    .map_err(|_| Failure::InvalidPackage)?;
+            } else {
+                write_manifest(&path, manifest)?;
+            }
+            if read_manifest(&path, id).ok().as_ref() != Some(manifest) {
+                return Err(Failure::InvalidPackage);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            remove_package(&path).map_err(|_| Failure::Storage)?;
+            return Err(error);
         }
         Ok(path)
     }
 
     pub(super) fn uses_process(&self) -> bool {
-        self.slots[FOREGROUND]
-            .installed
-            .as_ref()
+        self.installed(FOREGROUND)
             .is_some_and(|item| item.manifest.entry.is_some())
     }
 
@@ -553,33 +566,26 @@ impl PluginHost {
             self.process.invalidate_sample();
             self.process_revision = revision;
         }
-        let slot = self.slots.get(FOREGROUND)?;
-        let installed = slot.installed.as_ref().filter(|item| item.enabled)?;
+        let Some(installed) = self.installed(FOREGROUND).filter(|item| item.enabled) else {
+            self.stop_process(wall);
+            return None;
+        };
         installed.manifest.entry.as_ref()?;
-        let root = self.package_path(&installed.manifest);
-        let clean = check_directory(&self.packages)
-            .and_then(|_| check_directory(&root))
-            .is_ok();
+        let root = package_path(&self.packages, &installed.manifest);
         let slot = self.slots.get_mut(FOREGROUND).expect("foreground slot");
         let installed = slot.installed.as_ref().expect("installed");
         let entry = installed.manifest.entry.as_ref().expect("process entry");
-        let reflex = installed.manifest.report_unavailable;
-        let result = if clean {
-            self.process.tick(
-                &root,
-                entry,
-                FOREGROUND,
-                &mut slot.generation,
-                Tick {
-                    wall,
-                    collect,
-                    reflex,
-                },
-            )
-        } else {
-            self.process.stop(wall);
-            Err(Reason::CannotStart)
-        };
+        let result = self.process.tick(
+            &root,
+            entry,
+            FOREGROUND,
+            &mut slot.generation,
+            Tick {
+                wall,
+                collect,
+                reflex: installed.manifest.report_unavailable,
+            },
+        );
         match result {
             Ok(Reading::App(app)) => Some(app),
             Ok(Reading::Reflex | Reading::Unavailable | Reading::NoSample) => None,
@@ -597,7 +603,7 @@ impl PluginHost {
     }
 
     fn state(&self, id: &str) -> PluginState {
-        match &self.slots[id].installed {
+        match self.installed(id) {
             Some(installed)
                 if installed.enabled
                     && (id != WINDOW || installed.window_with_process || !self.uses_process()) =>
@@ -651,6 +657,7 @@ impl PluginHost {
             plugins: vec![],
             enabled: vec![],
             error: None,
+            operation_applied: false,
             details: BTreeMap::new(),
         };
         for (&id, slot) in &self.slots {
@@ -661,7 +668,10 @@ impl PluginHost {
             let local = show_upgrades
                 .then(|| self.local_package(id).ok().flatten())
                 .flatten();
-            let installed = slot.installed.as_ref();
+            let installed = self.installed(id);
+            if installed.is_none() {
+                state = PluginState::NotInstalled;
+            }
             if state == PluginState::InstalledEnabled {
                 reply.enabled.push(id.into());
             }
@@ -750,10 +760,7 @@ impl PluginHost {
             PluginState::InstalledDisabled
         };
         let description = "记录正在使用的应用，读取当前窗口的摘要。";
-        if let Some(mut details) = reply.details.remove(FOREGROUND) {
-            if foreground.state == PluginState::NotInstalled && state != PluginState::NotInstalled {
-                details.process = None;
-            }
+        if let Some(details) = reply.details.remove(FOREGROUND) {
             reply.details.insert(APP_WINDOW.into(), details);
         }
         if (self.state(FOREGROUND) == PluginState::InstalledEnabled)
@@ -768,18 +775,55 @@ impl PluginHost {
                     "之前只开了一项，后台已停止采集。打开卡片开关后，两项会一起开启。".into()
                 });
         }
-        let package_operation = if state == PluginState::NotInstalled {
-            Operation::Install
-        } else {
-            Operation::Upgrade
+        let missing_member = [foreground, window]
+            .iter()
+            .any(|item| item.state == PluginState::NotInstalled);
+        let details = reply.details.entry(APP_WINDOW.into()).or_default();
+        details.missing_member = missing_member && state != PluginState::NotInstalled;
+        if [FOREGROUND, WINDOW]
+            .iter()
+            .any(|id| self.slots[id].installed.is_some() && self.installed(id).is_none())
+        {
+            details.notice = Some("已安装的插件文件缺失或有改动。请重新安装。".into());
+        }
+        let versions: Vec<_> = [(FOREGROUND, foreground), (WINDOW, window)]
+            .iter()
+            .filter_map(|(id, item)| {
+                (item.state == PluginState::UpgradeAvailable)
+                    .then(|| self.local_package(id).ok().flatten())
+                    .flatten()
+                    .map(|manifest| manifest.version)
+            })
+            .collect();
+        details.available_version = match versions.as_slice() {
+            [] => None,
+            [first, second] if first != second => {
+                Some(format!("前台应用 {first}，窗口摘要 {second}"))
+            }
+            [first, ..] => Some(first.clone()),
         };
-        if let Err(Failure::InvalidPackage) = self.plan_app_window(package_operation) {
+        if (missing_member
+            && matches!(
+                self.plan_app_window(Operation::Install),
+                Err(Failure::InvalidPackage)
+            ))
+            || matches!(
+                self.plan_app_window(Operation::Upgrade),
+                Err(Failure::InvalidPackage)
+            )
+        {
             reply
                 .details
                 .entry(APP_WINDOW.into())
                 .or_default()
-                .package_error =
-                Some("本地插件包无法读取或格式不对。请检查插件目录里的文件。".into());
+                .package_error = Some(Failure::InvalidPackage.notice().into());
+        }
+        if reply
+            .details
+            .get(APP_WINDOW)
+            .is_some_and(|details| *details == Details::default())
+        {
+            reply.details.remove(APP_WINDOW);
         }
         reply.plugins = vec![PerceptionPlugin {
             id: APP_WINDOW.into(),
@@ -833,7 +877,7 @@ impl PluginHost {
     }
 
     fn receive(&mut self, adapter: &str, signal: Signal) -> bool {
-        if !signal.valid() || signal.plugin_id != adapter {
+        if !signal.valid() || signal.plugin_id != adapter || self.installed(adapter).is_none() {
             return false;
         }
         let Some(slot) = self.slots.get_mut(adapter) else {
@@ -867,6 +911,110 @@ impl PluginHost {
 
 fn is_upgrade(current: &Manifest, next: &Manifest) -> bool {
     next.protocol >= current.protocol && next.release() > current.release()
+}
+
+fn read_manifest(path: &Path, id: &str) -> io::Result<Manifest> {
+    let invalid = || io::Error::from(ErrorKind::InvalidData);
+    let file = open_package_file(&path.join("plugin.json"))?;
+    if file.metadata()?.len() > MANIFEST_LIMIT as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MANIFEST_LIMIT {
+        return Err(invalid());
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !manifest.validate(id) {
+        return Err(invalid());
+    }
+    if let Some(entry) = &manifest.entry {
+        entry.program(path)?;
+    }
+    Ok(manifest)
+}
+
+fn open_package_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !ordinary(&meta) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+fn package_path(packages: &Path, manifest: &Manifest) -> PathBuf {
+    packages.join(format!("{}-{}", manifest.id, manifest.version))
+}
+
+fn retired_path(path: &Path) -> PathBuf {
+    let name = path.file_name().expect("package name").to_string_lossy();
+    path.with_file_name(format!(".retired-{name}"))
+}
+
+fn ensure_package_root(path: &Path) -> Result<(), Failure> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            check_directory(path).map_err(|_| Failure::Storage)
+        }
+        Err(_) => Err(Failure::Storage),
+    }
+}
+
+fn directory_present(path: &Path) -> io::Result<bool> {
+    match check_directory(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_package(path: &Path) -> io::Result<()> {
+    if directory_present(path)? {
+        fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn write_manifest(path: &Path, manifest: &Manifest) -> Result<(), Failure> {
+    let bytes = serde_json::to_vec(manifest).map_err(|_| Failure::Storage)?;
+    fs::write(path.join("plugin.json"), bytes).map_err(|_| Failure::Storage)
+}
+
+fn materialize_manifest(packages: &Path, manifest: &Manifest) -> Result<(), Failure> {
+    ensure_package_root(packages)?;
+    let path = package_path(packages, manifest);
+    match fs::create_dir(&path) {
+        Ok(()) => {
+            if let Err(error) = write_manifest(&path, manifest) {
+                let _ = remove_package(&path);
+                return Err(error);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            check_directory(&path).map_err(|_| Failure::Storage)?;
+            if read_manifest(&path, &manifest.id).ok().as_ref() != Some(manifest) {
+                return Err(Failure::Storage);
+            }
+        }
+        Err(_) => return Err(Failure::Storage),
+    }
+    Ok(())
 }
 
 fn check_directory(path: &Path) -> std::io::Result<()> {
@@ -954,6 +1102,237 @@ mod tests {
         manifest.report_unavailable = reflex;
         fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         path
+    }
+
+    fn change(host: &mut PluginHost, id: &str, operation: Operation) -> Result<(), Failure> {
+        host.change(Command {
+            id: id.into(),
+            operation,
+        })
+    }
+
+    fn installed_path(root: &Path, id: &str, patch: u32) -> PathBuf {
+        root.join("plugin-installed")
+            .join(format!("{id}-0.0.1.{patch}"))
+    }
+
+    #[test]
+    fn installs_copies_upgrades_one_member_and_deletes_only_installed_files() {
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let source = manifest(root, FOREGROUND, 9, false);
+        fs::write(source.with_file_name("readme.txt"), "old package").unwrap();
+        manifest(root, WINDOW, 5, false);
+        let adapters = Selection::default().registered();
+        let mut host = PluginHost::open(root, &adapters).unwrap();
+        change(&mut host, APP_WINDOW, Operation::Install).unwrap();
+        let old = installed_path(root, FOREGROUND, 9);
+        let window = installed_path(root, WINDOW, 5);
+        assert_eq!(
+            fs::read(old.join("plugin.json")).unwrap(),
+            fs::read(&source).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(old.join("readme.txt")).unwrap(),
+            "old package"
+        );
+        assert!(window.join("plugin.json").is_file());
+        assert_eq!(host.state(FOREGROUND), PluginState::InstalledDisabled);
+
+        change(&mut host, APP_WINDOW, Operation::Enable).unwrap();
+        manifest(root, FOREGROUND, 10, true);
+        fs::write(source.with_file_name("readme.txt"), "new package").unwrap();
+        assert_eq!(
+            fs::read_to_string(old.join("readme.txt")).unwrap(),
+            "old package"
+        );
+        let list = host.store_inventory(|id| Some(host.state(id)));
+        assert_eq!(
+            list.details[APP_WINDOW].available_version.as_deref(),
+            Some("0.0.1.10")
+        );
+        assert!(list.enabled.contains(&FOREGROUND.into()));
+        change(&mut host, APP_WINDOW, Operation::Upgrade).unwrap();
+        let new = installed_path(root, FOREGROUND, 10);
+        assert!(!old.exists());
+        assert!(window.join("plugin.json").is_file());
+        assert_eq!(
+            fs::read_to_string(new.join("readme.txt")).unwrap(),
+            "new package"
+        );
+        assert_eq!(host.state(FOREGROUND), PluginState::InstalledDisabled);
+        manifest(root, FOREGROUND, 9, false);
+        assert_eq!(
+            change(&mut host, APP_WINDOW, Operation::Upgrade),
+            Err(Failure::NoUpgrade)
+        );
+
+        change(&mut host, APP_WINDOW, Operation::Uninstall).unwrap();
+        assert!(!new.exists());
+        assert!(!window.exists());
+        assert!(source.is_file());
+        assert_eq!(host.state(FOREGROUND), PluginState::NotInstalled);
+    }
+
+    #[test]
+    fn missing_or_changed_installed_directory_overrides_saved_switches() {
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let adapters = Selection::default().registered();
+        manifest(root, FOREGROUND, 5, false);
+        let mut host = PluginHost::open(root, &adapters).unwrap();
+        change(&mut host, APP_WINDOW, Operation::Install).unwrap();
+        change(&mut host, APP_WINDOW, Operation::Enable).unwrap();
+        fs::remove_dir_all(installed_path(root, FOREGROUND, 5)).unwrap();
+        assert_eq!(host.state(FOREGROUND), PluginState::NotInstalled);
+        assert!(!PluginState::enabled(
+            Selection::for_collection(&host, 1000).window
+        ));
+        let reply = host.store_inventory(|id| Some(host.state(id)));
+        assert!(reply.details[APP_WINDOW].missing_member);
+        assert!(reply.enabled.is_empty() || !reply.enabled.iter().any(|id| id == FOREGROUND));
+        assert_eq!(
+            change(&mut host, APP_WINDOW, Operation::Enable),
+            Err(Failure::NotInstalled)
+        );
+        drop(host);
+        let mut host = PluginHost::open(root, &adapters).unwrap();
+        assert_eq!(host.state(FOREGROUND), PluginState::NotInstalled);
+        assert!(!installed_path(root, FOREGROUND, 5).exists());
+
+        change(&mut host, APP_WINDOW, Operation::Install).unwrap();
+        assert_eq!(host.state(FOREGROUND), PluginState::InstalledDisabled);
+        change(&mut host, APP_WINDOW, Operation::Enable).unwrap();
+        fs::write(
+            installed_path(root, FOREGROUND, 5).join("plugin.json"),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(host.state(FOREGROUND), PluginState::NotInstalled);
+        assert!(!PluginState::enabled(
+            Selection::for_collection(&host, 1000).foreground
+        ));
+        change(&mut host, APP_WINDOW, Operation::Install).unwrap();
+        assert_eq!(host.state(FOREGROUND), PluginState::InstalledDisabled);
+    }
+
+    #[test]
+    fn package_changes_restore_files_if_the_database_rejects_the_operation() {
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let adapters = Selection::default().registered();
+        let mut host = PluginHost::open(root, &adapters).unwrap();
+        manifest(root, FOREGROUND, 2, false);
+        change(&mut host, APP_WINDOW, Operation::Install).unwrap();
+        manifest(root, FOREGROUND, 3, false);
+        manifest(root, WINDOW, 3, false);
+        host.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_window BEFORE UPDATE ON plugin_v1
+             WHEN NEW.id = 'window-perception'
+             BEGIN SELECT RAISE(ABORT, 'test storage error'); END;",
+            )
+            .unwrap();
+
+        for operation in [Operation::Upgrade, Operation::Uninstall] {
+            assert_eq!(
+                change(&mut host, APP_WINDOW, operation),
+                Err(Failure::Storage)
+            );
+            assert!(
+                installed_path(root, FOREGROUND, 2)
+                    .join("plugin.json")
+                    .is_file()
+            );
+            assert!(
+                installed_path(root, WINDOW, 1)
+                    .join("plugin.json")
+                    .is_file()
+            );
+            assert!(!installed_path(root, FOREGROUND, 3).exists());
+            assert!(!installed_path(root, WINDOW, 3).exists());
+        }
+    }
+
+    #[test]
+    fn reopen_restores_a_retired_directory_if_the_database_still_selects_it() {
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let adapters = Selection::for_platform(true, true, true).registered();
+        drop(PluginHost::open(root, &adapters).unwrap());
+        let path = installed_path(root, FOREGROUND, 1);
+        let backup = retired_path(&path);
+        fs::rename(&path, &backup).unwrap();
+
+        let host = PluginHost::open(root, &adapters).unwrap();
+        assert!(path.join("plugin.json").is_file());
+        assert!(!backup.exists());
+        assert_eq!(host.state(FOREGROUND), PluginState::InstalledEnabled);
+    }
+
+    #[test]
+    fn bad_manifest_and_traversing_entry_leave_no_installed_package() {
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let adapters = Selection::default().registered();
+        let mut host = PluginHost::open(root, &adapters).unwrap();
+        let path = manifest(root, FOREGROUND, 2, false);
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut bad_version = original.clone();
+        bad_version["version"] = serde_json::json!("0.0.1.02");
+        let mut traversal = original;
+        traversal["protocol"] = serde_json::json!(2);
+        traversal["entry"] = serde_json::json!({"command": "../outside.py", "args": []});
+        traversal["permissions"] = serde_json::json!({
+            "foreground_app": true, "window_title": false, "network": false
+        });
+        fs::write(root.join("plugin-catalog").join("outside.py"), "").unwrap();
+        for bad in [serde_json::json!({}), bad_version, traversal] {
+            fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert_eq!(
+                change(&mut host, APP_WINDOW, Operation::Install),
+                Err(Failure::InvalidPackage)
+            );
+            assert!(!installed_path(root, FOREGROUND, 2).exists());
+            assert!(!installed_path(root, WINDOW, 1).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_links_are_rejected_on_install_and_never_followed_on_uninstall() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let adapters = Selection::default().registered();
+        let mut host = PluginHost::open(root, &adapters).unwrap();
+        let source = manifest(root, FOREGROUND, 7, false);
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        let link = source.with_file_name("link");
+        symlink(&outside, &link).unwrap();
+        assert_eq!(
+            change(&mut host, APP_WINDOW, Operation::Install),
+            Err(Failure::InvalidPackage)
+        );
+        assert!(!installed_path(root, FOREGROUND, 7).exists());
+        fs::remove_file(link).unwrap();
+        change(&mut host, APP_WINDOW, Operation::Install).unwrap();
+        let installed = installed_path(root, FOREGROUND, 7);
+        fs::remove_dir_all(&installed).unwrap();
+        symlink(&outside, &installed).unwrap();
+        assert_eq!(host.state(FOREGROUND), PluginState::NotInstalled);
+        assert_eq!(
+            change(&mut host, APP_WINDOW, Operation::Uninstall),
+            Err(Failure::Storage)
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(installed_path(root, WINDOW, 1).is_dir());
     }
 
     #[test]
@@ -1224,6 +1603,7 @@ mod tests {
                     }))
                     .unwrap();
                 assert_eq!(reply.error, None);
+                assert!(reply.operation_applied);
                 assert_eq!(reply.plugins[0].state, expected);
                 reply
             };
@@ -1291,6 +1671,7 @@ mod tests {
                         reply.error,
                         (operation == Operation::Enable).then_some(Failure::Busy)
                     );
+                    assert!(reply.operation_applied);
                 }
                 let deadline = Instant::now() + Duration::from_secs(8);
                 loop {

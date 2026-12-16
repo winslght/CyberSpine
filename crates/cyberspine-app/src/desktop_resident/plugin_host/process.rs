@@ -1,7 +1,7 @@
 //! The package process speaks only the desktop perception protocol.
 mod tree;
 
-use super::ordinary;
+use super::{open_package_file, ordinary};
 use cyberspine_agent::resident::workspace_registrations::valid_app;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -582,8 +582,8 @@ pub(super) fn copy_package(source: &Path, target: &Path) -> io::Result<()> {
                 fs::create_dir(&dest)?;
                 copy(&path, &dest, depth - 1, files, bytes)?;
             } else if meta.is_file() {
-                let mut input = fs::File::open(path)?.take(*bytes + 1);
-                let mut output = fs::File::create(&dest)?;
+                let mut input = open_package_file(&path)?.take(*bytes + 1);
+                let mut output = fs::File::create_new(&dest)?;
                 *bytes = bytes
                     .checked_sub(io::copy(&mut input, &mut output)?)
                     .ok_or(io::ErrorKind::InvalidInput)?;
