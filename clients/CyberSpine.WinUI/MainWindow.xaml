@@ -22,6 +22,13 @@
                     <Setter Property="Foreground" Value="{ThemeResource AppSecondaryBrush}" />
                     <Setter Property="TextWrapping" Value="Wrap" />
                 </Style>
+                <DataTemplate x:Key="OverviewBar" x:DataType="local:OverviewBar">
+                    <StackPanel Spacing="4" Margin="0,5,0,8">
+                        <TextBlock Text="{x:Bind Label}" TextWrapping="Wrap"/>
+                        <ProgressBar Value="{x:Bind Percent}" Visibility="{x:Bind BarVisibility}" Height="5"
+                                     AutomationProperties.AccessibilityView="Raw"/>
+                    </StackPanel>
+                </DataTemplate>
                 <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption"><TextBlock Text="{x:Bind Label}"/></DataTemplate>
                 <DataTemplate x:Key="ActivityBasis" x:DataType="local:ActivityBasis">
                     <HyperlinkButton Click="ActivityBasisClicked" HorizontalAlignment="Stretch">
@@ -145,6 +152,8 @@
                         <StackPanel x:Name="DialogueCodexStatus" Spacing="6" Visibility="Collapsed">
                             <TextBlock x:Name="DialogueCodexSourceText" Style="{StaticResource Muted}"
                                        TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                            <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
+                                       TextWrapping="Wrap" Visibility="Collapsed"/>
                             <Button x:Name="UseDeepSeekButton" Content="改用 DeepSeek"
                                     Click="UseDeepSeekClicked" Visibility="Collapsed"/>
                         </StackPanel>
@@ -214,46 +223,84 @@
                 <ScrollViewer x:Name="Scroll" Grid.Row="1" HorizontalScrollMode="Disabled" Visibility="Collapsed">
                     <StackPanel MaxWidth="1000" Padding="28,4,28,32" Spacing="14">
                         <StackPanel x:Name="HomePage" Spacing="12" Visibility="Collapsed">
-                            <Border Style="{StaticResource Card}">
+                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander.Header>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="当前前台" Style="{StaticResource Section}"/>
+                                        <TextBlock x:Name="CurrentApp" Text="正在读取…" TextWrapping="Wrap"
+                                                   AutomationProperties.AutomationId="CurrentApp"/>
+                                    </StackPanel>
+                                </Expander.Header>
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="当前前台" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="CurrentApp" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap"
-                                               AutomationProperties.AutomationId="CurrentApp"/>
-                                    <TextBlock x:Name="CurrentDetail" Style="{StaticResource Muted}"/>
-                                    <TextBlock x:Name="SensorNote" Text="正在读取感知状态…" TextWrapping="Wrap"/>
-                                    <TextBlock x:Name="SensorSwitches" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="CurrentDetail" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="SensorNote" Style="{StaticResource Muted}"/>
+                                    <TextBlock x:Name="SensorSwitches" Style="{StaticResource Muted}"/>
                                 </StackPanel>
-                            </Border>
-                            <Border Style="{StaticResource Card}">
+                            </Expander>
+                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander.Header>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="今天的应用用时" Style="{StaticResource Section}"/>
+                                        <TextBlock x:Name="OverviewActivityLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Expander.Header>
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="当前情况" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="SituationLine" Text="正在读取…" TextWrapping="Wrap"/>
-                                    <HyperlinkButton x:Name="SituationRecords" Content="查看最近判断" Click="SituationRecordsClicked"
-                                                     Visibility="Collapsed"/>
+                                    <TextBlock x:Name="OverviewActivityNotice" Style="{StaticResource Muted}"/>
+                                    <ItemsControl x:Name="OverviewAppBars" ItemTemplate="{StaticResource OverviewBar}"/>
+                                    <StackPanel x:Name="OverviewRecentActivity" Spacing="4" Visibility="Collapsed">
+                                        <TextBlock Text="最近的时段（北京时间）" FontWeight="SemiBold"/>
+                                        <ItemsControl x:Name="OverviewPeriods" ItemTemplate="{StaticResource PeriodRow}"/>
+                                    </StackPanel>
+                                    <HyperlinkButton Content="查看今天的全部时段" Click="OpenTodayClicked"/>
                                 </StackPanel>
-                            </Border>
-                            <Border Style="{StaticResource Card}">
+                            </Expander>
+                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander.Header>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="当前情况" Style="{StaticResource Section}"/>
+                                        <TextBlock x:Name="SituationLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Expander.Header>
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="情况说明" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="DraftLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="SituationBasis" TextWrapping="Wrap"/>
+                                    <HyperlinkButton x:Name="SituationRecords" Content="查看判断记录"
+                                                     Click="SituationRecordsClicked" Visibility="Collapsed"/>
                                 </StackPanel>
-                            </Border>
-                            <Border Style="{StaticResource Card}">
+                            </Expander>
+                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander.Header>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="情况说明" Style="{StaticResource Section}"/>
+                                        <TextBlock x:Name="DraftLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Expander.Header>
+                                <TextBlock x:Name="DraftBasis" TextWrapping="Wrap"/>
+                            </Expander>
+                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander.Header>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="近七天判断次数" Style="{StaticResource Section}"/>
+                                        <TextBlock x:Name="WeeklyLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Expander.Header>
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="近七日专注统计" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="WeeklyLine" Text="正在读取…" TextWrapping="Wrap"/>
-                                    <Expander x:Name="WeeklyBreakdown" Header="按天查看（北京时间）" Visibility="Collapsed">
-                                        <TextBlock x:Name="WeeklyDays" TextWrapping="Wrap"/>
-                                    </Expander>
+                                    <TextBlock x:Name="WeeklyNotice" Style="{StaticResource Muted}"/>
+                                    <ItemsControl x:Name="WeeklyDays" ItemTemplate="{StaticResource OverviewBar}"/>
                                 </StackPanel>
-                            </Border>
-                            <StackPanel Spacing="8">
-                                <TextBlock Text="最近判断" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                <TextBlock x:Name="LatestEmpty" Style="{StaticResource Muted}"/>
-                                <ContentControl x:Name="LatestDecision" ContentTemplate="{StaticResource DecisionRow}"
-                                                HorizontalContentAlignment="Stretch"/>
-                            </StackPanel>
-                            <HyperlinkButton Content="查看今天的活动明细" Click="OpenTodayClicked"/>
+                            </Expander>
+                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <Expander.Header>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="最近判断" Style="{StaticResource Section}"/>
+                                        <TextBlock x:Name="LatestJudgementLine" Text="正在读取…" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Expander.Header>
+                                <StackPanel Spacing="8">
+                                    <TextBlock x:Name="LatestEmpty" Style="{StaticResource Muted}"/>
+                                    <ContentControl x:Name="LatestDecision" ContentTemplate="{StaticResource DecisionRow}"
+                                                    HorizontalContentAlignment="Stretch"/>
+                                </StackPanel>
+                            </Expander>
                         </StackPanel>
                         <StackPanel x:Name="HistoryPage" Spacing="12" Visibility="Collapsed">
                             <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>

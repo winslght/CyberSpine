@@ -67,6 +67,34 @@ pub enum CodexSource {
     None,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexThreadStatus {
+    #[default]
+    Unknown,
+    Idle,
+    Active,
+    WaitingOnApproval,
+    WaitingOnUserInput,
+    Unavailable,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexQuotaWindow {
+    pub remaining_percent: u8,
+    pub duration_minutes: Option<i64>,
+    pub resets_at_unix_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexQuota {
+    pub primary: Option<CodexQuotaWindow>,
+    pub secondary: Option<CodexQuotaWindow>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogueState {
@@ -81,7 +109,12 @@ pub struct DialogueState {
     pub codex_source: CodexSource,
     #[serde(default)]
     pub codex_version: Option<String>,
+    /// Send gate for an outstanding local request or active server thread.
     pub busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_status: Option<CodexThreadStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_quota: Option<CodexQuota>,
     pub status_notice: Option<String>,
     pub messages: Vec<DialogueMessage>,
 }
@@ -94,6 +127,11 @@ impl DialogueState {
                 && version
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+        }) && self.codex_quota.is_none_or(|quota| {
+            [quota.primary, quota.secondary]
+                .into_iter()
+                .flatten()
+                .all(|window| window.remaining_percent <= 100)
         }) && self.messages.len() <= MAX_DIALOGUE_MESSAGES
             && self
                 .messages

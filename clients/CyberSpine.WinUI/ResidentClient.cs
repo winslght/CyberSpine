@@ -8,9 +8,11 @@ using System.Text.Json.Serialization;
 namespace CyberSpine.WinUI;
 
 internal sealed record Snapshot(uint Version, bool Connected, Live? Live,
-    [property: JsonPropertyName("history")] JsonElement? ActivityPreview,
+    [property: JsonPropertyName("history")] ActivityPreview? ActivityPreview,
     Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null,
     OverviewCards? OverviewCards = null);
+internal sealed record ActivityPreview(ulong? TotalMs = null, AppTotal[]? Apps = null,
+    bool MoreApps = false, Segment[]? Recent = null);
 internal sealed record OverviewCards(OverviewCardLine Situation, OverviewCardLine Draft,
     OverviewCardLine Weekly, string[] Days);
 internal sealed record OverviewCardLine(string Text, string? StaleText);
@@ -37,9 +39,13 @@ internal sealed record ReadResult(Snapshot? Data, string? Error);
 
 internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string Text,
     string? Backend, bool ContextUsed, string? Kind = null);
+internal sealed record CodexQuotaWindow(int RemainingPercent, long? DurationMinutes, long? ResetsAtUnixSeconds);
+internal sealed record CodexQuota(CodexQuotaWindow? Primary, CodexQuotaWindow? Secondary);
+
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
-    string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null)
+    string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null,
+    string? CodexStatus = null, CodexQuota? CodexQuota = null)
 {
     internal const string UnknownCodexSource = "Codex 来源未知";
 

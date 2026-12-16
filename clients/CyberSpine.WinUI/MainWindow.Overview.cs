@@ -1,0 +1,160 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using System.Globalization;
+using System.Text.RegularExpressions;
+
+namespace CyberSpine.WinUI;
+
+internal sealed record OverviewBar(string Label, double Value, double Scale, bool HasValue = true)
+{
+    public double Percent => 100 * Value / Scale;
+    public Visibility BarVisibility => HasValue ? Visibility.Visible : Visibility.Collapsed;
+}
+
+public sealed partial class MainWindow
+{
+    private const string OverviewDisconnected = "没连上后台，暂时看不到记录。";
+    private static readonly Regex DailyJudgementCount = new(
+        @"\A(?:今天|昨天|[2-6] 天前)判断([0-9]{1,2})(?:\+)?轮、",
+        RegexOptions.CultureInvariant);
+
+    private ActivityPreview? overviewActivity;
+    private Live? overviewSnapshotLive;
+
+    private void RenderOverviewCards(Snapshot? snapshot)
+    {
+        overviewSnapshotLive = snapshot?.Live;
+        overviewActivity = snapshot?.ActivityPreview;
+        UpdateOverviewActivityNotice();
+
+        var apps = overviewActivity?.Apps ?? [];
+        var longest = Math.Max(1UL, apps.Select(app => app.DurationMs).DefaultIfEmpty().Max());
+        SetOverviewRows(OverviewAppBars, apps.Select(app => new OverviewBar(
+            $"{app.App} · {ActivityDuration(app.DurationMs)}", app.DurationMs, longest)).ToArray());
+
+        var periods = overviewActivity?.Recent ?? [];
+        SetOverviewRows(OverviewPeriods, periods.Select(item => ToActivityPeriod(item, "recorded")).ToArray());
+        OverviewRecentActivity.Visibility = Show(periods.Length > 0);
+
+        var cards = snapshot?.OverviewCards;
+        var unavailable = backendConnected ? "暂时读不到后台记录。" : OverviewDisconnected;
+        SituationLine.Text = PlainJudgement(cards?.Situation.Text ?? unavailable);
+        var rule = snapshot?.Rules.MaxBy(item => item.AtMs);
+        SituationBasis.Text = rule is not null
+            ? $"最近一条本机判断 · {Time(rule.AtMs, true)}（北京时间）\n{PlainJudgement(rule.Assessment)}"
+            : snapshot is not null ? "暂时没有可查看的本机判断记录。" : unavailable;
+        SituationRecords.Visibility = Show(rule is not null);
+
+        (DraftLine.Text, DraftBasis.Text) = cards?.Draft.Text switch
+        {
+            "暂无" => ("当前没有情况说明", "后台还没有准备新的情况说明。"),
+            "暂无当前说明" => ("当前没有情况说明", "之前的说明已不再适用于当前情况。"),
+            "已准备好，摘要暂不可用" => ("已准备一份说明", "暂时读不到这份说明的内容。"),
+            "已准备好" or "暂无数据" or "暂时读不到" or "状态暂不可用" or "无法读取状态"
+                => ("暂时读不到情况说明", "可以稍后刷新再看。"),
+            null => (unavailable, unavailable),
+            var summary => ("查看情况说明", summary),
+        };
+
+        var days = cards?.Days ?? [];
+        WeeklyLine.Text = cards?.Weekly.Text switch
+        {
+            "近七日暂无记录。" => "近七天还没有判断记录。",
+            "暂时无法读取近七日的计数。" => "暂时读不到近七天的判断次数。",
+            var text => text ?? unavailable,
+        };
+        var bars = WeeklyBars(days);
+        WeeklyNotice.Text = bars.Any(bar => bar.HasValue)
+            ? "按天统计（北京时间）。条长表示当天的判断次数。"
+            : days.Length > 0 ? "按天统计（北京时间）。" : WeeklyLine.Text;
+        if (bars.Any(bar => bar.HasValue && bar.Label.Contains("判断99+轮", StringComparison.Ordinal)))
+            WeeklyNotice.Text += " 99+ 按 99 画。";
+        SetOverviewRows(WeeklyDays, bars);
+    }
+
+    private void UpdateOverviewActivityNotice()
+    {
+        var connected = liveConnected ?? backendConnected;
+        var activity = overviewActivity;
+        var live = liveSnapshot ?? overviewSnapshotLive;
+        var foregroundState = PluginState(live?.Plugins, "foreground-perception");
+        var noNewRecords = live?.Recording switch
+        {
+            "paused" => "记录已暂停。",
+            "pausing" => "正在暂停记录。",
+            _ when foregroundState == "not_installed" => "还没安装记录前台应用的插件。",
+            _ when foregroundState == "installed_disabled" => "前台应用记录已关闭。",
+            _ => "",
+        };
+        OverviewActivityLine.Text = activity switch
+        {
+            { TotalMs: ulong total } => $"今天共记录 {ActivityDuration(total)}",
+            { Apps.Length: > 0 } => "查看各应用用时",
+            { Apps.Length: 0 } when noNewRecords.Length > 0 => noNewRecords,
+            { Apps.Length: 0 } => "今天还没有应用用时。",
+            _ => connected ? "暂时读不到今天的应用用时。" : OverviewDisconnected,
+        };
+        OverviewActivityNotice.Text = activity switch
+        {
+            { Apps.Length: > 0, MoreApps: true } => "图里是用时最长的一部分应用，全部时段里可以查看其余应用。",
+            { Apps.Length: > 0 } => "",
+            { Apps.Length: 0, Recent.Length: > 0 } => "今天还没有应用用时，下面是已记录的时段。",
+            { Apps.Length: 0 } => $"{noNewRecords}今天还没有应用用时。",
+            _ => noNewRecords.Length > 0 && connected
+                ? $"{noNewRecords}暂时读不到今天的用时记录。" : OverviewActivityLine.Text,
+        };
+        OverviewActivityNotice.Visibility = Show(OverviewActivityNotice.Text.Length > 0);
+    }
+
+    internal static OverviewBar[] WeeklyBars(string[] days)
+    {
+        // The bridge sends formatted daily summaries. Keep those labels even if
+        // a newer bridge changes their format and the bar can no longer be drawn.
+        var counts = days.Select(day =>
+        {
+            var match = DailyJudgementCount.Match(day);
+            return int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var count)
+                ? (int?)count : null;
+        }).ToArray();
+        int scale = Math.Max(1, counts.Max() ?? 0);
+        return days.Select((day, index) => new OverviewBar(day, counts[index] ?? 0, scale,
+            counts[index].HasValue)).ToArray();
+    }
+
+    private static void SetOverviewRows<T>(ItemsControl control, T[] rows)
+    {
+        if (control.ItemsSource is not T[] previous || !previous.SequenceEqual(rows))
+            control.ItemsSource = rows;
+    }
+
+    private void SituationRecordsClicked(object sender, RoutedEventArgs args) =>
+        Navigation.SelectedItem = JudgementNavItem;
+
+    private static string PlainJudgement(string text) => text switch
+    {
+        "还没判断，还没收到读数。" => "还没收到使用记录，暂时没有判断。",
+        "还没判断，现有读数不足以判断。" => "记录还太少，暂时没有判断。",
+        "还没判断，读数不可用。" => "暂时读不到使用记录，还没有判断。",
+        "暂不提醒，读数时间没有更新。" => "使用记录还没更新，暂时不提醒。",
+        _ => text,
+    };
+
+    private void RenderLatestOverviewJudgement(DecisionRow? row)
+    {
+        LatestDecision.Content = row is null ? null : row with { Assessment = PlainJudgement(row.Assessment) };
+        LatestJudgementLine.Text = row is null ? "" :
+            $"{Time(row.AtMs, true)}（北京时间） · {PlainJudgement(row.Assessment)}";
+    }
+
+    private void UpdateLatestOverviewJudgementNotice(int count, bool appJudgementsReadable)
+    {
+        LatestEmpty.Visibility = Show(count == 0);
+        LatestDecision.Visibility = Show(count > 0);
+        if (count > 0)
+            return;
+
+        var message = !backendConnected ? OverviewDisconnected
+            : appJudgementsReadable ? "还没有判断记录。" : "暂时读不到判断记录。";
+        LatestJudgementLine.Text = LatestEmpty.Text = message;
+    }
+}
