@@ -126,6 +126,20 @@ impl BindError {
 
 impl Options {
     pub(super) fn parse(args: &[String], endpoint_flag: &str) -> Option<Self> {
+        let options = Self::parse_arguments(args, endpoint_flag)?;
+        options.valid_combination().then_some(options)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn has_cli_workspace(&self) -> bool {
+        !self.workspaces.is_empty()
+            || self.resume_workspace_app.is_some()
+            || !self.resume_workspaces.is_empty()
+    }
+
+    pub(super) fn parse_arguments(args: &[String], endpoint_flag: &str) -> Option<Self> {
+        use cyberspine_agent::resident::workspace_registrations::valid_app;
+
         let windows = endpoint_flag == WINDOWS_ENDPOINT_FLAG;
         let mut endpoint = None;
         let mut options = Self {
@@ -175,7 +189,7 @@ impl Options {
                     if windows && options.resume_workspace_app.is_none() =>
                 {
                     let app = args.next()?;
-                    if !resume::valid_app(app) {
+                    if !valid_app(app) {
                         return None;
                     }
                     options.resume_workspace_app = Some(app.clone());
@@ -184,7 +198,7 @@ impl Options {
                     let app = args.next()?;
                     let display_name = args.next()?;
                     let path = PathBuf::from(args.next()?);
-                    if !resume::valid_app(app)
+                    if !valid_app(app)
                         || options.resume_workspaces.iter().any(|binding| {
                             binding.app.eq_ignore_ascii_case(app)
                                 || binding
@@ -213,7 +227,7 @@ impl Options {
                 {
                     let app = if arg == "--approve-deepseek-judgement-for" {
                         let app = args.next()?;
-                        if !resume::valid_app(app) {
+                        if !valid_app(app) {
                             return None;
                         }
                         Some(app.clone())
@@ -248,7 +262,7 @@ impl Options {
                     if windows && options.workspace_on_return.is_none() =>
                 {
                     let app = args.next()?;
-                    if !resume::valid_app(app) {
+                    if !valid_app(app) {
                         return None;
                     }
                     options.workspace_on_return = Some(app.clone());
@@ -256,55 +270,59 @@ impl Options {
                 _ => return None,
             }
         }
-        let scoped_judgement = options
+        options.endpoint = endpoint?;
+        Some(options)
+    }
+
+    fn valid_combination(&self) -> bool {
+        let scoped_judgement = self
             .judgement_approval
             .as_ref()
             .is_some_and(|approval| approval.app.is_some());
         if scoped_judgement
-            && (options.workspaces.len() != 1
-                || options.foreground == Some(false)
-                || options.idle == Some(false))
+            && (self.workspaces.len() != 1
+                || self.foreground == Some(false)
+                || self.idle == Some(false))
         {
-            return None;
+            return false;
         }
-        let legacy_resume = options.resume_workspace_app.is_some();
-        let mapped_resume = !options.resume_workspaces.is_empty();
-        if (options.record_foreground_judgement
-            && (options.foreground == Some(false) || options.idle == Some(false)))
-            || (options.suggest_workspace_on_unlock && !(legacy_resume || mapped_resume))
-            || (legacy_resume && (mapped_resume || options.workspaces.len() != 1))
-            || (mapped_resume && !options.workspaces.is_empty())
+        let legacy_resume = self.resume_workspace_app.is_some();
+        let mapped_resume = !self.resume_workspaces.is_empty();
+        if (self.record_foreground_judgement
+            && (self.foreground == Some(false) || self.idle == Some(false)))
+            || (self.suggest_workspace_on_unlock && !(legacy_resume || mapped_resume))
+            || (legacy_resume && (mapped_resume || self.workspaces.len() != 1))
+            || (mapped_resume && !self.workspaces.is_empty())
             || ((legacy_resume || mapped_resume)
-                && (options.foreground == Some(false)
-                    || options.idle == Some(false)
-                    || options.deepseek_approval.is_some()
-                    || options.judgement_approval.is_some()))
+                && (self.foreground == Some(false)
+                    || self.idle == Some(false)
+                    || self.deepseek_approval.is_some()
+                    || self.judgement_approval.is_some()))
         {
-            return None;
+            return false;
         }
-        if let Some(app) = &options.workspace_on_return {
+        if let Some(app) = &self.workspace_on_return {
             let registered = if mapped_resume {
-                options.resume_workspaces.iter().any(|binding| {
+                self.resume_workspaces.iter().any(|binding| {
                     binding.app.eq_ignore_ascii_case(app) && binding.registration.path.is_absolute()
                 })
             } else {
-                matches!(&options.workspaces[..], [workspace] if workspace.path.is_absolute())
-                    && options
+                matches!(&self.workspaces[..], [workspace] if workspace.path.is_absolute())
+                    && self
                         .resume_workspace_app
                         .as_ref()
                         .is_none_or(|name| name.eq_ignore_ascii_case(app))
             };
             if !registered
-                || options.foreground == Some(false)
-                || options.idle == Some(false)
-                || options.judgement_approval.is_some()
-                || options.deepseek_approval.is_some()
+                || self.foreground == Some(false)
+                || self.idle == Some(false)
+                || self.judgement_approval.is_some()
+                || self.deepseek_approval.is_some()
             {
-                return None;
+                return false;
             }
         }
-        options.endpoint = endpoint?;
-        Some(options)
+        true
     }
 }
 

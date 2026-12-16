@@ -7,6 +7,7 @@ mod overview;
 mod overview_reads;
 mod review;
 mod settings;
+mod workspace_registrations;
 
 mod daily_summary;
 

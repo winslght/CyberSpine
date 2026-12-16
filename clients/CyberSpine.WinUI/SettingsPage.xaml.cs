@@ -10,6 +10,7 @@ public sealed partial class SettingsPage : UserControl
     private bool active;
     private string? startupError;
     private bool writing;
+    private bool workspaceBusy;
     private Task<SettingsSnapshot>? reading;
     private RecordingCommand? recordingAction;
     private StartupOperation? startupAction;
@@ -49,7 +50,7 @@ public sealed partial class SettingsPage : UserControl
         SetText(AutostartStatus, "正在读取");
         SetText(TrayWindowStatus, "正在读取");
         timer.Start();
-        await RefreshAsync();
+        await Task.WhenAll(RefreshAsync(), RefreshWorkspacesAsync());
     }
 
     internal void SetStartupError(string? error)
@@ -77,6 +78,57 @@ public sealed partial class SettingsPage : UserControl
         reading = null;
         if (active && !writing)
             Render(snapshot);
+    }
+
+    private async Task RefreshWorkspacesAsync()
+    {
+        if (workspaceBusy)
+            return;
+
+        workspaceBusy = true;
+        WorkspaceSaveButton.IsEnabled = false;
+        SetText(WorkspaceStatus, "正在读取登记…");
+        var result = await Task.Run(ResidentClient.ReadWorkspaceRegistrations);
+        workspaceBusy = false;
+        RenderWorkspaces(result);
+    }
+
+    private async void WorkspaceSaveClicked(object sender, RoutedEventArgs args)
+    {
+        if (!active || workspaceBusy)
+            return;
+
+        workspaceBusy = true;
+        WorkspaceSaveButton.IsEnabled = false;
+        SetText(WorkspaceStatus, "正在确认文件夹并保存…");
+        var entry = new WorkspaceRegistration(WorkspaceApp.Text.Trim(), WorkspacePath.Text);
+        var error = await Task.Run(() => ResidentClient.SaveWorkspaceRegistration(entry));
+        if (error is null)
+        {
+            var result = await Task.Run(ResidentClient.ReadWorkspaceRegistrations);
+            RenderWorkspaces(result, saved: true);
+        }
+        else
+        {
+            SetText(WorkspaceStatus, error);
+        }
+
+        workspaceBusy = false;
+        WorkspaceSaveButton.IsEnabled = active;
+    }
+
+    private void RenderWorkspaces(SettingsResult<WorkspaceRegistrations> result, bool saved = false)
+    {
+        var entries = result.Data?.Entries;
+        WorkspaceEntries.ItemsSource = entries?.Select(entry => $"{entry.App} · {entry.Path}").ToArray();
+        var message = result.Error ?? (entries switch
+        {
+            null => "找不到工作区登记文件。首次保存时会自动创建。",
+            { Length: 0 } => "还没有登记工作区。",
+            _ => $"已登记 {entries.Length} 个应用。",
+        });
+        SetText(WorkspaceStatus, saved ? "已保存。重启后台后会读取最新登记。" + message : message);
+        WorkspaceSaveButton.IsEnabled = active && !workspaceBusy;
     }
 
     private async void RecordingClicked(object sender, RoutedEventArgs args)

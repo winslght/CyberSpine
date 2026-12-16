@@ -6,7 +6,8 @@ mod approval_context;
 mod discovery;
 mod verifier;
 pub use discovery::{
-    PublishedUiToken, current_user_sid, publish_ui_token, read_ui_token, ui_publication_in_use,
+    PublishedUiToken, current_user_sid, desktop_data_path, publish_ui_token, read_ui_token,
+    ui_publication_in_use,
 };
 use std::{
     cell::Cell,

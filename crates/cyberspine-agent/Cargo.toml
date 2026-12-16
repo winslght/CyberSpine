@@ -20,6 +20,7 @@ cyberspine-resident = { path = "../cyberspine-resident" }
 cyberspine-scheduler = { path = "../cyberspine-scheduler" }
 cyberspine-sensing = { path = "../cyberspine-sensing" }
 cyberspine-store = { path = "../cyberspine-store" }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 

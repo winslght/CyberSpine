@@ -106,6 +106,7 @@ dependencies = [
  "cyberspine-store",
  "cyberspine-ui",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -342,6 +343,7 @@ dependencies = [
 name = "cyberspine-ui-bridge"
 version = "0.1.0"
 dependencies = [
+ "cyberspine-agent",
  "cyberspine-ipc",
  "cyberspine-tray",
  "cyberspine-ui",

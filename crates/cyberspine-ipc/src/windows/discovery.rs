@@ -396,6 +396,10 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
+pub fn desktop_data_path() -> io::Result<PathBuf> {
+    Ok(local_app_data()?.join("CyberSpine"))
+}
+
 fn local_app_data() -> io::Result<PathBuf> {
     let mut path = null_mut();
     // SAFETY: a known-folder GUID and a writable PWSTR slot. A null token

@@ -5,11 +5,13 @@ use crate::desktop_resident::{Options, WINDOWS_ENDPOINT_FLAG};
 #[cfg(any(windows, test))]
 use std::{
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[cfg(any(windows, test))]
 const APPROVALS_DB: &str = "approvals.db";
+#[cfg(any(windows, test))]
+use cyberspine_agent::resident::workspace_registrations::Registrations;
 #[cfg(any(windows, test))]
 pub(crate) const DAILY_COUNTS: &str = "daily-counts";
 
@@ -105,12 +107,14 @@ fn resident_args(
     argv.extend_from_slice(args);
     // Use the resident parser so an option spelling inside a value stays a value.
     // Let the resident report its usual usage and exit code for malformed input.
-    let Some(explicit) = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG) else {
+    let Some(explicit) = Options::parse_arguments(&argv[2..], WINDOWS_ENDPOINT_FLAG) else {
         return Ok(argv);
     };
+    let mut approvals = explicit.approvals.clone();
     let needs_counts = explicit.daily_counts_dir.is_none();
     if explicit.approvals.is_none() || needs_counts {
         let root = default_root(needs_counts)?;
+        approvals.get_or_insert_with(|| root.join(APPROVALS_DB));
         for (needed, flag, name) in [
             (explicit.approvals.is_none(), "--approvals", APPROVALS_DB),
             (needs_counts, "--daily-counts-dir", DAILY_COUNTS),
@@ -129,6 +133,36 @@ fn resident_args(
     }
     if explicit.idle.is_none() {
         argv.push("--sense-idle".into());
+    }
+    if !explicit.has_cli_workspace()
+        && let Some(root) = approvals.as_deref().and_then(Path::parent)
+    {
+        let root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        match Registrations::load(root) {
+            Ok(Some(saved)) => {
+                let original_len = argv.len();
+                for entry in saved.entries {
+                    argv.extend([
+                        "--resume-workspace-for".into(),
+                        entry.app.clone(),
+                        entry.app,
+                        entry.path,
+                    ]);
+                }
+                if argv.len() != original_len
+                    && Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).is_none()
+                {
+                    argv.truncate(original_len);
+                    eprintln!("已保存的工作区登记与本次启动选项冲突，这次启动未使用登记。");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("{}", error.message()),
+        }
     }
     Ok(argv)
 }
@@ -152,7 +186,7 @@ fn app_data_root() -> Result<PathBuf, &'static str> {
 
 #[cfg(windows)]
 fn app_data_path() -> io::Result<PathBuf> {
-    Ok(local_app_data()?.join("CyberSpine"))
+    cyberspine_ipc::windows::desktop_data_path()
 }
 
 #[cfg(windows)]
@@ -184,47 +218,6 @@ fn check_local_dir(path: &std::path::Path) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn local_app_data() -> io::Result<PathBuf> {
-    use std::{
-        ffi::OsString,
-        os::windows::ffi::OsStringExt,
-        path::{Component, Prefix},
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
-    };
-
-    // As in IPC discovery, use the current user's known folder and require a
-    // local absolute disk path.
-    let mut path = null_mut();
-    // SAFETY: the GUID and out pointer are valid, and a null token selects this user.
-    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut path) };
-    // SAFETY: a successful result is a NUL-terminated COM allocation. Copy it
-    // before freeing the pointer, which the API permits even on failure.
-    let base = unsafe {
-        let base = (status >= 0 && !path.is_null()).then(|| {
-            let mut len = 0;
-            while *path.add(len) != 0 {
-                len += 1;
-            }
-            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)))
-        });
-        CoTaskMemFree(path.cast());
-        base.ok_or(io::ErrorKind::NotFound)?
-    };
-    if !base.is_absolute()
-        || !base.components().next().is_some_and(|part| {
-            matches!(part, Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        })
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(base)
 }
 
 #[cfg(windows)]
@@ -368,6 +361,91 @@ mod tests {
 
     const SID: &str = "S-1-5-21-42";
     const PREFIX: [&str; 4] = ["--agent", "--serve", WINDOWS_ENDPOINT_FLAG, SID];
+
+    #[test]
+    fn saved_registrations_load_from_ledger_directory_through_resident_parser() {
+        use cyberspine_agent::resident::workspace_registrations::{FILE_NAME, Registration};
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "cyberspine-launcher-workspaces-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(root);
+        let root = &scratch.0;
+        let ledger = root.join("custom.db");
+        let path = root.to_str().unwrap();
+        let base = [
+            "--approvals",
+            ledger.to_str().unwrap(),
+            "--daily-counts-dir",
+            path,
+        ]
+        .map(str::to_owned);
+        Registrations::save(
+            root,
+            Registration {
+                app: "Editor.exe".into(),
+                path: path.into(),
+            },
+        )
+        .unwrap();
+
+        let launch = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+            resident_args(SID, &args, |_| panic!("must use paths from CLI")).unwrap()
+        };
+        for options in [
+            &[][..],
+            &[
+                "--suggest-workspace-on-unlock",
+                "--suggest-workspace-on-return",
+                "editor.exe",
+            ][..],
+        ] {
+            let argv = launch(options);
+            assert!(
+                Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG)
+                    .unwrap()
+                    .has_cli_workspace()
+            );
+            assert_eq!(
+                &argv[argv.len() - 4..],
+                &["--resume-workspace-for", "Editor.exe", "Editor.exe", path]
+            );
+        }
+
+        let explicit = launch(&["--resume-workspace-for", "Other.exe", "Other", path]);
+        assert!(Options::parse(&explicit[2..], WINDOWS_ENDPOINT_FLAG).is_some());
+        assert!(!explicit.iter().any(|arg| arg == "Editor.exe"));
+
+        let disabled = launch(&["--no-sense-idle"]);
+        assert!(
+            !Options::parse(&disabled[2..], WINDOWS_ENDPOINT_FLAG)
+                .unwrap()
+                .has_cli_workspace()
+        );
+
+        fs::write(root.join(FILE_NAME), b"{").unwrap();
+        let corrupt = launch(&[]);
+        assert!(
+            !Options::parse(&corrupt[2..], WINDOWS_ENDPOINT_FLAG)
+                .unwrap()
+                .has_cli_workspace()
+        );
+        assert_eq!(fs::read(root.join(FILE_NAME)).unwrap(), b"{");
+
+        fs::remove_file(root.join(FILE_NAME)).unwrap();
+        assert_eq!(launch(&[]), corrupt);
+    }
 
     #[test]
     fn workspace_return_is_opt_in_and_survives_launcher_defaults() {

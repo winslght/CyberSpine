@@ -14,6 +14,7 @@ pub use mind::Metered;
 pub use settings::{ConfirmationWitness, Consent, Settings, SettingsReview};
 pub mod synthetic;
 pub mod workspace;
+pub mod workspace_registrations;
 
 use super::{Agent, ContextSnapshot, Error, Fact, LocalMind, Step, Store, TopBrain};
 use cyberspine_cognition::wake_gate::situation::SituationDecision;

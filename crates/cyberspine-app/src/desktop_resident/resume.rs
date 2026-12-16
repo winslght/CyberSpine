@@ -154,15 +154,6 @@ fn propose(
     })
 }
 
-pub(super) fn valid_app(app: &str) -> bool {
-    app.len() <= 128
-        && app.len() > 4
-        && app.to_ascii_lowercase().ends_with(".exe")
-        && app == app.trim()
-        && !app.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*'])
-        && !app.chars().any(char::is_control)
-}
-
 #[cfg(windows)]
 pub(crate) fn run(args: &[String]) -> std::process::ExitCode {
     use WorkspaceResumeReply::*;

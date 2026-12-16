@@ -10,6 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
+cyberspine-agent = { path = "../cyberspine-agent" }
 cyberspine-ipc = { path = "../cyberspine-ipc" }
 cyberspine-tray = { path = "../cyberspine-tray", default-features = false }
 cyberspine-ui = { path = "../cyberspine-ui" }

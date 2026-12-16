@@ -50,5 +50,26 @@
                         Content="关闭自启" Visibility="Collapsed" />
             </StackPanel>
         </Border>
+        <Border Style="{StaticResource SettingsCard}">
+            <StackPanel Spacing="8">
+                <TextBlock Text="工作区登记" FontSize="17" FontWeight="SemiBold"
+                           AutomationProperties.HeadingLevel="Level2" />
+                <TextBlock Style="{StaticResource SettingsStatus}"
+                           Text="给应用登记一个工作文件夹。再次保存同一个应用会更新它的路径，重启后台后读取最新登记。" />
+                <TextBox x:Name="WorkspaceApp" Header="应用的 .exe 文件名" PlaceholderText="例如 Code.exe" />
+                <TextBox x:Name="WorkspacePath" Header="工作文件夹的完整路径" PlaceholderText="例如 C:\项目" />
+                <Button x:Name="WorkspaceSaveButton" Click="WorkspaceSaveClicked" IsEnabled="False"
+                        Content="保存登记" />
+                <TextBlock x:Name="WorkspaceStatus" Style="{StaticResource SettingsStatus}" Text="正在读取登记…" />
+                <ItemsControl x:Name="WorkspaceEntries" AutomationProperties.Name="已登记的工作区">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,6"
+                                       IsTextSelectionEnabled="True" />
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </Border>
     </StackPanel>
 </UserControl>
