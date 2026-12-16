@@ -10,8 +10,8 @@ use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
-    JudgementRound, MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason,
-    TrialReply, TrialTarget, valid_trial_path,
+    JUDGEMENT_HISTORY_LIMIT, JudgementRound, MAX_JUDGEMENT_ROUNDS, MAX_PENDING_REVIEW_ITEMS,
+    MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason, TrialReply, TrialTarget, valid_trial_path,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -467,7 +467,11 @@ impl WorkspaceReviews {
     }
 
     pub fn recent_judgements(&self) -> Result<Vec<JudgementRound>, Error> {
-        self.receipt_audit.recent_judgements()
+        self.receipt_audit.read_judgements(MAX_JUDGEMENT_ROUNDS)
+    }
+
+    pub fn judgement_history(&self) -> Result<Vec<JudgementRound>, Error> {
+        self.receipt_audit.read_judgements(JUDGEMENT_HISTORY_LIMIT)
     }
 
     pub fn new_judgement_id() -> Result<u128, Error> {

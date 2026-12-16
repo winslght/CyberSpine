@@ -26,6 +26,10 @@ impl ApprovalHandler for UnexpectedApproval {
     fn recent_receipts(&self) -> Option<Vec<ActionReceipt>> {
         panic!("unauthorized receipt read reached the resident");
     }
+
+    fn judgement_history(&self) -> Option<Vec<JudgementRound>> {
+        panic!("unauthorized judgement history read reached the resident");
+    }
 }
 
 #[test]
@@ -39,6 +43,9 @@ fn approval_is_ui_only_and_rejects_extra_payload() {
         (Role::Mcp, [1; 32], "approve_winui", Some(1), false),
         (Role::Ui, [1; 32], "approve_winui", Some(1), false),
         (Role::Mcp, [1; 32], RECEIPTS_METHOD, None, false),
+        (Role::Mcp, [1; 32], JUDGEMENT_HISTORY_METHOD, None, false),
+        (Role::Ui, [1; 32], JUDGEMENT_HISTORY_METHOD, None, false),
+        (Role::Ui, [2; 32], JUDGEMENT_HISTORY_METHOD, None, true),
     ] {
         let (server, client) = pair(role).unwrap();
         let server = server.with_approval_handler(Arc::new(UnexpectedApproval));

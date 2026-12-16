@@ -27,3 +27,26 @@ impl Judgement {
         }
     }
 }
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum History {
+    Available {
+        limit: usize,
+        rounds: Vec<Judgement>,
+    },
+    Unavailable,
+    Disconnected,
+}
+
+impl History {
+    pub(crate) fn available(rounds: Vec<JudgementRound>) -> Self {
+        Self::Available {
+            limit: cyberspine_ipc::JUDGEMENT_HISTORY_LIMIT,
+            rounds: rounds
+                .into_iter()
+                .map(|round| Judgement::from_round(round, 2))
+                .collect(),
+        }
+    }
+}

@@ -350,8 +350,30 @@
                         </StackPanel>
                         <StackPanel x:Name="JudgementPage" Spacing="8" Visibility="Collapsed">
                             <TextBlock x:Name="CurrentJudgement" TextWrapping="Wrap"/>
-                            <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
-                            <ItemsControl x:Name="Decisions" AutomationProperties.Name="最近判断">
+                            <TextBlock Text="近七天可查看的判断次数" Style="{StaticResource Section}"
+                                       AutomationProperties.HeadingLevel="Level2"/>
+                            <TextBlock x:Name="JudgementHistoryNotice" Text="正在读取判断记录…"
+                                       Style="{StaticResource Muted}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                            <ItemsControl x:Name="JudgementDays">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="local:JudgementDay">
+                                        <Button Tag="{Binding}" Click="JudgementDayClicked"
+                                                AutomationProperties.Name="{x:Bind Label}" Margin="0,0,0,4"
+                                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{x:Bind Label}"/>
+                                                <ProgressBar Value="{x:Bind Percent}" Height="5"
+                                                             AutomationProperties.AccessibilityView="Raw"/>
+                                            </StackPanel>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <Button x:Name="ClearJudgementDay" Content="查看全部判断" Visibility="Collapsed"
+                                    Click="ClearJudgementDayClicked"/>
+                            <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite"/>
+                            <ItemsControl x:Name="Decisions" AutomationProperties.Name="判断记录">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="local:JudgementCard">
                                         <Expander Margin="0,0,0,8" HorizontalAlignment="Stretch"

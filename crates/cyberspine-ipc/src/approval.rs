@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const RECEIPTS_METHOD: &str = "recent_action_receipts";
 pub(super) const JUDGEMENTS_METHOD: &str = "recent_judgements";
+pub(super) const JUDGEMENT_HISTORY_METHOD: &str = "judgement_history";
 pub(super) const MAX_APPROVAL_REPLY: usize = 1024;
 pub(super) const MAX_JUDGEMENT_REPLY: usize = 4096;
 
@@ -12,6 +13,8 @@ pub(super) const MAX_JUDGEMENT_REPLY: usize = 4096;
 pub(super) mod focus;
 mod judgement_text;
 pub const MAX_JUDGEMENT_ROUNDS: usize = 5;
+pub const JUDGEMENT_HISTORY_LIMIT: usize = 50;
+pub(super) const MAX_JUDGEMENT_HISTORY_REPLY: usize = 40 * 1024;
 pub const MAX_ACTION_RECEIPTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +196,10 @@ pub trait ApprovalHandler: Send + Sync {
     fn recent_judgements(&self) -> Option<Vec<JudgementRound>> {
         None
     }
+
+    fn judgement_history(&self) -> Option<Vec<JudgementRound>> {
+        None
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,11 +268,28 @@ impl<C: Connector> ReadClient<C> {
     }
 
     pub fn recent_judgements(&self) -> Option<Vec<JudgementRound>> {
+        self.read_judgements(JUDGEMENTS_METHOD, MAX_JUDGEMENT_REPLY, MAX_JUDGEMENT_ROUNDS)
+    }
+
+    pub fn judgement_history(&self) -> Option<Vec<JudgementRound>> {
+        self.read_judgements(
+            JUDGEMENT_HISTORY_METHOD,
+            MAX_JUDGEMENT_HISTORY_REPLY,
+            JUDGEMENT_HISTORY_LIMIT,
+        )
+    }
+
+    fn read_judgements(
+        &self,
+        method: &str,
+        reply_limit: usize,
+        round_limit: usize,
+    ) -> Option<Vec<JudgementRound>> {
         if self.role != Role::Ui {
             return None;
         }
-        match self.request_bounded(JUDGEMENTS_METHOD, MAX_JUDGEMENT_REPLY)? {
-            View::JudgementRounds(rounds) if rounds.len() <= MAX_JUDGEMENT_ROUNDS => Some(rounds),
+        match self.request_bounded(method, reply_limit)? {
+            View::JudgementRounds(rounds) if rounds.len() <= round_limit => Some(rounds),
             _ => None,
         }
     }

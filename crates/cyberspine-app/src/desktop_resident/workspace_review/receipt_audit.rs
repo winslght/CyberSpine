@@ -1,8 +1,8 @@
 //! Execution results in the existing approval database's audit chain.
 use cyberspine_agent::Error;
 use cyberspine_ipc::{
-    ActionReceipt, ApprovalFailure, DismissalActionKind, ExecutionFailure, JudgementRound,
-    MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
+    ActionReceipt, ApprovalFailure, DismissalActionKind, ExecutionFailure, JUDGEMENT_HISTORY_LIMIT,
+    JudgementRound, MAX_ACTION_RECEIPTS,
 };
 use cyberspine_policy::{ACTION_OPEN_WORKSPACE, hex_digest};
 use cyberspine_store::approvals::{Ledger, Record, Transition};
@@ -67,22 +67,22 @@ impl ReceiptAudit {
         .map_err(unavailable)?;
         tx.execute(
             "DELETE FROM judgement_rounds WHERE seq IN (
-                 SELECT seq FROM judgement_rounds ORDER BY seq DESC LIMIT -1 OFFSET 50
+                 SELECT seq FROM judgement_rounds ORDER BY seq DESC LIMIT -1 OFFSET ?1
              )",
-            [],
+            [JUDGEMENT_HISTORY_LIMIT as i64],
         )
         .map_err(unavailable)?;
         tx.commit().map_err(unavailable)
     }
 
-    pub(super) fn recent_judgements(&self) -> Result<Vec<JudgementRound>, Error> {
+    pub(super) fn read_judgements(&self, limit: usize) -> Result<Vec<JudgementRound>, Error> {
         let unavailable = |_| Error::Unavailable;
         let mut query = self
             .connection
             .prepare("SELECT round_json FROM judgement_rounds ORDER BY seq DESC LIMIT ?1")
             .map_err(unavailable)?;
         let rows = query
-            .query_map([MAX_JUDGEMENT_ROUNDS as i64], |row| row.get::<_, String>(0))
+            .query_map([limit as i64], |row| row.get::<_, String>(0))
             .map_err(unavailable)?;
         rows.map(|row| {
             serde_json::from_str(&row.map_err(unavailable)?).map_err(|_| Error::Unavailable)

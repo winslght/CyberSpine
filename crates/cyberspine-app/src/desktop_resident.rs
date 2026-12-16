@@ -628,6 +628,10 @@ where
         self.reviews.as_ref()?.lock().ok()?.recent_judgements().ok()
     }
 
+    fn judgement_history(&self) -> Option<Vec<JudgementRound>> {
+        self.reviews.as_ref()?.lock().ok()?.judgement_history().ok()
+    }
+
     fn recent_receipts(&self) -> Option<Vec<ActionReceipt>> {
         self.with_live_reviews(|reviews, _| Ok(reviews.recent_receipts()))
             .ok()?
@@ -3115,6 +3119,56 @@ mod tests {
             assert_ne!(new_cards[0].proposal_id, editor.proposal_id);
             assert_ne!(new_cards[1].proposal_id, notes.proposal_id);
             assert_eq!(feed(130_000), [new_cards[1].clone()]);
+        }
+
+        #[test]
+        fn judgement_history_reads_the_retained_window_without_widening_recent_judgements() {
+            use cyberspine_ipc::{
+                JUDGEMENT_HISTORY_LIMIT, JudgementObservations, JudgementOutcome, JudgementRound,
+                LocalVerdict, MAX_JUDGEMENT_ROUNDS,
+            };
+
+            let scratch = Scratch::new();
+            let desktop = Desktop::new(&scratch.0);
+            let path = scratch.0.join("judgement-history.db");
+            let mut reviews = WorkspaceReviews::open(&path, &[]).unwrap();
+            assert!(reviews.judgement_history().unwrap().is_empty());
+            let limit = JUDGEMENT_HISTORY_LIMIT as u128;
+            for id in 1..=limit + 2 {
+                reviews
+                    .write_judgement(&JudgementRound {
+                        id,
+                        at_ms: 1_797_436_800_000 + id as i64,
+                        local: LocalVerdict::Quiet,
+                        top_called: Some(false),
+                        outcome: JudgementOutcome::Quiet,
+                        observations: Some(JudgementObservations {
+                            app: Some(format!("Editor {id}")),
+                            wifi_connected: Some(false),
+                            on_battery: Some(true),
+                        }),
+                        block: None,
+                        decision_outcome: None,
+                    })
+                    .unwrap();
+            }
+            drop(reviews);
+            let reopened = Arc::new(Mutex::new(WorkspaceReviews::open(&path, &[]).unwrap()));
+            let history =
+                gate2_exchange_with(&desktop.host, &reopened, 0, |ui| ui.judgement_history())
+                    .unwrap();
+            assert_eq!(
+                history.iter().map(|round| round.id).collect::<Vec<_>>(),
+                (3..=limit + 2).rev().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                history.last().unwrap().observed_text(),
+                "前台：Editor 3，Wi-Fi 未连接，电池供电"
+            );
+            let recent =
+                gate2_exchange_with(&desktop.host, &reopened, 0, |ui| ui.recent_judgements())
+                    .unwrap();
+            assert_eq!(recent, history[..MAX_JUDGEMENT_ROUNDS]);
         }
 
         #[test]

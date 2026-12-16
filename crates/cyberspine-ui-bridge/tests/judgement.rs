@@ -76,3 +76,22 @@ fn judgement_projection_preserves_quiet_hours_and_accepts_older_rounds() {
     assert_eq!(projected["block"], "quiet_hours");
     assert!(projected["assessment"].as_str().unwrap().contains("免打扰"));
 }
+
+#[test]
+fn judgement_history_preserves_available_empty_and_missing_states() {
+    use cyberspine_ipc::JUDGEMENT_HISTORY_LIMIT;
+    use judgement::History;
+
+    assert_eq!(
+        serde_json::to_value(History::available(vec![])).unwrap(),
+        json!({"status": "available", "limit": JUDGEMENT_HISTORY_LIMIT, "rounds": []})
+    );
+    assert_eq!(
+        serde_json::to_value(History::Unavailable).unwrap(),
+        json!({"status": "unavailable"})
+    );
+    assert_eq!(
+        serde_json::to_value(History::Disconnected).unwrap(),
+        json!({"status": "disconnected"})
+    );
+}

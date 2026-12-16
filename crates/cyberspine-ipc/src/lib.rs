@@ -22,12 +22,13 @@ mod approval;
 pub mod plugins;
 pub use approval::{
     ActionReceipt, ApprovalCheck, ApprovalClient, ApprovalFailure, ApprovalHandler,
-    ExecutionFailure, JudgementBlock, JudgementObservations, JudgementOutcome, JudgementRound,
-    JudgementSummary, LocalVerdict, MAX_ACTION_RECEIPTS, MAX_JUDGEMENT_ROUNDS,
+    ExecutionFailure, JUDGEMENT_HISTORY_LIMIT, JudgementBlock, JudgementObservations,
+    JudgementOutcome, JudgementRound, JudgementSummary, LocalVerdict, MAX_ACTION_RECEIPTS,
+    MAX_JUDGEMENT_ROUNDS,
 };
 use approval::{
-    ApprovalFrame, ApprovalMethod, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY, MAX_JUDGEMENT_REPLY,
-    RECEIPTS_METHOD,
+    ApprovalFrame, ApprovalMethod, JUDGEMENT_HISTORY_METHOD, JUDGEMENTS_METHOD, MAX_APPROVAL_REPLY,
+    MAX_JUDGEMENT_HISTORY_REPLY, MAX_JUDGEMENT_REPLY, RECEIPTS_METHOD,
 };
 mod workspace_resume;
 pub use workspace_resume::{WorkspaceResumeHandler, WorkspaceResumeReply};
@@ -520,6 +521,7 @@ enum Method {
     WorkspaceResume,
     RecentActionReceipts,
     RecentJudgements,
+    JudgementHistory,
 }
 
 #[derive(Clone, Copy)]
@@ -811,6 +813,7 @@ impl<L: Listener> ReadServer<L> {
             }
             (Role::Ui, workspace_resume::METHOD) if plain => Ok(Method::WorkspaceResume),
             (Role::Ui, JUDGEMENTS_METHOD) if plain => Ok(Method::RecentJudgements),
+            (Role::Ui, JUDGEMENT_HISTORY_METHOD) if plain => Ok(Method::JudgementHistory),
             (Role::Ui, RECEIPTS_METHOD) if plain => Ok(Method::RecentActionReceipts),
             (Role::Ui, today::ACTIVITY_METHOD) if plain => Ok(Method::TodayActivity),
             (Role::Ui, today::summary::METHOD) if plain => Ok(Method::DailyActivitySummary),
@@ -924,6 +927,7 @@ impl<L: Listener> ReadServer<L> {
             Method::Approve(..) | Method::RecentActionReceipts => MAX_APPROVAL_REPLY,
             Method::WorkspaceResume => workspace_resume::MAX_REPLY,
             Method::RecentJudgements => MAX_JUDGEMENT_REPLY,
+            Method::JudgementHistory => MAX_JUDGEMENT_HISTORY_REPLY,
             Method::DailyFocus => MAX_DAILY_FOCUS_RESPONSE,
             Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
             Method::DailyActivitySummary => today::summary::MAX_REPLY,
@@ -1142,6 +1146,12 @@ impl<L: Listener> ReadServer<L> {
                 .as_ref()
                 .and_then(|handler| handler.recent_judgements())
                 .filter(|rounds| rounds.len() <= MAX_JUDGEMENT_ROUNDS)
+                .map(View::JudgementRounds),
+            (Method::JudgementHistory, _) => self
+                .approval
+                .as_ref()
+                .and_then(|handler| handler.judgement_history())
+                .filter(|rounds| rounds.len() <= JUDGEMENT_HISTORY_LIMIT)
                 .map(View::JudgementRounds),
             (Method::RecentActionReceipts, _) => self
                 .approval

@@ -36,8 +36,6 @@ public sealed partial class MainWindow : Window
     private long lastRenderedDialogueRead;
     private int previewRevision;
     private string? localDialogueError;
-    private DecisionRow[] decisionRows = [];
-    private JudgementCard[] judgementCards = [];
     private DialogueMessageRow[] dialogueRows = [];
 
     public MainWindow()
@@ -231,6 +229,7 @@ public sealed partial class MainWindow : Window
         RenderOverviewCards(data, snapshotDay);
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
+        _ = RefreshJudgementHistoryAsync();
         RenderReviews(data?.Reviews, data?.Receipts);
         UpdateDialogueControls();
     }
@@ -582,35 +581,6 @@ public sealed partial class MainWindow : Window
     private void DialogueInputTextChanged(object sender, TextChangedEventArgs args) =>
         UpdateDialogueControls();
 
-    private void RenderJudgements(Judgement[]? judgements, Rule[] rules)
-    {
-        var cards = (judgements ?? []).Select(item => new JudgementCard(
-                new DecisionRow(item.AtMs, "应用切换判断", item.Observed, item.Assessment, item.Suggestion), item))
-            .Concat(rules.Select(item => new JudgementCard(
-                new DecisionRow(item.AtMs, "本机规则", "", PlainJudgement(item.Assessment), null), null)))
-            .OrderByDescending(item => item.Row.AtMs).ToArray();
-        var expanded = judgementCards.Where(card => card.IsExpanded).ToArray();
-        foreach (var card in cards)
-            card.IsExpanded = expanded.Any(card.SameJudgement);
-
-        if (!judgementCards.SequenceEqual(cards))
-        {
-            judgementCards = cards;
-            Decisions.ItemsSource = cards;
-        }
-
-        var rows = cards.Select(card => card.Row).ToArray();
-        if (!decisionRows.SequenceEqual(rows))
-        {
-            decisionRows = rows;
-            RenderLatestOverviewJudgement(rows.FirstOrDefault());
-        }
-        JudgementNotice.Text = judgements is null ? "暂时读不到应用切换的判断记录。" :
-            rows.Length == 0 ? "还没有判断记录——等你切换应用、CyberSpine 做过判断后，这里会列出依据" :
-            "最近的判断 · 北京时间";
-        UpdateLatestOverviewJudgementNotice(rows.Length, judgements is not null);
-    }
-
     private async void OpenJudgementReviewClicked(object sender, RoutedEventArgs args)
     {
         Navigation.SelectedItem = ReviewNavItem;
@@ -693,6 +663,8 @@ public sealed partial class MainWindow : Window
             await RefreshDialogueAsync();
         if (item.Tag is "history" && HistoryPage.Visibility == Visibility.Visible)
             await ReadTodayAsync();
+        if (item.Tag is "judgements")
+            await RefreshJudgementHistoryAsync();
     }
 
     internal static string Time(long milliseconds, bool includeDate = false)

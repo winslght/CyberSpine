@@ -232,6 +232,27 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
     snapshot
 }
 
+/// Reads the retained application-switch judgements. Return codes match cyberspine_read_v1.
+///
+/// # Safety
+/// Supply a writable, exclusive output buffer of at least capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_judgement_history_v1(output: *mut u8, capacity: u32) -> i32 {
+    unsafe {
+        write_json(output, capacity, |image| {
+            let Some(client) = ui_client(image) else {
+                return judgement::History::Disconnected;
+            };
+            let client = client.with_frame_timeout(Duration::from_secs(1));
+            match client.judgement_history() {
+                Some(rounds) => judgement::History::available(rounds),
+                None if client.probe() => judgement::History::Unavailable,
+                None => judgement::History::Disconnected,
+            }
+        })
+    }
+}
+
 /// Writes one versioned UTF-8 JSON document to a caller-owned buffer.
 /// Positive return values are the exact byte count, without a NUL terminator.
 /// -1: invalid argument or insufficient space; -2: local configuration unavailable;
