@@ -63,7 +63,7 @@ impl StatusWindow {
     pub(crate) fn executable(self) -> &'static str {
         match self {
             Self::Gpui => "cyberspine-ui-preview.exe",
-            Self::WinUi => "CyberSpine.WinUI.exe",
+            Self::WinUi => "CyberSpine.exe",
         }
     }
 
@@ -130,7 +130,7 @@ mod tests {
             .join("cyberspine-tray.exe");
         for (window, executable) in [
             (StatusWindow::default(), "cyberspine-ui-preview.exe"),
-            (StatusWindow::WinUi, "CyberSpine.WinUI.exe"),
+            (StatusWindow::WinUi, "CyberSpine.exe"),
         ] {
             let image = window.sibling_of(&tray);
             let command = launch_command(&image);

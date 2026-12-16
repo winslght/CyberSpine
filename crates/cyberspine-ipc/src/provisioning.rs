@@ -41,7 +41,7 @@ pub(super) fn winui_review_image(
     override_image: Option<PathBuf>,
     resident_image: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Option<PathBuf> {
-    const WINUI_EXE: &str = "CyberSpine.WinUI.exe";
+    const WINUI_EXE: &str = "CyberSpine.exe";
     let image = match override_image {
         Some(image) => image,
         None => resident_image().ok()?.with_file_name(WINUI_EXE),
@@ -94,12 +94,13 @@ mod tests {
         let root = std::env::current_dir().unwrap();
         let expected =
             winui_review_image(None, || Ok(root.join("CyberSpineResident.exe"))).unwrap();
-        assert_eq!(expected, root.join("CyberSpine.WinUI.exe"));
+        assert_eq!(expected, root.join("CyberSpine.exe"));
         assert!(check_server_image(&expected, Ok(expected.clone())).is_ok());
         for image in [
-            root.join("cyberspine.winui.exe"),
-            root.join("./CyberSpine.WinUI.exe"),
-            root.join("other/CyberSpine.WinUI.exe"),
+            root.join("cyberspine.exe"),
+            root.join("CyberSpine.WinUI.exe"),
+            root.join("./CyberSpine.exe"),
+            root.join("other/CyberSpine.exe"),
         ] {
             assert!(check_server_image(&expected, Ok(image)).is_err());
         }
@@ -109,7 +110,7 @@ mod tests {
     #[test]
     fn winui_override_is_authoritative_even_when_invalid() {
         let root = std::env::current_dir().unwrap();
-        let trusted = root.join("dev/CyberSpine.WinUI.exe");
+        let trusted = root.join("dev/CyberSpine.exe");
         let unused = || panic!("an explicit override must not try the bundled image");
         assert_eq!(
             winui_review_image(Some(trusted.clone()), unused),
@@ -117,9 +118,10 @@ mod tests {
         );
         for invalid in [
             PathBuf::new(),
-            PathBuf::from("CyberSpine.WinUI.exe"),
+            PathBuf::from("CyberSpine.exe"),
             root.join("dev/other.exe"),
-            root.join("dev/cyberspine.winui.exe"),
+            root.join("dev/cyberspine.exe"),
+            root.join("dev/CyberSpine.WinUI.exe"),
         ] {
             assert!(winui_review_image(Some(invalid), unused).is_none());
         }

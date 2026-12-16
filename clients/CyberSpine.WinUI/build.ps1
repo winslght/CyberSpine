@@ -36,19 +36,30 @@ try {
     $residentHash = (Get-FileHash -LiteralPath $resident -Algorithm SHA256).Hash
     $trayHash = (Get-FileHash -LiteralPath $tray -Algorithm SHA256).Hash
 
+    # Clear the pre-R1 resident before MSBuild writes the apphost at the same path
+    # on case-insensitive filesystems.
+    if (Test-Path -LiteralPath $output -PathType Container) {
+        Get-ChildItem -LiteralPath $output -File -Filter 'cyberspine.exe' |
+            Where-Object { $_.Name -ceq 'cyberspine.exe' } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    }
+
     & $DotNet build $project -c Release -p:Platform=x64 -p:RestoreLockedMode=true "-p:ResidentSha256=$residentHash" "-p:TraySha256=$trayHash" --artifacts-path $dotnetArtifacts -o $output
     if ($LASTEXITCODE) { throw 'WinUI build failed.' }
 
     $bridgeDll = Join-Path $rustOutput 'cyberspine_ui_bridge.dll'
     Copy-Item -LiteralPath $bridgeDll, $resident, $tray -Destination $output
-    # Remove the previous resident artifact from reused WinUI3 output directories.
-    Get-ChildItem -LiteralPath $output -File -Filter 'cyberspine.exe' |
-        Where-Object { $_.Name -ceq 'cyberspine.exe' } |
+    $legacyWinUi = @(
+        'CyberSpine.WinUI.exe', 'CyberSpine.WinUI.dll', 'CyberSpine.WinUI.deps.json',
+        'CyberSpine.WinUI.runtimeconfig.json', 'CyberSpine.WinUI.pdb'
+    )
+    Get-ChildItem -LiteralPath $output -File |
+        Where-Object { $legacyWinUi -ccontains $_.Name } |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName }
     if ($null -ne $configuredResident) {
         Set-Content -LiteralPath (Join-Path $output 'resident-image.txt') -Value $configuredResident.FullName -Encoding utf8NoBOM
     }
-    $exe = Join-Path $output 'CyberSpine.WinUI.exe'
+    $exe = Join-Path $output 'CyberSpine.exe'
     Write-Output $exe
     if ($Launch) { Start-Process -FilePath $exe }
 } finally {

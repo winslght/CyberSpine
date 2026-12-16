@@ -329,10 +329,10 @@ mod tests {
     #[test]
     fn packaged_resident_uses_the_windows_executable_directory() {
         assert_eq!(
-            sibling_resident(PathBuf::from(r"C:\Test App\CyberSpine.WinUI.exe")).unwrap(),
+            sibling_resident(PathBuf::from(r"C:\Test App\CyberSpine.exe")).unwrap(),
             PathBuf::from(r"C:\Test App\CyberSpineResident.exe")
         );
-        assert!(sibling_resident(PathBuf::from(r"\\host\share\CyberSpine.WinUI.exe")).is_err());
+        assert!(sibling_resident(PathBuf::from(r"\\host\share\CyberSpine.exe")).is_err());
     }
 
     #[test]

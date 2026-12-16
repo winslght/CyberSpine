@@ -17,7 +17,9 @@ WinUI 3 客户端从 Rust 后台读取活动、判断和工作区建议。双击
 ./clients/CyberSpine.WinUI/build.ps1
 ```
 
-在仓库同级的 `Builds/WinUI3` 双击 `CyberSpine.WinUI.exe`，也可以在构建时传 `-Launch`。保留同目录的 `CyberSpineResident.exe`、`cyberspine-tray.exe`、DLL、PRI 和 XBF。自带 SDK 时可用 `-DotNet` 指定完整路径。构建中间文件放在 `Builds/Cache`。
+在仓库同级的 `Builds/WinUI3` 双击 `CyberSpine.exe`，也可以在构建时传 `-Launch`。保留同目录的 `CyberSpineResident.exe`、`cyberspine-tray.exe`、DLL、PRI 和 XBF。自带 SDK 时可用 `-DotNet` 指定完整路径。构建中间文件放在 `Builds/Cache`。
+
+前端程序集和 .NET 描述文件分别为 `CyberSpine.dll`、`CyberSpine.deps.json` 和 `CyberSpine.runtimeconfig.json`。重用输出目录时，脚本会清理旧前端的同名配套文件和旧入口。
 
 双击冷启动的托盘会打开 WinUI。关闭 WinUI 窗口只退出窗口。需要停止托盘管理的后台时，右键任务栏通知区的 CyberSpine 图标，选「退出托盘」。图标可能在隐藏图标菜单里。后台退出后，当前窗口会显示断开连接。需要重新运行时，关闭窗口再双击。
 
@@ -42,13 +44,13 @@ $resident = (Resolve-Path -LiteralPath '..\Builds\Cache\Cargo\x86_64-pc-windows-
 
 ## 手动试用工作区批准
 
-从同一构建的输出目录双击 `CyberSpine.WinUI.exe`，后台默认信任其自身同目录下的
-`CyberSpine.WinUI.exe` 映像路径，无需设置环境变量。试用需要恰好一个已登记且可用的
+从同一构建的输出目录双击 `CyberSpine.exe`，后台默认信任其自身同目录下的
+`CyberSpine.exe` 映像路径，无需设置环境变量。试用需要恰好一个已登记且可用的
 工作区。在「待确认」发起试用后，托盘菜单也会显示这条待确认。请从可信的安装目录
 运行配套程序，并限制其他用户对该目录的写入。
 
 如果开发时从其他目录手动启动后台，可在**启动后台**的 PowerShell 中用
-`CYBERSPINE_WINUI_REVIEW_IMAGE` 指定本次构建的 `CyberSpine.WinUI.exe` 完整路径，
+`CYBERSPINE_WINUI_REVIEW_IMAGE` 指定本次构建的 `CyberSpine.exe` 完整路径，
 再以 `-ResidentImage` 连接该后台。
 
 在本机解锁的桌面打开 WinUI「待确认」，切到窗口前台后点「批准打开」。后台会在
@@ -67,7 +69,7 @@ Rust 桥接 DLL 复用现有的 UI 令牌发现、管道角色、认证和用户
 
 用同一版本的后台依次运行 WinUI 和 GPUI。记录 Windows 版本、缩放、主题和电源模式。
 
-1. 切换应用并锁屏、解锁。核对当前前台、今日用时、近期时段，以及空白和未知状态。
+1. 退出托盘后从资源管理器双击 `CyberSpine.exe`。确认没有控制台黑框、窗口出现、托盘和 `CyberSpineResident.exe` 自动启动，窗口自动连上后台。切换应用并锁屏、解锁，核对当前前台、今日用时、近期时段，以及空白和未知状态。
 2. 用「退出托盘」停止双击拉起的后台，确认 WinUI 清除旧数据。关窗再双击，确认重新开始连接。旧命令行路径另验一次。
 3. 记录从启动到首屏的时间、滚动和切换页面时的响应、前端内存和后台空闲资源用量。
    检查混合 DPI、浅色和深色模式、键盘及屏幕阅读器。
