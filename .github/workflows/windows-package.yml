@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: windows-package-${{ github.ref }}
@@ -64,15 +65,32 @@ jobs:
           }
           $verifyDir = Join-Path $env:RUNNER_TEMP 'cyberspine-verify'
           Expand-Archive -LiteralPath $zip -DestinationPath $verifyDir
-          ./tools/Package-CyberSpine.ps1 -VerifyDirectory $verifyDir
           $name = [IO.Path]::GetFileNameWithoutExtension($zip)
-          "zip=$zip" >> $env:GITHUB_OUTPUT
           "name=$name" >> $env:GITHUB_OUTPUT
           "verify=$($verifyDir.Replace('\', '/'))" >> $env:GITHUB_OUTPUT
-          "Package: $name (commit ${{ github.sha }})" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
         with:
           name: ${{ steps.package.outputs.name }}
           path: ${{ steps.package.outputs.verify }}/**
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 14
+      - name: Verify downloadable ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+        run: |
+          if ($env:ARTIFACT_ID -notmatch '^[0-9]+$') {
+            throw 'Upload did not return an artifact ID.'
+          }
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARTIFACT_ID/zip"
+          $download = Join-Path $env:RUNNER_TEMP 'cyberspine-download.zip'
+          Invoke-WebRequest -Uri $url -OutFile $download -Headers @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+          }
+          ./tools/Package-CyberSpine.ps1 -VerifyZip $download
+          "Package: $env:PACKAGE_NAME (commit $env:GITHUB_SHA)" >> $env:GITHUB_STEP_SUMMARY
