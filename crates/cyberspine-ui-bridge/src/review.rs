@@ -1,12 +1,42 @@
 //! Translate resident-owned decisions and receipts for the WinUI page.
-use crate::{ui_client, write_json};
+use crate::{resident_image, ui_client, write_json};
 use cyberspine_ipc::{
-    ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalReply, DismissalRequest,
-    ExecutionFailure,
+    ActionReceipt, ApprovalFailure, ControlState, DismissalActionKind, DismissalReply,
+    DismissalRequest, ExecutionFailure, TrialReply,
 };
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Asks the resident to create one trial confirmation, with no workspace selector.
+/// 1: started; -1: no UI client; -2: invalid resident configuration; -3: caught panic;
+/// -4: workspace unavailable; -5: busy; -6: paused or pausing; -7: resident declined as
+/// unavailable; -8: no valid trial reply (the outcome could not be confirmed).
+#[unsafe(no_mangle)]
+pub extern "C" fn cyberspine_start_confirmation_trial_v1() -> i32 {
+    std::panic::catch_unwind(|| {
+        let Ok(image) = resident_image() else {
+            return -2;
+        };
+        let Some(client) = ui_client(image) else {
+            return -1;
+        };
+        let client = client.with_frame_timeout(Duration::from_secs(1));
+        match client.start_confirmation_trial() {
+            Some(TrialReply::Started) => 1,
+            Some(TrialReply::WorkspaceUnavailable) => -4,
+            Some(TrialReply::Busy) => -5,
+            Some(TrialReply::Unavailable) => {
+                match client.control_status().map(|status| status.state) {
+                    Some(ControlState::Paused | ControlState::Pausing) => -6,
+                    _ => -7,
+                }
+            }
+            None => -8,
+        }
+    })
+    .unwrap_or(-3)
+}
 
 #[derive(Serialize)]
 pub(crate) struct Receipt {

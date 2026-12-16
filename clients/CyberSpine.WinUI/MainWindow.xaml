@@ -256,6 +256,10 @@
                             <ItemsControl x:Name="Decisions" ItemTemplate="{StaticResource DecisionRow}" AutomationProperties.Name="最近判断依据"/>
                         </StackPanel>
                         <StackPanel x:Name="ReviewPage" Spacing="12" Visibility="Collapsed">
+                            <Button x:Name="StartTrialButton" Content="试一次打开文件夹"
+                                    Click="StartTrialClicked" IsEnabled="False"/>
+                            <TextBlock x:Name="TrialStatus" Style="{StaticResource Muted}" TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite" Visibility="Collapsed"/>
                             <TextBlock x:Name="ReviewNotice" Text="正在读取待确认建议" Style="{StaticResource Muted}"/>
                             <InfoBar x:Name="ReviewFeedback" IsClosable="True"/>
                             <Border x:Name="ReviewCard" Style="{StaticResource Card}" Visibility="Collapsed">

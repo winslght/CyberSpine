@@ -108,6 +108,8 @@ public sealed partial class MainWindow : Window
     private async void IgnoreClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Ignore);
     private async void RejectClicked(object sender, RoutedEventArgs args) => await SubmitAsync(ReviewDecision.Reject);
 
+    private async void StartTrialClicked(object sender, RoutedEventArgs args) => await RefreshAsync(startTrial: true);
+
     private Task SubmitAsync(ReviewDecision decision)
     {
         if (pendingReview is not { } review ||
@@ -122,7 +124,8 @@ public sealed partial class MainWindow : Window
         return RefreshAsync(review, decision);
     }
 
-    private async Task RefreshAsync(PendingReview? review = null, ReviewDecision decision = default)
+    private async Task RefreshAsync(PendingReview? review = null, ReviewDecision decision = default,
+        bool startTrial = false)
     {
         if (startingResident || refreshing || closing.IsCancellationRequested)
             return;
@@ -130,11 +133,20 @@ public sealed partial class MainWindow : Window
         // One worker at a time. A closed window discards its last response.
         timer.Stop();
         refreshing = true;
-        RefreshButton.IsEnabled = false;
+        RefreshButton.IsEnabled = StartTrialButton.IsEnabled = false;
         SetReviewButtons(false);
         try
         {
-            if (review is not null)
+            if (startTrial)
+            {
+                TrialStatus.Visibility = Visibility.Visible;
+                TrialStatus.Text = "正在请求试用卡片…";
+                var message = await Task.Run(ResidentClient.StartConfirmationTrial);
+                if (closing.IsCancellationRequested)
+                    return;
+                TrialStatus.Text = message;
+            }
+            else if (review is not null)
             {
                 ShowReviewFeedback("正在提交决定…");
                 var window = decision == ReviewDecision.Approve
@@ -168,7 +180,7 @@ public sealed partial class MainWindow : Window
             refreshing = false;
             if (!closing.IsCancellationRequested)
             {
-                RefreshButton.IsEnabled = true;
+                RefreshButton.IsEnabled = StartTrialButton.IsEnabled = true;
                 SetReviewButtons(true);
                 timer.Interval = TimeSpan.FromSeconds(failures switch { 0 => 5, 1 => 8, 2 => 16, _ => 30 });
                 timer.Start();
