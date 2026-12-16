@@ -75,6 +75,8 @@ pub struct Details {
     pub upgrade_process: Option<PluginProcess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

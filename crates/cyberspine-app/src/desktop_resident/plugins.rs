@@ -74,6 +74,29 @@ impl Selection {
         }
     }
 
+    pub(super) fn for_collection(host: &super::plugin_host::PluginHost, unix_ms: i64) -> Self {
+        let requested = Self::for_host(host, unix_ms);
+        if PluginState::enabled(requested.foreground)
+            && PluginState::enabled(requested.window)
+            && host.foreground_ready()
+        {
+            requested
+        } else {
+            requested.without_collection()
+        }
+    }
+
+    pub(super) fn without_collection(self) -> Self {
+        let stop = |state| match state {
+            Some(PluginState::InstalledEnabled) => Some(PluginState::InstalledDisabled),
+            other => other,
+        };
+        Self {
+            foreground: stop(self.foreground),
+            window: stop(self.window),
+        }
+    }
+
     pub(super) fn desktop_poll(self, idle: bool) -> PollSelection {
         PollSelection {
             foreground: PluginState::enabled(self.foreground),

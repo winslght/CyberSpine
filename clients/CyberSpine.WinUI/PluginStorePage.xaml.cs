@@ -193,10 +193,14 @@ public sealed partial class PluginStorePage : UserControl
             : plugin.Description;
         if (!string.IsNullOrWhiteSpace(description))
             preview.Children.Add(new TextBlock { Text = description, Style = (Style)Resources["PluginSecondary"] });
-        var detailsLabel = plugin.State switch
+        var installation = InstallationText(plugin);
+        preview.Children.Add(new TextBlock { Text = installation, Style = (Style)Resources["PluginSecondary"] });
+        var options = PackageOptions(plugin, current);
+        var detailsLabel = (options.Install, options.Upgrade) switch
         {
-            "not_installed" when current.CanManage => "查看详情和安装选项",
-            "upgrade_available" => "查看详情 · 有新版",
+            (true, _) => "查看详情和安装选项",
+            (_, true) => "查看详情 · 有新版",
+            _ when plugin.Details?.PackageError is not null => "查看详情 · 本地插件包有问题",
             _ => "查看详情",
         };
         preview.Children.Add(new TextBlock
@@ -210,15 +214,15 @@ public sealed partial class PluginStorePage : UserControl
             Style = (Style)Resources["PluginDetailsButton"],
             Flyout = CreateDetails(plugin, current),
         };
-        AutomationProperties.SetName(details, $"{name}，{detailsLabel}");
+        AutomationProperties.SetName(details, $"{name}，{installation}，{detailsLabel}");
         AutomationProperties.SetHelpText(details, description);
 
         var footer = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        if (isOn is bool enabled)
+        if (isOn is bool enabled && current.CanManage)
         {
             footer.Children.Add(CreateSwitch(plugin, enabled));
         }
-        else
+        else if (state != "未安装")
         {
             var status = new TextBlock { Text = state, Style = (Style)Resources["PluginSecondary"] };
             AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
@@ -231,9 +235,12 @@ public sealed partial class PluginStorePage : UserControl
         content.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         content.RowDefinitions.Add(new() { Height = GridLength.Auto });
         content.Children.Add(details);
-        var footerBorder = new Border { Child = footer, Style = (Style)Resources["PluginFooter"] };
-        Grid.SetRow(footerBorder, 1);
-        content.Children.Add(footerBorder);
+        if (footer.Children.Count > 0)
+        {
+            var footerBorder = new Border { Child = footer, Style = (Style)Resources["PluginFooter"] };
+            Grid.SetRow(footerBorder, 1);
+            content.Children.Add(footerBorder);
+        }
         return new Border { Child = content, Style = (Style)Resources["PluginCard"] };
     }
 
@@ -268,6 +275,32 @@ public sealed partial class PluginStorePage : UserControl
             "upgrade_available" when current.Enabled is not null => ("已关闭", false, false),
             _ => ("状态未知", null, false),
         };
+    }
+
+    private static string InstallationText(PluginCard plugin)
+    {
+        var hasVersion = !string.IsNullOrWhiteSpace(plugin.Version);
+        if (IsInstalled(plugin))
+            return hasVersion ? $"已安装 · 版本 {plugin.Version}" : "已安装 · 版本未知";
+        if (plugin.State == "not_installed")
+            return hasVersion && plugin.Details?.PackageError is null
+                ? $"未安装 · 可安装版本 {plugin.Version}"
+                : "未安装";
+        return "安装状态未知";
+    }
+
+    private static (bool Install, bool Upgrade, bool Uninstall, string? Notice) PackageOptions(
+        PluginCard plugin, PluginInventory current)
+    {
+        if (!current.CanManage)
+            return (false, false, false, current.Notice);
+        if (current.ConfirmingSwitches)
+            return (false, false, false, "后台正在确认开关状态，确认后才能安装、升级或卸载。");
+        var installed = IsInstalled(plugin);
+        var packageError = plugin.Details?.PackageError;
+        return (packageError is null && plugin.State == "not_installed",
+            packageError is null && plugin.State == "upgrade_available", installed,
+            packageError ?? (installed && plugin.State != "upgrade_available" ? "本地没有更新的版本。" : null));
     }
 
     private ToggleSwitch CreateSwitch(PluginCard plugin, bool enabled)
@@ -334,17 +367,19 @@ public sealed partial class PluginStorePage : UserControl
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             },
         };
-        if (current.CanManage && !current.ConfirmingSwitches)
+        var options = PackageOptions(plugin, current);
+        if (options.Notice is { } packageNotice)
+            body.Children.Insert(1, new TextBlock { Text = packageNotice, TextWrapping = TextWrapping.Wrap });
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (options.Install)
+            actions.Children.Add(CreateAction(plugin, "install", "安装", flyout));
+        if (options.Upgrade)
+            actions.Children.Add(CreateAction(plugin, "upgrade", "升级", flyout));
+        if (options.Uninstall)
+            actions.Children.Add(CreateAction(plugin, "uninstall", "卸载", flyout));
+        if (actions.Children.Count > 0)
         {
-            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            if (plugin.State == "not_installed")
-                actions.Children.Add(CreateAction(plugin, "install", "安装", flyout));
-            if (plugin.State == "upgrade_available")
-                actions.Children.Add(CreateAction(plugin, "upgrade", "升级", flyout));
-            if (IsInstalled(plugin))
-                actions.Children.Add(CreateAction(plugin, "uninstall", "卸载", flyout));
-            if (actions.Children.Count > 0)
-                body.Children.Add(actions);
+            body.Children.Add(actions);
         }
 
         return flyout;

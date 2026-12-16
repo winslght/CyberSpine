@@ -27,7 +27,7 @@ internal sealed record PluginCard(PerceptionPlugin Plugin, PluginDetails? Detail
 }
 
 internal sealed record PluginDetails(PluginProcess? Process = null, PluginProcess? UpgradeProcess = null,
-    string? Notice = null);
+    string? Notice = null, string? PackageError = null);
 internal sealed record PluginProcess(string Entry, PluginPermissions Permissions);
 internal sealed record PluginPermissions(bool ForegroundApp, bool WindowTitle, bool Network);
 
@@ -136,9 +136,12 @@ internal static partial class ResidentClient
         {
             enabled ??= members.Where(item => item.State == "installed_enabled").Select(item => item.Id).ToArray();
             var state = members.All(item => item.State == "not_installed") ? "not_installed" : "installed_disabled";
+            var version = members.FirstOrDefault(item => item.Id == PluginCard.Foreground &&
+                (state == "not_installed" || item.State != "not_installed"))?.Version
+                ?? members.FirstOrDefault(item => state == "not_installed" || item.State != "not_installed")?.Version;
             otherCards = otherCards.Append(new PluginCard(new PerceptionPlugin(
                 PluginCard.AppWindow, PluginCard.AppWindowName, "记录正在使用的应用，读取当前窗口的摘要。",
-                "apps", "", "perception", state)));
+                "apps", version ?? "", "perception", state)));
         }
 
         return new(otherCards.ToArray(), enabled, notice ?? PluginsReadOnly);

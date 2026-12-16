@@ -331,6 +331,21 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
             .enabled
             .is_empty()
     );
+    host.change(Command {
+        id: FOREGROUND.into(),
+        operation: Enable,
+    })
+    .unwrap();
+    // A legacy one-member enable cannot start the process or window polling.
+    assert_eq!(host.tick_process(1000, true, None), None);
+    assert!(!host.process.ready());
+    let selected = Selection::for_collection(&host, 1000);
+    assert!(!cyberspine_ipc::today::PluginState::enabled(
+        selected.foreground
+    ));
+    assert!(!cyberspine_ipc::today::PluginState::enabled(
+        selected.window
+    ));
     let change = |host: &mut PluginHost, operation| {
         host.change(Command {
             id: APP_WINDOW.into(),

@@ -1005,7 +1005,7 @@ where
     });
     let initial_plugins = plugin_host
         .as_ref()
-        .map(|host| plugins::Selection::for_host(host, initial_clock.unix_ms))
+        .map(|host| plugins::Selection::for_collection(host, initial_clock.unix_ms))
         .unwrap_or_default();
     let (plugin_service, plugin_requests) = plugin_host::PluginService::channel();
     let selected = initial_plugins.desktop_poll(idle.unwrap_or_default());
@@ -1263,23 +1263,32 @@ where
                     });
                     let plugin_state = plugin_host
                         .as_ref()
-                        .map(|host| plugins::Selection::for_host(host, now.unix_ms))
+                        .map(|host| plugins::Selection::for_collection(host, now.unix_ms))
                         .unwrap_or_default();
                     let applied = {
                         let (mut host, mut gate) = control.lock()?;
                         let mut applied = plugin_state;
-                        if cfg!(windows) && plugin_state.foreground != gate.plugins.foreground {
+                        #[cfg(windows)]
+                        {
+                            if !screen.set_enabled(PluginState::enabled(plugin_state.window)) {
+                                applied.window = None;
+                            }
+                            if !screen.switch_ready() {
+                                applied = applied.without_collection();
+                            }
+                        }
+                        if cfg!(windows) && applied.foreground != gate.plugins.foreground {
                             host.refresh_policy(now);
                             applied.foreground = plugins::apply_foreground(
                                 &mut host,
                                 &gate,
                                 now,
-                                plugin_state.foreground,
+                                applied.foreground,
                             )?;
                         }
                         #[cfg(windows)]
-                        if !screen.set_enabled(PluginState::enabled(applied.window)) {
-                            applied.window = None;
+                        if applied.foreground.is_none() {
+                            applied = applied.without_collection();
                         }
                         if applied != gate.plugins {
                             for (id, before, after) in [
@@ -1357,13 +1366,13 @@ where
                                         now.unix_ms,
                                         session == Session::Unlocked
                                             && foreground_enabled
+                                            && window_enabled
                                             && host.policy().may_collect(SourceId::ForegroundApp),
                                         Some((gate.sensing_revision, session_generation)),
                                     ))
                                 }
                                 None => plugins::ForegroundInput::Native,
                             };
-                            *foreground_input.lock().map_err(|_| Error::Unavailable)? = input;
                             if session != Session::Unlocked
                                 && let Some(settings) = gate.suggestions.as_mut()
                             {
@@ -1372,10 +1381,27 @@ where
                             #[cfg(windows)]
                             {
                                 screen_ticked = true;
-                                gate.plugins.poll_window(|| {
-                                    screen.tick(now.unix_ms, session, gate.sensing_revision);
-                                });
+                                if window_enabled
+                                    && foreground_enabled
+                                    && host.policy().may_collect(SourceId::ForegroundApp)
+                                    && plugin_host
+                                        .as_ref()
+                                        .is_some_and(|host| host.foreground_ready())
+                                {
+                                    gate.plugins.poll_window(|| {
+                                        screen.tick(now.unix_ms, session, gate.sensing_revision);
+                                    });
+                                } else {
+                                    screen.suspend();
+                                }
                             }
+                            #[cfg(windows)]
+                            let input = if screen.switch_ready() {
+                                input
+                            } else {
+                                plugins::ForegroundInput::process(None)
+                            };
+                            *foreground_input.lock().map_err(|_| Error::Unavailable)? = input;
                             let signals = CoarseSignals::poll(&permissions);
                             let situation_signals = signals.situation_signals();
                             gate.recent.observe_sensors(
