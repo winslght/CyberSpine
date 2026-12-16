@@ -24,33 +24,31 @@ fn insert(recorder: &Recorder, app: Option<&str>, start: i64, end: i64) {
 const SUMMARY: HistoryQuery = HistoryQuery::Summary { day_start_ms: None };
 
 #[test]
-fn empty_failed_and_outside_retention_have_no_invented_counts() {
+fn empty_history_and_outside_retention_have_no_invented_counts() {
     let scratch = Scratch::new();
-    let mut recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(0)).unwrap();
+    let recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(0)).unwrap();
     let day = day_start(at(0)).unwrap();
     assert_eq!(
         recorder.history(at(1000), &SUMMARY),
         Some(HistoryReply::NoRecords {
             bounds: HistoryBounds {
                 day_start_ms: day,
-                retained_from_day_start_ms: day
+                retained_from_day_start_ms: day - DAY_MS
             },
         })
     );
     let prior = HistoryQuery::Summary {
-        day_start_ms: Some(day - DAY_MS),
+        day_start_ms: Some(day - 2 * DAY_MS),
     };
     assert_eq!(
         recorder.history(at(1000), &prior),
         Some(HistoryReply::OutsideRetention {
             bounds: HistoryBounds {
-                day_start_ms: day - DAY_MS,
-                retained_from_day_start_ms: day
+                day_start_ms: day - 2 * DAY_MS,
+                retained_from_day_start_ms: day - DAY_MS
             },
         })
     );
-    recorder.failed = true;
-    assert_eq!(recorder.history(at(1000), &SUMMARY), None);
 }
 
 #[test]
@@ -174,9 +172,9 @@ fn history_pages_and_totals_follow_the_same_recorded_spans() {
     );
     drop(recorder);
 
-    let recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(DAY_MS)).unwrap();
+    let recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(2 * DAY_MS)).unwrap();
     assert_eq!(
-        page(&recorder, HistoryScope::Recorded, None, 1, at(DAY_MS)),
+        page(&recorder, HistoryScope::Recorded, None, 1, at(2 * DAY_MS)),
         HistoryReply::OutsideRetention {
             bounds: HistoryBounds {
                 retained_from_day_start_ms: bounds.day_start_ms + DAY_MS,
@@ -248,4 +246,201 @@ fn paging_past_two_full_windows_returns_each_record_once() {
         }
     }
     assert_eq!((offset, duration), (401, active_ms));
+}
+
+fn range(start: i64, end: i64, scope: HistoryScope) -> HistoryQuery {
+    HistoryQuery::Range {
+        range: ActivityRange {
+            start_ms: at(start).unix_ms,
+            end_ms: at(end).unix_ms,
+        },
+        app: None,
+        scope,
+        offset: 0,
+        limit: 100,
+        snapshot: None,
+    }
+}
+
+fn page(recorder: &Recorder, now: i64, query: &HistoryQuery) -> Vec<HistorySegment> {
+    match recorder.history(at(now), query).unwrap() {
+        HistoryReply::Page {
+            segments,
+            has_more: false,
+            ..
+        } => segments,
+        reply => panic!("expected a single page, got {reply:?}"),
+    }
+}
+
+#[test]
+fn classifies_filtered_failed_and_inactive_intervals_after_reopening() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(FILE_NAME);
+    let mut recorder = Recorder::open(&path, at(0)).unwrap();
+    let revision = ControlRevision::new_instance().unwrap();
+    for index in 0..=23 {
+        let reading = match index {
+            0..=6 => Reading::App("Editor.exe"),
+            7..=8 => Reading::App("Short.exe"),
+            9..=12 => Reading::Unavailable(GapReason::ForegroundUnavailable),
+            13..=14 => Reading::Idle,
+            15..=16 => Reading::Locked,
+            17..=19 => Reading::Unavailable(GapReason::Paused),
+            _ => Reading::Unavailable(GapReason::ForegroundDisabled),
+        };
+        recorder.observe(at(index * 1_000), index * 1_000, revision, Some(reading));
+    }
+    recorder.stop(at(23_000));
+    drop(recorder);
+    let recorder = Recorder::open(&path, at(43_000)).unwrap();
+    let segments = page(&recorder, 43_000, &range(0, 43_000, HistoryScope::Timeline));
+    assert_eq!(
+        segments
+            .iter()
+            .map(|span| (
+                span.start_ms - at(0).unix_ms,
+                span.duration_ms,
+                span.gap_reason,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0, 7_000, None),
+            (7_000, 1_000, Some(GapReason::ShortApp)),
+            (8_000, 5_000, Some(GapReason::ForegroundUnavailable)),
+            (13_000, 2_000, Some(GapReason::Idle)),
+            (15_000, 2_000, Some(GapReason::Locked)),
+            (17_000, 3_000, Some(GapReason::Paused)),
+            (20_000, 3_000, Some(GapReason::ForegroundDisabled)),
+            (23_000, 20_000, Some(GapReason::ResidentStopped)),
+        ],
+    );
+    let HistoryReply::Summary { gaps, .. } = recorder.history(at(43_000), &SUMMARY).unwrap() else {
+        panic!("expected classification totals");
+    };
+    for (scope, total) in [
+        (HistoryScope::NotRunning, gaps.not_running_ms),
+        (HistoryScope::Discarded, gaps.discarded_ms),
+        (HistoryScope::CollectionError, gaps.collection_error_ms),
+    ] {
+        let segments = page(&recorder, 43_000, &range(0, 43_000, scope));
+        assert_eq!(
+            total,
+            segments.iter().map(|span| span.duration_ms).sum::<u64>()
+        );
+    }
+}
+
+#[test]
+fn failed_write_is_queryable_after_the_database_recovers() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(FILE_NAME);
+    let mut recorder = Recorder::open(&path, at(0)).unwrap();
+    recorder
+        .db
+        .execute_batch(
+            "CREATE TRIGGER fail_activity BEFORE INSERT ON segments
+         BEGIN SELECT RAISE(FAIL, 'simulated write failure'); END;",
+        )
+        .unwrap();
+    let revision = ControlRevision::new_instance().unwrap();
+    for ms in (0..7_000).step_by(1_000) {
+        recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+    }
+    recorder.observe(at(7_000), 7_000, revision, Some(Reading::Idle));
+    recorder.stop(at(8_000));
+    drop(recorder);
+    let recorder = Recorder::open(&path, at(10_000)).unwrap();
+    let segments = page(
+        &recorder,
+        10_000,
+        &range(0, 10_000, HistoryScope::Discarded),
+    );
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].gap_reason, Some(GapReason::WriteFailed));
+    assert_eq!(segments[0].duration_ms, 6_000);
+}
+
+#[test]
+fn half_open_range_clips_cross_midnight_and_recovers_yesterday_after_restart() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(FILE_NAME);
+    let recorder = Recorder::open(&path, at(-10_000)).unwrap();
+    insert(&recorder, Some("EndsAtStart.exe"), -9_000, -4_000);
+    insert(&recorder, Some("BeforeMidnight.exe"), -4_000, -2_000);
+    insert(&recorder, Some("CrossesMidnight.exe"), -2_000, 2_000);
+    insert(&recorder, Some("EndsAfterEnd.exe"), 2_000, 5_000);
+    insert(&recorder, Some("StartsAtEnd.exe"), 5_000, 10_000);
+    drop(recorder);
+    let recorder = Recorder::open(&path, at(12_000)).unwrap();
+
+    let selected = page(
+        &recorder,
+        12_000,
+        &range(-4_000, 5_000, HistoryScope::Active),
+    );
+    assert_eq!(
+        selected
+            .iter()
+            .map(|span| (span.app.as_deref(), span.duration_ms))
+            .collect::<Vec<_>>(),
+        [
+            (Some("BeforeMidnight.exe"), 2_000),
+            (Some("CrossesMidnight.exe"), 4_000),
+            (Some("EndsAfterEnd.exe"), 3_000),
+        ]
+    );
+    let clipped = page(
+        &recorder,
+        12_000,
+        &range(-1_000, 1_000, HistoryScope::Timeline),
+    );
+    assert_eq!(clipped.len(), 1);
+    assert_eq!(
+        (clipped[0].start_ms, clipped[0].end_ms()),
+        (at(-1_000).unix_ms, at(1_000).unix_ms)
+    );
+    let clipped = page(
+        &recorder,
+        7_000,
+        &range(5_000, 20_000, HistoryScope::Timeline),
+    );
+    assert_eq!(clipped[0].end_ms(), at(7_000).unix_ms);
+    let partial = page(
+        &recorder,
+        12_000,
+        &range(-2 * DAY_MS, -2_000, HistoryScope::Active),
+    );
+    assert_eq!(partial.len(), 2);
+    assert_eq!(partial[0].start_ms, at(-9_000).unix_ms);
+    assert!(matches!(
+        recorder.history(
+            at(12_000),
+            &range(-2 * DAY_MS, -DAY_MS, HistoryScope::Timeline)
+        ),
+        Some(HistoryReply::OutsideRetention { .. }),
+    ));
+    assert!(matches!(
+        recorder.history(at(12_000), &range(20_000, 30_000, HistoryScope::Timeline)),
+        Some(HistoryReply::NoRecords { .. }),
+    ));
+}
+
+#[test]
+fn clipping_a_legacy_hole_keeps_missing_evidence_distinct_from_a_confirmed_stop() {
+    let recorder = Recorder::open(std::path::Path::new(":memory:"), at(0)).unwrap();
+    insert(&recorder, Some("Before.exe"), 0, 10_000);
+    let after = 8 * 3_600_000 + 40 * 60_000 + 10_000;
+    insert(&recorder, Some("After.exe"), after, after + 10_000);
+    let spans = page(
+        &recorder,
+        after + 10_000,
+        &range(12_000, after - 1, HistoryScope::CollectionError),
+    );
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].gap_reason, Some(GapReason::MissingEvidence));
+    assert_eq!(
+        (spans[0].start_ms, spans[0].end_ms()),
+        (at(12_000).unix_ms, at(after - 1).unix_ms)
+    );
 }

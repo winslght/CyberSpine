@@ -1,5 +1,4 @@
 use super::*;
-use crate::today::ActivitySegment;
 
 #[test]
 fn history_query_checks_day_scope_filter_cursor_and_limits() {
@@ -40,10 +39,11 @@ fn maximum_history_responses_fit_their_frame_and_dll_caps() {
         bounds,
         snapshot: snapshot(),
         segments: (0..MAX_PAGE_SIZE)
-            .map(|_| ActivitySegment {
+            .map(|_| HistorySegment {
                 app: Some(worst_name.clone()),
                 start_ms: i64::MIN,
                 duration_ms: u64::MAX,
+                gap_reason: None,
             })
             .collect(),
         offset: 47_000,
@@ -57,6 +57,7 @@ fn maximum_history_responses_fit_their_frame_and_dll_caps() {
         active_ms: u64::MAX,
         locked_ms: u64::MAX,
         unassigned_ms: u64::MAX,
+        gaps: GapTotals::default(),
         longest_active_ms: Some(u64::MAX),
         apps: (0..MAX_SUMMARY_APPS)
             .map(|_| AppTotal {
@@ -129,8 +130,11 @@ fn only_authenticated_ui_requests_reach_the_history_provider() {
                 version: VERSION,
                 token: token_override.unwrap_or(client.token),
                 method: HistoryMethod::ActivityHistory,
-                history: HistoryQuery::Page {
-                    day_start_ms: DAY,
+                history: HistoryQuery::Range {
+                    range: ActivityRange {
+                        start_ms: DAY + 12 * 3_600_000,
+                        end_ms: DAY + 18 * 3_600_000,
+                    },
                     app: None,
                     scope: HistoryScope::Recorded,
                     offset: 0,
@@ -149,4 +153,36 @@ fn only_authenticated_ui_requests_reach_the_history_provider() {
         });
     }
     assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn ranges_validate_beijing_boundaries_and_half_open_clipping() {
+    let day = ActivityRange::beijing_day_start(0).unwrap();
+    assert_eq!(day, -BEIJING_OFFSET_MS);
+    assert_eq!(
+        ActivityRange::beijing_day_start(day - 1),
+        Some(day - DAY_MS)
+    );
+    let afternoon = ActivityRange {
+        start_ms: day + 12 * 3_600_000,
+        end_ms: day + 18 * 3_600_000,
+    };
+    assert!(afternoon.valid());
+    assert_eq!(afternoon.clip(day, afternoon.start_ms), None);
+    assert_eq!(afternoon.clip(afternoon.end_ms, afternoon.end_ms + 1), None);
+    assert_eq!(afternoon.clip(day, day + DAY_MS), Some(afternoon));
+    for (start, end) in [(0, 0), (1, 0), (i64::MIN, i64::MAX)] {
+        let query = HistoryQuery::Range {
+            range: ActivityRange {
+                start_ms: start,
+                end_ms: end,
+            },
+            app: None,
+            scope: HistoryScope::Timeline,
+            offset: 0,
+            limit: 1,
+            snapshot: None,
+        };
+        assert!(!query.valid());
+    }
 }

@@ -10,7 +10,7 @@ internal sealed record PeriodRow(string Name, string Range, string Duration);
 public sealed partial class MainWindow
 {
     private const int ActivityPageSize = 25;
-    private static readonly ActivityBasis AllActivity = new("全部记录", "全部记录", "recorded");
+    private static readonly ActivityBasis AllActivity = new("全部时段", "全部时段", "timeline");
 
     private ActivityHistoryReply? todaySummary;
     private ActivityBasis currentBasis = AllActivity;
@@ -26,17 +26,24 @@ public sealed partial class MainWindow
         if (activityReading || closing.IsCancellationRequested)
             return;
 
-        ClearToday("正在读取今天的活动…");
+        long? dayStartMs = null;
+        if (HistoryDay.SelectedIndex == 1)
+        {
+            var offset = TimeSpan.FromHours(8);
+            var today = DateTimeOffset.UtcNow.ToOffset(offset).Date;
+            dayStartMs = new DateTimeOffset(today.AddDays(-1), offset).ToUnixTimeMilliseconds();
+        }
+        ClearToday("正在读取活动…");
         SetActivityReading(true);
         try
         {
-            var reply = await Task.Run(ResidentClient.ReadTodaySummary);
+            var reply = await Task.Run(() => ResidentClient.ReadActivitySummary(dayStartMs));
             if (closing.IsCancellationRequested)
                 return;
             if (reply is not
                 {
                     Status: "summary", Bounds: { } bounds, Snapshot: { } revision,
-                    ActiveMs: ulong active, LockedMs: ulong locked, UnassignedMs: ulong gaps, Apps: { } apps
+                    ActiveMs: ulong active, LockedMs: ulong locked, UnassignedMs: ulong unassigned, Apps: { } apps
                 })
             {
                 ClearToday(ActivityMessage(reply.Status));
@@ -45,19 +52,30 @@ public sealed partial class MainWindow
 
             todaySummary = reply;
             var day = DateTimeOffset.FromUnixTimeMilliseconds(bounds.DayStartMs).ToOffset(TimeSpan.FromHours(8));
-            HistoryNotice.Text = $"{day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}，截至 {Time(revision.AsOfMs)}（北京时间）";
-            ActivityTotals.ItemsSource = new[]
+            var date = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            HistoryNotice.Text = revision.AsOfMs == day.AddDays(1).ToUnixTimeMilliseconds()
+                ? $"{date}（北京时间）"
+                : $"{date}，截至 {Time(revision.AsOfMs)}（北京时间）";
+            var all = reply.Gaps is null ? AllActivity with { Scope = "recorded" } : AllActivity;
+            var totals = new List<ActivityBasis> { all, Basis("前台应用", active, "active") };
+            if (reply.Gaps is { } gaps)
             {
-                AllActivity,
-                Basis("前台应用", active, "active"),
-                Basis("锁屏", locked, "locked"),
-                Basis("未记录的间隔", gaps, "unassigned"),
-            }.Concat(apps.Select(app => Basis(app.App, app.DurationMs, "active", app.App))).ToArray();
+                totals.Add(Basis("没在记录", gaps.NotRunningMs, "not_running"));
+                totals.Add(Basis("记录丢了", gaps.DiscardedMs, "discarded"));
+                totals.Add(Basis("采集出错或原因没保存", gaps.CollectionErrorMs, "collection_error"));
+            }
+            else
+            {
+                totals.Add(Basis("锁屏", locked, "locked"));
+                totals.Add(Basis("缺口原因没保存", unassigned, "unassigned"));
+            }
+            totals.AddRange(apps.Select(app => Basis(app.App, app.DurationMs, "active", app.App)));
+            ActivityTotals.ItemsSource = totals;
             ActivityMoreApps.Visibility = Show(reply.MoreApps);
             HistorySummary.Visibility = Visibility.Visible;
             HistoryPeriods.Visibility = Visibility.Visible;
             PeriodHeading.Text = AllActivity.Heading;
-            await ReadActivityPageAsync(AllActivity, 0);
+            await ReadActivityPageAsync(all, 0);
         }
         finally
         {
@@ -75,7 +93,7 @@ public sealed partial class MainWindow
 
         PeriodNotice.Text = "正在读取时段…";
         var reply = await Task.Run(() =>
-            ResidentClient.ReadTodayPage(bounds, revision, basis.Scope, basis.App, offset, ActivityPageSize));
+            ResidentClient.ReadActivityPage(bounds, revision, basis.Scope, basis.App, offset, ActivityPageSize));
         if (closing.IsCancellationRequested)
             return;
 
@@ -87,8 +105,7 @@ public sealed partial class MainWindow
             activityHasMore = reply.HasMore;
             PeriodHeading.Text = basis.Heading;
             Periods.ItemsSource = segments.Select(item => ToActivityPeriod(item, basis.Scope)).ToArray();
-            PeriodNotice.Text = segments.Length == 0 ? "这一项没有时段。" :
-                basis.Scope == "unassigned" ? "这些间隔两边都有记录，期间没有活动记录。" : "";
+            PeriodNotice.Text = segments.Length == 0 ? "这一项没有时段。" : "";
         }
         else if (reply.Status is "changed" or "outside_retention" or "no_records" ||
                  reply.Status == "page")
@@ -126,6 +143,12 @@ public sealed partial class MainWindow
         }
     }
 
+    private async void HistoryDayChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (HistoryPage?.Visibility == Visibility.Visible)
+            await ReadTodayAsync();
+    }
+
     private async void ActivityPreviousClicked(object sender, RoutedEventArgs args) =>
         await ShowActivityPageAsync(currentBasis, activityOffset - ActivityPageSize);
 
@@ -137,6 +160,7 @@ public sealed partial class MainWindow
         activityReading = reading;
         if (closing.IsCancellationRequested)
             return;
+        HistoryDay.IsEnabled = !reading;
         ActivityPrevious.IsEnabled = !reading && activityOffset > 0;
         ActivityNext.IsEnabled = !reading && activityHasMore;
     }
@@ -153,18 +177,35 @@ public sealed partial class MainWindow
 
     private static string ActivityMessage(string status) => status switch
     {
-        "no_records" => "今天还没有活动记录。",
-        "outside_retention" => "这一天的活动记录已超过保留期限。点击刷新可查看今天。",
+        "no_records" => "这一天没有可查的活动记录。",
+        "outside_retention" => "这一天的活动记录已超过保留期限。",
         "disconnected" => "没有连上后台。请确认后台正在运行，再点击刷新。",
         "older_bridge" => "当前客户端组件还不能读取逐段记录，请更新客户端。",
         "changed" => "活动记录有更新。点击刷新后重新核对。",
         _ => "暂时读不到活动记录，请点击刷新。",
     };
 
-    private static PeriodRow ToActivityPeriod(Segment item, string scope) =>
-        new(item.App ?? (scope == "unassigned" ? "未记录的间隔" : "锁屏"),
+    private static PeriodRow ToActivityPeriod(HistorySegment item, string scope) =>
+        new(item.App ?? GapText(item.GapReason, scope),
             $"{ActivityTime(item.StartMs)} – {ActivityTime(item.StartMs + (long)item.DurationMs)}",
             ActivityDuration(item.DurationMs));
+
+    private static string GapText(string? reason, string scope) => reason switch
+    {
+        "locked" => "没在记录 · 电脑锁屏",
+        "idle" => "没在记录 · 电脑没收到操作",
+        "paused" => "没在记录 · 后台已暂停",
+        "foreground_disabled" => "没在记录 · 前台应用记录未开启",
+        "resident_stopped" => "没在记录 · 后台已退出",
+        "short_app" => "记录丢了 · 应用停留太短，没保存",
+        "write_failed" => "记录丢了 · 读取到了，没保存成功",
+        "foreground_unavailable" => "采集出错 · 没读到正在用的应用",
+        "session_unavailable" => "采集出错 · 没读到电脑是否锁屏",
+        "poll_failed" => "采集出错 · 后台读取失败",
+        "sampling_interrupted" => "采集出错 · 读数中断，原因没留下",
+        "missing_evidence" => "缺口原因没保存",
+        _ => scope == "unassigned" ? "缺口原因没保存" : "锁屏",
+    };
 
     private static string ActivityTime(long milliseconds, bool includeDate = false) =>
         $"{Time(milliseconds, includeDate)}.{milliseconds % 1000:000}";

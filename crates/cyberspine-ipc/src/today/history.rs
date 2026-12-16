@@ -8,6 +8,131 @@ pub const MAX_PAGE_REPLY: usize = 42 * 1024;
 pub const MAX_SUMMARY_REPLY: usize = 2 * 1024;
 pub const MAX_PAGE_SIZE: usize = 200;
 pub const MAX_SUMMARY_APPS: usize = 5;
+// A page can include gaps as well as app/lock rows across two Beijing dates.
+pub const MAX_HISTORY_SEGMENTS: usize = 4 * super::summary::MAX_SEGMENTS;
+
+/// Absolute Unix milliseconds for a Beijing (UTC+08:00) time window.
+/// The start is inclusive and the end is exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityRange {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+impl ActivityRange {
+    pub fn valid(self) -> bool {
+        self.start_ms < self.end_ms && Self::beijing_day_start(self.start_ms).is_some()
+    }
+
+    pub fn beijing_day_start(at_ms: i64) -> Option<i64> {
+        let since_midnight = (at_ms.rem_euclid(DAY_MS) + BEIJING_OFFSET_MS) % DAY_MS;
+        at_ms.checked_sub(since_midnight)
+    }
+
+    pub fn clip(self, start_ms: i64, end_ms: i64) -> Option<Self> {
+        let start_ms = start_ms.max(self.start_ms);
+        let end_ms = end_ms.min(self.end_ms);
+        (start_ms < end_ms).then_some(Self { start_ms, end_ms })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapCategory {
+    NotRunning,
+    Discarded,
+    CollectionError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapReason {
+    Locked,
+    Idle,
+    Paused,
+    ForegroundDisabled,
+    ResidentStopped,
+    ShortApp,
+    WriteFailed,
+    ForegroundUnavailable,
+    SessionUnavailable,
+    PollFailed,
+    SamplingInterrupted,
+    MissingEvidence,
+}
+
+impl GapReason {
+    pub fn category(self) -> GapCategory {
+        match self {
+            Self::Locked
+            | Self::Idle
+            | Self::Paused
+            | Self::ForegroundDisabled
+            | Self::ResidentStopped => GapCategory::NotRunning,
+            Self::ShortApp | Self::WriteFailed => GapCategory::Discarded,
+            Self::ForegroundUnavailable
+            | Self::SessionUnavailable
+            | Self::PollFailed
+            | Self::SamplingInterrupted
+            | Self::MissingEvidence => GapCategory::CollectionError,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GapTotals {
+    pub not_running_ms: u64,
+    pub discarded_ms: u64,
+    pub collection_error_ms: u64,
+}
+
+impl GapTotals {
+    pub fn add(&mut self, reason: GapReason, duration_ms: u64) {
+        let total = match reason.category() {
+            GapCategory::NotRunning => &mut self.not_running_ms,
+            GapCategory::Discarded => &mut self.discarded_ms,
+            GapCategory::CollectionError => &mut self.collection_error_ms,
+        };
+        *total += duration_ms;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistorySegment {
+    pub app: Option<String>,
+    pub start_ms: i64,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_reason: Option<GapReason>,
+}
+
+impl From<ActivitySegment> for HistorySegment {
+    fn from(segment: ActivitySegment) -> Self {
+        Self {
+            gap_reason: segment.app.is_none().then_some(GapReason::Locked),
+            app: segment.app,
+            start_ms: segment.start_ms,
+            duration_ms: segment.duration_ms,
+        }
+    }
+}
+
+impl HistorySegment {
+    pub fn end_ms(&self) -> i64 {
+        self.start_ms.saturating_add_unsigned(self.duration_ms)
+    }
+
+    pub fn gap(range: ActivityRange, reason: GapReason) -> Self {
+        Self {
+            app: None,
+            start_ms: range.start_ms,
+            duration_ms: range.end_ms.abs_diff(range.start_ms),
+            gap_reason: Some(reason),
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "view", rename_all = "snake_case", deny_unknown_fields)]
@@ -17,6 +142,15 @@ pub enum HistoryQuery {
     },
     Page {
         day_start_ms: i64,
+        app: Option<String>,
+        #[serde(default)]
+        scope: HistoryScope,
+        offset: usize,
+        limit: usize,
+        snapshot: Option<HistorySnapshot>,
+    },
+    Range {
+        range: ActivityRange,
         app: Option<String>,
         #[serde(default)]
         scope: HistoryScope,
@@ -34,6 +168,10 @@ pub enum HistoryScope {
     Active,
     Locked,
     Unassigned,
+    Timeline,
+    NotRunning,
+    Discarded,
+    CollectionError,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +208,8 @@ pub enum HistoryReply {
         active_ms: u64,
         locked_ms: u64,
         unassigned_ms: u64,
+        #[serde(default)]
+        gaps: GapTotals,
         longest_active_ms: Option<u64>,
         apps: Vec<AppTotal>,
         more_apps: bool,
@@ -77,7 +217,7 @@ pub enum HistoryReply {
     Page {
         bounds: HistoryBounds,
         snapshot: HistorySnapshot,
-        segments: Vec<ActivitySegment>,
+        segments: Vec<HistorySegment>,
         offset: usize,
         total: usize,
         has_more: bool,
@@ -94,46 +234,72 @@ pub fn valid_app(app: &str) -> bool {
         && !app.chars().any(char::is_control)
 }
 
+pub type HistoryPage<'a> = (
+    Option<&'a str>,
+    HistoryScope,
+    usize,
+    usize,
+    Option<&'a HistorySnapshot>,
+);
+
 impl HistoryQuery {
     pub fn valid(&self) -> bool {
-        let aligned = |day: i64| {
-            day.rem_euclid(DAY_MS) == DAY_MS - BEIJING_OFFSET_MS
-                && day.checked_add(DAY_MS).is_some()
+        let aligned = |day| {
+            ActivityRange::beijing_day_start(day) == Some(day) && day.checked_add(DAY_MS).is_some()
         };
+        let range = match self {
+            Self::Summary { day_start_ms } => return day_start_ms.is_none_or(aligned),
+            Self::Page { day_start_ms, .. } if aligned(*day_start_ms) => ActivityRange {
+                start_ms: *day_start_ms,
+                end_ms: day_start_ms + DAY_MS,
+            },
+            Self::Range { range, .. } if range.valid() => *range,
+            _ => return false,
+        };
+        let Some((app, scope, offset, limit, snapshot)) = self.page() else {
+            return false;
+        };
+        (1..=MAX_PAGE_SIZE).contains(&limit)
+            && offset <= MAX_HISTORY_SEGMENTS
+            && app.is_none_or(valid_app)
+            && (app.is_none() || matches!(scope, HistoryScope::Recorded | HistoryScope::Active))
+            && (offset == 0 || snapshot.is_some())
+            && snapshot.is_none_or(|snapshot| {
+                (range.start_ms..=range.end_ms).contains(&snapshot.as_of_ms)
+                    && snapshot.revision.len() == 16
+                    && snapshot
+                        .revision
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+            })
+    }
+
+    pub fn page(&self) -> Option<HistoryPage<'_>> {
         match self {
-            Self::Summary { day_start_ms } => day_start_ms.is_none_or(aligned),
+            Self::Summary { .. } => None,
             Self::Page {
-                day_start_ms,
                 app,
                 scope,
                 offset,
                 limit,
                 snapshot,
-            } => {
-                aligned(*day_start_ms)
-                    && (1..=MAX_PAGE_SIZE).contains(limit)
-                    && *offset <= super::summary::MAX_SEGMENTS
-                    && app.as_deref().is_none_or(valid_app)
-                    && (app.is_none()
-                        || matches!(scope, HistoryScope::Recorded | HistoryScope::Active))
-                    && (*offset == 0 || snapshot.is_some())
-                    && snapshot.as_ref().is_none_or(|snapshot| {
-                        (*day_start_ms..=day_start_ms.saturating_add(DAY_MS))
-                            .contains(&snapshot.as_of_ms)
-                            && snapshot.revision.len() == 16
-                            && snapshot
-                                .revision
-                                .bytes()
-                                .all(|byte| byte.is_ascii_hexdigit())
-                    })
+                ..
             }
+            | Self::Range {
+                app,
+                scope,
+                offset,
+                limit,
+                snapshot,
+                ..
+            } => Some((app.as_deref(), *scope, *offset, *limit, snapshot.as_ref())),
         }
     }
 
     pub const fn reply_limit(&self) -> usize {
         match self {
             Self::Summary { .. } => MAX_SUMMARY_REPLY,
-            Self::Page { .. } => MAX_PAGE_REPLY,
+            Self::Page { .. } | Self::Range { .. } => MAX_PAGE_REPLY,
         }
     }
 
@@ -143,7 +309,7 @@ impl HistoryQuery {
                 apps.len() <= MAX_SUMMARY_APPS && apps.iter().all(|app| valid_app(&app.app))
             }
             (
-                Self::Page { offset, limit, .. },
+                Self::Page { offset, limit, .. } | Self::Range { offset, limit, .. },
                 HistoryReply::Page {
                     segments,
                     offset: returned_offset,
@@ -153,7 +319,7 @@ impl HistoryQuery {
                 },
             ) => {
                 offset == returned_offset
-                    && *total <= super::summary::MAX_SEGMENTS
+                    && *total <= MAX_HISTORY_SEGMENTS
                     && segments.len() == total.saturating_sub(*offset).min(*limit)
                     && *has_more == (*offset + segments.len() < *total)
                     && segments

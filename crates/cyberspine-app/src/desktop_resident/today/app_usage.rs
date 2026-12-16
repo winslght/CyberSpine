@@ -18,11 +18,11 @@ impl Recorder {
             return None;
         }
         let mut usage = RecordedAppUsage {
-            retained_from_ms: self.day,
+            retained_from_ms: self.retained_from_ms(),
             duration_ms: 0,
             segments: 0,
         };
-        let start = range.start.max(self.day);
+        let start = range.start.max(usage.retained_from_ms);
         if start < range.end {
             let app = without_exe(app);
             self.visit_range(start, range.end, |segment| {
@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(
             usage("Chrome", 2_000, 28_000),
             Some(RecordedAppUsage {
-                retained_from_ms: at(0).unix_ms,
+                retained_from_ms: at(-86_400_000).unix_ms,
                 duration_ms: 16_000,
                 segments: 3,
             })
@@ -104,8 +104,8 @@ mod tests {
             1_000
         );
         assert_eq!(usage("Chrome", 11_000, 20_000).unwrap().segments, 0);
-        assert_eq!(usage("Chrome", -5_000, 0).unwrap().segments, 0);
-        assert_eq!(usage("Chrome", -5_000, 1_000).unwrap().duration_ms, 1_000);
+        assert_eq!(usage("Chrome", -5_000, 0).unwrap().duration_ms, 2_000);
+        assert_eq!(usage("Chrome", -5_000, 1_000).unwrap().duration_ms, 3_000);
         assert_eq!(usage("Missing", 0, 28_000).unwrap().segments, 0);
         recorder.failed = true;
         assert_eq!(

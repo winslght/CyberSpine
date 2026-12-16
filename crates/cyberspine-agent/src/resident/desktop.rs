@@ -498,6 +498,14 @@ impl<A: AuditSink> ResidentController<A> {
         })
     }
 
+    /// Whether this tick completed the sampler, even if it yielded no app.
+    pub fn desktop_polled_at(&self, tick: i64) -> bool {
+        self.desktop
+            .as_ref()
+            .and_then(|desktop| desktop.last_poll)
+            .is_some_and(|(last_tick, _)| last_tick == tick)
+    }
+
     /// Read the basename from this exact admitted desktop poll.
     pub fn foreground_at(&self, tick: i64) -> Option<&str> {
         let desktop = self.desktop.as_ref()?;

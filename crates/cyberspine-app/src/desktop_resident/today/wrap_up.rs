@@ -193,6 +193,13 @@ mod tests {
             .db
             .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
             .unwrap();
+        assert_eq!(rows, 2);
+        drop(retained);
+        let expired = Recorder::open(&path, at(2 * 86_400_000)).unwrap();
+        let rows: i64 = expired
+            .db
+            .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(rows, 0);
     }
 

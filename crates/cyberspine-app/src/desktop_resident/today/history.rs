@@ -1,10 +1,14 @@
-use super::{ActivitySegment, AppTotal, Clock, MAX_SEGMENTS, Recorder, Timeline, clock, day_start};
-use cyberspine_ipc::today::history::{
-    HistoryBounds, HistoryQuery, HistoryReply, HistoryScope, HistorySnapshot, MAX_SUMMARY_APPS,
-    valid_app,
+use super::{Clock, Recorder, Timeline, clock, day_start, gaps::Gap};
+use cyberspine_ipc::today::{
+    AppTotal,
+    history::{
+        ActivityRange, GapCategory, GapReason, GapTotals, HistoryBounds, HistoryQuery,
+        HistoryReply, HistoryScope, HistorySegment, HistorySnapshot, MAX_HISTORY_SEGMENTS,
+        MAX_SUMMARY_APPS, valid_app,
+    },
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -21,89 +25,74 @@ impl Timeline {
 
 impl Recorder {
     fn history(&self, now: Clock, query: &HistoryQuery) -> Option<HistoryReply> {
-        if self.failed || !query.valid() {
+        if !query.valid() {
             return None;
         }
         let today = day_start(now)?;
-        let day = match query {
-            HistoryQuery::Summary { day_start_ms } => day_start_ms.unwrap_or(today),
-            HistoryQuery::Page { day_start_ms, .. } => *day_start_ms,
+        let range = match query {
+            HistoryQuery::Summary { day_start_ms } => day_range(day_start_ms.unwrap_or(today))?,
+            HistoryQuery::Page { day_start_ms, .. } => day_range(*day_start_ms)?,
+            HistoryQuery::Range { range, .. } => *range,
         };
         let bounds = HistoryBounds {
-            day_start_ms: day,
-            // This is the recorder's last successfully applied deletion boundary.
-            retained_from_day_start_ms: self.day,
+            day_start_ms: ActivityRange::beijing_day_start(range.start_ms)?,
+            retained_from_day_start_ms: self.retained_from_ms(),
         };
-        if day < bounds.retained_from_day_start_ms {
+        if range.end_ms <= bounds.retained_from_day_start_ms {
             return Some(HistoryReply::OutsideRetention { bounds });
         }
-        if day > today {
-            return None;
-        }
-        let end = now.unix_ms.min(day.checked_add(DAY_MS)?);
-        let previous = match query {
-            HistoryQuery::Page { snapshot, .. } => snapshot.as_ref(),
-            HistoryQuery::Summary { .. } => None,
-        };
-        // Freeze today at the last confirmed sample of an open span. Its
-        // next checkpoint must not invalidate a page merely by catching up.
-        let confirmed_end = self
-            .active
-            .as_ref()
-            .map_or(end, |run| end.min(run.last.at.max(day)));
-        let as_of_ms = previous.map_or(confirmed_end, |snapshot| snapshot.as_of_ms);
+        let known_through = self
+            .gaps
+            .last_sample()
+            .unwrap_or(now.unix_ms)
+            .min(now.unix_ms);
+        let start = range.start_ms.max(bounds.retained_from_day_start_ms);
+        let end = range.end_ms.min(known_through).max(start);
+        let page = query.page();
+        let previous = page.and_then(|(_, _, _, _, snapshot)| snapshot);
+        let as_of_ms = previous.map_or(end, |snapshot| snapshot.as_of_ms);
         if as_of_ms > end {
             return Some(HistoryReply::Changed { bounds });
         }
+        let Some(window) = range.clip(start, as_of_ms) else {
+            return Some(HistoryReply::NoRecords { bounds });
+        };
 
         let mut digest = DefaultHasher::new();
-        (day, as_of_ms).hash(&mut digest);
-        let (mut count, mut prior_end) = (0, None);
+        (range, as_of_ms).hash(&mut digest);
+        let mut count = 0;
         let mut summary = Totals::default();
         let (mut total, mut segments) = (0, Vec::new());
 
-        self.visit_range(day, as_of_ms, |segment| {
+        // Read evidence on both sides before clipping. A query wholly
+        // inside an old hole must still see the two records that bound it.
+        let evidence_range = ActivityRange {
+            start_ms: bounds.retained_from_day_start_ms,
+            end_ms: known_through,
+        };
+        for segment in self.classified_segments(evidence_range, window).ok()? {
             count += 1;
-            if count > MAX_SEGMENTS || !segment.app.as_deref().is_none_or(valid_app) {
-                return Err(rusqlite::Error::InvalidQuery);
+            if count > MAX_HISTORY_SEGMENTS || !segment.app.as_deref().is_none_or(valid_app) {
+                return None;
             }
-            (&segment.app, segment.start_ms, segment.duration_ms).hash(&mut digest);
-            let gap = prior_end
-                .filter(|&prior| prior < segment.start_ms)
-                .map(|prior| ActivitySegment {
-                    app: None,
-                    start_ms: prior,
-                    duration_ms: segment.start_ms.abs_diff(prior),
-                });
-            prior_end = Some(segment.end_ms());
-            match query {
-                HistoryQuery::Summary { .. } => summary.add(&segment, gap.as_ref()),
-                HistoryQuery::Page {
-                    app,
-                    scope,
-                    offset,
-                    limit,
-                    ..
-                } => {
-                    let selected = match scope {
-                        HistoryScope::Unassigned => gap,
-                        HistoryScope::Locked => segment.app.is_none().then_some(segment),
-                        HistoryScope::Active if segment.app.is_none() => None,
-                        HistoryScope::Recorded | HistoryScope::Active => {
-                            (app.is_none() || *app == segment.app).then_some(segment)
-                        }
-                    };
-                    if let Some(segment) = selected {
-                        if (*offset..*offset + *limit).contains(&total) {
-                            segments.push(segment);
-                        }
-                        total += 1;
+            (
+                &segment.app,
+                segment.start_ms,
+                segment.duration_ms,
+                segment.gap_reason,
+            )
+                .hash(&mut digest);
+            if let Some((app, scope, offset, limit, _)) = page {
+                if matches_scope(&segment, scope, app) {
+                    if (offset..offset + limit).contains(&total) {
+                        segments.push(segment);
                     }
+                    total += 1;
                 }
+            } else {
+                summary.add(&segment);
             }
-            Ok(())
-        })
-        .ok()?;
+        }
         let snapshot = HistorySnapshot {
             as_of_ms,
             revision: format!("{:016x}", digest.finish()),
@@ -114,53 +103,167 @@ impl Recorder {
         if count == 0 {
             return Some(HistoryReply::NoRecords { bounds });
         }
-        match query {
-            HistoryQuery::Summary { .. } => Some(summary.finish(bounds, snapshot, count)),
-            HistoryQuery::Page { offset, .. } => Some(HistoryReply::Page {
+        if let Some((_, _, offset, _, _)) = page {
+            Some(HistoryReply::Page {
                 bounds,
                 snapshot,
                 has_more: offset + segments.len() < total,
                 segments,
-                offset: *offset,
+                offset,
                 total,
-            }),
+            })
+        } else {
+            Some(summary.finish(bounds, snapshot))
+        }
+    }
+
+    fn classified_segments(
+        &self,
+        evidence: ActivityRange,
+        window: ActivityRange,
+    ) -> rusqlite::Result<Vec<HistorySegment>> {
+        let mut candidates = Vec::new();
+        self.visit_range(evidence.start_ms, evidence.end_ms, |segment| {
+            if candidates.len() == MAX_HISTORY_SEGMENTS {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            candidates.push((3, HistorySegment::from(segment)));
+            Ok(())
+        })?;
+        let mut gaps = self.gaps.in_range(&self.db, evidence)?;
+        for (run, _) in &self.closed {
+            let start = run.saved.map_or(run.start, |(_, end)| end);
+            if let Some(range) = evidence.clip(start, run.last.at) {
+                gaps.push(Gap {
+                    range,
+                    reason: GapReason::WriteFailed,
+                });
+            }
+        }
+        candidates.extend(
+            gaps.into_iter()
+                .map(|gap| (gap.priority(), HistorySegment::gap(gap.range, gap.reason))),
+        );
+        if candidates.len() > 2 * MAX_HISTORY_SEGMENTS {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+
+        // Stored app/lock rows take precedence over gap evidence. Sweep the
+        // endpoints once so overlapping checkpoints count each ms only once.
+        let mut edges = Vec::with_capacity(2 * candidates.len());
+        for (index, (priority, segment)) in candidates.iter().enumerate() {
+            edges.push((segment.start_ms, true, (*priority, index)));
+            edges.push((segment.end_ms(), false, (*priority, index)));
+        }
+        edges.sort_unstable();
+        let mut active = BTreeSet::new();
+        let mut result: Vec<HistorySegment> = Vec::new();
+        let mut previous_at = edges.first().map_or(window.start_ms, |edge| edge.0);
+        let mut previous_source = None;
+        for (at, entering, key) in edges {
+            if let Some(range) = window.clip(previous_at, at) {
+                let top: Option<&(u8, usize)> = active.last();
+                let segment = match top {
+                    Some(&(_, index)) => {
+                        let source = &candidates[index].1;
+                        HistorySegment {
+                            app: source.app.clone(),
+                            gap_reason: source.gap_reason,
+                            start_ms: range.start_ms,
+                            duration_ms: range.end_ms.abs_diff(range.start_ms),
+                        }
+                    }
+                    None => HistorySegment::gap(range, GapReason::MissingEvidence),
+                };
+                if let Some(previous) = result.last_mut()
+                    && previous.end_ms() == segment.start_ms
+                    && previous.app == segment.app
+                    && previous.gap_reason == segment.gap_reason
+                    && (segment.app.is_none() || previous_source == top.copied())
+                {
+                    previous.duration_ms += segment.duration_ms;
+                } else {
+                    result.push(segment);
+                }
+                previous_source = top.copied();
+            }
+            if entering {
+                active.insert(key);
+            } else {
+                active.remove(&key);
+            }
+            previous_at = at;
+        }
+        Ok(result)
+    }
+}
+
+fn day_range(day: i64) -> Option<ActivityRange> {
+    Some(ActivityRange {
+        start_ms: day,
+        end_ms: day.checked_add(DAY_MS)?,
+    })
+}
+
+fn matches_scope(segment: &HistorySegment, scope: HistoryScope, app: Option<&str>) -> bool {
+    let reason = segment.gap_reason;
+    match scope {
+        HistoryScope::Timeline => true,
+        HistoryScope::Recorded => {
+            (reason.is_none() || reason == Some(GapReason::Locked))
+                && app.is_none_or(|app| segment.app.as_deref() == Some(app))
+        }
+        HistoryScope::Active => segment
+            .app
+            .as_deref()
+            .is_some_and(|name| app.is_none_or(|app| app == name)),
+        HistoryScope::Locked => reason == Some(GapReason::Locked),
+        HistoryScope::Unassigned => reason.is_some_and(|reason| reason != GapReason::Locked),
+        HistoryScope::NotRunning => {
+            reason.is_some_and(|reason| reason.category() == GapCategory::NotRunning)
+        }
+        HistoryScope::Discarded => {
+            reason.is_some_and(|reason| reason.category() == GapCategory::Discarded)
+        }
+        HistoryScope::CollectionError => {
+            reason.is_some_and(|reason| reason.category() == GapCategory::CollectionError)
         }
     }
 }
 
 #[derive(Default)]
 struct Totals {
+    recorded_segments: usize,
     active_ms: u64,
     locked_ms: u64,
     unassigned_ms: u64,
+    gaps: GapTotals,
     stretch_ms: u64,
     longest_active_ms: u64,
     apps: HashMap<String, u64>,
 }
 
 impl Totals {
-    fn add(&mut self, segment: &ActivitySegment, gap: Option<&ActivitySegment>) {
-        if let Some(gap) = gap {
-            self.unassigned_ms += gap.duration_ms;
-            self.stretch_ms = 0;
-        }
+    fn add(&mut self, segment: &HistorySegment) {
         if let Some(app) = &segment.app {
+            self.recorded_segments += 1;
             self.active_ms += segment.duration_ms;
             self.stretch_ms += segment.duration_ms;
             self.longest_active_ms = self.longest_active_ms.max(self.stretch_ms);
             *self.apps.entry(app.clone()).or_default() += segment.duration_ms;
-        } else {
-            self.locked_ms += segment.duration_ms;
+        } else if let Some(reason) = segment.gap_reason {
+            self.gaps.add(reason, segment.duration_ms);
+            if reason == GapReason::Locked {
+                self.recorded_segments += 1;
+                self.locked_ms += segment.duration_ms;
+            } else {
+                self.unassigned_ms += segment.duration_ms;
+            }
             self.stretch_ms = 0;
         }
     }
 
-    fn finish(
-        self,
-        bounds: HistoryBounds,
-        snapshot: HistorySnapshot,
-        count: usize,
-    ) -> HistoryReply {
+    fn finish(self, bounds: HistoryBounds, snapshot: HistorySnapshot) -> HistoryReply {
         let mut apps: Vec<_> = self
             .apps
             .into_iter()
@@ -177,10 +280,11 @@ impl Totals {
         HistoryReply::Summary {
             bounds,
             snapshot,
-            recorded_segments: count,
+            recorded_segments: self.recorded_segments,
             active_ms: self.active_ms,
             locked_ms: self.locked_ms,
             unassigned_ms: self.unassigned_ms,
+            gaps: self.gaps,
             longest_active_ms: (self.active_ms > 0).then_some(self.longest_active_ms),
             apps,
             more_apps,

@@ -6,10 +6,12 @@ namespace CyberSpine.WinUI;
 
 internal sealed record ActivityBounds(long DayStartMs, long RetainedFromDayStartMs);
 internal sealed record ActivityRevision(long AsOfMs, string Revision);
+internal sealed record ActivityGapTotals(ulong NotRunningMs, ulong DiscardedMs, ulong CollectionErrorMs);
+internal sealed record HistorySegment(string? App, long StartMs, ulong DurationMs, string? GapReason = null);
 internal sealed record ActivityHistoryReply(string Status, ActivityBounds? Bounds = null,
     ActivityRevision? Snapshot = null, ulong? ActiveMs = null, ulong? LockedMs = null,
     ulong? UnassignedMs = null, AppTotal[]? Apps = null, bool MoreApps = false,
-    Segment[]? Segments = null, int? Offset = null, bool HasMore = false);
+    HistorySegment[]? Segments = null, int? Offset = null, bool HasMore = false, ActivityGapTotals? Gaps = null);
 
 internal static partial class ResidentClient
 {
@@ -18,9 +20,10 @@ internal static partial class ResidentClient
     private static unsafe partial int ReadActivityNative(byte* request, uint requestLength,
         byte* output, uint capacity);
 
-    internal static ActivityHistoryReply ReadTodaySummary() => ReadActivity(new { view = "summary" });
+    internal static ActivityHistoryReply ReadActivitySummary(long? dayStartMs) =>
+        ReadActivity(new { view = "summary", dayStartMs });
 
-    internal static ActivityHistoryReply ReadTodayPage(ActivityBounds bounds, ActivityRevision snapshot,
+    internal static ActivityHistoryReply ReadActivityPage(ActivityBounds bounds, ActivityRevision snapshot,
         string scope, string? app, int offset, int limit) =>
         ReadActivity(new { view = "page", bounds.DayStartMs, snapshot, scope, app, offset, limit });
 

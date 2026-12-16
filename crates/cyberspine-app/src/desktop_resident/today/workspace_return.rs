@@ -214,6 +214,7 @@ mod tests {
                     Reading::App(app) => Reading::App(app),
                     Reading::Locked => Reading::Locked,
                     Reading::Idle => Reading::Idle,
+                    Reading::Unavailable(reason) => Reading::Unavailable(*reason),
                 }),
                 _ => Some(Reading::App(PRIVATE_APP)),
             };

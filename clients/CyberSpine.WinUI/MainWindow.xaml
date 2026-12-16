@@ -93,7 +93,7 @@
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="对话" Tag="dialogue" Icon="Message"/>
                 <NavigationViewItem Content="今日概览" Tag="home" Icon="Home"/>
-                <NavigationViewItem x:Name="HistoryNavItem" Content="今天" Tag="history" Icon="Clock"/>
+                <NavigationViewItem x:Name="HistoryNavItem" Content="活动记录" Tag="history" Icon="Clock"/>
                 <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="本日小结" Tag="daily-summary" Icon="Document"/>
                 <NavigationViewItem x:Name="ReviewNavItem" Content="待确认" Tag="reviews" Icon="Flag"/>
@@ -303,6 +303,11 @@
                             </Expander>
                         </StackPanel>
                         <StackPanel x:Name="HistoryPage" Spacing="12" Visibility="Collapsed">
+                            <ComboBox x:Name="HistoryDay" SelectedIndex="0" SelectionChanged="HistoryDayChanged"
+                                      AutomationProperties.Name="活动记录日期">
+                                <ComboBoxItem Content="今天"/>
+                                <ComboBoxItem Content="昨天"/>
+                            </ComboBox>
                             <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
                             <Border x:Name="HistorySummary" Style="{StaticResource Card}" Visibility="Collapsed">
                                 <StackPanel Spacing="4">

@@ -37,7 +37,7 @@ use cyberspine_cognition::wake_gate::situation::{
 use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
-use cyberspine_ipc::today::{PluginState, SensorSwitches};
+use cyberspine_ipc::today::{PluginState, SensorSwitches, history::GapReason};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, ApprovalHandler, ConsoleShutdown, ControlRevision, DailyCount,
     DailyCountsBucket, DailyCountsProvider, DailyFocusProvider, DailyFocusSummary,
@@ -1298,7 +1298,7 @@ where
                         || elapsed_ms(start),
                         clock,
                         |host, detector, activity, now, tick, gate, approved_judgement| {
-                            let revision = gate.revision;
+                            let revision = gate.sensing_revision;
                             let foreground_enabled = PluginState::enabled(gate.plugins.foreground);
                             let window_enabled = PluginState::enabled(gate.plugins.window);
                             let session = if foreground_enabled || selected.idle || window_enabled {
@@ -1343,7 +1343,7 @@ where
                                     signals.situation_signals(),
                                     activity,
                                     approved_judgement,
-                                )?
+                                )
                             } else {
                                 poll(
                                     host,
@@ -1353,8 +1353,18 @@ where
                                     signals.situation_signals(),
                                     automatic_reviews,
                                     activity,
-                                )?
+                                )
                             };
+                            let poll = poll.inspect_err(|_| {
+                                if foreground_enabled && let Some(timeline) = &timeline {
+                                    timeline.observe(
+                                        now,
+                                        tick,
+                                        revision,
+                                        Some(today::Reading::Unavailable(GapReason::PollFailed)),
+                                    );
+                                }
+                            })?;
                             let foreground = (session == Session::Unlocked)
                                 .then(|| host.foreground_at(tick))
                                 .flatten();
@@ -1386,18 +1396,31 @@ where
                             .then(|| poll.assessment.and_then(situation_status))
                             .flatten();
                             gate.recent.observe_situation(now, situation);
-                            if foreground_enabled && let Some(timeline) = &timeline {
-                                activity_ticked = true;
-                                let reading = match session {
-                                    Session::Locked => Some(today::Reading::Locked),
-                                    Session::Unlocked if !selected.idle => {
-                                        foreground.map(today::Reading::App)
+                            let skipped_poll = session == Session::Unlocked
+                                && !host.desktop_polled_at(tick)
+                                && host.perception_tick_age(tick)
+                                    == Some(PerceptionTickAge::UnderOneSecond);
+                            activity_ticked = foreground_enabled && timeline.is_some();
+                            if foreground_enabled
+                                && !skipped_poll
+                                && let Some(timeline) = &timeline
+                            {
+                                let reading = if !host.policy().may_collect(SourceId::ForegroundApp)
+                                {
+                                    Some(today::Reading::Unavailable(GapReason::ForegroundDisabled))
+                                } else {
+                                    match session {
+                                        Session::Locked => Some(today::Reading::Locked),
+                                        Session::Unlocked => {
+                                            today::unlocked_reading(poll.telemetry, foreground)
+                                        }
+                                        Session::Unknown => Some(today::Reading::Unavailable(
+                                            GapReason::SessionUnavailable,
+                                        )),
                                     }
-                                    Session::Unlocked => {
-                                        today::unlocked_reading(poll.telemetry, foreground)
-                                    }
-                                    _ => None,
                                 };
+                                let idle_observed =
+                                    matches!(poll.telemetry, SituationTelemetry::Sample { .. });
                                 let active_app = matches!(reading, Some(today::Reading::App(_)));
                                 let suggestion_mode = gate
                                     .suggestions
@@ -1408,9 +1431,12 @@ where
                                 let may_suggest = poll.blocked.is_none()
                                     && host.policy().may_collect(SourceId::ForegroundApp)
                                     && host.policy().may_collect(SourceId::IdleTime);
-                                let resume_reviews = reviews
-                                    .as_deref()
-                                    .filter(|_| may_suggest && resume_mapped && unlock_enabled);
+                                let resume_reviews = reviews.as_deref().filter(|_| {
+                                    may_suggest
+                                        && resume_mapped
+                                        && unlock_enabled
+                                        && (!active_app || idle_observed)
+                                });
                                 if let Some(reviews) = resume_reviews {
                                     let lock = timeline
                                         .observe_and_match_unlock(now, tick, revision, reading);
@@ -1437,7 +1463,7 @@ where
                                     if host.policy().enabled(SourceId::ForegroundApp)
                                         && host.policy().enabled(SourceId::IdleTime)
                                     {
-                                        let wake = active_app
+                                        let wake = (active_app && idle_observed)
                                             .then(|| host.desktop_status().wake_decision)
                                             .flatten();
                                         timeline
@@ -1476,7 +1502,19 @@ where
                         }
                     }
                     if !activity_ticked && let (Some(timeline), Some(now)) = (&timeline, clock()) {
-                        timeline.interrupt(now);
+                        let (_host, gate) = control.lock()?;
+                        let reason = match gate.state() {
+                            cyberspine_ipc::ControlState::Running => GapReason::ForegroundDisabled,
+                            cyberspine_ipc::ControlState::Paused
+                            | cyberspine_ipc::ControlState::Pausing => GapReason::Paused,
+                            cyberspine_ipc::ControlState::Unavailable => GapReason::PollFailed,
+                        };
+                        timeline.observe(
+                            now,
+                            elapsed_ms(start),
+                            gate.sensing_revision,
+                            Some(today::Reading::Unavailable(reason)),
+                        );
                     }
                     if !activity_ticked && let Some(review) = &mut foreground_review {
                         review.cancel();
@@ -1527,7 +1565,7 @@ where
     });
     if let Some(now) = clock() {
         if let Some(timeline) = &timeline {
-            timeline.interrupt(now);
+            timeline.stop(now);
         }
         host.lock().map_err(|_| Error::Unavailable)?.stop(now);
     }

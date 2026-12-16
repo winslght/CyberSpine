@@ -85,7 +85,7 @@ public sealed partial class DailySummaryPage : UserControl
         var start = new DateTimeOffset(today, BeijingOffset).ToUnixTimeMilliseconds();
         if (summary.CapturedAtMs < start)
         {
-            SummaryStatus.Text = "这份小结已超出保留期。只保留北京时间当天的活动记录，请刷新查看今天。";
+            SummaryStatus.Text = "这份小结已超出保留期。请刷新查看今天。";
             return;
         }
         if (summary.CapturedAtMs >= start + 86_400_000)

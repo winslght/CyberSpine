@@ -2,11 +2,12 @@
 
 mod app_usage;
 pub(crate) mod foreground_review;
+mod gaps;
 mod history;
 pub(in crate::desktop_resident) mod workspace_return;
 pub(super) mod wrap_up;
 
-use super::{Clock, clock, weekly_counts::beijing_day_start};
+use super::{Clock, clock};
 use cyberspine_agent::resident::desktop::WakeReason;
 use cyberspine_cognition::wake_gate::{Activity, situation::SituationTelemetry};
 use cyberspine_ipc::{
@@ -14,6 +15,7 @@ use cyberspine_ipc::{
     today::{
         ActivityDistribution, ActivitySegment, AppTotal, MAX_RECENT_SEGMENTS, MAX_TODAY_APPS,
         TodayFocus,
+        history::{ActivityRange, GapReason},
         summary::{DailySummary, MAX_SEGMENTS},
     },
 };
@@ -42,24 +44,32 @@ pub(super) enum Reading<'a> {
     App(&'a str),
     Idle,
     Locked,
+    Unavailable(GapReason),
 }
 
-pub(super) fn unlocked_reading<'a>(
+pub(super) fn unlocked_reading(
     telemetry: SituationTelemetry,
-    foreground: Option<&'a str>,
-) -> Option<Reading<'a>> {
-    match telemetry {
-        SituationTelemetry::Sample { context, .. } => match context.activity {
-            Activity::Active => foreground.map(Reading::App),
-            Activity::Idle { .. } => Some(Reading::Idle),
-            _ => None,
-        },
-        _ => None,
+    foreground: Option<&str>,
+) -> Option<Reading<'_>> {
+    // Idle is a positive observation. A missing idle reading may not veto
+    // a successfully observed foreground app.
+    if matches!(telemetry, SituationTelemetry::Sample { context, .. }
+        if matches!(context.activity, Activity::Idle { .. }))
+    {
+        return Some(Reading::Idle);
     }
+    Some(foreground.map_or(
+        Reading::Unavailable(GapReason::ForegroundUnavailable),
+        Reading::App,
+    ))
 }
 
 fn day_start(now: Clock) -> Option<i64> {
-    i64::try_from(beijing_day_start(now)?.unix_minute() * 60_000).ok()
+    ActivityRange::beijing_day_start(now.unix_ms)
+}
+
+fn retention_start(today: i64) -> i64 {
+    today.saturating_sub(86_400_000)
 }
 
 fn beijing_time(unix_ms: i64) -> String {
@@ -143,6 +153,7 @@ impl Timeline {
         lock.filter(|_| !recorder.failed)
     }
 
+    #[cfg(test)]
     pub(super) fn interrupt(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
             recorder.retry_closed(now);
@@ -150,6 +161,12 @@ impl Timeline {
             recorder.before_idle = None;
             recorder.idle_before_lock = None;
             recorder.retain(now);
+        }
+    }
+
+    pub(super) fn stop(&self, now: Clock) {
+        if let Ok(mut recorder) = self.0.lock() {
+            recorder.stop(now);
         }
     }
 
@@ -203,6 +220,7 @@ pub(super) struct RecordedLock {
 
 struct Recorder {
     db: Connection,
+    gaps: gaps::Journal,
     day: i64,
     active: Option<Run>,
     closed: VecDeque<(Run, Option<EndReason>)>,
@@ -233,10 +251,13 @@ struct SampleTime {
 
 impl SampleTime {
     fn follows(self, previous: Self) -> bool {
+        self.revision == previous.revision && self.adjacent(previous)
+    }
+
+    fn adjacent(self, previous: Self) -> bool {
         let wall = self.at.saturating_sub(previous.at);
         let elapsed = self.tick.saturating_sub(previous.tick);
-        self.revision == previous.revision
-            && (1..MAX_SAMPLE_GAP_MS).contains(&wall)
+        (1..MAX_SAMPLE_GAP_MS).contains(&wall)
             && (1..MAX_SAMPLE_GAP_MS).contains(&elapsed)
             && wall.abs_diff(elapsed) < 500
     }
@@ -274,7 +295,9 @@ impl Recorder {
                  CHECK(end_reason IN ('switch', 'lock'));",
             )?;
         }
-        tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [day])?;
+        let retained_from = retention_start(day);
+        gaps::Journal::prepare(&tx, now.unix_ms, retained_from)?;
+        tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [retained_from])?;
         tx.commit()?;
         if foreground_review::prune(&db, day).is_err() {
             eprintln!("无法清理前台变化的判断试记。");
@@ -285,6 +308,7 @@ impl Recorder {
         }
         Ok(Self {
             db,
+            gaps: gaps::Journal::default(),
             day,
             active: None,
             closed: VecDeque::new(),
@@ -305,6 +329,14 @@ impl Recorder {
         self.retry_closed(now);
         let at = now.unix_ms;
         let sample = SampleTime { at, tick, revision };
+        let gap_reason = match reading {
+            Some(Reading::App(_)) => None,
+            Some(Reading::Idle) => Some(GapReason::Idle),
+            Some(Reading::Locked) => Some(GapReason::Locked),
+            Some(Reading::Unavailable(reason)) => Some(reason),
+            None => Some(GapReason::SamplingInterrupted),
+        };
+        self.gaps.observe(&self.db, sample, gap_reason);
         let before_idle = self
             .before_idle
             .take()
@@ -330,7 +362,7 @@ impl Recorder {
             }
             Some(Reading::App(app)) => Some(Some(app)),
             Some(Reading::Locked) => Some(None),
-            None => None,
+            None | Some(Reading::Unavailable(_)) => None,
         };
 
         let mut end_reason = None;
@@ -375,15 +407,35 @@ impl Recorder {
         });
     }
 
+    fn stop(&mut self, now: Clock) {
+        self.retry_closed(now);
+        self.close(None);
+        for (run, _) in std::mem::take(&mut self.closed) {
+            self.note_write_loss(&run);
+        }
+        self.gaps.stop(&self.db, now.unix_ms);
+        self.retain(now);
+    }
+
     fn close(&mut self, end_reason: Option<EndReason>) {
-        let Some(mut run) = self.active.take().filter(Run::keep) else {
+        let Some(mut run) = self.active.take() else {
             return;
         };
+        if !run.keep() {
+            if run.app.is_some() {
+                self.gaps
+                    .add(&self.db, run.start, run.last.at, GapReason::ShortApp);
+            }
+            return;
+        }
         // Keep finalized spans in observation order. A later checkpoint must
         // not take a row ID ahead of an earlier, still-unwritten span.
         if self.closed.is_empty() {
             let result = run.save(&self.db, end_reason);
             let retry = result.as_ref().is_err_and(write_contended);
+            if result.is_err() && !retry {
+                self.note_write_loss(&run);
+            }
             self.report(result);
             if !retry {
                 return;
@@ -391,25 +443,34 @@ impl Recorder {
         }
         if self.closed.len() < MAX_CLOSED_RETRIES {
             self.closed.push_back((run, end_reason));
-        } else if self
-            .last_overflow_log
-            .is_none_or(|last| last.elapsed() >= OVERFLOW_LOG_INTERVAL)
-        {
-            self.last_overflow_log = Some(Instant::now());
-            let _ = writeln!(
-                io::stderr().lock(),
-                "活动记录出错。等待补存的记录已满，丢失了一段活动记录。时间线可能缺段，今日用时可能少算。"
-            );
+        } else {
+            self.note_write_loss(&run);
+            if self
+                .last_overflow_log
+                .is_none_or(|last| last.elapsed() >= OVERFLOW_LOG_INTERVAL)
+            {
+                self.last_overflow_log = Some(Instant::now());
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "活动记录出错。等待补存的记录已满，丢失了一段活动记录。时间线可能缺段，今日用时可能少算。"
+                );
+            }
         }
+    }
+
+    fn note_write_loss(&mut self, run: &Run) {
+        let start = run.saved.map_or(run.start, |(_, end)| end);
+        self.gaps
+            .add(&self.db, start, run.last.at, GapReason::WriteFailed);
     }
 
     fn retry_closed(&mut self, now: Clock) {
         if self.closed.is_empty() {
             return;
         }
-        let day = day_start(now).unwrap_or(self.day).max(self.day);
+        let retained_from = retention_start(day_start(now).unwrap_or(self.day).max(self.day));
         while let Some((run, end_reason)) = self.closed.front_mut() {
-            if run.last.at <= day {
+            if run.last.at <= retained_from {
                 self.closed.pop_front();
                 continue;
             }
@@ -418,7 +479,11 @@ impl Recorder {
                 self.report(result);
                 break;
             }
-            self.closed.pop_front();
+            if let Some((run, _)) = self.closed.pop_front()
+                && result.is_err()
+            {
+                self.note_write_loss(&run);
+            }
             self.report(result);
         }
     }
@@ -427,11 +492,18 @@ impl Recorder {
         if let Some(day) = day_start(now)
             && day > self.day
         {
-            let result = self
-                .db
-                .execute("DELETE FROM segments WHERE end_ms <= ?1", [day]);
+            let retained_from = retention_start(day);
+            let result = (|| {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [retained_from])?;
+                gaps::Journal::prune(&tx, retained_from)?;
+                tx.commit()
+            })();
             if result.is_ok() {
                 self.day = day;
+                self.gaps.forget_before(retained_from);
                 if foreground_review::prune(&self.db, day).is_err() {
                     eprintln!("无法清理前台变化的判断试记。");
                 }
@@ -440,18 +512,18 @@ impl Recorder {
                     eprintln!("无法清理补时日历的保存记录。");
                 }
                 if let Some(run) = &mut self.active
-                    && run.saved.is_some_and(|(_, end)| end <= day)
+                    && run.saved.is_some_and(|(_, end)| end <= retained_from)
                 {
                     run.saved = None;
                 }
                 self.closed.retain_mut(|(run, _)| {
-                    if run.saved.is_some_and(|(_, end)| end <= day) {
+                    if run.saved.is_some_and(|(_, end)| end <= retained_from) {
                         run.saved = None;
                     }
-                    run.last.at > day
+                    run.last.at > retained_from
                 });
             }
-            self.report(result.map(|_| ()));
+            self.report(result);
         }
     }
 
@@ -537,6 +609,10 @@ impl Recorder {
         self.visit_range(day, now.unix_ms, visit)
     }
 
+    fn retained_from_ms(&self) -> i64 {
+        retention_start(self.day)
+    }
+
     fn visit_range(
         &self,
         start_ms: i64,
@@ -560,22 +636,21 @@ impl Recorder {
             active.map(|run| run.start),
             active.map(|run| run.last.at),
         ])?;
+        let range = ActivityRange { start_ms, end_ms };
         let mut prior_end = start_ms;
         while let Some(row) = rows.next()? {
-            let app: Option<String> = row.get(0)?;
-            let start = row.get::<_, i64>(1)?.max(start_ms);
-            let end = row.get::<_, i64>(2)?.min(end_ms);
             // Clock corrections can produce overlapping wall-clock ranges.
             // Keep a millisecond in only one span, in timeline order.
-            let start = start.max(prior_end);
-            if end <= start {
+            let start = row.get::<_, i64>(1)?.max(prior_end);
+            let end = row.get::<_, i64>(2)?;
+            let Some(clipped) = range.clip(start, end) else {
                 continue;
-            }
-            prior_end = end;
+            };
+            prior_end = clipped.end_ms;
             visit(ActivitySegment {
-                app,
-                start_ms: start,
-                duration_ms: end.abs_diff(start),
+                app: row.get(0)?,
+                start_ms: clipped.start_ms,
+                duration_ms: clipped.end_ms.abs_diff(clipped.start_ms),
             })?;
         }
         Ok(())
@@ -709,6 +784,21 @@ mod tests {
             unix_ms: 144_000_000 + ms,
             offset_minutes_east: 0,
         }
+    }
+
+    #[test]
+    fn foreground_with_missing_idle_is_recorded_for_eight_hours_and_forty_minutes() {
+        let end = 8 * 3_600_000 + 40 * 60_000;
+        let mut recorder = Recorder::open(Path::new(":memory:"), at(0)).unwrap();
+        let revision = ControlRevision::new_instance().unwrap();
+        for ms in (0..=end).step_by(1_000) {
+            let reading = unlocked_reading(SituationTelemetry::Unavailable, Some("Editor.exe"));
+            recorder.observe(at(ms), ms, revision, reading);
+        }
+        assert_eq!(
+            recorder.today(at(end)).unwrap().focus.unwrap().total_ms,
+            end as u64
+        );
     }
 
     #[test]
@@ -895,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_does_not_write_an_expired_span_back_after_midnight() {
+    fn retry_does_not_write_an_expired_span_back_after_two_dates() {
         let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         let revision = ControlRevision::new_instance().unwrap();
@@ -920,7 +1010,8 @@ mod tests {
         assert_eq!(recorder.closed.len(), 1);
         reader.rollback().unwrap();
 
-        for ms in (0..=6_000).step_by(1_000) {
+        let next_day = 86_400_000;
+        for ms in (next_day..=next_day + 6_000).step_by(1_000) {
             recorder.observe(
                 at(ms),
                 ms + 10_000,
@@ -928,13 +1019,13 @@ mod tests {
                 Some(Reading::App("Browser.exe")),
             );
         }
-        recorder.observe(at(7_000), 17_000, revision, None);
+        recorder.observe(at(next_day + 7_000), 17_000, revision, None);
         let rows: i64 = recorder
             .db
             .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
-        let history = recorder.today(at(7_000)).unwrap();
+        let history = recorder.today(at(next_day + 7_000)).unwrap();
         assert_eq!(history.recent[0].app.as_deref(), Some("Browser.exe"));
         assert_eq!(history.recent[0].duration_ms, 6_000);
     }
