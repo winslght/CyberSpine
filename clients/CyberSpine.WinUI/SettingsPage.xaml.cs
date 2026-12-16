@@ -38,9 +38,13 @@ public sealed partial class SettingsPage : UserControl
         if (!active)
         {
             timer.Stop();
+            DeepSeekKeyInput.Password = "";
+            SetNotice(DeepSeekKeyNotice, null);
+            UpdateDeepSeekKeyControls();
             return;
         }
 
+        UpdateDeepSeekKeyControls();
         recordingFailure = startupFailure = suggestionFailure = null;
         SettingsConnection.IsOpen = true;
         SettingsConnection.Title = "正在连接后台";

@@ -44,12 +44,25 @@ pub struct DialogueMessage {
     pub context_used: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepSeekKeyStatus {
+    Stored,
+    Environment,
+    Missing,
+    InvalidStored,
+    InvalidEnvironment,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogueState {
     pub preference: DialogueBackendPreference,
     pub active_backend: Option<DialogueBackendKind>,
     pub deepseek_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_key_status: Option<DeepSeekKeyStatus>,
     pub codex_ready: bool,
     pub busy: bool,
     pub status_notice: Option<String>,
@@ -394,6 +407,7 @@ mod tests {
         let provider = reads.provider();
         let handler = Arc::new(MockDialogue(Mutex::new(DialogueState {
             deepseek_ready: true,
+            deepseek_key_status: Some(DeepSeekKeyStatus::Environment),
             active_backend: Some(DialogueBackendKind::DeepSeek),
             ..Default::default()
         })));
@@ -418,6 +432,7 @@ mod tests {
             DialogueDelivery::Preview
         );
         let st = exchange!(dialogue_state).unwrap();
+        assert_eq!(st.deepseek_key_status, Some(DeepSeekKeyStatus::Environment));
         assert_eq!(st.messages.len(), 1);
         assert_eq!(st.messages[0].text, "今天用了什么？");
         let st = exchange!(dialogue_set_backend, DialogueBackendPreference::Codex).unwrap();

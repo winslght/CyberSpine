@@ -8,18 +8,18 @@ use crate::{
     http::valid_bearer,
     wire::{ChatReply, chat_reply, valid_brief_model},
 };
+use cyberspine_secrets::Secret;
 use serde_json::{Value, json};
 use std::{env, ffi::OsString, process::Command, time::Duration};
 
 pub const MODEL_ENV: &str = "CYBERSPINE_DEEPSEEK_MODEL";
 const MAX_COMPLETION_TOKENS: u16 = 1024;
 
-pub fn is_configured() -> bool {
-    is_configured_with(|name| env::var_os(name))
-}
+mod credentials;
+pub use credentials::{KeyStatus, clear_key, key_status, save_key};
 
-fn is_configured_with(lookup: impl Fn(&str) -> Option<OsString>) -> bool {
-    lookup(API_KEY_ENV).is_some_and(|value| !value.is_empty())
+pub fn configuration() -> Result<(), ChatError> {
+    key_status().configuration()
 }
 
 pub fn send(
@@ -36,7 +36,13 @@ pub fn send(
         user_message,
         timeout,
         cancel,
-        |name| env::var_os(name),
+        || {
+            let (_, key) = credentials::resolve().map_err(KeyStatus::chat_error)?;
+            let model = env::var_os(MODEL_ENV)
+                .filter(|model| !model.is_empty())
+                .unwrap_or_else(|| MODEL.into());
+            Ok((key, model))
+        },
         |body, auth, included_history, timeout, cancel| {
             on_attempt(included_history);
             let endpoint = format!("{BASE_URL}{PATH}");
@@ -63,7 +69,7 @@ fn send_with(
     user_message: &str,
     timeout: Duration,
     cancel: &Cancellation,
-    lookup: impl Fn(&str) -> Option<OsString>,
+    configuration: impl FnOnce() -> Result<(Secret, OsString), ChatError>,
     post: impl FnOnce(&[u8], &str, usize, Duration, &Cancellation) -> Result<Vec<u8>, TransportError>,
 ) -> Result<String, ChatError> {
     if cancel.is_cancelled() {
@@ -72,33 +78,25 @@ fn send_with(
     if system_prompt.trim().is_empty() || user_message.trim().is_empty() || timeout.is_zero() {
         return Err(ChatError::InvalidInput);
     }
-    let Some(key) = lookup(API_KEY_ENV).filter(|key| !key.is_empty()) else {
-        return Err(ChatError::NotConfigured);
-    };
-    let key = key
+    let (key, model) = configuration()?;
+    let key = std::str::from_utf8(key.expose())
+        .ok()
+        .filter(|key| valid_bearer(key))
+        .ok_or(ChatError::InvalidCredential)?;
+    let model = model
         .into_string()
-        .map_err(|_| ChatError::InvalidCredential)?;
-    if !valid_bearer(&key) {
-        return Err(ChatError::InvalidCredential);
+        .map_err(|_| ChatError::InvalidConfiguration)?;
+    if !valid_brief_model(&model) {
+        return Err(ChatError::InvalidConfiguration);
     }
-    let model = match lookup(MODEL_ENV).filter(|m| !m.is_empty()) {
-        Some(custom) => {
-            let custom = custom
-                .into_string()
-                .map_err(|_| ChatError::InvalidConfiguration)?;
-            if !valid_brief_model(&custom) {
-                return Err(ChatError::InvalidConfiguration);
-            }
-            custom
-        }
-        None => MODEL.to_owned(),
-    };
     let (body, included_history) = shape_chat_body(&model, system_prompt, history, user_message)?;
     let authorization = format!("Bearer {key}");
     let reply_bytes = post(&body, &authorization, included_history, timeout, cancel)
         .map_err(map_transport_error)?;
     match chat_reply(&reply_bytes).map_err(map_wire_error)? {
-        ChatReply::Text(content) => validate_reply_text(&content),
+        // Keep an echoed authorization value out of transcript and diagnostics.
+        ChatReply::Text(content) if !content.contains(key) => validate_reply_text(&content),
+        ChatReply::Text(_) => Err(ChatError::InvalidReply),
         ChatReply::Empty => Err(ChatError::InvalidReply),
         ChatReply::Refused => Err(ChatError::ProviderRefusal(RefusalReason::ModelDeclined)),
         ChatReply::Filtered => Err(ChatError::ProviderRefusal(RefusalReason::SafetyPolicy)),
@@ -161,6 +159,13 @@ mod tests {
     use super::*;
     use crate::dialogue::ChatRole;
 
+    fn synthetic_configuration() -> Result<(Secret, OsString), ChatError> {
+        Ok((
+            Secret::new(b"fixture".as_slice().into()).unwrap(),
+            MODEL.into(),
+        ))
+    }
+
     #[test]
     fn trims_oldest_history_to_stay_within_request_budget() {
         let big = "a".repeat(9 * 1024);
@@ -202,7 +207,7 @@ mod tests {
                 "hi",
                 Duration::from_secs(5),
                 &Cancellation::default(),
-                |key| (key == API_KEY_ENV).then(|| OsString::from("test-key")),
+                synthetic_configuration,
                 |_, _, _, _, _| Ok(reply.to_string().into_bytes()),
             )
         };
@@ -225,6 +230,28 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_chat_discards_a_reply_that_echoes_authorization() {
+        assert_eq!(
+            send_with(
+                "sys",
+                &[],
+                "hi",
+                Duration::from_secs(5),
+                &Cancellation::default(),
+                synthetic_configuration,
+                |_, auth, _, _, _| {
+                    let reply = json!({"choices": [{
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": auth}
+                    }]});
+                    Ok(reply.to_string().into_bytes())
+                }
+            ),
+            Err(ChatError::InvalidReply)
+        );
+    }
+
+    #[test]
     fn deepseek_chat_rejects_missing_key_tool_calls_and_control_chars() {
         let cancel = Cancellation::default();
         assert_eq!(
@@ -234,7 +261,7 @@ mod tests {
                 "hi",
                 Duration::from_secs(5),
                 &cancel,
-                |_| None,
+                || Err(ChatError::NotConfigured),
                 |_, _, _, _, _| unreachable!()
             ),
             Err(ChatError::NotConfigured)
@@ -259,10 +286,10 @@ mod tests {
                 "hi",
                 Duration::from_secs(5),
                 &cancel,
-                |k| (k == API_KEY_ENV).then(|| OsString::from("test-key")),
+                synthetic_configuration,
                 |_, auth, included, _, _| {
                     assert_eq!(included, 0);
-                    assert_eq!(auth, "Bearer test-key");
+                    assert_eq!(auth, "Bearer fixture");
                     Ok(tool_reply)
                 }
             ),
@@ -291,7 +318,7 @@ mod tests {
                 "今天用了什么？",
                 Duration::from_secs(5),
                 &cancel,
-                |k| (k == API_KEY_ENV).then(|| OsString::from("test-key")),
+                synthetic_configuration,
                 |body, _, included, _, _| {
                     assert_eq!(included, 1);
                     let v: Value = serde_json::from_slice(body).unwrap();

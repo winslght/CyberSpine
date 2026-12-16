@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
         dialogueTimer.IsRepeating = false;
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(350);
         dialogueTimer.Tick += PollDialogue;
+        Settings.DeepSeekKeyChanged += RefreshAfterDeepSeekKeyChangeAsync;
         Closed += (_, _) =>
         {
             timer.Stop();
@@ -232,11 +233,27 @@ public sealed partial class MainWindow : Window
         UpdateDialogueControls();
     }
 
+    private void OpenKeySettingsClicked(object sender, RoutedEventArgs args) =>
+        Navigation.SelectedItem = SettingsNavItem;
+
+    private async Task RefreshAfterDeepSeekKeyChangeAsync()
+    {
+        // Discard dialogue reads started before the credential write completed.
+        var revision = ++dialogueRevision;
+        localDialogueError = null;
+        var result = await Task.Run(ResidentClient.ReadDialogue);
+        if (!closing.IsCancellationRequested && revision == dialogueRevision && !dialogueCommandInFlight)
+            RenderDialogue(result);
+    }
+
     private void RenderDialogue(DialogueReadResult result)
     {
         var reply = result.Data;
         var state = reply?.State;
         dialogueConnected = reply is { Connected: true } && state is not null;
+        Settings.RenderDeepSeekKeyStatus(dialogueConnected ? state?.DeepseekKeyStatus : null);
+        var needsDeepSeekKey = state is { Preference: "auto" or "deepseek", DeepseekReady: false };
+        DialogueKeySettingsButton.Visibility = Show(dialogueConnected && needsDeepSeekKey);
         if (reply?.SendReply is not null || (state is null && reply?.Notice is not null))
             localDialogueError = reply?.Notice;
         if (reply is not { Connected: true } || state is null)
@@ -304,7 +321,8 @@ public sealed partial class MainWindow : Window
             dialogueTimer.Stop();
         }
 
-        var notice = localDialogueError ?? reply.Notice ?? state.StatusNotice;
+        var notice = (needsDeepSeekKey ? state.StatusNotice : null)
+            ?? localDialogueError ?? reply.Notice ?? state.StatusNotice;
         if (dialogueBusy)
         {
             DialogueNotice.Title = notice ?? "正在处理这次对话…";
@@ -446,7 +464,9 @@ public sealed partial class MainWindow : Window
         if (closing.IsCancellationRequested)
             return;
 
-        if (result.Error is not null && clearInput && string.IsNullOrEmpty(DialogueInput.Text))
+        var notConfigured = result.Data?.SendReply is { ValueKind: System.Text.Json.JsonValueKind.String } sendReply
+            && sendReply.GetString() == "not_configured";
+        if ((result.Error is not null || notConfigured) && clearInput && string.IsNullOrEmpty(DialogueInput.Text))
             DialogueInput.Text = query;
         EndDialogueCommand(result);
     }

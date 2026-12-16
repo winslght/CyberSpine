@@ -34,7 +34,8 @@ internal sealed record ReadResult(Snapshot? Data, string? Error);
 internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string Text,
     string? Backend, bool ContextUsed);
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
-    bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages);
+    bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
+    string? DeepseekKeyStatus = null);
 internal sealed record DialogueDetails(string? Backend, string Delivery, string? Activity,
     int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages);
 internal sealed record DialogueReply(uint Version, bool Connected, JsonElement? SendReply,

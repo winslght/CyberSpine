@@ -316,6 +316,8 @@ dependencies = [
  "cyberspine-cognition",
  "cyberspine-core",
  "cyberspine-disclosure",
+ "cyberspine-secrets",
+ "cyberspine-secrets-win",
  "serde",
  "serde_json",
  "sha2",
@@ -345,6 +347,8 @@ version = "0.0.1"
 dependencies = [
  "cyberspine-agent",
  "cyberspine-ipc",
+ "cyberspine-secrets",
+ "cyberspine-topbrain",
  "cyberspine-tray",
  "cyberspine-ui",
  "serde",

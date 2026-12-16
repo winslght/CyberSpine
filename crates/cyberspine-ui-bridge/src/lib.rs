@@ -1,6 +1,7 @@
 //! WinUI adapter. Transport framing, discovery and authentication stay in IPC.
 #![cfg(windows)]
 
+mod deepseek_key;
 mod diagnostics;
 mod dialogue;
 mod overview;

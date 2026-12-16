@@ -76,7 +76,7 @@
                 <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="本日小结" Tag="daily-summary" Icon="Document"/>
                 <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
-                <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
+                <NavigationViewItem x:Name="SettingsNavItem" Content="设置" Tag="settings" Icon="Setting"/>
                 <NavigationViewItem Content="日志" Tag="logs"/>
                 <NavigationViewItem Content="关于" Tag="about"/>
             </NavigationView.MenuItems>
@@ -133,7 +133,12 @@
                                 <TextBlock x:Name="DialoguePreviewText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             </ScrollViewer>
                         </Expander>
-                        <InfoBar x:Name="DialogueNotice" IsOpen="False" IsClosable="False" Severity="Informational"/>
+                        <InfoBar x:Name="DialogueNotice" IsOpen="False" IsClosable="False" Severity="Informational">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="DialogueKeySettingsButton" Content="去设置" Click="OpenKeySettingsClicked"
+                                        Visibility="Collapsed" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
                     </StackPanel>
 
                     <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" HorizontalScrollMode="Disabled">

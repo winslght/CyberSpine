@@ -3,9 +3,14 @@
 `cyberspine-secrets` is an isolated, dependency-free workspace crate. Its
 `PlatformStore` remains a fail-closed stub returning `Unavailable` on Windows
 and `Unsupported` elsewhere. The separate `cyberspine-secrets-win` crate
-provides `CredentialManager`. No production caller uses the adapter. On
-non-Windows every adapter operation returns `Unsupported`. There is no
-plaintext, file, environment or memory fallback.
+provides `CredentialManager`. On non-Windows every adapter operation returns
+`Unsupported`. The adapter itself only uses Windows Credential Manager.
+
+WinUI writes and clears the user-selected DeepSeek dialogue credential through
+the native UI bridge. The resident reads it for each new dialogue request.
+When the entry is absent or the platform has no Credential Manager, dialogue
+can use the resident process's `DEEPSEEK_API_KEY`. Settings receives a status
+from dialogue IPC. Credential bytes stay out of IPC and settings files.
 
 ## Contract
 

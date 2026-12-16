@@ -19,6 +19,22 @@
     <StackPanel Spacing="12">
         <Border Style="{StaticResource SettingsCard}">
             <StackPanel Spacing="8">
+                <TextBlock Text="DeepSeek 密钥" FontSize="17" FontWeight="SemiBold"
+                           AutomationProperties.HeadingLevel="Level2" />
+                <TextBlock x:Name="DeepSeekKeyStatus" Style="{StaticResource SettingsStatus}" Text="正在读取" />
+                <PasswordBox x:Name="DeepSeekKeyInput" Header="填写 API Key" MaxLength="2048"
+                             PasswordRevealMode="Hidden" IsEnabled="False" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="SaveDeepSeekKeyButton" Content="保存密钥" Click="SaveDeepSeekKeyClicked"
+                            IsEnabled="False" />
+                    <Button x:Name="ClearDeepSeekKeyButton" Content="清除已录入的密钥" Click="ClearDeepSeekKeyClicked"
+                            IsEnabled="False" />
+                </StackPanel>
+                <TextBlock x:Name="DeepSeekKeyNotice" Style="{StaticResource SettingsStatus}" Visibility="Collapsed" />
+            </StackPanel>
+        </Border>
+        <Border Style="{StaticResource SettingsCard}">
+            <StackPanel Spacing="8">
                 <TextBlock Text="托盘打开哪套界面" FontSize="17" FontWeight="SemiBold"
                            AutomationProperties.HeadingLevel="Level2" />
                 <TextBlock x:Name="TrayWindowStatus" Style="{StaticResource SettingsStatus}" Text="正在读取" />

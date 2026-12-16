@@ -6,8 +6,8 @@ use cyberspine_ipc::{
     ActionReceipt, ControlState, DialogueBackendKind, DialogueBackendPreference, DialogueHandler,
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
     dialogue::{
-        DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES,
-        MAX_DIALOGUE_TEXT_BYTES,
+        DeepSeekKeyStatus, DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES,
+        MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
     },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider,
@@ -73,6 +73,10 @@ pub(super) struct TurnAccess<'a> {
 pub(super) trait TurnExecutor: Send + Sync + 'static {
     fn configuration(&self, backend: DialogueBackendKind) -> Result<(), ChatError>;
 
+    fn deepseek_state(&self) -> (Result<(), ChatError>, Option<DeepSeekKeyStatus>) {
+        (self.configuration(DialogueBackendKind::DeepSeek), None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
@@ -91,11 +95,23 @@ struct RealTurnExecutor;
 impl TurnExecutor for RealTurnExecutor {
     fn configuration(&self, backend: DialogueBackendKind) -> Result<(), ChatError> {
         match backend {
-            DialogueBackendKind::DeepSeek => deepseek_chat::is_configured()
-                .then_some(())
-                .ok_or(ChatError::NotConfigured),
+            DialogueBackendKind::DeepSeek => deepseek_chat::configuration(),
             DialogueBackendKind::Codex => codex::configuration(),
         }
+    }
+
+    fn deepseek_state(&self) -> (Result<(), ChatError>, Option<DeepSeekKeyStatus>) {
+        use deepseek_chat::KeyStatus;
+        let key = deepseek_chat::key_status();
+        let status = match key {
+            KeyStatus::Stored => DeepSeekKeyStatus::Stored,
+            KeyStatus::Environment => DeepSeekKeyStatus::Environment,
+            KeyStatus::Missing => DeepSeekKeyStatus::Missing,
+            KeyStatus::InvalidStored => DeepSeekKeyStatus::InvalidStored,
+            KeyStatus::InvalidEnvironment => DeepSeekKeyStatus::InvalidEnvironment,
+            KeyStatus::Unavailable => DeepSeekKeyStatus::Unavailable,
+        };
+        (key.configuration(), Some(status))
     }
 
     fn execute(
@@ -400,7 +416,7 @@ impl Service {
     }
 
     fn build_state(&self, inner: &DialogueInner) -> DialogueState {
-        let deepseek = self.executor.configuration(DialogueBackendKind::DeepSeek);
+        let (deepseek, deepseek_key_status) = self.executor.deepseek_state();
         let codex = self.executor.configuration(DialogueBackendKind::Codex);
         let preferred = Self::preferred_backend(inner.preference);
         let backend = match preferred {
@@ -408,19 +424,15 @@ impl Service {
             DialogueBackendKind::Codex => codex,
         }
         .map(|()| preferred);
-        let status_notice = if backend == Err(ChatError::UnsafeHarnessConfig) {
-            Some(UNSAFE_CONFIG_NOTICE.to_owned())
-        } else {
-            inner.status_notice.clone().or_else(|| {
-                backend
-                    .err()
-                    .map(|err| unconfigured_notice(inner.preference, err).to_owned())
-            })
-        };
+        let status_notice = backend
+            .err()
+            .map(|err| unconfigured_notice(inner.preference, err).to_owned())
+            .or_else(|| inner.status_notice.clone());
         DialogueState {
             preference: inner.preference,
             active_backend: backend.ok(),
             deepseek_ready: deepseek.is_ok(),
+            deepseek_key_status,
             codex_ready: codex.is_ok(),
             busy: inner.busy,
             status_notice,
@@ -551,12 +563,7 @@ impl DialogueHandler for Service {
 
         let backend = match self.backend_configuration(preference) {
             Ok(backend) => backend,
-            Err(err) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.status_notice = Some(unconfigured_notice(preference, err).to_owned());
-                }
-                return DialogueSendReply::NotConfigured;
-            }
+            Err(_) => return DialogueSendReply::NotConfigured,
         };
 
         let observe_deepseek = || (self.observe)().map(|(now, session)| (now, session, 0));
@@ -946,6 +953,8 @@ fn run_worker_turn(
     }
 }
 
+const DEEPSEEK_KEY_REQUIRED: &str = "还没填 DeepSeek 密钥。去「设置」填好并保存，就能在这里聊天。";
+
 const UNSAFE_CONFIG_NOTICE: &str =
     "查记录模式没有启动。请让开发者恢复只读配置，移除额外工具或放宽权限的规则。";
 
@@ -954,12 +963,11 @@ fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) 
         return UNSAFE_CONFIG_NOTICE;
     }
     match preference {
-        DialogueBackendPreference::Auto => {
-            "当前没有可用的对话模型，请先配置 DeepSeek，或手动选择已配置的查记录模式。"
-        }
-        DialogueBackendPreference::DeepSeek => {
-            "DeepSeek 还没配置密钥（需要设置环境变量 DEEPSEEK_API_KEY）。"
-        }
+        DialogueBackendPreference::Auto | DialogueBackendPreference::DeepSeek => match error {
+            ChatError::InvalidCredential => "DeepSeek 密钥格式有误，请到「设置」重新填写。",
+            ChatError::Unavailable => "暂时无法读取 DeepSeek 密钥，请到「设置」查看。",
+            _ => DEEPSEEK_KEY_REQUIRED,
+        },
         DialogueBackendPreference::Codex => "查记录模式还未配置，请联系 CyberSpine 开发者。",
     }
 }
@@ -976,13 +984,11 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
             DialogueBackendKind::Codex => "查记录模式的模型名称设置有误，请检查后再试。",
         },
         ChatError::NotConfigured => match backend {
-            DialogueBackendKind::DeepSeek => {
-                "DeepSeek 还没配置密钥（需要设置环境变量 DEEPSEEK_API_KEY）。"
-            }
+            DialogueBackendKind::DeepSeek => DEEPSEEK_KEY_REQUIRED,
             DialogueBackendKind::Codex => "查记录模式还未配置，请联系 CyberSpine 开发者。",
         },
         ChatError::InvalidCredential => match backend {
-            DialogueBackendKind::DeepSeek => "DeepSeek 密钥无效或已失效，请检查后重试。",
+            DialogueBackendKind::DeepSeek => "DeepSeek 密钥无效或已失效，请到「设置」更新后重试。",
             DialogueBackendKind::Codex => "查记录模式的模型服务授权失败，请检查该服务的配置。",
         },
         ChatError::Timeout => match backend {
@@ -2105,7 +2111,17 @@ for line in sys.stdin:
                 DialogueBackendPreference::Auto,
                 exec.clone(),
             );
-            assert_eq!(service.state().unwrap().active_backend, None);
+            let unconfigured = service.state().unwrap();
+            assert_eq!(unconfigured.active_backend, None);
+            assert_eq!(
+                unconfigured.status_notice.as_deref(),
+                Some(DEEPSEEK_KEY_REQUIRED)
+            );
+            assert_eq!(
+                service.send("你好".into()),
+                DialogueSendReply::NotConfigured
+            );
+            assert!(service.state().unwrap().messages.is_empty());
             service
                 .set_backend(DialogueBackendPreference::Codex)
                 .unwrap();
