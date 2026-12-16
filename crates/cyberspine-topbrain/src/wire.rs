@@ -242,17 +242,21 @@ pub(crate) fn draft_reply_text(bytes: &[u8]) -> Result<Option<String>, Error> {
     match chat_reply(bytes)? {
         ChatReply::Text(content) => Ok(Some(content)),
         ChatReply::Empty => Ok(None),
-        ChatReply::Filtered => Err(Error::ProviderRefusal),
+        ChatReply::Refused | ChatReply::Filtered => Err(Error::ProviderRefusal),
     }
 }
 
-enum ChatReply {
+pub(crate) enum ChatReply {
     Text(String),
     Empty,
+    Refused,
     Filtered,
 }
 
-fn chat_reply(bytes: &[u8]) -> Result<ChatReply, Error> {
+pub(crate) fn chat_reply(bytes: &[u8]) -> Result<ChatReply, Error> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(Error::TooLarge);
+    }
     let invalid = Error::InvalidEnvelope;
     let JsonObject(Chat { choices, error }) = serde_json::from_slice(bytes).map_err(|_| invalid)?;
     if error.is_some() {
@@ -278,7 +282,7 @@ fn chat_reply(bytes: &[u8]) -> Result<ChatReply, Error> {
     match choice.finish_reason.as_str() {
         "stop" => match message.refusal {
             Some(refusal) if refusal.trim().is_empty() => Err(invalid),
-            Some(_) => Err(Error::ProviderRefusal),
+            Some(_) => Ok(ChatReply::Refused),
             None => Ok(message.content.map_or(ChatReply::Empty, ChatReply::Text)),
         },
         "content_filter" => Ok(ChatReply::Filtered),
@@ -311,6 +315,7 @@ fn extract(api: Api, bytes: &[u8]) -> Result<String, Error> {
     match api {
         Api::ChatCompletions => match chat_reply(bytes)? {
             ChatReply::Text(content) => Ok(content),
+            ChatReply::Refused => Err(Error::ProviderRefusal),
             ChatReply::Empty | ChatReply::Filtered => Err(invalid),
         },
         Api::Responses => {

@@ -28,10 +28,17 @@ pub struct ChatTurn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalReason {
+    ModelDeclined,
+    SafetyPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatError {
     NotConfigured,
     InvalidConfiguration,
     UnsafeHarnessConfig,
+    IncompatibleHarness,
     InvalidCredential,
     InvalidInput,
     TooLarge,
@@ -39,7 +46,7 @@ pub enum ChatError {
     Offline,
     Unavailable,
     HttpStatus,
-    ProviderRefusal,
+    ProviderRefusal(RefusalReason),
     InvalidReply,
     ForbiddenAction,
     Cancelled,

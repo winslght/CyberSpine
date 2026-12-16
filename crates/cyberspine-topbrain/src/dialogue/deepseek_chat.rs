@@ -1,12 +1,12 @@
 //! Multi-turn DeepSeek Chat Completions transport for CyberSpine dialogue.
 
-use super::{ChatError, ChatTurn, MAX_CHAT_REQUEST_BYTES, validate_reply_text};
+use super::{ChatError, ChatTurn, MAX_CHAT_REQUEST_BYTES, RefusalReason, validate_reply_text};
 use crate::{
     Cancellation, Scheme, TransportError,
     deepseek::{API_KEY_ENV, BASE_URL, MODEL, PATH},
     endpoint::curl,
     http::valid_bearer,
-    wire::{draft_reply_text, valid_brief_model},
+    wire::{ChatReply, chat_reply, valid_brief_model},
 };
 use serde_json::{Value, json};
 use std::{env, ffi::OsString, process::Command, time::Duration};
@@ -97,10 +97,12 @@ fn send_with(
     let authorization = format!("Bearer {key}");
     let reply_bytes = post(&body, &authorization, included_history, timeout, cancel)
         .map_err(map_transport_error)?;
-    let content = draft_reply_text(&reply_bytes)
-        .map_err(map_wire_error)?
-        .ok_or(ChatError::InvalidReply)?;
-    validate_reply_text(&content)
+    match chat_reply(&reply_bytes).map_err(map_wire_error)? {
+        ChatReply::Text(content) => validate_reply_text(&content),
+        ChatReply::Empty => Err(ChatError::InvalidReply),
+        ChatReply::Refused => Err(ChatError::ProviderRefusal(RefusalReason::ModelDeclined)),
+        ChatReply::Filtered => Err(ChatError::ProviderRefusal(RefusalReason::SafetyPolicy)),
+    }
 }
 
 fn shape_chat_body(
@@ -148,7 +150,6 @@ fn map_transport_error(error: TransportError) -> ChatError {
 
 fn map_wire_error(error: crate::Error) -> ChatError {
     match error {
-        crate::Error::ProviderRefusal => ChatError::ProviderRefusal,
         crate::Error::ForbiddenAction => ChatError::ForbiddenAction,
         crate::Error::TooLarge => ChatError::TooLarge,
         _ => ChatError::InvalidReply,
@@ -189,6 +190,38 @@ mod tests {
         assert!(!text.contains("old-turn-"));
         assert!(text.contains("recent-question"));
         assert!(text.contains("latest"));
+    }
+
+    #[test]
+    fn deepseek_chat_distinguishes_filtering_from_an_explicit_refusal() {
+        let ask = |finish_reason, message| {
+            let reply = json!({"choices": [{"finish_reason": finish_reason, "message": message}]});
+            send_with(
+                "sys",
+                &[],
+                "hi",
+                Duration::from_secs(5),
+                &Cancellation::default(),
+                |key| (key == API_KEY_ENV).then(|| OsString::from("test-key")),
+                |_, _, _, _, _| Ok(reply.to_string().into_bytes()),
+            )
+        };
+        let explicit = ask(
+            "stop",
+            json!({"role":"assistant", "refusal":"provider details"}),
+        );
+        let filtered = ask(
+            "content_filter",
+            json!({"role":"assistant", "content":null}),
+        );
+        assert_eq!(
+            explicit,
+            Err(ChatError::ProviderRefusal(RefusalReason::ModelDeclined))
+        );
+        assert_eq!(
+            filtered,
+            Err(ChatError::ProviderRefusal(RefusalReason::SafetyPolicy))
+        );
     }
 
     #[test]

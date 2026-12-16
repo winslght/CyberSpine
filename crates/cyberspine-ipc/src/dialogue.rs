@@ -75,9 +75,23 @@ impl DialogueState {
 pub enum DialogueSendReply {
     Accepted { message_id: u64 },
     Busy,
+    EmptyInput,
+    InputTooLong,
     Denied,
     NotConfigured,
     Unavailable,
+}
+
+impl DialogueSendReply {
+    pub fn invalid_query(query: &str) -> Option<Self> {
+        if query.trim().is_empty() {
+            Some(Self::EmptyInput)
+        } else if query.len() > MAX_DIALOGUE_QUERY_BYTES {
+            Some(Self::InputTooLong)
+        } else {
+            None
+        }
+    }
 }
 
 pub const MAX_DIALOGUE_CONTEXT_BYTES: usize = 6 * 1024;
@@ -244,11 +258,11 @@ impl<C: Connector> ReadClient<C> {
     }
 
     pub fn dialogue_send(&self, query: &str) -> Option<DialogueSendReply> {
-        if self.role != Role::Ui
-            || query.trim().is_empty()
-            || query.len() > MAX_DIALOGUE_QUERY_BYTES
-        {
+        if self.role != Role::Ui {
             return None;
+        }
+        if let Some(reply) = DialogueSendReply::invalid_query(query) {
+            return Some(reply);
         }
         let frame = DialogueFrame {
             version: VERSION,

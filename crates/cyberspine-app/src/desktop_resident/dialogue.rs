@@ -7,7 +7,7 @@ use cyberspine_ipc::{
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
     dialogue::{
         DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES,
-        MAX_DIALOGUE_QUERY_BYTES, MAX_DIALOGUE_TEXT_BYTES,
+        MAX_DIALOGUE_TEXT_BYTES,
     },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider,
@@ -18,7 +18,7 @@ use cyberspine_ipc::{
 use cyberspine_topbrain::{
     Cancellation,
     dialogue::{
-        ChatError, ChatRole, ChatTurn,
+        ChatError, ChatRole, ChatTurn, RefusalReason,
         codex::{self, CodexSession, ReadRecord, RecordTool},
         deepseek_chat, validate_reply_text,
     },
@@ -119,7 +119,7 @@ impl TurnExecutor for RealTurnExecutor {
             ),
             DialogueBackendKind::Codex => {
                 let needs_start = codex_session
-                    .as_ref()
+                    .as_mut()
                     .is_none_or(|session| !session.is_healthy());
                 if needs_start {
                     *codex_session = None;
@@ -141,7 +141,7 @@ impl TurnExecutor for RealTurnExecutor {
                     },
                     access.read_record,
                 );
-                if result.is_err() && !session.is_healthy() {
+                if !session.is_healthy() {
                     *codex_session = None;
                 }
                 result
@@ -531,10 +531,10 @@ impl DialogueHandler for Service {
     }
 
     fn send(&self, query: String) -> DialogueSendReply {
-        let trimmed = query.trim();
-        if trimmed.is_empty() || query.len() > MAX_DIALOGUE_QUERY_BYTES {
-            return DialogueSendReply::Denied;
+        if let Some(reply) = DialogueSendReply::invalid_query(&query) {
+            return reply;
         }
+        let trimmed = query.trim();
         if DisclosureGate::new(&[]).check_text(trimmed) != Verdict::Allow {
             return DialogueSendReply::Denied;
         }
@@ -845,13 +845,13 @@ fn run_worker_turn(
         return;
     };
     if let Some(details) = state.details.get_mut(&job.message_id) {
-        details.delivery = match (included_history, sanitized.is_ok()) {
+        details.delivery = match (included_history, &sanitized) {
             (None, _) => DialogueDelivery::NotSent,
             (Some(_), _) if !finish_ok || tainted || job.cancel.is_cancelled() => {
                 DialogueDelivery::Withheld
             }
-            (Some(_), false) => DialogueDelivery::Unconfirmed,
-            (Some(_), true) => DialogueDelivery::Answered,
+            (Some(_), Ok(_) | Err(ChatError::ProviderRefusal(_))) => DialogueDelivery::Answered,
+            (Some(_), Err(_)) => DialogueDelivery::Unconfirmed,
         };
         if let Some(included) = included_history
             && finish_ok
@@ -968,6 +968,13 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
     Some(match err {
         ChatError::Cancelled => return None,
         ChatError::UnsafeHarnessConfig => UNSAFE_CONFIG_NOTICE,
+        ChatError::IncompatibleHarness => {
+            "查记录模式无法按只读方式启动。请联系 CyberSpine 开发者。"
+        }
+        ChatError::InvalidConfiguration => match backend {
+            DialogueBackendKind::DeepSeek => "DeepSeek 的模型名称设置有误，请检查后再试。",
+            DialogueBackendKind::Codex => "查记录模式的模型名称设置有误，请检查后再试。",
+        },
         ChatError::NotConfigured => match backend {
             DialogueBackendKind::DeepSeek => {
                 "DeepSeek 还没配置密钥（需要设置环境变量 DEEPSEEK_API_KEY）。"
@@ -983,14 +990,16 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
             DialogueBackendKind::Codex => "Codex 响应超时了，请再试一次。",
         },
         ChatError::Offline => "当前网络似乎连不上，暂时无法获取回复。",
-        ChatError::ProviderRefusal => match backend {
+        ChatError::ProviderRefusal(RefusalReason::ModelDeclined) => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 拒绝了这次回答请求。",
-            DialogueBackendKind::Codex => "Codex 拒绝了这次回答请求。",
+            DialogueBackendKind::Codex => "查记录模式的模型拒绝回答这次提问。",
         },
+        ChatError::ProviderRefusal(RefusalReason::SafetyPolicy) => {
+            "模型服务的安全规则挡住了这次回复。"
+        }
         ChatError::ForbiddenAction => "模型尝试执行未批准的动作，已被系统拦截。",
         ChatError::TooLarge => "回复内容或当前对话过长，建议点“新对话”重新开始。",
-        ChatError::InvalidConfiguration
-        | ChatError::InvalidInput
+        ChatError::InvalidInput
         | ChatError::HttpStatus
         | ChatError::Unavailable
         | ChatError::InvalidReply => match backend {
@@ -1397,6 +1406,7 @@ fn format_grounded_context(
 mod tests {
     use super::*;
     use cyberspine_agent::resident::Pause;
+    use cyberspine_ipc::dialogue::MAX_DIALOGUE_QUERY_BYTES;
     use cyberspine_ipc::today::{
         ActivityDistribution, ActivitySegment, AppTotal, ForegroundSpan, TodayActivity, TodayFocus,
     };
@@ -1634,6 +1644,27 @@ mod tests {
                 }
                 panic!("fixture reply timed out");
             };
+            if mode == "invalid-model" {
+                assert_eq!(
+                    send("first"),
+                    (
+                        "查记录模式的模型名称设置有误，请检查后再试。".into(),
+                        DialogueDelivery::NotSent
+                    )
+                );
+                return;
+            }
+            if mode == "provider-policy" {
+                assert_eq!(
+                    send("policy"),
+                    (
+                        "模型服务的安全规则挡住了这次回复。".into(),
+                        DialogueDelivery::Answered
+                    )
+                );
+                assert_eq!(send("last").1, DialogueDelivery::Answered);
+                return;
+            }
             let (first, delivery) = send("first");
             assert_eq!(delivery, DialogueDelivery::Answered);
             let (second, delivery) = send("second");
@@ -1682,7 +1713,13 @@ for line in sys.stdin:
     elif method == "turn/start":
         assert msg["params"]["threadId"] == thread
         send({"id": msg["id"], "result": {"turn": {"id": "turn"}}})
-        text = "\u202e" if msg["params"]["input"][0]["text"] == "invalid" else thread
+        query = msg["params"]["input"][0]["text"]
+        if query == "policy":
+            send({"method": "turn/completed", "params": {"threadId": thread, "turn": {
+                  "id": "turn", "status": "failed", "error": {
+                  "codexErrorInfo": "cyberPolicy", "message": "fixture provider details"}}}})
+            continue
+        text = "\u202e" if query == "invalid" else thread
         send({"method": "item/completed", "params": {"threadId": thread, "turnId": "turn",
               "item": {"type": "agentMessage", "text": text}}})
         send({"method": "turn/completed", "params": {"threadId": thread,
@@ -1697,7 +1734,14 @@ for line in sys.stdin:
             module_path!()
         );
         let test = test.split_once("::").unwrap().1;
-        let statuses = ["lock", "invalid", "config"].map(|mode| {
+        let modes = [
+            "lock",
+            "invalid",
+            "invalid-model",
+            "provider-policy",
+            "config",
+        ];
+        let statuses = modes.map(|mode| {
             if mode == "config" {
                 use std::io::Write;
                 let mut config = fs::OpenOptions::new()
@@ -1706,17 +1750,20 @@ for line in sys.stdin:
                     .unwrap();
                 writeln!(config, "[mcp_servers.extra]\ncommand = \"unexpected\"").unwrap();
             }
-            Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .args(["--exact", test])
                 .env(codex::HARNESS_DIR_ENV, &dir)
                 .env_remove(codex::MODEL_ENV)
-                .env(FIXTURE_MODE, mode)
-                .output()
-                .unwrap()
+                .env(FIXTURE_MODE, mode);
+            if mode == "invalid-model" {
+                command.env(codex::MODEL_ENV, "not a valid model");
+            }
+            command.output().unwrap()
         });
         fs::remove_dir_all(dir).unwrap();
         let mut failed = false;
-        for (mode, output) in ["lock", "invalid", "config"].into_iter().zip(statuses) {
+        for (mode, output) in modes.into_iter().zip(statuses) {
             if !output.status.success()
                 || !String::from_utf8_lossy(&output.stdout).contains("1 passed")
             {
@@ -1807,6 +1854,11 @@ for line in sys.stdin:
             0
         );
         assert!(exec.calls.lock().unwrap().is_empty());
+        assert_eq!(service.send("  ".into()), DialogueSendReply::EmptyInput);
+        assert_eq!(
+            service.send("字".repeat(MAX_DIALOGUE_QUERY_BYTES / 3 + 1)),
+            DialogueSendReply::InputTooLong,
+        );
         assert_eq!(
             service.send("这是凭据 Bearer rejected-test-fixture".into()),
             DialogueSendReply::Denied

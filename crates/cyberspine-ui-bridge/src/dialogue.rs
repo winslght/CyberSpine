@@ -30,6 +30,26 @@ struct DialogueBridgeReply {
     notice: Option<&'static str>,
 }
 
+fn send_notice(
+    send_reply: Option<DialogueSendReply>,
+    state: Option<&DialogueState>,
+) -> Option<&'static str> {
+    match send_reply {
+        Some(DialogueSendReply::Busy) => Some("这一句没发出。上一句还在处理。"),
+        Some(DialogueSendReply::EmptyInput) => Some("请先输入要说的话。"),
+        Some(DialogueSendReply::InputTooLong) => Some("这条消息太长了，请精简后再发送。"),
+        Some(DialogueSendReply::Denied) => Some("这一句和附带的记录都没发出。内容未通过隐私检查。"),
+        Some(DialogueSendReply::NotConfigured) => state
+            .is_none_or(|state| state.status_notice.is_none())
+            .then_some("这一句和附带的记录都没发出。所选对话服务还没配置。"),
+        Some(DialogueSendReply::Unavailable) => {
+            Some("这一句和附带的记录都没发出。请确认桌面已解锁、记录正在运行，再试一次。")
+        }
+        None => Some("暂时无法确认这一句有没有发出。"),
+        Some(DialogueSendReply::Accepted { .. }) => None,
+    }
+}
+
 fn dialogue_reply(
     action: Option<DialogueAction>,
     read_state: impl FnOnce() -> Option<DialogueState>,
@@ -64,21 +84,7 @@ fn dialogue_reply(
         Some(DialogueAction::Send { query }) => {
             let send_reply = send_query(query);
             let state = read_state();
-            let notice = match send_reply {
-                Some(DialogueSendReply::Busy) => Some("这一句没发出。上一句还在处理。"),
-                Some(DialogueSendReply::Denied) => {
-                    Some("这一句和附带的记录都没发出。内容未通过隐私检查。")
-                }
-                Some(DialogueSendReply::NotConfigured) => state
-                    .as_ref()
-                    .is_none_or(|state| state.status_notice.is_none())
-                    .then_some("这一句和附带的记录都没发出。所选对话服务还没配置。"),
-                Some(DialogueSendReply::Unavailable) => {
-                    Some("这一句和附带的记录都没发出。请确认桌面已解锁、记录正在运行，再试一次。")
-                }
-                None => Some("暂时无法确认这一句有没有发出。"),
-                Some(DialogueSendReply::Accepted { .. }) => None,
-            };
+            let notice = send_notice(send_reply, state.as_ref());
             DialogueBridgeReply {
                 version: 1,
                 connected: send_reply.is_some() || state.is_some(),
@@ -142,9 +148,16 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
                     let bytes = std::slice::from_raw_parts(input, length as usize);
                     let parsed: DialogueAction = serde_json::from_slice(bytes).map_err(|_| -1)?;
                     if let DialogueAction::Send { query } = &parsed
-                        && (query.trim().is_empty() || query.len() > MAX_DIALOGUE_QUERY_BYTES)
+                        && let Some(reply) = DialogueSendReply::invalid_query(query)
                     {
-                        return Err(-1);
+                        return Ok(DialogueBridgeReply {
+                            version: 1,
+                            connected: false,
+                            send_reply: Some(reply),
+                            state: None,
+                            details: None,
+                            notice: send_notice(Some(reply), None),
+                        });
                     }
                     Some(parsed)
                 }
@@ -222,19 +235,33 @@ mod tests {
     }
 
     #[test]
-    fn dialogue_bridge_rejects_empty_query_before_reading_config() {
-        let mut output = [7u8; 4096];
-        let empty_query = br#"{"action":"send","query":"   "}"#;
-        // SAFETY: buffers are valid and disjoint for the declared sizes.
-        let rc = unsafe {
-            cyberspine_dialogue_v1(
-                empty_query.as_ptr(),
-                empty_query.len() as u32,
-                output.as_mut_ptr(),
-                output.len() as u32,
-            )
-        };
-        assert_eq!(rc, -1);
-        assert_eq!(output, [7u8; 4096]);
+    fn dialogue_bridge_explains_invalid_input_before_reading_config() {
+        let long_query = "字".repeat(MAX_DIALOGUE_QUERY_BYTES / 3 + 1);
+        for (query, tag, notice) in [
+            ("   ", "empty_input", "请先输入要说的话。"),
+            (
+                &long_query,
+                "input_too_long",
+                "这条消息太长了，请精简后再发送。",
+            ),
+        ] {
+            let mut output = [7u8; 4096];
+            let input =
+                serde_json::to_vec(&serde_json::json!({"action": "send", "query": query})).unwrap();
+            // SAFETY: buffers are valid and disjoint for the declared sizes.
+            let rc = unsafe {
+                cyberspine_dialogue_v1(
+                    input.as_ptr(),
+                    input.len() as u32,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                )
+            };
+            assert!(rc > 0, "expected an input notice, got FFI status {rc}");
+            let reply: serde_json::Value = serde_json::from_slice(&output[..rc as usize]).unwrap();
+            assert_eq!(reply["notice"], notice);
+            assert_eq!(reply["send_reply"], tag);
+            assert_eq!(reply["connected"], false);
+        }
     }
 }

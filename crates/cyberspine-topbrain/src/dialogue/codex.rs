@@ -1,6 +1,6 @@
 //! Persistent `codex app-server` (openai/codex Apache-2.0) JSON-RPC stdio client.
 
-use super::{ChatError, MAX_CHAT_REPLY_BYTES, validate_reply_text};
+use super::{ChatError, MAX_CHAT_REPLY_BYTES, RefusalReason, validate_reply_text};
 use crate::{Cancellation, wire::valid_brief_model};
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +13,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+mod session_temp;
+use session_temp::SessionTemp;
 
 pub const HARNESS_DIR_ENV: &str = "CYBERSPINE_HARNESS_DIR";
 pub const MODEL_ENV: &str = "CYBERSPINE_CODEX_MODEL";
@@ -171,8 +174,9 @@ fn allowed_config(text: &str) -> bool {
     keys.len() == 4
 }
 
-fn build_command(bin: &Path) -> Command {
+fn build_command(bin: &Path) -> io::Result<(Command, SessionTemp)> {
     let dir = bin.parent().expect("staged harness directory");
+    let scratch = SessionTemp::create(dir)?;
     let mut cmd = Command::new(bin);
     cmd.env_clear();
     #[cfg(windows)]
@@ -188,10 +192,12 @@ fn build_command(bin: &Path) -> Command {
     cmd.args(["app-server", "--listen", "stdio://"])
         .current_dir(dir)
         .env("CODEX_HOME", dir.join("home"))
+        .env("TEMP", &scratch.0)
+        .env("TMP", &scratch.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd
+    Ok((cmd, scratch))
 }
 
 fn dynamic_tools() -> Value {
@@ -226,6 +232,7 @@ pub struct CodexSession {
     thread_id: String,
     next_rpc_id: u64,
     healthy: bool,
+    scratch: Option<SessionTemp>,
 }
 
 impl CodexSession {
@@ -247,11 +254,19 @@ impl CodexSession {
             }
             None => None,
         };
-        let command = build_command(&bin);
-        Self::start_with_command(command, system_prompt, model.as_deref(), timeout, cancel)
+        let (command, scratch) = build_command(&bin).map_err(|_| ChatError::Unavailable)?;
+        Self::start_with_command(
+            command,
+            Some(scratch),
+            system_prompt,
+            model.as_deref(),
+            timeout,
+            cancel,
+        )
     }
 
-    pub fn is_healthy(&self) -> bool {
+    pub fn is_healthy(&mut self) -> bool {
+        self.healthy = self.healthy && matches!(self.child.try_wait(), Ok(None));
         self.healthy
     }
 
@@ -261,6 +276,7 @@ impl CodexSession {
 
     fn start_with_command(
         mut command: Command,
+        scratch: Option<SessionTemp>,
         system_prompt: &str,
         model: Option<&str>,
         timeout: Duration,
@@ -277,9 +293,13 @@ impl CodexSession {
             io::ErrorKind::NotFound => ChatError::NotConfigured,
             _ => ChatError::Unavailable,
         })?;
-        let stdin = child.stdin.take().ok_or(ChatError::Unavailable)?;
-        let stdout = child.stdout.take().ok_or(ChatError::Unavailable)?;
-        let stderr = child.stderr.take().ok_or(ChatError::Unavailable)?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ChatError::Unavailable);
+        };
 
         let (tx, stdout_rx) = mpsc::sync_channel(64);
         let stdout_thread = thread::spawn(move || {
@@ -325,6 +345,7 @@ impl CodexSession {
             thread_id: String::new(),
             next_rpc_id: 1,
             healthy: false,
+            scratch,
         };
 
         let init_id = session.alloc_id();
@@ -372,7 +393,7 @@ impl CodexSession {
         if thread_result["isolatedDynamicTools"].as_bool() != Some(true)
             || thread_result["approvalsReviewer"].as_str() != Some("user")
         {
-            return Err(ChatError::InvalidConfiguration);
+            return Err(ChatError::IncompatibleHarness);
         }
         let thread_id = thread_result["thread"]["id"]
             .as_str()
@@ -392,7 +413,7 @@ impl CodexSession {
         on_attempt: impl FnOnce() -> Result<(), ChatError>,
         read_record: &mut ReadRecord<'_>,
     ) -> Result<String, ChatError> {
-        if !self.healthy {
+        if !self.is_healthy() {
             return Err(ChatError::Unavailable);
         }
         if cancel.is_cancelled() {
@@ -473,7 +494,11 @@ impl CodexSession {
                 && let Some(done) =
                     self.handle_incoming(&msg, Some(id), &mut delta_buf, &mut completed_item_text)
             {
-                return done.and_then(|text| validate_reply_text(&text));
+                let result = done.and_then(|text| validate_reply_text(&text));
+                if result.is_err() {
+                    self.healthy = false;
+                }
+                return result;
             }
         }
     }
@@ -708,6 +733,7 @@ impl Drop for CodexSession {
         self.stdout_rx.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.scratch.take();
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
         }
@@ -736,17 +762,15 @@ fn map_rpc_error(error: &Value) -> ChatError {
 
 fn map_turn_error(error: &Value) -> ChatError {
     let info = &error["codexErrorInfo"];
-    if info.is_string() {
-        match info.as_str().unwrap_or("") {
-            "Unauthorized" => return ChatError::InvalidCredential,
-            "HttpConnectionFailed" => return ChatError::Offline,
-            _ => {}
+    match info.as_str() {
+        Some("Unauthorized" | "unauthorized") => ChatError::InvalidCredential,
+        Some("HttpConnectionFailed") => ChatError::Offline,
+        Some("cyberPolicy" | "bioPolicy" | "misalignmentPolicyViolation") => {
+            ChatError::ProviderRefusal(RefusalReason::SafetyPolicy)
         }
+        _ if info.get("httpConnectionFailed").is_some() => ChatError::Offline,
+        _ => ChatError::Unavailable,
     }
-    if info.is_object() && info.get("httpConnectionFailed").is_some() {
-        return ChatError::Offline;
-    }
-    ChatError::Unavailable
 }
 
 #[cfg(all(test, unix))]
@@ -797,6 +821,8 @@ mod tests {
                 .env("CYBERSPINE_TEST_UNRELATED_TOKEN", "fake-test-value")
                 .env("OPENAI_API_KEY", "fake-test-value")
                 .env("DEEPSEEK_API_KEY", "fake-test-value")
+                .env("TEMP", "unrelated-parent-temp")
+                .env("TMP", "unrelated-parent-tmp")
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -808,17 +834,49 @@ mod tests {
         let bin = dir.join(HARNESS_FILE);
         std::fs::write(
             &bin,
-            "#!/usr/bin/python3\nimport os, json\nprint(json.dumps(sorted(os.environ)))\n",
+            r#"#!/usr/bin/python3
+import os, json, pathlib, stat
+temp = pathlib.Path(os.environ["TEMP"])
+assert temp.is_absolute() and temp == pathlib.Path(os.environ["TMP"])
+assert temp.parent == pathlib.Path.cwd()
+assert stat.S_IMODE(temp.stat().st_mode) == 0o700
+(temp / "probe").write_text("test")
+print(json.dumps(sorted(os.environ)))
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = build_command(&bin).output().unwrap();
+        let (mut command, scratch) = build_command(&bin).unwrap();
+        let output = command.output().unwrap();
+        assert!(scratch.0.join("probe").is_file());
+        let path = scratch.0.clone();
+        drop(scratch);
+        assert!(!path.exists());
+
+        // This child writes its marker, then fails the initialize handshake.
+        let (command, scratch) = build_command(&bin).unwrap();
+        let second_path = scratch.0.clone();
+        assert_ne!(path, second_path);
+        let result = CodexSession::start_with_command(
+            command,
+            Some(scratch),
+            "fixture",
+            None,
+            Duration::from_secs(5),
+            &Cancellation::default(),
+        );
+        assert!(matches!(result, Err(ChatError::Unavailable)));
+        assert!(!second_path.exists());
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         // Python may synthesize LC_CTYPE on startup. It is not passed by the resident.
         let mut names: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
         names.retain(|name| name != "LC_CTYPE");
-        assert!(names == ["CODEX_HOME"]);
+        assert_eq!(names, ["CODEX_HOME", "TEMP", "TMP"]);
     }
 
     #[test]
@@ -849,14 +907,15 @@ for line in sys.stdin:
         assert msg["params"]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
         turn_n += 1
         tid = f"turn-{turn_n}"
-        if turn_n == 1:
+        text = msg["params"]["input"][0]["text"]
+        if turn_n == 1 and text == "第一句":
             print(json.dumps({"id": "early", "method": "item/tool/call", "params": {
                 "threadId": thread_id, "turnId": tid, "callId": "early",
                 "tool": "read_recent_judgements", "arguments": {},
             }}), flush=True)
             assert not json.loads(sys.stdin.readline())["result"]["success"]
         print(json.dumps({"id": msg["id"], "result": {"turn": {"id": tid, "items": [], "status": "inProgress"}}}), flush=True)
-        if turn_n == 1:
+        if turn_n == 1 and text == "第一句":
             # Simulate an unapproved command request and require the client to decline it.
             print(json.dumps({"id": 99, "method": "item/commandExecution/requestApproval", "params": {"threadId": thread_id, "turnId": tid, "itemId": "cmd1"}}), flush=True)
             resp = json.loads(sys.stdin.readline())
@@ -879,28 +938,40 @@ for line in sys.stdin:
             }
             assert not call("duplicate", "1", "read_recent_judgements", {})["success"]
             assert not call("blocked", "2", "read_recent_judgements", {})["success"]
-        text = msg["params"]["input"][0]["text"]
-        assert text in ["第一句", "第二句"]
-        reply = f"第{turn_n}轮回应：{text}"
+        assert text in ["第一句", "第二句", "坏回复", "失败", "超时"]
+        if text == "超时":
+            continue
+        if text == "失败":
+            print(json.dumps({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {
+                "id": tid, "status": "failed", "error": {
+                    "codexErrorInfo": "other", "message": "uncategorized provider error"
+                }
+            }}}), flush=True)
+            continue
+        reply = "\u202e" if text == "坏回复" else f"第{turn_n}轮回应：{text}"
         print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": tid, "itemId": "m1", "delta": reply}}), flush=True)
         print(json.dumps({"method": "item/completed", "params": {"threadId": thread_id, "turnId": tid, "completedAtMs": 1, "item": {"id": "m1", "type": "agentMessage", "text": reply}}}), flush=True)
         print(json.dumps({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": tid, "items": [], "status": "completed"}}}), flush=True)
 "#;
-        let mut cmd = Command::new("python3");
-        cmd.arg("-c")
-            .arg(script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         let cancel = Cancellation::default();
-        let mut session = CodexSession::start_with_command(
-            cmd,
-            "你是 CyberSpine。",
-            None,
-            Duration::from_secs(5),
-            &cancel,
-        )
-        .unwrap();
+        let launch = || {
+            let mut cmd = Command::new("python3");
+            cmd.arg("-c")
+                .arg(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            CodexSession::start_with_command(
+                cmd,
+                None,
+                "你是 CyberSpine。",
+                None,
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .unwrap()
+        };
+        let mut session = launch();
         assert!(session.is_healthy());
         assert_eq!(session.thread_id(), "thread-fixture-1");
 
@@ -937,5 +1008,43 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(r2, "第2轮回应：第二句");
         assert!(session.is_healthy());
+        let ask = |session: &mut CodexSession, text| {
+            session.ask_turn(
+                text,
+                Duration::from_secs(5),
+                &cancel,
+                || Ok(()),
+                &mut |_, _| unreachable!(),
+            )
+        };
+        assert_eq!(ask(&mut session, "坏回复"), Err(ChatError::InvalidReply));
+        assert!(
+            !session.is_healthy(),
+            "a rejected reply must poison the thread"
+        );
+        assert_eq!(ask(&mut session, "第二句"), Err(ChatError::Unavailable));
+
+        for (prompt, error, timeout) in [
+            ("失败", ChatError::Unavailable, Duration::from_secs(5)),
+            ("超时", ChatError::Timeout, Duration::from_millis(300)),
+        ] {
+            let mut session = launch();
+            assert_eq!(
+                session.ask_turn(
+                    prompt,
+                    timeout,
+                    &cancel,
+                    || Ok(()),
+                    &mut |_, _| unreachable!()
+                ),
+                Err(error)
+            );
+            assert!(!session.is_healthy());
+        }
+
+        let mut exited = launch();
+        exited.child.kill().unwrap();
+        exited.child.wait().unwrap();
+        assert!(!exited.is_healthy());
     }
 }
