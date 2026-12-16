@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: windows-package-${{ github.ref }}
@@ -84,24 +85,59 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
-      # Use the same-run artifact service and keep the original ZIP for validation.
+      # A finalized upload can briefly be absent from artifact lookups (actions/download-artifact#505).
+      # Retry the ZIP endpoint for the exact upload ID, obtaining a fresh redirect each time.
       - name: Download uploaded ZIP
         id: download
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ steps.upload.outputs.artifact-id }}
-          path: ${{ runner.temp }}/cyberspine-download
-          skip-decompress: true
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          if ($env:ARTIFACT_ID -notmatch '^[1-9][0-9]*$' -or $env:ARTIFACT_DIGEST -notmatch '^[0-9a-f]{64}$') {
+            throw 'Upload did not return a valid artifact ID and SHA-256 digest.'
+          }
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:ARTIFACT_ID/zip"
+          $directory = Join-Path $env:RUNNER_TEMP "cyberspine-download-$env:ARTIFACT_ID"
+          [void](New-Item -ItemType Directory -Path $directory)
+          $zip = Join-Path $directory 'artifact.zip'
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $retryDelays = @(5, 10, 20, 30, 45)
+          for ($attempt = 0; ; $attempt++) {
+            try {
+              # PowerShell strips authorization on the redirect to artifact storage.
+              Invoke-WebRequest -Uri $url -OutFile $zip -Headers $headers -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 120
+              break
+            } catch {
+              $status = [int]$_.Exception.Response.StatusCode
+              if (-not $status) {
+                throw "Artifact $env:ARTIFACT_ID download failed before receiving an HTTP status."
+              }
+              if ($status -ne 404 -or $attempt -ge $retryDelays.Count) {
+                throw "Artifact $env:ARTIFACT_ID download failed with HTTP $status after $($attempt + 1) attempt(s)."
+              }
+              $delay = $retryDelays[$attempt]
+              Write-Warning "Artifact $env:ARTIFACT_ID download returned HTTP 404. Retrying in ${delay}s."
+              Start-Sleep -Seconds $delay
+            }
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $env:ARTIFACT_DIGEST) {
+            throw "Downloaded ZIP does not match the upload SHA-256 for artifact $env:ARTIFACT_ID."
+          }
+          Write-Output "Artifact $env:ARTIFACT_ID downloaded and SHA-256 verified."
+          "download-path=$directory" >> $env:GITHUB_OUTPUT
       - name: Verify downloadable ZIP
         shell: pwsh
         env:
           DOWNLOAD_DIR: ${{ steps.download.outputs.download-path }}
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
           PACKAGE_NAME: ${{ steps.package.outputs.name }}
         run: |
-          if ($env:ARTIFACT_ID -notmatch '^[0-9]+$') {
-            throw 'Upload did not return an artifact ID.'
-          }
           $entries = @(Get-ChildItem -LiteralPath $env:DOWNLOAD_DIR -Force)
           if ($entries.Count -ne 1 -or $entries[0].PSIsContainer) {
             throw 'Expected a single raw artifact ZIP from the download step.'
