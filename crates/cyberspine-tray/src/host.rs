@@ -101,7 +101,7 @@ impl StatusRead {
 
     pub(super) fn control_entry(self, now: Instant) -> (&'static str, Option<ControlRequest>) {
         if self.expires_at().is_some_and(|expires| now >= expires) {
-            return ("暂停/恢复记录（后台程序状态已过期）", None);
+            return ("暂停/恢复记录（后台未连接）", None);
         }
         let Some(control) = self.control else {
             let label = match self.evidence {
@@ -169,7 +169,7 @@ impl<T> ResidentLaunch<T> {
             _ if matches!(self, Self::Starting(_)) => ("正在启动后台 · 等待连接", false),
             _ if matches!(self, Self::Running(_)) => ("等待重新连接后台程序", false),
             LaunchAvailability::Unknown => ("启动后台（等待状态）", false),
-            LaunchAvailability::Stale => ("启动后台（上次状态已过期）", false),
+            LaunchAvailability::Stale => ("启动后台（正在确认连接）", false),
             LaunchAvailability::Available => ("启动后台", true),
         }
     }
@@ -252,7 +252,7 @@ impl HostView {
             TrayStatus::Stale if current => {
                 (HostIcon::Stale, "后台已连接 · 记录已有一段时间未更新")
             }
-            TrayStatus::Stale => (HostIcon::Unavailable, "后台暂不可用 · 上次状态已过期"),
+            TrayStatus::Stale => (HostIcon::Unavailable, "后台未连接"),
             TrayStatus::Unknown if current => (HostIcon::Connected, "后台已连接 · 暂无记录状态"),
             TrayStatus::Unknown => (HostIcon::Unavailable, "后台程序连接状态未知"),
             TrayStatus::Disconnected => (HostIcon::Unavailable, menu.tooltip_text()),
@@ -371,7 +371,7 @@ mod tests {
             (
                 StatusEvidence::Ready,
                 MAX_AGE,
-                ("启动后台（上次状态已过期）", false),
+                ("启动后台（正在确认连接）", false),
             ),
             (
                 StatusEvidence::Snapshot(Snapshot::Unknown),
@@ -463,11 +463,7 @@ mod tests {
                 HostIcon::Unavailable,
                 "后台暂不可用 · 未连接",
             ),
-            (
-                Snapshot::Stale,
-                HostIcon::Unavailable,
-                "后台暂不可用 · 上次状态已过期",
-            ),
+            (Snapshot::Stale, HostIcon::Unavailable, "后台未连接"),
             (
                 current(Resident::Running, Heartbeat::Fresh),
                 HostIcon::Running,
@@ -532,10 +528,10 @@ mod tests {
             live.view_at(expires - Duration::from_millis(1)).icon,
             HostIcon::Running
         );
-        assert_eq!(live.view_at(expires).label, "后台暂不可用 · 上次状态已过期");
+        assert_eq!(live.view_at(expires).label, "后台未连接");
         assert_eq!(
             live.control_entry(expires),
-            ("暂停/恢复记录（后台程序状态已过期）", None)
+            ("暂停/恢复记录（后台未连接）", None)
         );
 
         let failed = StatusRead {

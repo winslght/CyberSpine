@@ -36,9 +36,6 @@ public sealed partial class MainWindow : Window
     private long lastRenderedDialogueRead;
     private int previewRevision;
     private string? localDialogueError;
-    private string? staleSituation;
-    private string? staleDraft;
-    private string? staleWeekly;
     private DecisionRow[] decisionRows = [];
     private PendingReview? pendingReview;
     private DialogueMessageRow[] dialogueRows = [];
@@ -51,9 +48,12 @@ public sealed partial class MainWindow : Window
         timer = DispatcherQueue.CreateTimer();
         timer.IsRepeating = false;
         timer.Tick += Poll;
-        liveExpiryTimer = DispatcherQueue.CreateTimer();
-        liveExpiryTimer.IsRepeating = false;
-        liveExpiryTimer.Tick += (_, _) => RenderLive();
+        livePollTimer = DispatcherQueue.CreateTimer();
+        livePollTimer.IsRepeating = false;
+        livePollTimer.Tick += async (_, _) => await RefreshLiveAsync();
+        liveLeaseTimer = DispatcherQueue.CreateTimer();
+        liveLeaseTimer.IsRepeating = false;
+        liveLeaseTimer.Tick += (_, _) => RenderLive();
         dialogueTimer = DispatcherQueue.CreateTimer();
         dialogueTimer.IsRepeating = false;
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(350);
@@ -62,7 +62,8 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) =>
         {
             timer.Stop();
-            liveExpiryTimer.Stop();
+            livePollTimer.Stop();
+            liveLeaseTimer.Stop();
             dialogueTimer.Stop();
             lifetime.Cancel();
             lifetime.Dispose();
@@ -95,14 +96,14 @@ public sealed partial class MainWindow : Window
             Connection.Severity = InfoBarSeverity.Warning;
             Settings.SetStartupError(startupError);
         }
-        await RefreshAsync();
+        await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
     }
 
     private async void Poll(DispatcherQueueTimer sender, object args) => await RefreshAsync();
     private async void PollDialogue(DispatcherQueueTimer sender, object args) => await RefreshDialogueAsync();
     private async void RefreshClicked(object sender, RoutedEventArgs args)
     {
-        await RefreshAsync();
+        await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
         if (HistoryPage.Visibility == Visibility.Visible)
             await ReadTodayAsync();
     }
@@ -121,7 +122,7 @@ public sealed partial class MainWindow : Window
             return Task.CompletedTask;
         if (review.Details is { } details && details.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
         {
-            ShowReviewFeedback("这条建议已过期。");
+            ShowReviewFeedback("这条建议已失效。");
             return RefreshAsync();
         }
         return RefreshAsync(review, decision);
@@ -164,11 +165,9 @@ public sealed partial class MainWindow : Window
             var revision = dialogueRevision;
             var sequence = ++dialogueReadSequence;
             var dialogueTask = Task.Run(ResidentClient.ReadDialogue);
-            await Task.WhenAll(snapshotTask, dialogueTask);
+            var result = await snapshotTask;
             if (closing.IsCancellationRequested)
                 return;
-
-            var result = await snapshotTask;
             if (result.Data is { Connected: true } && startupError is not null)
             {
                 startupError = null;
@@ -214,10 +213,10 @@ public sealed partial class MainWindow : Window
 
     private void Render(ReadResult result)
     {
-        var data = result.Data;
-        var connected = data is { Connected: true };
+        var connected = liveConnected ?? (result.Data is { Connected: true });
+        var data = connected ? result.Data : null;
         backendConnected = connected;
-        var partial = connected && (data!.Live is null || data.ActivityPreview is null || data.Judgements is null);
+        var partial = connected && (data?.Live is null || data.ActivityPreview is null || data.Judgements is null);
         var title = connected ? partial ? "后台已连接，部分数据暂不可用" : "后台已连接" : "后台未连接";
         var message = result.Error ?? (connected ? "" : "请确认后台正在运行。客户端会自动重连。");
         if (Connection.Title != title)
@@ -226,7 +225,6 @@ public sealed partial class MainWindow : Window
             Connection.Message = message;
         Connection.Severity = connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
 
-        UpdateLive(connected ? data?.Live : null);
         RenderOverviewCards(data?.OverviewCards, data?.Rules is { Length: > 0 });
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
@@ -556,13 +554,9 @@ public sealed partial class MainWindow : Window
     private void RenderOverviewCards(OverviewCards? cards, bool hasRules)
     {
         const string unavailable = "暂时读不到后台记录。";
-        staleSituation = cards?.Situation.StaleText ?? staleSituation;
-        staleDraft = cards?.Draft.StaleText ?? staleDraft;
-        staleWeekly = cards?.Weekly.StaleText ?? staleWeekly;
-
-        SituationLine.Text = cards?.Situation.Text ?? staleSituation ?? unavailable;
-        DraftLine.Text = cards?.Draft.Text ?? staleDraft ?? unavailable;
-        WeeklyLine.Text = cards?.Weekly.Text ?? staleWeekly ?? unavailable;
+        SituationLine.Text = cards?.Situation.Text ?? unavailable;
+        DraftLine.Text = cards?.Draft.Text ?? unavailable;
+        WeeklyLine.Text = cards?.Weekly.Text ?? unavailable;
         SituationRecords.Visibility = Show(hasRules);
 
         var days = cards?.Days ?? [];

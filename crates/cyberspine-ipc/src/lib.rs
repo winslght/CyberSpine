@@ -493,6 +493,7 @@ enum Method {
     TodayActivity,
     DailyActivitySummary,
     OverviewActivity,
+    OverviewLive,
     ActivityHistory(history::HistoryQuery),
     TodayStatus,
     ScreenStatus,
@@ -781,6 +782,7 @@ impl<L: Listener> ReadServer<L> {
             (Role::Ui, today::ACTIVITY_METHOD) if plain => Ok(Method::TodayActivity),
             (Role::Ui, today::summary::METHOD) if plain => Ok(Method::DailyActivitySummary),
             (Role::Ui, today::OVERVIEW_METHOD) if plain => Ok(Method::OverviewActivity),
+            (Role::Ui, today::LIVE_METHOD) if plain => Ok(Method::OverviewLive),
             (Role::Ui, today::STATUS_METHOD) if plain => Ok(Method::TodayStatus),
             (Role::Ui, DAILY_FOCUS_METHOD) if plain => Ok(Method::DailyFocus),
             (Role::Ui, SCREEN_STATUS_METHOD) if plain => Ok(Method::ScreenStatus),
@@ -891,6 +893,7 @@ impl<L: Listener> ReadServer<L> {
             Method::TodayActivity => today::MAX_ACTIVITY_REPLY,
             Method::DailyActivitySummary => today::summary::MAX_REPLY,
             Method::OverviewActivity => today::MAX_OVERVIEW_REPLY,
+            Method::OverviewLive => today::MAX_LIVE_REPLY,
             Method::ActivityHistory(ref query) => query.reply_limit(),
             Method::TodayStatus => today::MAX_STATUS_REPLY,
             Method::ScreenStatus => MAX_SCREEN_STATUS_REPLY,
@@ -1037,6 +1040,12 @@ impl<L: Listener> ReadServer<L> {
                 .today_activity
                 .as_ref()
                 .and_then(|provider| provider.overview_activity())
+                .filter(OverviewActivity::bounded)
+                .map(View::OverviewActivity),
+            (Method::OverviewLive, _) => self
+                .today_activity
+                .as_ref()
+                .and_then(|provider| provider.overview_live())
                 .filter(OverviewActivity::bounded)
                 .map(View::OverviewActivity),
             (Method::ActivityHistory(query), _) => self

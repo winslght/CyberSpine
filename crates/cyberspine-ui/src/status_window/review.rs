@@ -178,7 +178,7 @@ impl ReviewInteraction {
     ) -> &'static str {
         if source.connection(now) != ConnectionStatus::Connected {
             return if status == CardStatus::Stale {
-                "后台暂不可用，待确认列表已过期，暂时无法忽略。"
+                "后台未连接，暂时无法忽略建议。"
             } else {
                 RESIDENT_UNAVAILABLE
             };

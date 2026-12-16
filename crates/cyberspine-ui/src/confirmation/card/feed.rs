@@ -160,7 +160,7 @@ mod tests {
         for (feed, label) in [
             (ReviewFeed::Current(&[]), "暂无待确认动作"),
             (ReviewFeed::Unavailable, "待确认动作状态不可用"),
-            (ReviewFeed::Stale, "待确认动作列表已过期"),
+            (ReviewFeed::Stale, "暂未读到待确认的操作"),
         ] {
             let view = ReviewFeedView::project(feed);
             assert_eq!(view.status().label_zh_cn(), label);

@@ -52,11 +52,11 @@ impl From<ActionReceipt> for Receipt {
             Err(ExecutionFailure::IdentityChanged) => "打开失败，登记的文件夹已被替换。",
             Err(ExecutionFailure::DirectoryUnavailable) => "打开失败，无法核对登记的文件夹。",
             Err(ExecutionFailure::AuthorizationFailed) => "后台未允许打开文件夹。",
-            Err(ExecutionFailure::ApprovalExpired) => "批准在打开前已过期。",
+            Err(ExecutionFailure::ApprovalExpired) => "批准在打开前已失效。",
             Err(ExecutionFailure::OpenFailed) => "打开失败，资源管理器返回了错误。",
             Err(ExecutionFailure::PlatformUnavailable) => "系统暂时无法打开文件夹。",
             Err(ExecutionFailure::Ignored) => "这条建议已跳过，未打开文件夹。",
-            Err(ExecutionFailure::TimedOut) => "建议已过期，未打开文件夹。",
+            Err(ExecutionFailure::TimedOut) => "等待时间已到，未打开文件夹。",
         };
         Self {
             at_ms: receipt.at_ms,
@@ -91,7 +91,7 @@ fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
     use ApprovalFailure::*;
     let (message, basis) = match reason {
         ExpiredProposal => (
-            "这条建议已过期，未打开文件夹。",
+            "这条建议已失效，未打开文件夹。",
             "后台按自己记录的截止时间检查了这条建议。",
         ),
         ClosedProposal | UnknownProposal => {

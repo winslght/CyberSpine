@@ -31,7 +31,7 @@ impl SituationView {
         use SituationStatus::*;
         match self {
             Self::Unavailable => "暂时无法读取情况判断。",
-            Self::Stale => "上次的情况判断已过期。",
+            Self::Stale => "暂未读到当前的情况判断。",
             Self::StalePerception => "记录已有一段时间未更新，情况判断也还没更新。",
             Self::Current(status) => match status {
                 QuietContextClear => "情况平稳，暂时无需提醒。",
@@ -46,7 +46,7 @@ impl SituationView {
                 UnjudgedUnknownContext => "还没判断，现有读数不足以判断。",
                 UnjudgedEmptyTelemetry => "还没判断，还没收到读数。",
                 UnjudgedUnavailableTelemetry => "还没判断，读数不可用。",
-                UnjudgedStaleTelemetry => "还没判断，读数已过期。",
+                UnjudgedStaleTelemetry => "还没判断，暂未读到当前的使用情况。",
             },
         }
     }

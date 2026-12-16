@@ -3,9 +3,8 @@ mod control;
 mod dialogue;
 mod judgement;
 mod overview;
+mod plugins;
 pub(crate) mod resume;
-#[cfg(windows)]
-mod screen;
 #[cfg(windows)]
 mod session_watch;
 mod suggestions;
@@ -37,6 +36,7 @@ use cyberspine_cognition::wake_gate::situation::{
 use cyberspine_cognition::wake_gate::{Activity, CoarseContext, Connectivity, SessionLock};
 use cyberspine_core::Availability;
 use cyberspine_core::review::Status;
+use cyberspine_ipc::today::{PluginState, SensorSwitches};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, ApprovalHandler, ConsoleShutdown, ControlRevision, DailyCount,
     DailyCountsBucket, DailyCountsProvider, DailyFocusProvider, DailyFocusSummary,
@@ -895,12 +895,11 @@ fn start_host(
 ) -> Result<Host, Error> {
     #[cfg(windows)]
     {
-        use cyberspine_agent::resident::desktop::WindowsPollSource;
         ResidentController::start_with_desktop(
             clock,
             Vec::new(),
             DispatchPollSource {
-                source: WindowsPollSource,
+                source: plugins::WindowsSource,
                 activity,
             },
             selected,
@@ -951,8 +950,31 @@ where
         judgement_approval,
         ..
     } = options;
+    let settings_root = approvals
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                path
+            }
+        });
+    #[cfg(windows)]
+    let data_root = crate::launcher::prepare_default_dirs(true)
+        .inspect_err(|error| eprintln!("Cannot read desktop plugin controls: {error}"))
+        .ok();
+    #[cfg(not(windows))]
+    let data_root: Option<PathBuf> = None;
+    let legacy_plugins = plugins::Selection::for_platform(
+        data_root.is_some(),
+        sense_screen,
+        foreground.unwrap_or_default(),
+    );
+    let plugin_adapter = plugins::Adapter::new(data_root.as_deref(), legacy_plugins);
+    let initial_plugins = plugin_adapter.controls();
     let selected = PollSelection {
-        foreground: foreground.unwrap_or_default(),
+        foreground: PluginState::enabled(initial_plugins.foreground),
         idle: idle.unwrap_or_default(),
     };
     let mut permissions = SensorPermissionRegistry::default();
@@ -979,15 +1001,8 @@ where
     }
     let resume_mapped = !resume_workspaces.is_empty();
     let approvals = approvals.as_deref();
-    let settings_root = approvals.and_then(|path| path.parent()).map(|path| {
-        if path.as_os_str().is_empty() {
-            std::path::Path::new(".")
-        } else {
-            path
-        }
-    });
     let reviews = approvals
-        .filter(|_| selected.foreground && selected.idle)
+        .filter(|_| (foreground.unwrap_or_default() || selected.foreground) && selected.idle)
         .and_then(|path| {
             if resume_mapped {
                 WorkspaceReviews::open_for_resume(path, &resume_workspaces, legacy_resume)
@@ -1006,14 +1021,12 @@ where
     // A custom coarse-count directory may be redirected. Keep app names in
     // the launcher's per-user local directory even in that configuration.
     #[cfg(windows)]
-    let activity_root = crate::launcher::prepare_default_dirs(true)
-        .ok()
-        .map(|root| root.join(crate::launcher::DAILY_COUNTS));
+    let activity_root = data_root.map(|root| root.join(crate::launcher::DAILY_COUNTS));
     #[cfg(not(windows))]
     let activity_root = daily_counts_dir.clone();
     let timeline = activity_root
         .as_deref()
-        .filter(|root| selected.foreground || today::Timeline::exists(root))
+        .filter(|root| cfg!(windows) || today::Timeline::exists(root))
         .and_then(|root| today::Timeline::open(root, initial_clock).ok())
         .map(Arc::new);
     if selected.foreground && timeline.is_none() {
@@ -1021,11 +1034,7 @@ where
     }
     let mut foreground_review = if record_foreground_judgement {
         match timeline.as_deref() {
-            Some(timeline)
-                if selected.foreground
-                    && selected.idle
-                    && timeline.enable_foreground_review().is_ok() =>
-            {
+            Some(timeline) if selected.idle && timeline.enable_foreground_review().is_ok() => {
                 Some(today::foreground_review::Review::default())
             }
             _ => {
@@ -1066,12 +1075,22 @@ where
         )?
     };
     let control = Arc::new(Control::new(host.clone(), start)?.with_suggestions(suggestions)?);
+    {
+        let (_host, mut gate) = control.lock()?;
+        gate.plugins = initial_plugins;
+        gate.sensor_switches = Some(SensorSwitches {
+            idle: None,
+            wifi: cfg!(windows).then(|| permissions.is_enabled(WIFI)),
+            power: cfg!(windows).then(|| permissions.is_enabled(POWER)),
+        });
+    }
     let observe = || Some((clock()?, session()));
     // The tray's coarse count reads the same approval ledger as WorkspaceReviews.
     let provider =
         ResidentController::read_running_provider_with_approvals(&host, approvals, observe)?;
     let judgement_mode = judgement_approval.is_some();
     let mut runtime = DesktopLoop {
+        worker_pending: false,
         detector: TransitionDetector::default(),
         dispatcher: top_brain::Dispatcher::new(deepseek_approval),
         judgement_approval: judgement_approval.map(Some),
@@ -1139,7 +1158,8 @@ where
     .with_dialogue_handler(dialogue.clone())
     .with_today_activity_provider(overview_reads);
     #[cfg(windows)]
-    let mut screen = screen::ScreenRuntime::start(sense_screen);
+    let mut screen =
+        plugins::window::ScreenRuntime::start(PluginState::enabled(initial_plugins.window));
     #[cfg(windows)]
     let server = server.with_screen_status_provider(screen.provider(control.clone()));
     let stop_listener = AtomicBool::new(false);
@@ -1155,7 +1175,7 @@ where
                 "Desktop resident running. Foreground enabled: {}. Idle enabled: {}. Screen enabled: {}. {}",
                 selected.foreground,
                 selected.idle,
-                sense_screen,
+                PluginState::enabled(initial_plugins.window),
                 permission_status(&permissions)
             );
             let key_status = match deepseek::api_key_status() {
@@ -1170,8 +1190,50 @@ where
                  curl 和 Codex 都不继承这个变量。打开工作目录时，Windows 是否会把变量传给其他进程尚未验证。",
                 deepseek::API_KEY_ENV
             );
-            (|| {
+            let mut provider_work: Option<thread::ScopedJoinHandle<'_, ProviderResult>> = None;
+            let work_result = (|| {
                 while !stopping() && !listener.is_finished() {
+                    if provider_work
+                        .as_ref()
+                        .is_some_and(|worker| worker.is_finished())
+                    {
+                        let worker = provider_work.take().expect("finished provider worker");
+                        runtime.complete_provider(worker, &control, start)?;
+                    }
+                    let plugin_state = plugin_adapter.controls();
+                    {
+                        let (mut host, mut gate) = control.lock()?;
+                        let mut applied = plugin_state;
+                        if cfg!(windows) && plugin_state.foreground != gate.plugins.foreground {
+                            let now = clock().ok_or(Error::Unavailable)?;
+                            host.refresh_policy(now);
+                            applied.foreground = plugins::apply_foreground(
+                                &mut host,
+                                &gate,
+                                now,
+                                plugin_state.foreground,
+                            )?;
+                        }
+                        #[cfg(windows)]
+                        if !screen.set_enabled(PluginState::enabled(applied.window)) {
+                            applied.window = None;
+                        }
+                        if applied != gate.plugins {
+                            for (id, before, after) in [
+                                (
+                                    plugins::FOREGROUND,
+                                    gate.plugins.foreground,
+                                    applied.foreground,
+                                ),
+                                (plugins::WINDOW, gate.plugins.window, applied.window),
+                            ] {
+                                if before != after {
+                                    println!("perception_plugin id={id} state={after:?}");
+                                }
+                            }
+                        }
+                        gate.update_plugins(applied);
+                    }
                     #[cfg(windows)]
                     if let Some(watch) = &session_watch {
                         watch.pump();
@@ -1180,13 +1242,16 @@ where
                     let mut screen_ticked = false;
                     let mut activity_ticked = false;
                     let mut unlock_reply = None;
+                    runtime.worker_pending = provider_work.is_some();
                     let tick = runtime.prepare_tick(
                         &control,
                         || elapsed_ms(start),
                         clock,
                         |host, detector, activity, now, tick, gate, approved_judgement| {
                             let revision = gate.revision;
-                            let session = if selected.foreground || selected.idle || sense_screen {
+                            let foreground_enabled = PluginState::enabled(gate.plugins.foreground);
+                            let window_enabled = PluginState::enabled(gate.plugins.window);
+                            let session = if foreground_enabled || selected.idle || window_enabled {
                                 session()
                             } else {
                                 Session::Unknown
@@ -1199,7 +1264,9 @@ where
                             #[cfg(windows)]
                             {
                                 screen_ticked = true;
-                                screen.tick(now.unix_ms, session, revision);
+                                gate.plugins.poll_window(|| {
+                                    screen.tick(now.unix_ms, session, gate.sensing_revision);
+                                });
                             }
                             let signals = CoarseSignals::poll(&permissions);
                             gate.recent.observe_sensors(
@@ -1213,7 +1280,7 @@ where
                                         Connectivity::Unknown => None,
                                     },
                                     power_enabled: signals.power.is_some(),
-                                    screen_enabled: cfg!(windows).then_some(sense_screen),
+                                    screen_enabled: gate.plugins.window.map(|_| window_enabled),
                                     observed_ms: Some(now.unix_ms),
                                 },
                             );
@@ -1247,9 +1314,7 @@ where
                             .then(|| poll.assessment.and_then(situation_status))
                             .flatten();
                             gate.recent.observe_situation(now, situation);
-                            if selected.foreground
-                                && let Some(timeline) = &timeline
-                            {
+                            if foreground_enabled && let Some(timeline) = &timeline {
                                 activity_ticked = true;
                                 let reading = match session {
                                     Session::Locked => Some(today::Reading::Locked),
@@ -1338,15 +1403,27 @@ where
                         review.cancel();
                     }
                     if let Some((work, flight)) = tick {
-                        match work {
-                            DesktopWork::Diagnostic(work) => {
-                                work.run(&control, start, flight, &mut runtime.dispatcher)?;
+                        debug_assert!(provider_work.is_none());
+                        let control = control.clone();
+                        let reviews = reviews.clone();
+                        let revision = flight.revision;
+                        let dispatcher = std::mem::replace(
+                            &mut runtime.dispatcher,
+                            top_brain::Dispatcher::new(None),
+                        );
+                        provider_work = Some(scope.spawn(move || {
+                            let mut dispatcher = dispatcher;
+                            match work {
+                                DesktopWork::Diagnostic(work) => {
+                                    work.run(&control, start, flight, &mut dispatcher)?;
+                                }
+                                DesktopWork::Judgement(round) => {
+                                    let reviews = reviews.as_deref().ok_or(Error::Unavailable)?;
+                                    round.run(&control, start, flight, reviews)?;
+                                }
                             }
-                            DesktopWork::Judgement(round) => {
-                                let reviews = reviews.as_deref().ok_or(Error::Unavailable)?;
-                                round.run(&control, start, flight, reviews)?;
-                            }
-                        }
+                            Ok((revision, dispatcher))
+                        }));
                     }
                     #[cfg(windows)]
                     if let Some(watch) = &session_watch {
@@ -1356,7 +1433,16 @@ where
                     thread::sleep(POLL_INTERVAL);
                 }
                 Ok(())
-            })()
+            })();
+            let drained = if let Some(worker) = provider_work.take() {
+                if let Ok((_host, mut gate)) = control.lock() {
+                    gate.invalidate();
+                }
+                runtime.complete_provider(worker, &control, start)
+            } else {
+                Ok(())
+            };
+            work_result.and(drained)
         };
         (poll_result, listener.join())
     });
@@ -1377,7 +1463,10 @@ enum DesktopWork {
     Judgement(judgement::Round),
 }
 
+type ProviderResult = Result<(ControlRevision, top_brain::Dispatcher), Error>;
+
 struct DesktopLoop {
+    worker_pending: bool,
     detector: TransitionDetector,
     dispatcher: top_brain::Dispatcher,
     judgement_approval: Option<Option<judgement::LaunchApproval>>,
@@ -1387,6 +1476,20 @@ struct DesktopLoop {
 }
 
 impl DesktopLoop {
+    fn complete_provider(
+        &mut self,
+        worker: thread::ScopedJoinHandle<'_, ProviderResult>,
+        control: &Control,
+        start: Instant,
+    ) -> Result<(), Error> {
+        let (revision, mut dispatcher) = worker.join().map_err(|_| Error::Unavailable)??;
+        if revision != control.lock()?.1.revision {
+            dispatcher.interrupt(elapsed_ms(start));
+        }
+        self.dispatcher = dispatcher;
+        Ok(())
+    }
+
     fn prepare_tick(
         &mut self,
         control: &Control,
@@ -1433,6 +1536,9 @@ impl DesktopLoop {
                 tick,
             ),
         )?;
+        if self.worker_pending || gate.has_flight() {
+            return Ok(None);
+        }
         if let Some(approval) = &mut self.judgement_approval {
             let Some(reviews) = &self.reviews else {
                 return Ok(None);
@@ -3016,6 +3122,7 @@ mod tests {
                 assert_eq!(host.lock().unwrap().policy().quiet(), quiet);
                 let control = Control::new(host.clone(), Instant::now()).unwrap();
                 let mut runtime = DesktopLoop {
+                    worker_pending: false,
                     detector: Default::default(),
                     dispatcher: top_brain::Dispatcher::new(None),
                     judgement_approval: Some(Some(launch_approval())),
@@ -3561,6 +3668,82 @@ mod tests {
     }
 
     #[test]
+    fn provider_work_keeps_the_same_foreground_sample_current() {
+        use super::{Control, DesktopLoop, overview, top_brain};
+        use cyberspine_ipc::today::TodayActivityProvider;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now() - Duration::from_secs(8);
+        let now = super::clock().unwrap();
+        let host = Arc::new(Mutex::new(
+            Host::start_with_desktop(
+                now,
+                Vec::new(),
+                Samples(["A.exe"; 9].into()),
+                PollSelection {
+                    foreground: true,
+                    idle: false,
+                },
+            )
+            .unwrap(),
+        ));
+        let control = Arc::new(Control::new(host, start).unwrap());
+        let mut runtime = DesktopLoop {
+            worker_pending: true,
+            detector: super::TransitionDetector::default(),
+            dispatcher: top_brain::Dispatcher::new(None),
+            judgement_approval: None,
+            activity: Arc::new(Mutex::new(super::Activity::Unknown)),
+            reviews: None,
+            revision: control.lock().unwrap().1.revision,
+        };
+        let flight = control.lock().unwrap().1.begin();
+        let current_tick = super::elapsed_ms(start);
+        let reads = overview::Reads {
+            control: control.clone(),
+            timeline: None,
+            start,
+        };
+        for tick in (0..=8).map(|second| current_tick - 8_000 + second * 1_000) {
+            let wall = Clock {
+                unix_ms: now.unix_ms + tick,
+                ..now
+            };
+            let dispatch = runtime
+                .prepare_tick(
+                    &control,
+                    || tick,
+                    || Some(wall),
+                    |host, _, activity, now, tick, gate, _| {
+                        let observed = super::poll(
+                            host,
+                            now,
+                            tick,
+                            Session::Unlocked,
+                            SituationSignals::default(),
+                            None,
+                            activity,
+                        )?;
+                        gate.recent.observe(now, tick, host.foreground_at(tick));
+                        Ok((observed, cyberspine_core::Availability::Unavailable))
+                    },
+                    || panic!("must not prepare another provider flight"),
+                )
+                .unwrap();
+            assert!(dispatch.is_none());
+        }
+        let status = reads.overview_live().unwrap();
+        assert!(status.fresh_for_ms.is_some_and(|lease| lease > 0));
+        let span = status.foreground.unwrap();
+        assert_eq!(span.app, "A.exe");
+        assert_eq!(span.duration_ms, 8_000);
+        // The old per-client wall-clock cutoff discarded this reply if the
+        // display clock moved. Authority comes from the resident tick.
+        assert!(span.observed_ms > super::clock().unwrap().unix_ms);
+        assert!(control.lock().unwrap().1.finish(&flight));
+    }
+
+    #[test]
     fn pause_skips_the_full_tick_and_resume_uses_fresh_baselines() {
         use super::{
             Activity, Control, DesktopLoop, DispatchPollSource, POWER, WIFI, poll, top_brain,
@@ -3610,6 +3793,7 @@ mod tests {
         ));
         let control = Control::new(host.clone(), Instant::now()).unwrap();
         let mut runtime = DesktopLoop {
+            worker_pending: false,
             detector: Default::default(),
             dispatcher: top_brain::Dispatcher::new(Some(Availability::Observed)),
             judgement_approval: None,

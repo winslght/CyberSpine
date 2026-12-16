@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use cyberspine_ipc::today::LiveSensors;
+use cyberspine_ipc::today::{PerceptionPlugin, PluginState};
 use cyberspine_ipc::{
     ControlRejectReason, ControlReply, ControlRequest, ControlRevision, ControlStatus,
     ControlTarget,
@@ -39,20 +39,34 @@ struct SensorSettings {
     wifi: Option<bool>,
     power: Option<bool>,
     screen: Option<bool>,
+    plugins: Option<Vec<PerceptionPlugin>>,
 }
 
 impl SensorSettings {
-    fn read(client: &cyberspine_ipc::windows::Client) -> Self {
-        let overview = client.overview_activity();
-        let live = overview.as_ref().and_then(|overview| overview.sensors);
-        let setting = |select: fn(LiveSensors) -> bool| live.map(select);
-        Self {
-            foreground: overview.map(|overview| overview.foreground_enabled),
-            idle: setting(|sensors| sensors.idle_enabled),
-            wifi: setting(|sensors| sensors.wifi_enabled),
-            power: setting(|sensors| sensors.power_enabled),
-            screen: client.screen_enabled(),
-        }
+    fn read(client: &cyberspine_ipc::windows::Client) -> Option<Self> {
+        let live = client.overview_live()?;
+        let plugins = live.plugins;
+        let enabled = |id| {
+            let state = plugins
+                .as_ref()?
+                .iter()
+                .find(|plugin| plugin.id == id)?
+                .state;
+            match state {
+                PluginState::InstalledEnabled => Some(true),
+                PluginState::InstalledDisabled | PluginState::NotInstalled => Some(false),
+                PluginState::UpgradeAvailable => None,
+            }
+        };
+        let switches = live.sensor_switches;
+        Some(Self {
+            foreground: enabled("foreground-perception"),
+            idle: switches.and_then(|switches| switches.idle),
+            wifi: switches.and_then(|switches| switches.wifi),
+            power: switches.and_then(|switches| switches.power),
+            screen: enabled("window-perception"),
+            plugins,
+        })
     }
 }
 
@@ -134,7 +148,7 @@ pub unsafe extern "C" fn cyberspine_control_v1(
                 || client.as_ref()?.control_status(),
             );
             if reply.control.is_some() {
-                reply.sensors = client.as_ref().map(SensorSettings::read);
+                reply.sensors = client.as_ref().and_then(SensorSettings::read);
             }
             Ok(reply)
         })

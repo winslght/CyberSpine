@@ -149,24 +149,24 @@ impl ResidentStatusCard {
                 "情况说明 · 未连接，无法读取",
             ],
             (ConnectionStatus::Stale, _) => [
-                "后台暂不可用 · 未收到新回复，上次状态已过期",
+                "后台未连接",
                 if evidence.status {
-                    "待确认建议 · 上次计数已过期"
+                    "待确认建议 · 暂无数据"
                 } else {
                     "待确认建议 · 无法读取"
                 },
                 if evidence.status {
-                    "最近活动 · 上次状态已过期"
+                    "最近活动 · 暂无数据"
                 } else {
                     "最近活动 · 无法读取"
                 },
                 if evidence.perception {
-                    "记录 · 上次状态已过期"
+                    "记录 · 状态待确认"
                 } else {
                     "记录 · 暂时读不到状态"
                 },
                 if evidence.draft {
-                    "情况说明 · 上次状态已过期"
+                    "情况说明 · 暂无数据"
                 } else {
                     "情况说明 · 无法读取状态"
                 },
@@ -211,10 +211,10 @@ impl ResidentStatusCard {
                 status.weekly_counts
             }));
         if stale && evidence.daily_counts {
-            daily_counts_line = FocusCountsLine::stale("今天计数已过期，未收到新回复。");
+            daily_counts_line = FocusCountsLine::stale("暂未读到今天的计数。");
         }
         if stale && evidence.weekly_counts {
-            weekly_counts_line = FocusCountsLine::stale("近七日计数已过期，未收到新回复。");
+            weekly_counts_line = FocusCountsLine::stale("暂未读到近七日计数。");
         }
         let palette = FluentTokens::for_theme(theme).colors;
         Self {
@@ -235,7 +235,7 @@ impl ResidentStatusCard {
 fn draft_line(reason: DraftAbsenceReason, has_summary: bool) -> &'static str {
     match reason {
         DraftAbsenceReason::NoDraft => "情况说明 · 暂无",
-        DraftAbsenceReason::Expired => "情况说明 · 已过期",
+        DraftAbsenceReason::Expired => "情况说明 · 暂无当前说明",
         _ if has_summary => "情况说明 · 已准备好",
         DraftAbsenceReason::Present => "情况说明 · 已准备好，摘要暂不可用",
         DraftAbsenceReason::Unreadable => "情况说明 · 暂时读不到",
@@ -356,7 +356,7 @@ mod tests {
                 "情况说明 · 已准备好，摘要暂不可用",
             ),
             (DraftAbsenceReason::NoDraft, "情况说明 · 暂无"),
-            (DraftAbsenceReason::Expired, "情况说明 · 已过期"),
+            (DraftAbsenceReason::Expired, "情况说明 · 暂无当前说明"),
             (DraftAbsenceReason::Unreadable, "情况说明 · 暂时读不到"),
         ] {
             let input = ResidentStatusInput {

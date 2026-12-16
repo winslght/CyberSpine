@@ -1,6 +1,6 @@
 use super::{
-    Host, clock, elapsed_ms, overview::RecentActivity, perception_freshness, session,
-    suggestions::Suggestions,
+    Host, clock, elapsed_ms, overview::RecentActivity, perception_freshness, plugins::Selection,
+    session, suggestions::Suggestions,
 };
 use cyberspine_agent::{
     Error,
@@ -35,11 +35,14 @@ impl Control {
                 mode,
                 lifecycle,
                 revision,
+                sensing_revision: revision,
                 last_transition: None,
                 drained_from: None,
                 flight: None,
                 recent: RecentActivity::default(),
                 suggestions: None,
+                plugins: Selection::default(),
+                sensor_switches: None,
             }),
             start,
         })
@@ -118,11 +121,14 @@ pub(super) struct Gate {
     mode: ControlState,
     lifecycle: LifecycleState,
     pub(super) revision: ControlRevision,
+    pub(super) sensing_revision: ControlRevision,
     last_transition: Option<ControlRequest>,
     drained_from: Option<ControlRevision>,
     flight: Option<Flight>,
     pub(super) recent: RecentActivity,
     pub(super) suggestions: Option<Suggestions>,
+    pub(super) plugins: Selection,
+    pub(super) sensor_switches: Option<cyberspine_ipc::today::SensorSwitches>,
 }
 
 #[derive(Clone)]
@@ -139,12 +145,29 @@ impl Gate {
             self.recent.reset();
             self.mode = mode;
             self.lifecycle = lifecycle;
-            self.revision = self.revision.next();
-            self.last_transition = None;
-            self.drained_from = None;
-            if let Some(flight) = &self.flight {
-                flight.cancel.cancel();
-            }
+            self.sensing_revision = self.sensing_revision.next();
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn update_plugins(&mut self, selection: Selection) {
+        if self.plugins.foreground != selection.foreground {
+            self.recent.clear_foreground();
+            self.invalidate();
+        }
+        self.plugins = selection;
+    }
+
+    pub(super) fn has_flight(&self) -> bool {
+        self.flight.is_some()
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.revision = self.revision.next();
+        self.last_transition = None;
+        self.drained_from = None;
+        if let Some(flight) = &self.flight {
+            flight.cancel.cancel();
         }
     }
 

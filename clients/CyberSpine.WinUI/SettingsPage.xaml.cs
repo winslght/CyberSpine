@@ -240,7 +240,9 @@ public sealed partial class SettingsPage : UserControl
     private void RenderSuggestions(SettingsResult<SuggestionReply>? result)
     {
         suggestionStatus = result?.Data?.Status;
-        RenderSuggestionToggle(suggestionStatus?.Enabled == true);
+        SuggestionsToggle.Visibility = suggestionStatus is null ? Visibility.Collapsed : Visibility.Visible;
+        if (suggestionStatus is { } observed)
+            RenderSuggestionToggle(observed.Enabled);
         SuggestionsToggle.IsEnabled = suggestionStatus is { CanEnable: true } or { Enabled: true, CanDisable: true };
         SuggestionsRetry.Visibility = suggestionStatus is { Enabled: false, CanDisable: true }
             ? Visibility.Visible : Visibility.Collapsed;
@@ -311,8 +313,10 @@ public sealed partial class SettingsPage : UserControl
 
         RenderRecording(control);
         var sensors = snapshot.Recording.Data?.Sensors;
-        SetText(SensorStatus, $"采集设置 · 前台应用{SensorSetting(sensors?.Foreground)} · 空闲{SensorSetting(sensors?.Idle)} · " +
-            $"Wi-Fi {SensorSetting(sensors?.Wifi)} · 电源{SensorSetting(sensors?.Power)} · 屏幕{SensorSetting(sensors?.Screen)}");
+        SetText(SensorStatus, disconnected ? "后台未连接" : sensors is null ? "读不到采集设置" :
+            $"前台应用 {MainWindow.PluginStateText(MainWindow.PluginState(sensors.Plugins, "foreground-perception"))} · " +
+            $"窗口摘要 {MainWindow.PluginStateText(MainWindow.PluginState(sensors.Plugins, "window-perception"))} · " +
+            $"空闲 {SensorSetting(sensors.Idle)} · Wi-Fi {SensorSetting(sensors.Wifi)} · 电源 {SensorSetting(sensors.Power)}");
         RenderAutostart(snapshot.Autostart);
         RenderSuggestions(snapshot.Suggestions);
         SetText(TrayWindowStatus, snapshot.TrayWindow switch

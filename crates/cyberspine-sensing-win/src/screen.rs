@@ -82,6 +82,22 @@ impl ScreenSensor {
             worker.cancel();
         }
     }
+
+    /// Cancel the active scan and discard its result. Return true once the
+    /// worker is idle. Keep the existing throttle across plugin restarts.
+    pub fn quiesce(&mut self) -> bool {
+        self.suspend();
+        if let Some(worker) = &mut self.worker {
+            if worker.flight.is_some() {
+                let _ = worker.take(&mut self.throttle);
+            }
+            if worker.flight.is_some() {
+                return false;
+            }
+        }
+        self.worker = None;
+        true
+    }
 }
 
 impl Drop for ScreenSensor {
@@ -249,7 +265,10 @@ impl Worker {
                 }
             }
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(ScreenReason::WorkerUnavailable),
+            Err(TryRecvError::Disconnected) => {
+                self.flight = None;
+                Err(ScreenReason::WorkerUnavailable)
+            }
         }
     }
 }
@@ -330,6 +349,9 @@ impl Uia {
             ScreenSummary::start(app.as_deref(), chars(&title[..title_len.max(0) as usize]));
         // SAFETY: COM runs on the calling MTA. The handle is borrowed and
         // checked again before releasing an observation.
+        if cancelled.load(Relaxed) {
+            return Ok(None);
+        }
         let root = unsafe { self.client.ElementFromHandle(UiaHwnd(window.handle())) }
             .map_err(|_| ScreenReason::WindowUnreadable)?;
         let mut parents = vec![root];
@@ -356,6 +378,9 @@ impl Uia {
             };
             match next {
                 Ok(node) => {
+                    if cancelled.load(Relaxed) {
+                        return Ok(None);
+                    }
                     if !child_of_parent {
                         parents.pop();
                     }
@@ -383,6 +408,9 @@ impl Uia {
                     break;
                 }
             }
+        }
+        if cancelled.load(Relaxed) {
+            return Ok(None);
         }
         check_session()?;
         Ok((!cancelled.load(Relaxed) && window.is_current()).then_some(summary))

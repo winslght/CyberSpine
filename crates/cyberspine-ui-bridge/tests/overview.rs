@@ -1,7 +1,9 @@
 #[path = "../src/overview.rs"]
 mod overview;
 
-use cyberspine_ipc::today::LiveSensors;
+use cyberspine_ipc::today::{
+    LiveSensors, OverviewActivity, PerceptionPlugin, PluginState, SensorSwitches,
+};
 use cyberspine_ipc::{
     ControlState, DailyCount, DraftAbsenceReason, EscalationDraftCategory, EscalationDraftReason,
     EscalationDraftSummary, EscalationDurationBucket, PendingProposalCountBucket,
@@ -34,12 +36,60 @@ fn status() -> UiResidentStatus {
 }
 
 #[test]
+fn paused_projection_keeps_host_switches_without_live_readings() {
+    let mut snapshot = OverviewActivity {
+        recording: ControlState::Paused,
+        foreground_enabled: true,
+        plugins: Some(vec![PerceptionPlugin {
+            id: "foreground-perception".into(),
+            name: "前台应用".into(),
+            description: "记录当前使用的应用".into(),
+            icon: "apps".into(),
+            version: "0.0.1.1".into(),
+            category: "perception".into(),
+            state: PluginState::InstalledEnabled,
+        }]),
+        sensor_switches: Some(SensorSwitches {
+            idle: Some(false),
+            wifi: None,
+            power: Some(true),
+        }),
+        fresh_for_ms: None,
+        sensors: None,
+        foreground: None,
+        distribution: None,
+        changes: vec![],
+    };
+    let read = |snapshot: &OverviewActivity| {
+        serde_json::to_value(Live::from_activity(snapshot, true)).unwrap()
+    };
+    let paused = read(&snapshot);
+    assert_eq!(paused["recording"], "paused");
+    assert_eq!(paused["plugins"][0]["state"], "installed_enabled");
+    assert_eq!(
+        paused["sensor_switches"],
+        json!({"idle": false, "wifi": null, "power": true})
+    );
+    assert_eq!(paused["sensors"], Value::Null);
+    assert_eq!(paused["foreground"], Value::Null);
+
+    snapshot.plugins = None;
+    snapshot.sensor_switches = None;
+    let unreadable = read(&snapshot);
+    assert!(unreadable.get("plugins").is_none());
+    assert!(unreadable.get("sensor_switches").is_none());
+}
+
+#[test]
 fn live_json_preserves_switches_unknown_and_negative_observations_within_budget() {
     let mut live = Live {
         recording: ControlState::Running,
         enabled: true,
         foreground: None,
         sensors: None,
+        plugins: None,
+        sensor_switches: None,
+        fresh_for_ms: None,
     };
     let without_field = r#"{"recording":"running","enabled":true,"foreground":null}"#;
     assert_eq!(serde_json::to_string(&live).unwrap(), without_field);
@@ -121,12 +171,12 @@ fn draft_summary_follows_the_shared_availability_and_expiry_rules() {
         cards["draft"],
         json!({
             "text": "网络已断开一段时间，已准备一份情况说明。",
-            "stale_text": "上次状态已过期",
+            "stale_text": "暂无数据",
         })
     );
     for (reason, summary, text) in [
         (DraftAbsenceReason::NoDraft, Some(draft), "暂无"),
-        (DraftAbsenceReason::Expired, Some(draft), "已过期"),
+        (DraftAbsenceReason::Expired, Some(draft), "暂无当前说明"),
         (DraftAbsenceReason::Present, None, "已准备好，摘要暂不可用"),
         (DraftAbsenceReason::Unreadable, None, "暂时读不到"),
         (DraftAbsenceReason::Unknown, None, "状态暂不可用"),
@@ -186,10 +236,7 @@ fn week_preserves_caps_and_coverage_and_only_shows_breakdown_for_records() {
         escalated: count(3),
     });
     assert_eq!(cards["weekly"]["text"], shared.text);
-    assert_eq!(
-        cards["weekly"]["stale_text"],
-        "近七日计数已过期，未收到新回复。"
-    );
+    assert_eq!(cards["weekly"]["stale_text"], "暂未读到近七日计数。");
     assert_eq!(cards["days"].as_array().unwrap().len(), 7);
     assert_eq!(
         cards["days"][0],

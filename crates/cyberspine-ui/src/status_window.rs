@@ -434,7 +434,7 @@ mod tests {
                 assert_eq!(expired.text, unknown_text);
             } else {
                 assert_eq!(expired.kind, FocusCountsKind::Stale);
-                assert_eq!(expired.text, "近七日计数已过期，未收到新回复。");
+                assert_eq!(expired.text, "暂未读到近七日计数。");
             }
         }
     }
@@ -466,15 +466,15 @@ mod tests {
         );
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[3],
-            "记录 · 上次状态已过期"
+            "记录 · 状态待确认"
         );
         assert_eq!(
             source.resident(now, FluentTheme::Light).lines[4],
-            "情况说明 · 已过期"
+            "情况说明 · 暂无当前说明"
         );
         assert_eq!(
             source.resident(deadline, FluentTheme::Light).lines[4],
-            "情况说明 · 上次状态已过期"
+            "情况说明 · 暂无数据"
         );
         assert_eq!(
             source
@@ -487,7 +487,7 @@ mod tests {
             .resident(deadline, FluentTheme::Light)
             .daily_counts_line;
         assert_eq!(old_counts.kind, FocusCountsKind::Stale);
-        assert_eq!(old_counts.text, "今天计数已过期，未收到新回复。");
+        assert_eq!(old_counts.text, "暂未读到今天的计数。");
     }
 
     #[test]
@@ -528,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             unavailable.resident(deadline, FluentTheme::Light).lines[0],
-            "后台暂不可用 · 未收到新回复，上次状态已过期"
+            "后台未连接"
         );
         for (source, now, status) in [
             (&empty, received_at, CardStatus::NoPending),
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(source.daily_focus(expired), DailyFocusView::Stale(focus));
         assert_eq!(
             source.resident(expired, FluentTheme::Light).lines[0],
-            "后台暂不可用 · 未收到新回复，上次状态已过期"
+            "后台未连接"
         );
     }
 
@@ -616,7 +616,7 @@ mod tests {
         );
         assert_eq!(
             empty.daily_focus(deadline).sentence(),
-            "专注摘要已过期，上次读到的是“今天的专注情况暂无数据”。"
+            "暂未读到当前的专注摘要。上次读到的是“今天的专注情况暂无数据”。"
         );
     }
 
@@ -628,7 +628,7 @@ mod tests {
         for (status, sentence) in [
             (UnjudgedEmptyTelemetry, "还没判断，还没收到读数。"),
             (UnjudgedUnavailableTelemetry, "还没判断，读数不可用。"),
-            (UnjudgedStaleTelemetry, "还没判断，读数已过期。"),
+            (UnjudgedStaleTelemetry, "还没判断，暂未读到当前的使用情况。"),
         ] {
             let source = StatusWindowSource::received(
                 StatusWindowInput {
@@ -641,7 +641,7 @@ mod tests {
             assert_eq!(source.situation(now).sentence(), sentence);
             assert_eq!(
                 source.situation(deadline).sentence(),
-                "上次的情况判断已过期。"
+                "暂未读到当前的情况判断。"
             );
         }
     }
@@ -705,7 +705,7 @@ mod tests {
             assert_eq!(source.escalation_draft_line(deadline), None);
             assert_eq!(
                 source.resident(deadline, FluentTheme::Light).lines[4],
-                "情况说明 · 上次状态已过期"
+                "情况说明 · 暂无数据"
             );
 
             let expired = StatusWindowSource::received(
@@ -721,7 +721,7 @@ mod tests {
             assert_eq!(expired.escalation_draft_line(now), None);
             assert_eq!(
                 expired.resident(now, FluentTheme::Light).lines[4],
-                "情况说明 · 已过期"
+                "情况说明 · 暂无当前说明"
             );
         }
 
@@ -827,8 +827,8 @@ mod tests {
             FocusCountsKind::Unknown
         );
         let expired = partial.resident(now + STATUS_FRESHNESS_WINDOW, FluentTheme::Light);
-        assert_eq!(expired.lines[3], "记录 · 上次状态已过期");
-        assert_eq!(expired.lines[4], "情况说明 · 上次状态已过期");
+        assert_eq!(expired.lines[3], "记录 · 状态待确认");
+        assert_eq!(expired.lines[4], "情况说明 · 暂无数据");
 
         let lost = StatusWindowSource::received(StatusWindowInput::default(), now)
             .with_history(&mut history);
@@ -897,7 +897,7 @@ mod tests {
             (
                 &source,
                 now + STATUS_FRESHNESS_WINDOW,
-                "后台暂不可用，待确认列表已过期，暂时无法忽略。",
+                "后台未连接，暂时无法忽略建议。",
             ),
             (&unavailable, now, "后台暂不可用，无法忽略待确认动作。"),
             (&live_without_feed, now, "已连接，暂时无法读取待确认列表。"),

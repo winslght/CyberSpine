@@ -97,7 +97,7 @@ impl DailyFocusView {
             Self::Current(input) => daily_focus_sentence(input),
             Self::Unavailable => "暂时无法读取今天的专注摘要。".into(),
             Self::Stale(input) => format!(
-                "专注摘要已过期，上次读到的是“{}”。",
+                "暂未读到当前的专注摘要。上次读到的是“{}”。",
                 daily_focus_sentence(input).trim_end_matches('。')
             ),
         }

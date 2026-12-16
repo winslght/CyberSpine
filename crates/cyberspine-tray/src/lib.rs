@@ -257,7 +257,7 @@ impl TrayMenu {
             TrayStatus::Unknown => ("状态未知", None),
             TrayStatus::Disconnected => (TooltipState::Disconnected.text(), None),
             TrayStatus::NotStarted => (TooltipState::NotStarted.text(), None),
-            TrayStatus::Stale => ("状态已过期", None),
+            TrayStatus::Stale => ("后台未连接", None),
             TrayStatus::Running => (self.running_summary().text(), Some(true)),
             TrayStatus::Paused => ("已暂停", Some(false)),
         };
@@ -382,12 +382,12 @@ mod tests {
                 "后台暂不可用 · 未连接",
                 "后台暂不可用 · 未连接",
             ),
-            (Snapshot::Stale, "状态已过期", "状态已过期"),
+            (Snapshot::Stale, "后台未连接", "后台未连接"),
             (Snapshot::Unknown, "暂无记录状态", "状态未知"),
             (
                 current(ResidentBucket::Running, HeartbeatBucket::Stale),
-                "状态已过期",
-                "状态已过期",
+                "后台未连接",
+                "后台未连接",
             ),
             (
                 current(ResidentBucket::Running, HeartbeatBucket::Unknown),
@@ -454,7 +454,7 @@ mod tests {
             for (status, expected) in [
                 (TrayStatus::Running, running),
                 (TrayStatus::Paused, "已暂停"),
-                (TrayStatus::Stale, "状态已过期"),
+                (TrayStatus::Stale, "后台未连接"),
                 (TrayStatus::Disconnected, "后台暂不可用 · 未连接"),
                 (TrayStatus::Unknown, "暂无记录状态"),
             ] {

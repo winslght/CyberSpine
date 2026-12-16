@@ -21,7 +21,7 @@ impl TooltipState {
             Self::NotStarted => "后台程序未启动",
             Self::Disconnected => "后台暂不可用 · 未连接",
             Self::Paused => "已暂停",
-            Self::Stale => "状态已过期",
+            Self::Stale => "后台未连接",
             Self::Running => "运行中",
             Self::PendingConfirmation => "运行中 · 有待确认",
             Self::DraftPresent => "运行中 · 有情况说明",
@@ -100,7 +100,7 @@ impl TrayStatusProjection {
                 (Icon::FreshQuiet, "记录有更新 · 暂无情况说明")
             }
             (Resident::Running, Heartbeat::Fresh, Draft::Expired) => {
-                (Icon::FreshQuiet, "记录有更新 · 情况说明已过期")
+                (Icon::FreshQuiet, "记录有更新 · 暂无当前情况说明")
             }
             (Resident::Running, Heartbeat::Fresh, Draft::Unreadable) => {
                 (Icon::Unknown, "记录有更新 · 暂时读不到情况说明")
@@ -180,7 +180,7 @@ mod tests {
                 Heartbeat::Fresh,
                 Draft::Expired,
                 Icon::FreshQuiet,
-                "记录有更新 · 情况说明已过期",
+                "记录有更新 · 暂无当前情况说明",
             ),
         ] {
             assert_eq!(
@@ -280,7 +280,7 @@ mod tests {
                 Resident::Running,
                 Heartbeat::Stale,
                 Draft::Present,
-                "状态已过期",
+                "后台未连接",
             ),
             (
                 Resident::Running,

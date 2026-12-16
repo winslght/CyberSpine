@@ -33,11 +33,13 @@ impl RecentActivity {
         self.live = Some((tick, sensors));
     }
 
-    fn live_sensors(&self, now: Clock, tick: i64) -> Option<LiveSensors> {
+    fn live_sensors(&self, tick: i64) -> Option<LiveSensors> {
         let (last, sensors) = self.live?;
-        let wall_age = now.unix_ms.saturating_sub(sensors.observed_ms?);
-        let tick_age = tick.saturating_sub(last);
-        ((0..FRESH_MS).contains(&tick_age) && (0..FRESH_MS).contains(&wall_age)).then_some(sensors)
+        remaining(tick, last).map(|_| sensors)
+    }
+
+    pub(super) fn clear_foreground(&mut self) {
+        self.foreground = None;
     }
 
     pub(super) fn observe_situation(&mut self, now: Clock, situation: Option<SituationStatus>) {
@@ -99,6 +101,13 @@ impl RecentActivity {
     }
 }
 
+fn remaining(tick: i64, last: i64) -> Option<u16> {
+    let age = tick.saturating_sub(last);
+    (0..FRESH_MS)
+        .contains(&age)
+        .then(|| (FRESH_MS - age) as u16)
+}
+
 pub(super) struct Reads {
     pub control: Arc<Control>,
     pub timeline: Option<Arc<Timeline>>,
@@ -119,36 +128,72 @@ impl TodayActivityProvider for Reads {
     }
 
     fn overview_activity(&self) -> Option<OverviewActivity> {
-        let (now, mut overview) = {
-            let (host, mut gate) = self.control.lock().ok()?;
-            let now = clock()?;
-            gate.recent.retain(now);
-            let tick = elapsed_ms(self.start);
-            let foreground = gate.recent.foreground.as_ref().filter(|(span, last)| {
-                gate.running()
-                    && host.foreground_at(*last).is_some()
-                    && (0..FRESH_MS).contains(&tick.saturating_sub(*last))
-                    && (0..FRESH_MS).contains(&now.unix_ms.saturating_sub(span.observed_ms))
-            });
-            let overview = OverviewActivity {
-                recording: gate.state(),
-                foreground_enabled: host.policy().enabled(SourceId::ForegroundApp),
-                sensors: if gate.running() {
-                    gate.recent.live_sensors(now, tick)
-                } else {
-                    None
-                },
-                foreground: foreground.map(|(span, _)| span.clone()),
-                distribution: None,
-                changes: gate.recent.changes.iter().rev().cloned().collect(),
-            };
-            (now, overview)
-        };
+        let (now, mut overview) = self.snapshot(true)?;
+        // Preserve the legacy IPC response for clients with strict decoders.
+        overview.plugins = None;
+        overview.sensor_switches = None;
+        overview.fresh_for_ms = None;
         overview.distribution = self
             .timeline
             .as_ref()
             .and_then(|timeline| timeline.distribution(now));
         Some(overview)
+    }
+
+    fn overview_live(&self) -> Option<OverviewActivity> {
+        self.snapshot(false).map(|(_, overview)| overview)
+    }
+}
+
+impl Reads {
+    fn snapshot(&self, include_changes: bool) -> Option<(Clock, OverviewActivity)> {
+        let (host, mut gate) = self.control.lock().ok()?;
+        let now = clock()?;
+        let tick = elapsed_ms(self.start);
+        let foreground = gate.recent.foreground.as_ref().and_then(|(span, last)| {
+            if !gate.running() || host.foreground_at(*last).is_none() {
+                return None;
+            }
+            Some((span.clone(), remaining(tick, *last)?))
+        });
+        let sensors = gate
+            .running()
+            .then(|| gate.recent.live_sensors(tick))
+            .flatten();
+        let sensor_lease = sensors.and_then(|_| {
+            let (sampled_at, _) = gate.recent.live?;
+            remaining(tick, sampled_at)
+        });
+        let fresh_for_ms = foreground
+            .as_ref()
+            .map(|(_, lease)| *lease)
+            .into_iter()
+            .chain(sensor_lease)
+            .min();
+        let changes = if include_changes {
+            gate.recent.retain(now);
+            gate.recent.changes.iter().rev().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        Some((
+            now,
+            OverviewActivity {
+                recording: gate.state(),
+                foreground_enabled: host.policy().enabled(SourceId::ForegroundApp),
+                plugins: Some(gate.plugins.inventory()),
+                sensor_switches: gate.sensor_switches.map(|mut switches| {
+                    switches.idle =
+                        cfg!(windows).then(|| host.policy().enabled(SourceId::IdleTime));
+                    switches
+                }),
+                fresh_for_ms,
+                sensors,
+                foreground: foreground.map(|(span, _)| span),
+                distribution: None,
+                changes,
+            },
+        ))
     }
 }
 
@@ -160,11 +205,7 @@ mod tests {
     fn live_sensors_require_a_recent_sample_and_disappear_on_reset() {
         let mut recent = RecentActivity::default();
         let base = 20_000;
-        let clock = |age| Clock {
-            unix_ms: base + age,
-            offset_minutes_east: 0,
-        };
-        assert_eq!(recent.live_sensors(clock(0), 10), None);
+        assert_eq!(recent.live_sensors(10), None);
         let sensors = LiveSensors {
             idle_enabled: true,
             wifi_enabled: true,
@@ -174,12 +215,11 @@ mod tests {
             observed_ms: Some(base),
         };
         recent.observe_sensors(10, sensors);
-        assert_eq!(recent.live_sensors(clock(4_999), 5_009), Some(sensors));
-        for (wall_age, tick) in [(5_000, 5_009), (4_999, 5_010), (-1, 11), (1, 9)] {
-            assert_eq!(recent.live_sensors(clock(wall_age), tick), None);
-        }
+        assert_eq!(recent.live_sensors(5_009), Some(sensors));
+        assert_eq!(recent.live_sensors(5_010), None);
+        assert_eq!(recent.live_sensors(9), None);
         recent.reset();
-        assert_eq!(recent.live_sensors(clock(5), 15), None);
+        assert_eq!(recent.live_sensors(15), None);
     }
 
     #[test]

@@ -1,46 +1,85 @@
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml.Controls;
 
 namespace CyberSpine.WinUI;
 
 public sealed partial class MainWindow
 {
-    // Match the resident's overview freshness window, including time spent delivering the reply.
-    private const long LiveFreshMs = 5_000;
-    private readonly DispatcherQueueTimer liveExpiryTimer;
+    private readonly DispatcherQueueTimer livePollTimer;
+    private readonly DispatcherQueueTimer liveLeaseTimer;
     private Live? liveSnapshot;
-    private long foregroundDeadline;
-    private long sensorsDeadline;
+    private bool? liveConnected;
+    private long liveDeadline;
+    private int liveFailures;
+    private bool readingLive;
 
-    private void UpdateLive(Live? live)
+    private async Task RefreshLiveAsync()
     {
-        liveSnapshot = live;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var tick = Environment.TickCount64;
-        foregroundDeadline = tick + LiveRemainingMs(live?.Foreground?.ObservedMs, now);
-        sensorsDeadline = tick + LiveRemainingMs(live?.Sensors?.ObservedMs, now);
-        RenderLive();
-    }
+        if (readingLive || closing.IsCancellationRequested)
+            return;
 
-    internal static long LiveRemainingMs(long? observedMs, long now) =>
-        observedMs is long at && at <= now && at > now - LiveFreshMs ? LiveFreshMs - (now - at) : 0;
+        readingLive = true;
+        livePollTimer.Stop();
+        try
+        {
+            var started = Environment.TickCount64;
+            var reply = await Task.Run(ResidentClient.ReadLive);
+            if (closing.IsCancellationRequested)
+                return;
+
+            liveConnected = reply.Connected;
+            liveSnapshot = reply.Live;
+            var received = Environment.TickCount64;
+            var remaining = (liveSnapshot?.FreshForMs ?? 0) - (received - started);
+            liveDeadline = received + Math.Max(0, remaining);
+            liveFailures = reply.Connected == true ? 0 : Math.Min(3, liveFailures + 1);
+            if (reply.Connected == false)
+            {
+                backendConnected = false;
+                Connection.Title = "后台未连接";
+                Connection.Message = "客户端会自动重连。";
+                Connection.Severity = InfoBarSeverity.Warning;
+                RenderOverviewCards(null, false);
+                RenderJudgements(null, []);
+                RenderReviews(null, null);
+            }
+            else if (reply.Connected == true && !backendConnected)
+            {
+                _ = RefreshAsync();
+            }
+            RenderLive();
+        }
+        finally
+        {
+            readingLive = false;
+            if (!closing.IsCancellationRequested)
+            {
+                livePollTimer.Interval = TimeSpan.FromSeconds(liveFailures switch { 0 => 2, 1 => 3, 2 => 8, _ => 16 });
+                livePollTimer.Start();
+            }
+        }
+    }
 
     private void RenderLive()
     {
-        liveExpiryTimer.Stop();
+        liveLeaseTimer.Stop();
         var live = liveSnapshot;
-        var tick = Environment.TickCount64;
-        var foreground = live is { Recording: "running", Enabled: true } && tick < foregroundDeadline
+        var foregroundState = PluginState(live?.Plugins, "foreground-perception");
+        var windowState = PluginState(live?.Plugins, "window-perception");
+        var remaining = liveDeadline - Environment.TickCount64;
+        var foreground = live is { Recording: "running" } && foregroundState == "installed_enabled" && remaining > 0
             ? live.Foreground : null;
-        var sensors = live is { Recording: "running" } && tick < sensorsDeadline ? live.Sensors : null;
+        var sensors = live is { Recording: "running" } && remaining > 0 ? live.Sensors : null;
 
         CurrentApp.Text = foreground?.App ?? (live switch
         {
+            _ when liveConnected == false => "后台未连接",
             { Recording: "pausing" } => "正在暂停",
             { Recording: "paused" } => "记录已暂停",
-            { Recording: "running", Enabled: false } => "前台记录未开启",
-            { Recording: "running", Foreground: not null } => "上次前台观测已过期",
-            { Recording: "running" } => "暂未读到前台应用",
-            _ => "前台状态待确认",
+            _ when foregroundState == "not_installed" => "前台记录未安装",
+            _ when foregroundState == "installed_disabled" => "前台记录已关闭",
+            { Recording: "running" } when foregroundState == "installed_enabled" => "暂未读到前台应用",
+            _ => "读不到前台记录状态",
         });
         CurrentDetail.Text = foreground is null ? "" :
             $"已记录 {Duration(foreground.DurationMs)} · 自 {Time(foreground.StartedMs)} 起 · 观测于 {Time(foreground.ObservedMs)}（北京时间）";
@@ -49,37 +88,45 @@ public sealed partial class MainWindow
         {
             { Recording: "pausing" } => "正在暂停，暂无新观测。",
             { Recording: "paused" } => "记录已暂停，暂无新观测。",
-            _ when sensors is not null => WifiStatus(sensors),
-            { Recording: "running", Sensors.ObservedMs: not null } => "上次感知状态已过期，等待新观测。",
-            { Recording: "running" } => "最近没有可确认的感知状态。",
-            _ => "暂时读不到后台的感知状态。",
+            { Recording: "running" } => WifiStatus(live.SensorSwitches?.Wifi, sensors?.WifiConnected),
+            _ => "",
         };
         SensorSwitches.Text = live is null ? "" :
-            $"感知开关：前台 {SwitchText(live.Enabled)} · 空闲 {SwitchText(sensors?.IdleEnabled)}" +
-            $" · 屏幕摘要 {SwitchText(sensors?.ScreenEnabled)} · Wi-Fi {SwitchText(sensors?.WifiEnabled)}" +
-            $" · 电源 {SwitchText(sensors?.PowerEnabled)}";
+            $"前台 {PluginStateText(foregroundState)} · 窗口摘要 {PluginStateText(windowState)}" +
+            $" · 空闲 {SwitchText(live.SensorSwitches?.Idle)} · Wi-Fi {SwitchText(live.SensorSwitches?.Wifi)}" +
+            $" · 电源 {SwitchText(live.SensorSwitches?.Power)}";
 
-        var next = Math.Min(foreground is null ? long.MaxValue : foregroundDeadline,
-            sensors is null ? long.MaxValue : sensorsDeadline);
-        if (next != long.MaxValue)
+        if (remaining > 0 && (foreground is not null || sensors is not null))
         {
-            liveExpiryTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, next - Environment.TickCount64));
-            liveExpiryTimer.Start();
+            liveLeaseTimer.Interval = TimeSpan.FromMilliseconds(remaining);
+            liveLeaseTimer.Start();
         }
     }
 
-    internal static string WifiStatus(LiveSensors sensors) => sensors switch
+    internal static string? PluginState(PerceptionPlugin[]? plugins, string id) =>
+        plugins?.FirstOrDefault(plugin => plugin.Id == id)?.State;
+
+    internal static string PluginStateText(string? state) => state switch
     {
-        { WifiEnabled: false } => "Wi-Fi 感知未开启。",
-        { WifiConnected: true } => "Wi-Fi 已连接。",
-        { WifiConnected: false } => "Wi-Fi 未连接。",
-        _ => "Wi-Fi 连接状态待确认。",
+        "installed_enabled" => "开",
+        "installed_disabled" => "关",
+        "not_installed" => "未安装",
+        "upgrade_available" => "可更新",
+        _ => "状态待确认",
+    };
+
+    internal static string WifiStatus(bool? enabled, bool? connected) => (enabled, connected) switch
+    {
+        (false, _) => "Wi-Fi 感知未开启。",
+        (true, true) => "Wi-Fi 已连接。",
+        (true, false) => "Wi-Fi 未连接。",
+        _ => "暂未读到 Wi-Fi 连接状态。",
     };
 
     private static string SwitchText(bool? enabled) => enabled switch
     {
         true => "开",
         false => "关",
-        _ => "待确认",
+        _ => "状态待确认",
     };
 }

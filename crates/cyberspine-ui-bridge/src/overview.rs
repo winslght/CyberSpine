@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use cyberspine_ipc::ControlState;
-use cyberspine_ipc::today::{ForegroundSpan, LiveSensors};
+use cyberspine_ipc::today::{
+    ForegroundSpan, LiveSensors, OverviewActivity, PerceptionPlugin, SensorSwitches,
+};
 use cyberspine_ipc::{DailyCount, EpisodeKind, PendingProposalCountBucket, UiResidentStatus};
 use cyberspine_ipc::{ResidentState as IpcResidentState, WeeklyCountsBucket, WeeklyDayCounts};
 use cyberspine_ui::daily_focus::{DailyFocusCountsInput, daily_focus_counts_line};
@@ -24,6 +26,26 @@ pub(super) struct Live {
     // Earlier snapshots omit this field, while a v3 read without a fresh sample sends null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sensors: Option<Option<LiveSensors>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) plugins: Option<Vec<PerceptionPlugin>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sensor_switches: Option<SensorSwitches>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fresh_for_ms: Option<u16>,
+}
+
+impl Live {
+    pub(super) fn from_activity(overview: &OverviewActivity, read_sensors: bool) -> Self {
+        Self {
+            recording: overview.recording,
+            enabled: overview.foreground_enabled,
+            foreground: overview.foreground.clone(),
+            sensors: read_sensors.then_some(overview.sensors),
+            plugins: overview.plugins.clone(),
+            sensor_switches: overview.sensor_switches,
+            fresh_for_ms: overview.fresh_for_ms,
+        }
+    }
 }
 
 #[derive(Serialize)]

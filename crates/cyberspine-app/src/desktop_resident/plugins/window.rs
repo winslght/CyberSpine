@@ -1,4 +1,5 @@
-use super::{LifecycleState, Session, control::Control, session};
+use super::super::{LifecycleState, Session, control::Control, session};
+use cyberspine_ipc::today::PluginState;
 use cyberspine_ipc::{ControlRevision, ScreenStatusProvider};
 use cyberspine_sensing::screen::{ScreenReason, ScreenStatus};
 use cyberspine_sensing_win::screen::ScreenSensor;
@@ -15,7 +16,7 @@ const LEDGER: &str = "screen-uia.db";
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 const SUMMARY_LIFETIME_MS: i64 = 60 * 60 * 1_000;
 
-pub(super) struct ScreenRuntime {
+pub(in super::super) struct ScreenRuntime {
     enabled: bool,
     sensor: ScreenSensor,
     ledger: Option<Store>,
@@ -25,7 +26,7 @@ pub(super) struct ScreenRuntime {
 }
 
 impl ScreenRuntime {
-    pub(super) fn start(enabled: bool) -> Self {
+    pub(in super::super) fn start(enabled: bool) -> Self {
         let ledger = enabled.then(open_ledger).flatten();
         let status = match (enabled, ledger.is_some()) {
             (false, _) => ScreenStatus::Disabled,
@@ -47,19 +48,52 @@ impl ScreenRuntime {
         }
     }
 
-    pub(super) fn provider(&self, control: Arc<Control>) -> Arc<dyn ScreenStatusProvider> {
+    pub(in super::super) fn provider(
+        &self,
+        control: Arc<Control>,
+    ) -> Arc<dyn ScreenStatusProvider> {
         Arc::new(ScreenProjection {
             control,
             cache: self.cache.clone(),
-            enabled: self.enabled,
         })
     }
 
-    pub(super) fn suspend(&mut self) {
-        self.sensor.suspend();
+    pub(in super::super) fn set_enabled(&mut self, enabled: bool) -> bool {
+        let quiescent = enabled || self.sensor.quiesce();
+        if self.enabled == enabled {
+            return quiescent;
+        }
+        self.suspend();
+        self.enabled = enabled;
+        self.ledger = enabled.then(open_ledger).flatten();
+        self.last_retention = None;
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = match (enabled, self.ledger.is_some()) {
+                (false, _) => ScreenStatus::Disabled,
+                (true, true) => ScreenStatus::Waiting,
+                (true, false) => ScreenStatus::Unavailable {
+                    reason: ScreenReason::LedgerUnavailable,
+                },
+            };
+        }
+        quiescent
     }
 
-    pub(super) fn tick(&mut self, now_ms: i64, session: Session, revision: ControlRevision) {
+    pub(in super::super) fn suspend(&mut self) {
+        self.sensor.suspend();
+        if let Ok(mut cache) = self.cache.lock()
+            && matches!(*cache, ScreenStatus::Observed { .. })
+        {
+            *cache = ScreenStatus::Waiting;
+        }
+    }
+
+    pub(in super::super) fn tick(
+        &mut self,
+        now_ms: i64,
+        session: Session,
+        revision: ControlRevision,
+    ) {
         if self.revision.replace(revision) != Some(revision) {
             self.suspend();
         }
@@ -96,7 +130,8 @@ impl ScreenRuntime {
         };
         // A rapid session change can happen while the previous worker result
         // was in flight. Check again before ever writing provider text to disk.
-        if matches!(status, ScreenStatus::Observed { .. }) && super::session() != Session::Unlocked
+        if matches!(status, ScreenStatus::Observed { .. })
+            && super::super::session() != Session::Unlocked
         {
             self.suspend();
             return;
@@ -137,15 +172,14 @@ impl ScreenRuntime {
 struct ScreenProjection {
     control: Arc<Control>,
     cache: Arc<Mutex<ScreenStatus>>,
-    enabled: bool,
 }
 
 impl ScreenStatusProvider for ScreenProjection {
     fn screen_status(&self) -> Option<ScreenStatus> {
-        if !self.enabled {
+        let (host, gate) = self.control.lock().ok()?;
+        if !PluginState::enabled(Some(gate.plugins.window?)) {
             return Some(ScreenStatus::Disabled);
         }
-        let (host, gate) = self.control.lock().ok()?;
         let reason = match host.policy().state() {
             LifecycleState::Running if gate.running() => match session() {
                 Session::Unlocked => None,
@@ -158,7 +192,7 @@ impl ScreenStatusProvider for ScreenProjection {
         if let Some(reason) = reason {
             return Some(ScreenStatus::Unavailable { reason });
         }
-        let now_ms = super::clock()?.unix_ms;
+        let now_ms = super::super::clock()?.unix_ms;
         let status = self.cache.try_lock().ok()?;
         Some(match &*status {
             ScreenStatus::Observed { at_ms, .. } if expired(*at_ms, now_ms) => {

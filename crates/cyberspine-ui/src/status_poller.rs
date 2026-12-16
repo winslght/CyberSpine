@@ -204,19 +204,21 @@ mod tests {
         let card = &feed.cards()[0];
         let dismissal = card.dismissal().unwrap();
         assert!(interaction.can_submit(dismissal, &running, now));
-        for (source, status, reason) in [
+        for (source, status, connection, reason) in [
             (
                 &initial,
                 CardStatus::Unavailable,
+                "后台暂不可用",
                 "后台暂不可用，无法忽略待确认动作。",
             ),
             (
                 &lost,
                 CardStatus::Stale,
-                "后台暂不可用，待确认列表已过期，暂时无法忽略。",
+                "后台未连接",
+                "后台未连接，暂时无法忽略建议。",
             ),
         ] {
-            assert!(source.resident(now, FluentTheme::Light).lines[0].starts_with("后台暂不可用"));
+            assert!(source.resident(now, FluentTheme::Light).lines[0].starts_with(connection));
             let feed = interaction.feed(source, now);
             assert_eq!(feed.status(), status);
             assert!(feed.cards().is_empty());
@@ -365,7 +367,7 @@ mod tests {
             if focus == DailyFocusView::Stale(observed) {
                 assert_eq!(
                     focus.sentence(),
-                    "专注摘要已过期，上次读到的是“今天的累计专注时间至少有5分钟，未记录到中断，但记录覆盖不完整”。"
+                    "暂未读到当前的专注摘要。上次读到的是“今天的累计专注时间至少有5分钟，未记录到中断，但记录覆盖不完整”。"
                 );
             }
         }

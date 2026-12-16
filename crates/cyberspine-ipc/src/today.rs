@@ -8,6 +8,8 @@ pub mod summary;
 
 pub(super) const ACTIVITY_METHOD: &str = "today_activity";
 pub(super) const OVERVIEW_METHOD: &str = "overview_activity";
+pub(super) const LIVE_METHOD: &str = "overview_live";
+pub(super) const MAX_LIVE_REPLY: usize = 4096;
 pub(super) const MAX_OVERVIEW_REPLY: usize = 32 * 1024;
 pub const MAX_OVERVIEW_CHANGES: usize = 12;
 pub(super) const STATUS_METHOD: &str = "today_status";
@@ -70,10 +72,51 @@ pub struct OverviewActivity {
     pub recording: crate::ControlState,
     pub foreground_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<PerceptionPlugin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_switches: Option<SensorSwitches>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_for_ms: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensors: Option<LiveSensors>,
     pub foreground: Option<ForegroundSpan>,
     pub distribution: Option<ActivityDistribution>,
     pub changes: Vec<ActivityChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginState {
+    InstalledEnabled,
+    InstalledDisabled,
+    NotInstalled,
+    UpgradeAvailable,
+}
+
+impl PluginState {
+    pub fn enabled(state: Option<Self>) -> bool {
+        state == Some(Self::InstalledEnabled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerceptionPlugin {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub version: String,
+    pub category: String,
+    pub state: PluginState,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SensorSwitches {
+    pub idle: Option<bool>,
+    pub wifi: Option<bool>,
+    pub power: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +176,11 @@ pub enum ActivityChangeKind {
 
 impl OverviewActivity {
     pub(super) fn bounded(&self) -> bool {
-        self.changes.len() <= MAX_OVERVIEW_CHANGES
+        self.plugins
+            .as_ref()
+            .is_none_or(|plugins| plugins.len() <= 2)
+            && self.fresh_for_ms.is_none_or(|ms| ms <= 5_000)
+            && self.changes.len() <= MAX_OVERVIEW_CHANGES
             && self.distribution.as_ref().is_none_or(|data| {
                 data.activity.bounded() && data.recent_unassigned.len() <= MAX_RECENT_SEGMENTS
             })
@@ -151,6 +198,10 @@ pub trait TodayActivityProvider: Send + Sync {
         None
     }
 
+    fn overview_live(&self) -> Option<OverviewActivity> {
+        None
+    }
+
     fn activity_history(&self, _query: &history::HistoryQuery) -> Option<history::HistoryReply> {
         None
     }
@@ -163,6 +214,16 @@ impl<C: Connector> ReadClient<C> {
         }
         match self.request_bounded(ACTIVITY_METHOD, MAX_ACTIVITY_REPLY)? {
             View::TodayActivity(activity) if activity.bounded() => Some(activity),
+            _ => None,
+        }
+    }
+
+    pub fn overview_live(&self) -> Option<OverviewActivity> {
+        if self.role != Role::Ui {
+            return None;
+        }
+        match self.request_bounded(LIVE_METHOD, MAX_LIVE_REPLY)? {
+            View::OverviewActivity(activity) if activity.bounded() => Some(activity),
             _ => None,
         }
     }
@@ -286,6 +347,9 @@ mod tests {
             Some(OverviewActivity {
                 recording: crate::ControlState::Running,
                 foreground_enabled: false,
+                plugins: None,
+                sensor_switches: None,
+                fresh_for_ms: None,
                 sensors: None,
                 foreground: None,
                 distribution: None,

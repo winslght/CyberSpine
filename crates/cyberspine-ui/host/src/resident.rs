@@ -73,7 +73,7 @@ pub(crate) fn approve(id: ReviewItemId) -> &'static str {
     match ui_client().and_then(|client| client.approve(id.0)) {
         Some(Ok(receipt)) => receipt_outcome(receipt),
         Some(Err(ApprovalFailure::UnknownProposal)) => "批准失败，后台程序找不到这条建议。",
-        Some(Err(ApprovalFailure::ExpiredProposal)) => "批准失败，这条建议已过期。",
+        Some(Err(ApprovalFailure::ExpiredProposal)) => "批准失败，这条建议已失效。",
         Some(Err(ApprovalFailure::ClosedProposal)) => "批准失败，这条建议已关闭。",
         Some(Err(ApprovalFailure::Blocked)) => "批准受阻，请检查工作区登记和后台程序状态。",
         Some(Err(ApprovalFailure::Unavailable)) => "后台程序暂时无法处理批准。",
@@ -89,7 +89,7 @@ fn receipt_outcome(receipt: ActionReceipt) -> &'static str {
         Err(ExecutionFailure::IdentityChanged) => "打开失败，已登记目录的身份已变化。",
         Err(ExecutionFailure::DirectoryUnavailable) => "打开失败，无法验证已登记目录。",
         Err(ExecutionFailure::AuthorizationFailed) => "打开失败，执行授权未通过。",
-        Err(ExecutionFailure::ApprovalExpired) => "打开失败，批准在执行前已过期。",
+        Err(ExecutionFailure::ApprovalExpired) => "打开失败，批准在执行前已失效。",
         Err(ExecutionFailure::OpenFailed) => "打开失败，Windows 返回了错误。",
         Err(ExecutionFailure::PlatformUnavailable) => "当前平台无法在资源管理器中打开目录。",
         Err(ExecutionFailure::Ignored) => "已忽略，没有打开文件夹。",

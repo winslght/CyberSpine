@@ -197,13 +197,10 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
     let client = client.with_frame_timeout(Duration::from_secs(1));
     if let Some(overview) = client.overview_activity() {
         snapshot.connected = true;
-        snapshot.live = Some(Live {
-            recording: overview.recording,
-            enabled: overview.foreground_enabled,
-            foreground: overview.foreground,
-            sensors: (version == overview_reads::SENSOR_SNAPSHOT_VERSION)
-                .then_some(overview.sensors),
-        });
+        snapshot.live = Some(Live::from_activity(
+            &overview,
+            version == overview_reads::SENSOR_SNAPSHOT_VERSION,
+        ));
         snapshot.activity_preview = overview.distribution.map(|distribution| ActivityPreview {
             locked_ms: Some(distribution.locked_ms),
             unassigned_ms: Some(distribution.unassigned_ms),
@@ -238,6 +235,12 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
         .recent_action_receipts()
         .map(|items| items.into_iter().map(Receipt::from).collect());
     snapshot.overview_cards = client.ui_resident_status().map(OverviewCards::from);
+    if version == overview_reads::SENSOR_SNAPSHOT_VERSION
+        && let Some(live) = client.overview_live()
+    {
+        snapshot.connected = true;
+        snapshot.live = Some(Live::from_activity(&live, true));
+    }
     snapshot.connected = snapshot.connected
         || snapshot.activity_preview.is_some()
         || snapshot.judgements.is_some()

@@ -37,7 +37,7 @@ impl CardStatus {
             Self::Stale => "Pending review feed is stale",
             Self::Pending => "Awaiting review",
             Self::Dismissed => "Review dismissed",
-            Self::Expired => "Review expired",
+            Self::Expired => "Review closed",
             Self::AlreadyDecided(_) => "Review already decided",
         }
     }
@@ -46,10 +46,10 @@ impl CardStatus {
         match self {
             Self::NoPending => "暂无待确认动作",
             Self::Unavailable => "待确认动作状态不可用",
-            Self::Stale => "待确认动作列表已过期",
+            Self::Stale => "暂未读到待确认的操作",
             Self::Pending => "等待确认",
             Self::Dismissed => "已忽略",
-            Self::Expired => "确认已过期",
+            Self::Expired => "确认已失效",
             Self::AlreadyDecided(_) => "确认已处理",
         }
     }

@@ -437,6 +437,51 @@ impl<A: AuditSink> ResidentController<A> {
         Ok(host)
     }
 
+    /// Apply the local host's foreground plugin control. This uses the same
+    /// policy publication and revocation path as the original desktop settings.
+    pub fn set_foreground_plugin(&mut self, clock: Clock, enabled: bool) -> Result<(), Error> {
+        if self.desktop.is_none() {
+            return Err(Error::Unavailable);
+        }
+        if self.policy.enabled(SourceId::ForegroundApp) == enabled {
+            return Ok(());
+        }
+        let next = self
+            .settings
+            .import(
+                &self.settings.export().replace(
+                    if enabled {
+                        "foreground_app=false"
+                    } else {
+                        "foreground_app=true"
+                    },
+                    if enabled {
+                        "foreground_app=true"
+                    } else {
+                        "foreground_app=false"
+                    },
+                ),
+                super::Consent::Explicit,
+            )
+            .map_err(|_| Error::Rejected)?;
+        if enabled {
+            if self.policy.recovery().is_some()
+                || !matches!(self.policy.state(), State::Running | State::Paused(_))
+                || !clock.valid_offset()
+                || self
+                    .policy
+                    .high_water_ms()
+                    .is_some_and(|at| clock.unix_ms < at)
+            {
+                return Err(Error::Rejected);
+            }
+            let revision = self.agent.state()?.store.settings_revision()?;
+            self.commit_widening(clock, next, revision)
+        } else {
+            self.apply_settings(clock, next, None)
+        }
+    }
+
     /// Read the perception heartbeat with the same monotonic clock as the poll
     /// loop. None means no desktop poll has completed or the clock regressed.
     /// A recent poll may still have yielded unavailable readings.
@@ -583,6 +628,9 @@ impl<A: AuditSink> ResidentController<A> {
                 return;
             }
             desktop.adapter.clear_unselected(selection);
+            if !selection.foreground {
+                desktop.rebase_foreground = true;
+            }
             if !selection.idle {
                 desktop.idle_sample = None;
                 desktop.long_idle.store(false, Ordering::Relaxed);

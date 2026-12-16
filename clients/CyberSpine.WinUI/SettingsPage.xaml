@@ -61,7 +61,7 @@
                 <TextBlock Style="{StaticResource SettingsStatus}"
                            Text="解锁或切回有登记的应用时，可以建议打开工作文件夹。打开文件夹前仍会征求你的同意。" />
                 <ToggleSwitch x:Name="SuggestionsToggle" Header="解锁或切回时给出建议"
-                              Toggled="SuggestionsToggled" IsEnabled="False" />
+                              Toggled="SuggestionsToggled" IsEnabled="False" Visibility="Collapsed" />
                 <TextBlock x:Name="SuggestionsNotice" Style="{StaticResource SettingsStatus}" Text="正在读取" />
                 <Button x:Name="SuggestionsRetry" Content="重试保存关闭设置" Visibility="Collapsed"
                         Click="SuggestionsRetryClicked" />

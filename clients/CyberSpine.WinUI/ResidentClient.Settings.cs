@@ -7,7 +7,7 @@ namespace CyberSpine.WinUI;
 internal sealed record ControlRevision(int[] Instance, ulong Generation);
 internal sealed record ControlReading(ControlRevision? Revision, string State);
 internal sealed record RecordingCommand(string Target, ControlRevision Revision);
-internal sealed record SensorSettings(bool? Foreground, bool? Idle, bool? Wifi, bool? Power, bool? Screen);
+internal sealed record SensorSettings(bool? Idle = null, bool? Wifi = null, bool? Power = null, PerceptionPlugin[]? Plugins = null);
 internal sealed record RecordingReply(uint Version, ControlReading? Control, string? Notice, SensorSettings? Sensors);
 internal sealed record SuggestionStatus(bool Enabled, bool CanEnable, bool CanDisable,
     ControlRevision Revision, ControlRevision? Confirmation, string? Notice);

@@ -21,9 +21,13 @@ internal sealed record PendingReview(string ProposalId, string ActionKind, bool 
 internal sealed record WorkspaceReceipt(long AtMs, string Text);
 internal sealed record ReviewDecisionReply(string Message, string? Basis = null);
 internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
-internal sealed record LiveSensors(bool IdleEnabled, bool WifiEnabled, bool? WifiConnected, bool PowerEnabled,
-    bool? ScreenEnabled = null, long? ObservedMs = null);
-internal sealed record Live(string Recording, bool Enabled, Foreground? Foreground, LiveSensors? Sensors = null);
+internal sealed record PerceptionPlugin(string Id, string Name, string Description, string Icon,
+    string Version, string Category, string State);
+internal sealed record SensorSwitchReading(bool? Idle = null, bool? Wifi = null, bool? Power = null);
+internal sealed record LiveSensors(bool? WifiConnected = null);
+internal sealed record Live(string Recording, Foreground? Foreground, LiveSensors? Sensors = null,
+    PerceptionPlugin[]? Plugins = null, SensorSwitchReading? SensorSwitches = null, int? FreshForMs = null);
+internal sealed record LiveRead(bool? Connected, Live? Live);
 internal sealed record Foreground(string App, long StartedMs, long ObservedMs, ulong DurationMs);
 internal sealed record AppTotal(string App, ulong DurationMs);
 internal sealed record Segment(string? App, long StartMs, ulong DurationMs);
@@ -94,6 +98,29 @@ internal static partial class ResidentClient
     [LibraryImport(Bridge, EntryPoint = "cyberspine_read_v3")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int ReadV3Native(byte* output, uint capacity);
+
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_overview_live_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int ReadLiveNative(byte* output, uint capacity);
+
+    internal static unsafe LiveRead ReadLive()
+    {
+        Span<byte> payload = stackalloc byte[8 * 1024];
+        try
+        {
+            int length;
+            fixed (byte* address = payload)
+                length = ReadLiveNative(address, (uint)payload.Length);
+            if (length > 0 && length <= payload.Length &&
+                JsonSerializer.Deserialize<LiveRead>(payload[..length], JsonOptions) is { } reply)
+                return reply;
+        }
+        catch (Exception error) when (BridgeError(error))
+        {
+            return new(null, null);
+        }
+        return new(null, null);
+    }
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_startup_status_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

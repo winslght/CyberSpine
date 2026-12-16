@@ -1602,6 +1602,9 @@ mod tests {
             Some(OverviewActivity {
                 recording: o.recording,
                 foreground_enabled: o.foreground_enabled,
+                plugins: o.plugins.clone(),
+                sensor_switches: o.sensor_switches,
+                fresh_for_ms: o.fresh_for_ms,
                 sensors: o.sensors,
                 foreground: o.foreground.clone(),
                 distribution: o.distribution.as_ref().map(|d| ActivityDistribution {
@@ -2342,6 +2345,9 @@ for line in sys.stdin:
         let overview = Arc::new(StaticToday(Mutex::new(Some(OverviewActivity {
             recording: ControlState::Running,
             foreground_enabled: true,
+            plugins: None,
+            sensor_switches: None,
+            fresh_for_ms: None,
             sensors: None,
             foreground: Some(ForegroundSpan {
                 app: "Code.exe".into(),
@@ -2499,6 +2505,9 @@ for line in sys.stdin:
         let mut overview = OverviewActivity {
             recording: ControlState::Running,
             foreground_enabled: true,
+            plugins: None,
+            sensor_switches: None,
+            fresh_for_ms: None,
             foreground: None,
             sensors: None,
             distribution: Some(ActivityDistribution {
