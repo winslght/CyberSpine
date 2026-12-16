@@ -250,15 +250,19 @@ fn paging_past_two_full_windows_returns_each_record_once() {
 
 fn range(start: i64, end: i64, scope: HistoryScope) -> HistoryQuery {
     HistoryQuery::Range {
-        range: ActivityRange {
-            start_ms: at(start).unix_ms,
-            end_ms: at(end).unix_ms,
-        },
+        range: range_bounds(start, end),
         app: None,
         scope,
         offset: 0,
         limit: 100,
         snapshot: None,
+    }
+}
+
+fn range_bounds(start: i64, end: i64) -> ActivityRange {
+    ActivityRange {
+        start_ms: at(start).unix_ms,
+        end_ms: at(end).unix_ms,
     }
 }
 
@@ -315,20 +319,126 @@ fn classifies_filtered_failed_and_inactive_intervals_after_reopening() {
             (23_000, 20_000, Some(GapReason::ResidentStopped)),
         ],
     );
-    let HistoryReply::Summary { gaps, .. } = recorder.history(at(43_000), &SUMMARY).unwrap() else {
+    let HistoryReply::Summary {
+        bounds,
+        snapshot,
+        gaps,
+        locked_ms,
+        unassigned_ms,
+        ..
+    } = recorder.history(at(43_000), &SUMMARY).unwrap()
+    else {
         panic!("expected classification totals");
     };
-    for (scope, total) in [
+    assert_eq!((locked_ms, unassigned_ms), (2_000, 34_000));
+    for (scope, expected_duration) in [
+        (HistoryScope::Unassigned, unassigned_ms),
+        (HistoryScope::Locked, locked_ms),
         (HistoryScope::NotRunning, gaps.not_running_ms),
         (HistoryScope::Discarded, gaps.discarded_ms),
         (HistoryScope::CollectionError, gaps.collection_error_ms),
     ] {
-        let segments = page(&recorder, 43_000, &range(0, 43_000, scope));
-        assert_eq!(
-            total,
-            segments.iter().map(|span| span.duration_ms).sum::<u64>()
-        );
+        let mut duration = 0;
+        let mut previous_end = bounds.day_start_ms;
+        for offset in 0.. {
+            let HistoryReply::Page {
+                segments, has_more, ..
+            } = recorder
+                .history(
+                    at(45_000),
+                    &HistoryQuery::Page {
+                        day_start_ms: bounds.day_start_ms,
+                        app: None,
+                        scope,
+                        offset,
+                        limit: 1,
+                        snapshot: Some(HistorySnapshot {
+                            as_of_ms: snapshot.as_of_ms,
+                            revision: snapshot.revision.clone(),
+                        }),
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected the same snapshot for {scope:?}");
+            };
+            assert_eq!(segments.len(), 1);
+            let segment = &segments[0];
+            assert!(segment.start_ms >= previous_end);
+            if scope == HistoryScope::Unassigned {
+                assert!(
+                    segment
+                        .gap_reason
+                        .is_some_and(|reason| reason != GapReason::Locked)
+                );
+            }
+            previous_end = segment.end_ms();
+            duration += segment.duration_ms;
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(duration, expected_duration, "{scope:?}");
     }
+}
+
+#[test]
+fn distinguishes_unreadable_session_failed_poll_and_interrupted_sampling() {
+    let mut recorder = Recorder::open(std::path::Path::new(":memory:"), at(0)).unwrap();
+    let revision = ControlRevision::new_instance().unwrap();
+    for (ms, reason) in [
+        (0, GapReason::SessionUnavailable),
+        (1_000, GapReason::PollFailed),
+        (2_000, GapReason::PollFailed),
+        (12_000, GapReason::ForegroundUnavailable),
+    ] {
+        recorder.observe(at(ms), ms, revision, Some(Reading::Unavailable(reason)));
+    }
+    let expected = vec![
+        HistorySegment::gap(range_bounds(0, 1_000), GapReason::SessionUnavailable),
+        HistorySegment::gap(range_bounds(1_000, 2_000), GapReason::PollFailed),
+        HistorySegment::gap(range_bounds(2_000, 12_000), GapReason::SamplingInterrupted),
+    ];
+    assert_eq!(
+        page(
+            &recorder,
+            12_000,
+            &range(0, 12_000, HistoryScope::CollectionError)
+        ),
+        expected
+    );
+    assert_eq!(
+        page(
+            &recorder,
+            12_000,
+            &range(0, 12_000, HistoryScope::Unassigned)
+        ),
+        expected
+    );
+}
+
+#[test]
+fn contiguous_app_and_lock_leave_no_unassigned_time_at_day_edges() {
+    let recorder = Recorder::open(std::path::Path::new(":memory:"), at(0)).unwrap();
+    insert(&recorder, Some("Editor.exe"), 60_000, 120_000);
+    insert(&recorder, None, 120_000, 180_000);
+    assert!(matches!(
+        recorder.history(at(240_000), &SUMMARY),
+        Some(HistoryReply::Summary {
+            unassigned_ms: 0,
+            active_ms: 60_000,
+            locked_ms: 60_000,
+            ..
+        })
+    ));
+    assert!(
+        page(
+            &recorder,
+            240_000,
+            &range(0, 240_000, HistoryScope::Unassigned)
+        )
+        .is_empty()
+    );
 }
 
 #[test]

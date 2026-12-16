@@ -81,29 +81,9 @@ public sealed partial class MainWindow
             HistoryNotice.Text = revision.AsOfMs == day.AddDays(1).ToUnixTimeMilliseconds()
                 ? $"{date}（北京时间）"
                 : $"{date}，截至 {Time(revision.AsOfMs)}（北京时间）";
-            var longest = reply.Gaps is { } classified
-                ? new[] { active, classified.NotRunningMs, classified.DiscardedMs, classified.CollectionErrorMs }.Max()
-                : Math.Max(active, Math.Max(locked, unassigned));
-            longest = Math.Max(1UL, Math.Max(longest, apps.Select(app => app.DurationMs).DefaultIfEmpty().Max()));
             var dayLabel = yesterday ? "昨天" : "今天";
             var all = AllActivity with { Scope = reply.Gaps is null ? "recorded" : "timeline", DayLabel = dayLabel };
-            ActivityBasis Basis(string label, ulong duration, string scope, string? app = null) =>
-                UsageBasis(label, duration, longest, scope, app) with { DayLabel = dayLabel };
-
-            var totals = new List<ActivityBasis> { all, Basis("前台应用", active, "active") };
-            if (reply.Gaps is { } gaps)
-            {
-                totals.Add(Basis("没在记录", gaps.NotRunningMs, "not_running"));
-                totals.Add(Basis("记录丢了", gaps.DiscardedMs, "discarded"));
-                totals.Add(Basis("采集出错或原因没保存", gaps.CollectionErrorMs, "collection_error"));
-            }
-            else
-            {
-                totals.Add(Basis("锁屏", locked, "locked"));
-                totals.Add(Basis("缺口原因没保存", unassigned, "unassigned"));
-            }
-            totals.AddRange(apps.Select(app => Basis(app.App, app.DurationMs, "active", app.App)));
-            ActivityTotals.ItemsSource = totals;
+            ActivityTotals.ItemsSource = ActivityTotalsForDay(all, active, locked, unassigned, apps);
             ActivityMoreApps.Visibility = Show(reply.MoreApps);
             HistorySummary.Visibility = Visibility.Visible;
             HistoryPeriods.Visibility = Visibility.Visible;
@@ -120,6 +100,23 @@ public sealed partial class MainWindow
     private static ActivityBasis UsageBasis(string label, ulong duration, ulong scale, string scope, string? app = null) =>
         new(label, scope, app, duration, scale);
 
+    private static List<ActivityBasis> ActivityTotalsForDay(ActivityBasis all, ulong active, ulong locked,
+        ulong unassigned, AppTotal[] apps)
+    {
+        var longest = Math.Max(1UL, Math.Max(active, Math.Max(locked, unassigned)));
+        longest = Math.Max(longest, apps.Select(app => app.DurationMs).DefaultIfEmpty().Max());
+        ActivityBasis Basis(string label, ulong duration, string scope, string? app = null) =>
+            UsageBasis(label, duration, longest, scope, app) with { DayLabel = all.DayLabel };
+
+        var totals = new List<ActivityBasis> { all, Basis("前台应用", active, "active") };
+        if (locked > 0)
+            totals.Add(Basis("锁屏", locked, "locked"));
+        if (unassigned > 0)
+            totals.Add(Basis("未归类", unassigned, "unassigned"));
+        totals.AddRange(apps.Select(app => Basis(app.App, app.DurationMs, "active", app.App)));
+        return totals;
+    }
+
     private static DateTime BeijingDay(long? milliseconds = null) =>
         (milliseconds is long value ? DateTimeOffset.FromUnixTimeMilliseconds(value) : DateTimeOffset.UtcNow)
             .ToOffset(TimeSpan.FromHours(8)).Date;
@@ -134,7 +131,7 @@ public sealed partial class MainWindow
             currentBasis = basis;
             activityOffset = 0;
             activityHasMore = false;
-            PeriodHeading.Text = basis.Heading;
+            PeriodHeading.Text = basis.Scope == "unassigned" ? basis.Label : basis.Heading;
             Periods.ItemsSource = null;
         }
         PeriodNotice.Text = "正在读取时段…";
@@ -151,7 +148,7 @@ public sealed partial class MainWindow
             Periods.ItemsSource = segments.Select(item => ToActivityPeriod(item, basis.Scope)).ToArray();
             PeriodNotice.Text = segments.Length == 0
                 ? $"截至这次读取，{basis.DayLabel}没有「{basis.Heading}」的时段。"
-                : basis.Scope == "unassigned" ? "这些间隔两边都有记录，期间没有活动记录。" : "";
+                : "";
         }
         else if (reply.Status is "changed" or "outside_retention" or "no_records" ||
                  reply.Status == "page")
@@ -270,19 +267,19 @@ public sealed partial class MainWindow
 
     private static string GapText(string? reason, string scope) => reason switch
     {
-        "locked" => "没在记录 · 电脑锁屏",
-        "idle" => "没在记录 · 电脑没收到操作",
-        "paused" => "没在记录 · 后台已暂停",
-        "foreground_disabled" => "没在记录 · 前台应用记录未开启",
-        "resident_stopped" => "没在记录 · 后台已退出",
-        "short_app" => "记录丢了 · 应用停留太短，没保存",
-        "write_failed" => "记录丢了 · 读取到了，没保存成功",
-        "foreground_unavailable" => "采集出错 · 没读到正在用的应用",
-        "session_unavailable" => "采集出错 · 没读到电脑是否锁屏",
-        "poll_failed" => "采集出错 · 后台读取失败",
-        "sampling_interrupted" => "采集出错 · 读数中断，原因没留下",
-        "missing_evidence" => "缺口原因没保存",
-        _ => scope == "unassigned" ? "缺口原因没保存" : "锁屏",
+        "locked" => "电脑锁屏",
+        "idle" => "没有记录 · 电脑一段时间没收到操作",
+        "paused" => "没有记录 · CyberSpine 暂停了记录",
+        "foreground_disabled" => "没有记录 · 前台应用记录未开启",
+        "resident_stopped" => "没有记录 · CyberSpine 当时没在运行",
+        "short_app" => "没有保存 · 应用停留太短",
+        "write_failed" => "没有保存 · 应用用时没写入成功",
+        "foreground_unavailable" => "读取失败 · 没读到正在用的应用",
+        "session_unavailable" => "读取失败 · 没读到电脑是否锁屏",
+        "poll_failed" => "读取失败 · CyberSpine 没读到这段活动",
+        "sampling_interrupted" => "读取中断 · 当时没有留下中断原因",
+        null when scope is "recorded" or "locked" => "电脑锁屏",
+        _ => "原因不明 · 当时没有留下可核对的记录",
     };
 
     private static string ActivityTime(long milliseconds, bool includeDate = false) =>
