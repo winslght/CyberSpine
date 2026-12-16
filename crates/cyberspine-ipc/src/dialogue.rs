@@ -39,6 +39,9 @@ pub struct DialogueMessage {
     pub id: u64,
     pub at_ms: i64,
     pub role: DialogueRole,
+    /// Optional kind for resident-authored process lines. Readers may ignore unknown kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub text: String,
     pub backend: Option<DialogueBackendKind>,
     pub context_used: bool,
@@ -401,6 +404,7 @@ mod tests {
                 id,
                 at_ms: 1000,
                 role: DialogueRole::User,
+                kind: None,
                 text: query,
                 backend: None,
                 context_used: true,
@@ -419,6 +423,21 @@ mod tests {
             state.preference = backend;
             Some(state.clone())
         }
+    }
+
+    #[test]
+    fn dialogue_message_kind_is_optional_and_accepts_unknown_values() {
+        let mut wire = serde_json::json!({
+            "id": 1, "at_ms": 1000, "role": "system_notice", "text": "状态",
+            "backend": "codex", "context_used": false
+        });
+        let old: DialogueMessage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(old.kind, None);
+        assert_eq!(serde_json::to_value(old).unwrap(), wire);
+        wire["kind"] = "future_tool_event".into();
+        let future: DialogueMessage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(future.kind.as_deref(), Some("future_tool_event"));
+        assert_eq!(serde_json::to_value(future).unwrap(), wire);
     }
 
     #[test]

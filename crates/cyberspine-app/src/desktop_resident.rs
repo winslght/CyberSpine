@@ -1125,6 +1125,7 @@ where
         observe,
         clock,
         observe_codex,
+        start,
     ));
     let server = attach_desktop_providers(
         server,

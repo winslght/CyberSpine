@@ -18,7 +18,8 @@ use cyberspine_topbrain::Cancellation;
 use std::{
     num::NonZeroU128,
     path::{Path, PathBuf},
-    time::Instant,
+    sync::mpsc::Sender,
+    time::{Duration, Instant},
 };
 
 #[path = "workspace_review/receipt_audit.rs"]
@@ -82,6 +83,34 @@ struct Pending {
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
     trial: Option<TrialTarget>,
+    dialogue: Option<DialogueReview>,
+}
+
+struct DialogueReview {
+    until: Instant,
+    cancel: Cancellation,
+    outcome: Sender<DialogueOutcome>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum DialogueOutcome {
+    ExecutionReceipt(ActionReceipt),
+    ReceiptUnavailable(i64),
+    Declined { at_ms: i64, rejected: bool },
+    TimedOut(i64),
+    Cancelled,
+}
+
+pub enum DialogueOffer {
+    Pending {
+        id: u128,
+        label: String,
+        until: Instant,
+    },
+    Unregistered,
+    Ambiguous,
+    WorkspaceUnavailable,
+    Busy,
 }
 
 struct WorkspaceDismissal {
@@ -302,7 +331,91 @@ impl WorkspaceReviews {
         }
     }
 
+    /// The model has no selector. Resolve exactly one registration in the resident.
+    pub fn offer_dialogue(
+        &mut self,
+        now: i64,
+        tick: i64,
+        cancel: Cancellation,
+        outcome: Sender<DialogueOutcome>,
+    ) -> Result<DialogueOffer, Error> {
+        let target = match self.targets.as_slice() {
+            [] => return Ok(DialogueOffer::Unregistered),
+            [target] => target,
+            _ => return Ok(DialogueOffer::Ambiguous),
+        };
+        match check_workspace(&target.workspace) {
+            Ok(()) => {}
+            Err(WorkspaceBlocked::Unregistered) => return Ok(DialogueOffer::Unregistered),
+            Err(WorkspaceBlocked::Ambiguous) => return Ok(DialogueOffer::Ambiguous),
+            Err(_) => return Ok(DialogueOffer::WorkspaceUnavailable),
+        }
+        let until = Instant::now() + Duration::from_millis(REVIEW_MS as u64);
+        match self.offer_resume(now, tick, 0, ReviewReason::DialogueRequest)? {
+            Offer::Pending => {}
+            Offer::Skipped => return Ok(DialogueOffer::Busy),
+            Offer::WorkspaceUnavailable => return Ok(DialogueOffer::WorkspaceUnavailable),
+        }
+        let pending = self.pending.as_mut().ok_or(Error::Unavailable)?;
+        pending.dialogue = Some(DialogueReview {
+            until,
+            cancel,
+            outcome,
+        });
+        let id = pending.proposal_id;
+        let label = self
+            .book
+            .workspace_confirmation(&pending.challenge, now)
+            .ok()
+            .and_then(|view| view.display_name)
+            .filter(|name| name.len() <= MAX_REVIEW_LABEL_BYTES)
+            .map(str::to_owned);
+        if let Some(label) = label {
+            return Ok(DialogueOffer::Pending { id, label, until });
+        }
+        // A card with an unrenderable target cannot safely ask for approval.
+        self.cancel_dialogue(id, now);
+        Ok(DialogueOffer::WorkspaceUnavailable)
+    }
+
+    pub fn cancel_dialogue(&mut self, id: u128, now: i64) {
+        if let Some(pending) = self.pending.as_ref()
+            && pending.proposal_id == id
+            && pending.dialogue.is_some()
+        {
+            let _ = self.close_dialogue(now, DialogueOutcome::Cancelled);
+        }
+    }
+
+    fn close_dialogue(&mut self, now: i64, outcome: DialogueOutcome) -> Result<(), Error> {
+        let pending = self.pending.take().expect("active dialogue review");
+        let dialogue = pending.dialogue.expect("dialogue review");
+        let expired = now >= pending.expires;
+        if expired || matches!(outcome, DialogueOutcome::TimedOut(_)) {
+            self.last_expired_proposal_id = Some(pending.proposal_id);
+        }
+        let _ = dialogue.outcome.send(outcome);
+        // The live challenge is gone. Let the ledger expire it using real wall
+        // time instead of recording a user dismissal for a local cancellation.
+        if expired {
+            let advanced = self.book.advance(now);
+            self.book.drain_events();
+            advanced.map_err(dismissal_error)?;
+        }
+        Ok(())
+    }
+
     pub fn expire(&mut self, now: i64) -> Result<(), Error> {
+        if let Some(pending) = &self.pending
+            && let Some(dialogue) = &pending.dialogue
+        {
+            if dialogue.cancel.is_cancelled() {
+                return self.close_dialogue(now, DialogueOutcome::Cancelled);
+            }
+            if now >= pending.expires || Instant::now() >= dialogue.until {
+                return self.close_dialogue(now, DialogueOutcome::TimedOut(now));
+            }
+        }
         let Some(pending) = self
             .pending
             .as_ref()
@@ -467,6 +580,7 @@ impl WorkspaceReviews {
                     automatic_suggestion: false,
                     challenge,
                     blocked,
+                    dialogue: None,
                     trial: trial_path.map(|path| TrialTarget {
                         path,
                         expires_at_ms: expires,
@@ -487,7 +601,7 @@ impl WorkspaceReviews {
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.trial.is_some())
+            .is_some_and(|pending| pending.trial.is_some() || pending.dialogue.is_some())
         {
             self.expire(now)?;
         }
@@ -531,11 +645,9 @@ impl WorkspaceReviews {
         use ApprovalFailure::{Blocked, ClosedProposal, ExpiredProposal, Unavailable};
 
         let start = Instant::now();
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.proposal_id == id && pending.trial.is_some())
-        {
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.proposal_id == id && (pending.trial.is_some() || pending.dialogue.is_some())
+        }) {
             self.expire(now).map_err(|_| Unavailable)?;
         }
         if self
@@ -561,6 +673,10 @@ impl WorkspaceReviews {
         self.receipt_audit.prepare()?;
         let pending = self.pending.as_ref().ok_or(Unavailable)?;
         let trial = pending.trial.is_some();
+        let dialogue = pending.dialogue.as_ref();
+        let remaining = dialogue.map_or(remaining, |review| {
+            remaining.min(review.until.saturating_duration_since(start))
+        });
         let target = &mut self.targets[pending.target];
         let executor = target.executor.as_mut().ok_or(Blocked)?;
         let candidate = self
@@ -574,6 +690,9 @@ impl WorkspaceReviews {
         check()?;
         if start.elapsed() >= remaining {
             return Err(ExpiredProposal);
+        }
+        if dialogue.is_some_and(|review| review.cancel.is_cancelled()) {
+            return Err(ClosedProposal);
         }
         let approval = self
             .book
@@ -595,6 +714,9 @@ impl WorkspaceReviews {
                 if start.elapsed() >= remaining {
                     return Err(OpenError::ApprovalExpired);
                 }
+                if dialogue.is_some_and(|review| review.cancel.is_cancelled()) {
+                    return Err(OpenError::ApprovalContextChanged);
+                }
                 Ok(())
             },
         );
@@ -610,10 +732,21 @@ impl WorkspaceReviews {
                 .result()
                 .map_err(|reason| execution_failure(reason, &target.workspace)),
         };
-        if trial {
-            self.pending = None;
+        let finished = if trial || dialogue.is_some() {
+            self.pending.take()
+        } else {
+            None
+        };
+        let recorded = self.receipt_audit.record(id, receipt);
+        if let Some(dialogue) = finished.and_then(|pending| pending.dialogue) {
+            let outcome = if recorded.is_ok() {
+                DialogueOutcome::ExecutionReceipt(receipt)
+            } else {
+                DialogueOutcome::ReceiptUnavailable(now)
+            };
+            let _ = dialogue.outcome.send(outcome);
         }
-        self.receipt_audit.record(id, receipt)?;
+        recorded?;
         // Keep the durable receipt compatible with existing GPUI readers.
         // The original WinUI request gets the specific dispatch refusal.
         dispatch_denial.map_or(Ok(receipt), Err)
@@ -674,7 +807,7 @@ impl WorkspaceReviews {
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.trial.is_some())
+            .is_some_and(|pending| pending.trial.is_some() || pending.dialogue.is_some())
         {
             self.expire(now).map_err(|_| Unavailable)?;
         }
@@ -739,7 +872,15 @@ impl WorkspaceReviews {
         if let Some(cancel) = self.dispatch_cancel.take() {
             cancel.cancel();
         }
-        if trial {
+        if pending.dialogue.is_some() {
+            let pending = self.pending.take().expect("declined dialogue review");
+            let _ = pending.dialogue.expect("dialogue review").outcome.send(
+                DialogueOutcome::Declined {
+                    at_ms: now,
+                    rejected: rejection,
+                },
+            );
+        } else if trial {
             self.pending = None;
             self.record_skip(proposal_id, now, ExecutionFailure::Ignored)
                 .map_err(|_| Unavailable)?;

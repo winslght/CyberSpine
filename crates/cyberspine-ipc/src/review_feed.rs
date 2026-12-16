@@ -51,6 +51,7 @@ pub enum ReviewReason {
     AppReturn,
     ModelAdvice,
     Trial,
+    DialogueRequest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
