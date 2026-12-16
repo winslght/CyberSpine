@@ -32,7 +32,7 @@ internal sealed record Rule(long AtMs, string Assessment);
 internal sealed record ReadResult(Snapshot? Data, string? Error);
 
 internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string Text,
-    string? Backend, bool ContextUsed);
+    string? Backend, bool ContextUsed, string? Kind = null);
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
     string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null)

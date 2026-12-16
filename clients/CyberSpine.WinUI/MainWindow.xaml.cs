@@ -32,6 +32,8 @@ public sealed partial class MainWindow : Window
     private bool dialogueCommandInFlight;
     private bool dialogueConnected;
     private int dialogueRevision;
+    private long dialogueReadSequence;
+    private long lastRenderedDialogueRead;
     private int previewRevision;
     private string? localDialogueError;
     private string? staleSituation;
@@ -160,6 +162,7 @@ public sealed partial class MainWindow : Window
             }
             var snapshotTask = Task.Run(ResidentClient.Read);
             var revision = dialogueRevision;
+            var sequence = ++dialogueReadSequence;
             var dialogueTask = Task.Run(ResidentClient.ReadDialogue);
             await Task.WhenAll(snapshotTask, dialogueTask);
             if (closing.IsCancellationRequested)
@@ -172,8 +175,7 @@ public sealed partial class MainWindow : Window
                 Settings.SetStartupError(null);
             }
             Render(startupError is null ? result : result with { Error = startupError });
-            if (revision == dialogueRevision && !dialogueCommandInFlight)
-                RenderDialogue(await dialogueTask);
+            ApplyDialogueRead(await dialogueTask, revision, sequence);
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
         }
         finally
@@ -199,9 +201,8 @@ public sealed partial class MainWindow : Window
         try
         {
             var revision = dialogueRevision;
-            var result = await Task.Run(ResidentClient.ReadDialogue);
-            if (!closing.IsCancellationRequested && revision == dialogueRevision && !dialogueCommandInFlight)
-                RenderDialogue(result);
+            var sequence = ++dialogueReadSequence;
+            ApplyDialogueRead(await Task.Run(ResidentClient.ReadDialogue), revision, sequence);
         }
         finally
         {
@@ -233,6 +234,20 @@ public sealed partial class MainWindow : Window
         UpdateDialogueControls();
     }
 
+    private async void OpenDialogueConfirmationClicked(object sender, RoutedEventArgs args)
+    {
+        Navigation.SelectedItem = ReviewNavItem;
+        await RefreshAsync();
+    }
+
+    private async void OpenDialogueReceiptsClicked(object sender, RoutedEventArgs args)
+    {
+        Navigation.SelectedItem = ReviewNavItem;
+        await RefreshAsync();
+        if (!closing.IsCancellationRequested && ReferenceEquals(Navigation.SelectedItem, ReviewNavItem))
+            ReviewReceipts.StartBringIntoView();
+    }
+
     private void OpenKeySettingsClicked(object sender, RoutedEventArgs args) =>
         Navigation.SelectedItem = SettingsNavItem;
 
@@ -241,9 +256,17 @@ public sealed partial class MainWindow : Window
         // Discard dialogue reads started before the credential write completed.
         var revision = ++dialogueRevision;
         localDialogueError = null;
-        var result = await Task.Run(ResidentClient.ReadDialogue);
-        if (!closing.IsCancellationRequested && revision == dialogueRevision && !dialogueCommandInFlight)
-            RenderDialogue(result);
+        var sequence = ++dialogueReadSequence;
+        ApplyDialogueRead(await Task.Run(ResidentClient.ReadDialogue), revision, sequence);
+    }
+
+    private void ApplyDialogueRead(DialogueReadResult result, int revision, long sequence)
+    {
+        if (closing.IsCancellationRequested || revision != dialogueRevision || dialogueCommandInFlight ||
+            sequence <= lastRenderedDialogueRead)
+            return;
+        lastRenderedDialogueRead = sequence;
+        RenderDialogue(result);
     }
 
     private void RenderDialogue(DialogueReadResult result)
@@ -260,6 +283,7 @@ public sealed partial class MainWindow : Window
         {
             dialogueBusy = false;
             dialogueTimer.Stop();
+            SetDialogueProgress(null);
             DialogueBackendInfo.Text = "发往哪里：暂时无法确认";
             DialoguePreview.IsExpanded = false;
             ShowDialogueNotice(result.Error ?? reply?.Notice ?? "暂时连不上对话后台。请确认 CyberSpine 后台正在运行。");
@@ -281,31 +305,25 @@ public sealed partial class MainWindow : Window
             DialoguePreview.IsExpanded = false;
         DialogueBackendInfo.Text = destination;
 
-        var previousLastId = dialogueRows.LastOrDefault()?.Id ?? 0;
-        var rows = state.Messages
-            .Select(m => new DialogueMessageRow(m.Id, m.AtMs, m.Role, m.Text, m.Backend))
-            .ToArray();
+        var previousLastRow = dialogueRows.LastOrDefault();
+        var rows = DialogueTranscript.Rows(state, out var waitingForConfirmation);
         if (!dialogueRows.SequenceEqual(rows))
         {
             dialogueRows = rows;
             DialogueMessages.ItemsSource = rows;
-            DialogueEmptyState.Visibility = Show(rows.Length == 0);
-            var newLastId = rows.LastOrDefault()?.Id ?? 0;
-            if (newLastId != previousLastId && rows.Length > 0)
-            {
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    if (!closing.IsCancellationRequested)
-                    {
-                        DialogueScroll.UpdateLayout();
-                        DialogueScroll.ChangeView(null, DialogueScroll.ScrollableHeight, null, true);
-                    }
-                });
-            }
         }
-        else
+        DialogueEmptyState.Visibility = Show(rows.Length == 0);
+        var progressChanged = SetDialogueProgress(DialogueTranscript.Progress(state.Busy, waitingForConfirmation));
+        if ((rows.Length > 0 && rows[^1] != previousLastRow) || (state.Busy && progressChanged))
         {
-            DialogueEmptyState.Visibility = Show(rows.Length == 0);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!closing.IsCancellationRequested)
+                {
+                    DialogueScroll.UpdateLayout();
+                    DialogueScroll.ChangeView(null, DialogueScroll.ScrollableHeight, null, true);
+                }
+            });
         }
 
         dialogueBusy = state.Busy;
@@ -322,9 +340,18 @@ public sealed partial class MainWindow : Window
         var notice = (needsDeepSeekKey ? state.StatusNotice : null)
             ?? localDialogueError ?? reply?.Notice ?? state.StatusNotice;
         RenderCodexStatus(state, notice);
-        ShowDialogueNotice(notice, dialogueBusy ? "正在等回复…" : null);
+        ShowDialogueNotice(notice);
 
         UpdateDialogueControls();
+    }
+
+    private bool SetDialogueProgress(string? text)
+    {
+        var changed = DialogueProgress.Text != (text ?? "");
+        if (changed)
+            DialogueProgress.Text = text ?? "";
+        DialogueProgress.Visibility = Show(text is not null);
+        return changed;
     }
 
     private void RenderCodexStatus(DialogueState? state, string? notice)
@@ -584,6 +611,7 @@ public sealed partial class MainWindow : Window
                 "foreground_activity" => "你刚切换了应用，后台建议打开已登记的工作区。",
                 "model_advice" => "AI 根据刚才的应用切换，建议打开已登记的工作区。",
                 "trial" => "你发起了试用，可以确认资源管理器能否打开这个文件夹。",
+                "dialogue_request" => "你在对话里请求打开这个已登记的工作区。",
                 _ => "暂时无法读取建议原因。",
             };
             ReviewDeadline.Text = review.Details is { } details

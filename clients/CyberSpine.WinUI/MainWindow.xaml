@@ -49,19 +49,33 @@
                     </Border>
                 </DataTemplate>
                 <DataTemplate x:Key="DialogueMessageRow" x:DataType="local:DialogueMessageRow">
-                    <Border Style="{StaticResource Card}"
-                            HorizontalAlignment="{x:Bind BubbleAlignment}"
-                            Margin="{x:Bind BubbleMargin}"
-                            Padding="14,12">
-                        <StackPanel Spacing="6">
-                            <TextBlock Text="{x:Bind Header}" FontSize="12" Style="{StaticResource Muted}" />
-                            <ContentPresenter Content="{x:Bind Body}" />
-                            <Expander Header="查看这轮发了什么" Visibility="{x:Bind DetailsVisibility}"
-                                      Tag="{x:Bind Id}" Expanding="DialogueDetailsExpanding">
+                    <Grid>
+                        <Border Style="{StaticResource Card}"
+                                Visibility="{x:Bind BubbleVisibility}"
+                                HorizontalAlignment="{x:Bind BubbleAlignment}"
+                                Margin="{x:Bind BubbleMargin}"
+                                Padding="14,12">
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="{x:Bind Header}" FontSize="12" Style="{StaticResource Muted}" />
+                                <ContentPresenter Content="{x:Bind Body}" />
+                                <Expander Header="查看这轮发了什么" Visibility="{x:Bind DetailsVisibility}"
+                                          Tag="{x:Bind Id}" Expanding="DialogueDetailsExpanding">
+                                    <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                </Expander>
+                            </StackPanel>
+                        </Border>
+                        <StackPanel Visibility="{x:Bind ProcessVisibility}" Spacing="4" Margin="0,0,0,10">
+                            <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" Style="{StaticResource Muted}"/>
+                            <HyperlinkButton Content="去待确认" Visibility="{x:Bind ConfirmationVisibility}"
+                                             Click="OpenDialogueConfirmationClicked"/>
+                            <HyperlinkButton Content="查看最近打开记录" Visibility="{x:Bind ReceiptsVisibility}"
+                                             Click="OpenDialogueReceiptsClicked"/>
+                            <Expander Header="查看这轮查到的记录" Visibility="{x:Bind RecordVisibility}"
+                                      Tag="{x:Bind RecordMessageId}" Expanding="DialogueDetailsExpanding">
                                 <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             </Expander>
                         </StackPanel>
-                    </Border>
+                    </Grid>
                 </DataTemplate>
             </ResourceDictionary>
         </Grid.Resources>
@@ -75,7 +89,7 @@
                 <NavigationViewItem x:Name="HistoryNavItem" Content="今天" Tag="history" Icon="Clock"/>
                 <NavigationViewItem x:Name="JudgementNavItem" Content="判断" Tag="judgements" Icon="View"/>
                 <NavigationViewItem Content="本日小结" Tag="daily-summary" Icon="Document"/>
-                <NavigationViewItem Content="待确认" Tag="reviews" Icon="Flag"/>
+                <NavigationViewItem x:Name="ReviewNavItem" Content="待确认" Tag="reviews" Icon="Flag"/>
                 <NavigationViewItem x:Name="SettingsNavItem" Content="设置" Tag="settings" Icon="Setting"/>
                 <NavigationViewItem Content="日志" Tag="logs"/>
                 <NavigationViewItem Content="关于" Tag="about"/>
@@ -166,6 +180,8 @@
                             <ItemsControl x:Name="DialogueMessages"
                                           ItemTemplate="{StaticResource DialogueMessageRow}"
                                           AutomationProperties.Name="对话记录"/>
+                            <TextBlock x:Name="DialogueProgress" Style="{StaticResource Muted}"
+                                       TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
                         </StackPanel>
                     </ScrollViewer>
 
@@ -287,7 +303,7 @@
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
-                            <Border Style="{StaticResource Card}">
+                            <Border x:Name="ReviewReceipts" Style="{StaticResource Card}">
                                 <StackPanel Spacing="8">
                                     <TextBlock Text="最近打开记录" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
                                     <TextBlock x:Name="ReceiptNotice" Text="正在读取打开记录" Style="{StaticResource Muted}"/>

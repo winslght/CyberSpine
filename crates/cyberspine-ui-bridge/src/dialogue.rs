@@ -25,8 +25,9 @@ struct DialogueBridgeReply {
     version: u32,
     connected: bool,
     send_reply: Option<DialogueSendReply>,
-    // Serialize the IPC state directly so optional codex_source/codex_version
-    // reach WinUI unchanged. Missing source means unknown, distinct from "none".
+    // Forward the resident's ordered transcript unchanged, including optional
+    // process message kinds when provided by IPC. New kinds are opaque to the
+    // bridge. The additive fields share the existing version 1 reply.
     state: Option<DialogueState>,
     details: Option<DialogueDetails>,
     notice: Option<&'static str>,
@@ -205,6 +206,27 @@ mod tests {
         assert_eq!(json["state"]["codex_ready"], true);
         assert!(json["state"]["codex_source"].is_null());
         assert!(json["state"]["codex_version"].is_null());
+    }
+
+    #[test]
+    fn dialogue_bridge_keeps_resident_transcript_order() {
+        let messages = serde_json::json!([
+            {"id": 3, "at_ms": 100, "role": "user", "text": "今天用了什么？",
+             "backend": "codex", "context_used": false},
+            {"id": 4, "at_ms": 101, "role": "system_notice", "text": "这轮查了今天的应用活动。",
+             "backend": "codex", "context_used": false},
+            {"id": 5, "at_ms": 101, "role": "assistant", "text": "这是你的活动记录。",
+             "backend": "codex", "context_used": true}
+        ]);
+        let state = DialogueState {
+            messages: serde_json::from_value(messages.clone()).expect("legacy messages are valid"),
+            ..DialogueState::default()
+        };
+        let reply = dialogue_reply(None, || Some(state), |_| None, |_| None, || None, |_| None);
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["connected"], true);
+        assert_eq!(json["state"]["messages"], messages);
     }
 
     #[test]

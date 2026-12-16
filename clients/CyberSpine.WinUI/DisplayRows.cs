@@ -13,7 +13,8 @@ internal sealed record DecisionRow(long AtMs, string Source, string Observed, st
 internal sealed record DialogueBackendOption(string Label, string Value);
 
 internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, string Text,
-    string? Backend)
+    string? Backend, bool IsProcess = false, ulong? RecordMessageId = null, bool OpenConfirmation = false,
+    bool OpenReceipts = false)
 {
     public string Header => Role switch
     {
@@ -22,7 +23,13 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
         _ => $"提示 · {MainWindow.Time(AtMs)}",
     };
 
-    public FrameworkElement Body => DialogueMessageBody.Create(Text, Role == "assistant");
+    public FrameworkElement? Body => IsProcess ? null : DialogueMessageBody.Create(Text, Role == "assistant");
+
+    public Visibility BubbleVisibility => IsProcess ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility ProcessVisibility => IsProcess ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ConfirmationVisibility => OpenConfirmation ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility ReceiptsVisibility => OpenReceipts ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility RecordVisibility => RecordMessageId.HasValue ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility DetailsVisibility => Role == "user" ? Visibility.Visible : Visibility.Collapsed;
 
