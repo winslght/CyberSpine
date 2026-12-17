@@ -141,10 +141,7 @@ pub(super) fn run(
                 if report_error {
                     diagnostics::record(
                         &log,
-                        format_args!(
-                            "Cannot publish tray status window choice ({})",
-                            error.kind()
-                        ),
+                        format_args!("Cannot publish tray window reading ({})", error.kind()),
                     );
                 }
             })
@@ -152,7 +149,7 @@ pub(super) fn run(
     };
     diagnostics::record(
         &log,
-        format_args!("Tray window preference: {preference:?}; choice: {window_reading:?}"),
+        format_args!("Tray window reading: {window_reading:?}"),
     );
     let mut published_window = publish_window(window_reading, true);
     let window_settings = create_settings_event()
@@ -474,7 +471,7 @@ pub(super) fn run(
                 }
                 let changed = reading != window_reading;
                 if changed {
-                    diagnostics::record(&log, format_args!("Tray window choice: {reading:?}"));
+                    diagnostics::record(&log, format_args!("Tray window reading: {reading:?}"));
                     window_reading = reading;
                     drop(published_window.take());
                 }
