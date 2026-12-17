@@ -36,17 +36,18 @@ public sealed partial class MainWindow : Window
         LogLines.ItemsSource = null;
         try
         {
-            var result = await Task.Run(() => ResidentClient.ReadLog(filter));
+            var result = await Task.Run(() => ResidentClient.ReadRawLog(filter));
             if (closing.IsCancellationRequested)
                 return;
 
             LogLines.ItemsSource = result?.Lines;
+            const string limitedMessage = "日志已截断。最多检查文件末尾 500 行，超出读取或显示上限的记录已省略。";
             LogStatus.Text = result switch
             {
-                null => "读不到日志，请刷新重试。",
+                null => "无法在这里读取原日志，请刷新重试，也可以打开日志目录查看。",
                 { Limited: true } => result.EmptyMessage is { } empty
-                    ? $"只读取了最近一段日志。{empty}"
-                    : "只读取了最近一段日志。",
+                    ? $"{empty} {limitedMessage}"
+                    : limitedMessage,
                 _ => result.EmptyMessage ?? "",
             };
         }

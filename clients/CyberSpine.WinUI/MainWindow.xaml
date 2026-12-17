@@ -471,7 +471,7 @@
                                 </ComboBox>
                                 <Button x:Name="LogRefreshButton" Content="刷新日志" Click="LogRefreshClicked"/>
                             </StackPanel>
-                            <TextBlock Text="这里只显示日志摘要。旧日志可能含有应用名和使用时长，已有日志文件仍保存在本机。"
+                            <TextBlock Text="原日志可能包含应用名和使用时长，仅在本机显示，最新记录在前。"
                                        Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                             <Button Content="打开日志目录" Click="OpenLogDirectoryClicked"/>
                             <TextBlock x:Name="LogDirectoryStatus" TextWrapping="Wrap" Visibility="Collapsed"
@@ -481,7 +481,7 @@
                             <ItemsControl x:Name="LogLines">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                        <TextBlock Text="{Binding}" TextWrapping="Wrap" IsTextSelectionEnabled="False" Margin="0,0,0,8"/>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>

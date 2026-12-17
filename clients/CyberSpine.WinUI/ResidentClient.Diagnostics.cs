@@ -22,9 +22,9 @@ internal static partial class ResidentClient
     private const int LogOutputCapacity = 256 * 1024;
     private const int AboutOutputCapacity = 1024;
 
-    [LibraryImport(Bridge, EntryPoint = "cyberspine_read_log_v1")]
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_read_raw_log_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe partial int ReadLogNative(RuntimeLogFilter filter, byte* output, uint capacity);
+    private static unsafe partial int ReadRawLogNative(RuntimeLogFilter filter, byte* output, uint capacity);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_open_log_directory_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -36,10 +36,10 @@ internal static partial class ResidentClient
 
     private unsafe delegate int DiagnosticRead(byte* output, uint capacity);
 
-    internal static unsafe RuntimeLogReply? ReadLog(RuntimeLogFilter filter)
+    internal static unsafe RuntimeLogReply? ReadRawLog(RuntimeLogFilter filter)
     {
         var reply = ReadDiagnostic<RuntimeLogReply>(
-            (output, capacity) => ReadLogNative(filter, output, capacity), LogOutputCapacity);
+            (output, capacity) => ReadRawLogNative(filter, output, capacity), LogOutputCapacity);
         return reply is { Version: 1, Lines: not null } ? reply : null;
     }
 
@@ -91,7 +91,7 @@ internal static partial class ResidentClient
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
     }
 
