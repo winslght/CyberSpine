@@ -3345,7 +3345,7 @@ for line in sys.stdin:
         let now = test_clock();
         let start = Instant::now();
         let scratch = Scratch::new();
-        let timeline = Arc::new(Timeline::open(&scratch.0, now).unwrap());
+        let timeline = Arc::new(Timeline::open_with_scope(&scratch.0, now, true).unwrap());
         let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
         host.start(now);
         let host = Arc::new(Mutex::new(host));
@@ -3443,10 +3443,13 @@ for line in sys.stdin:
             assert!(!last.text.contains("999"));
             assert_eq!(last.backend, None);
             assert!(
-                state
-                    .messages
-                    .iter()
-                    .any(|message| message.text == "Codex 请求查询应用用时。")
+                state.messages.iter().any(|message| message.id > message_id
+                    && message.id < last.id
+                    && message.role == DialogueRole::SystemNotice
+                    && message.kind.as_deref() == Some("codex_process")
+                    && message.text == "Codex 请求查询应用用时。"),
+                "missing Codex query progress in turn {message_id}: {:?}",
+                state.messages,
             );
             let details = service.details(Some(message_id)).unwrap();
             assert_eq!(details.delivery, DialogueDelivery::Answered);
