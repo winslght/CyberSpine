@@ -34,35 +34,31 @@ internal sealed record Foreground(string App, long StartedMs, long ObservedMs, u
 internal sealed record AppTotal(string App, ulong DurationMs);
 internal sealed record Segment(string? App, long StartMs, ulong DurationMs);
 internal sealed record Judgement(long AtMs, string Observed, string Assessment, string? Suggestion,
-    string? Id = null, string? Outcome = null, string? Block = null)
+    string? Id = null, string? Outcome = null, string? Block = null, JudgementEvidence? Evidence = null)
 {
     internal bool SentToReview => Outcome == "card_pending";
 
-    internal string Result => Outcome switch
+    internal string Result => (Outcome, Evidence?.DecisionOutcome) switch
     {
-        "context_blocked" => Block switch
-        {
-            "quiet_hours" => "当时是免打扰时段，没有继续判断",
-            "session" => "当时无法确认桌面已解锁，没有继续判断",
-            "approval" => "授权缺失或已失效，没有继续处理",
-            "cooldown" => "上次拒绝后，暂时不再询问",
-            _ => "当时的情况不允许继续处理",
-        },
-        "quiet" => "这次不用打扰你",
-        "card_pending" => "建议打开工作区，已转到待确认",
-        "review_advised" => "已给出建议：问你是否要打开工作区",
-        "card_unavailable" => "建议打开工作区，但没能生成待确认项",
-        "no_action_advised" => "云端看过了，没有建议打开工作区",
-        "not_configured" => "判断服务还没配置",
-        "timed_out" => "判断服务等太久没回应",
-        "offline" => "当时没有可用网络",
-        "provider_unavailable" => "判断服务暂时用不了",
-        "invalid_advice" => "收到的建议无法使用",
-        "interrupted" => "这轮还没有结果",
-        "superseded" => "这轮已取消",
+        ("context_blocked" or "superseded", "review_advised") when Suggestion is { } suggestion => suggestion,
+        ("context_blocked", _) => "这轮没有继续处理",
+        ("quiet", _) => "这次不用打扰你",
+        ("card_pending", _) => "建议打开工作区，已转到待确认",
+        ("review_advised", _) => "建议询问你是否要打开工作区",
+        ("card_unavailable", _) => "建议打开工作区，但没能生成待确认项",
+        ("no_action_advised", _) => "云端看过了，没有建议打开工作区",
+        ("not_configured", _) => "判断服务还没配置",
+        ("timed_out", _) => "判断服务等太久没回应",
+        ("offline", _) => "当时没有可用网络",
+        ("provider_unavailable", _) => "判断服务暂时用不了",
+        ("invalid_advice", _) => "收到的建议无法使用",
+        ("interrupted", _) => "这轮没有保存处理结果",
+        ("superseded", _) => "这轮已取消",
         _ => "这条记录没有可显示的处理结果",
     };
 }
+internal sealed record JudgementEvidence(string Local, bool? TopCalled = null,
+    string? DecisionOutcome = null, string? ObservationCoverage = null);
 internal sealed record Rule(long AtMs, string Assessment);
 internal sealed record ReadResult(Snapshot? Data, string? Error);
 

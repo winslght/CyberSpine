@@ -362,8 +362,10 @@
                         </StackPanel>
                         <StackPanel x:Name="JudgementPage" Spacing="8" Visibility="Collapsed">
                             <TextBlock x:Name="CurrentJudgement" TextWrapping="Wrap"/>
-                            <TextBlock Text="近七天可查看的判断次数" Style="{StaticResource Section}"
+                            <TextBlock Text="近七天可打开的应用切换记录" Style="{StaticResource Section}"
                                        AutomationProperties.HeadingLevel="Level2"/>
+                            <TextBlock Text="概览按天累计本机规则做过多少次判断。这里数的是还留有详情的应用切换记录，也包括没完成的轮次，所以两个数字可能对不上。"
+                                       Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                             <TextBlock x:Name="JudgementHistoryNotice" Text="正在读取判断记录…"
                                        Style="{StaticResource Muted}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
                             <ItemsControl x:Name="JudgementDays">
@@ -381,7 +383,7 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
-                            <Button x:Name="ClearJudgementDay" Content="查看全部判断" Visibility="Collapsed"
+                            <Button x:Name="ClearJudgementDay" Content="返回最近记录" Visibility="Collapsed"
                                     Click="ClearJudgementDayClicked"/>
                             <TextBlock x:Name="JudgementNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"
                                        AutomationProperties.LiveSetting="Polite"/>
@@ -394,6 +396,7 @@
                                             <Expander.Header>
                                                 <StackPanel Spacing="4">
                                                     <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                                    <TextBlock Text="{x:Bind SourceLine}" TextWrapping="Wrap"/>
                                                     <TextBlock Text="{x:Bind HeaderResult}" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                             </Expander.Header>

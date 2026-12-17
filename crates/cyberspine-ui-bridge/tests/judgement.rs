@@ -48,6 +48,10 @@ fn judgement_projection_keeps_the_wire_outcome_for_every_snapshot_version() {
             );
             assert_eq!(projected["assessment"], round.assessment_text());
             assert_eq!(projected["suggestion"], json!(round.suggestion_text()));
+            assert_eq!(
+                projected["evidence"],
+                json!({"local": "escalate", "top_called": true, "observation_coverage": "complete"})
+            );
             if version == 1 {
                 assert!(projected.get("id").is_none());
             } else {
@@ -67,6 +71,10 @@ fn judgement_projection_preserves_quiet_hours_and_accepts_older_rounds() {
     let projected = serde_json::to_value(Judgement::from_round(round, 3)).unwrap();
     assert!(projected.get("block").is_none());
     assert_eq!(projected["observed"], "只记下了应用切换");
+    assert_eq!(
+        projected["evidence"],
+        json!({"local": "not_run", "top_called": false, "observation_coverage": "none"})
+    );
 
     let mut blocked = old;
     blocked["block"] = json!("quiet_hours");
@@ -93,5 +101,39 @@ fn judgement_history_preserves_available_empty_and_missing_states() {
     assert_eq!(
         serde_json::to_value(History::Disconnected).unwrap(),
         json!({"status": "disconnected"})
+    );
+}
+
+#[test]
+fn judgement_history_keeps_missing_call_state_and_pre_cancellation_advice() {
+    use judgement::History;
+
+    let pending = serde_json::from_value(json!({
+        "id": "1", "at_ms": 0, "local": "pending", "top_called": null,
+        "outcome": "interrupted", "observations": {}
+    }))
+    .unwrap();
+    let cancelled = serde_json::from_value(json!({
+        "id": "2", "at_ms": 0, "local": "escalate", "top_called": true,
+        "outcome": "superseded", "decision_outcome": "review_advised",
+        "observations": {"wifi_connected": false}
+    }))
+    .unwrap();
+    let available = serde_json::to_value(History::available(vec![pending, cancelled])).unwrap();
+
+    assert_eq!(
+        available["rounds"][0]["evidence"],
+        json!({
+            "local": "pending", "top_called": null, "observation_coverage": "none"
+        })
+    );
+    assert_eq!(available["rounds"][1]["outcome"], "superseded");
+    assert_eq!(available["rounds"][1]["observed"], "Wi-Fi 未连接");
+    assert_eq!(
+        available["rounds"][1]["evidence"],
+        json!({
+            "local": "escalate", "top_called": true, "observation_coverage": "partial",
+            "decision_outcome": "review_advised"
+        })
     );
 }

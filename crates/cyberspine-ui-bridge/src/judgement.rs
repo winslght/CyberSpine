@@ -1,4 +1,4 @@
-use cyberspine_ipc::{JudgementBlock, JudgementOutcome, JudgementRound};
+use cyberspine_ipc::{JudgementBlock, JudgementOutcome, JudgementRound, LocalVerdict};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -12,6 +12,24 @@ pub(crate) struct Judgement {
     outcome: JudgementOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     block: Option<JudgementBlock>,
+    evidence: Evidence,
+}
+
+#[derive(Serialize)]
+struct Evidence {
+    local: LocalVerdict,
+    top_called: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_outcome: Option<JudgementOutcome>,
+    observation_coverage: ObservationCoverage,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ObservationCoverage {
+    None,
+    Partial,
+    Complete,
 }
 
 impl Judgement {
@@ -24,6 +42,21 @@ impl Judgement {
             suggestion: round.suggestion_text(),
             outcome: round.outcome,
             block: round.block,
+            evidence: Evidence {
+                local: round.local,
+                top_called: round.top_called,
+                decision_outcome: round.decision_outcome,
+                observation_coverage: match round.observations {
+                    None => ObservationCoverage::None,
+                    Some(seen) => {
+                        match (seen.app.is_some(), seen.wifi_connected, seen.on_battery) {
+                            (false, None, None) => ObservationCoverage::None,
+                            (true, Some(_), Some(_)) => ObservationCoverage::Complete,
+                            _ => ObservationCoverage::Partial,
+                        }
+                    }
+                },
+            },
         }
     }
 }

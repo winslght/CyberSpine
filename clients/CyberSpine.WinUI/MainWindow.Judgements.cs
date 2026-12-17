@@ -90,7 +90,7 @@ public sealed partial class MainWindow
         }
         SetOverviewRows(JudgementDays, days);
         JudgementHistoryNotice.Text = !connected ? "没连上后台，暂时看不到判断记录。"
-            : rounds is not null ? $"最多保留最近 {history!.Limit} 轮应用切换判断。次数条只数这些记录。点日期看当天的判断（北京时间）。"
+            : rounds is not null ? $"后台最多保留最近 {history!.Limit} 轮应用切换记录。点日期查看当天留存的记录（北京时间）。最近记录还会列出单独保存的本机规则状态，那些状态不计入日期条。"
             : history?.Status switch
             {
                 "older_bridge" => "当前版本不支持按天查看判断。请更新整套 CyberSpine。",
@@ -124,7 +124,7 @@ public sealed partial class MainWindow
     private static string FormatJudgementDayNotice(DateOnly day, int count, bool readable)
     {
         var date = day.ToString("M月d日", CultureInfo.InvariantCulture);
-        return !readable ? $"已选 {date}"
+        return !readable ? $"{date}的应用切换记录暂时读不到。"
             : count == 0 ? $"{date}在保留的记录里没有应用切换判断。"
             : $"{date} · {count} 轮应用切换判断";
     }
