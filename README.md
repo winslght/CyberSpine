@@ -76,13 +76,13 @@ The current package launches **C# / WinUI 3**. The tray opens the same client wh
 
 ## Try it on Windows
 
-1. Download the `CyberSpine-yyyyMMdd-HHmm.zip` artifact from a successful [Windows package workflow](.github/workflows/windows-package.yml) run.
-2. Extract the whole ZIP into a local folder on Windows x64. The single ZIP contains `CyberSpine.exe`, `VERSION.txt`, and `runtime/` at its root.
+1. On a Windows x64 PC, follow the [local packaging steps](docs/winui3-client.md#打包与双击启动) to build `CyberSpine-yyyyMMdd-HHmm.zip`.
+2. Extract the whole ZIP into a local folder on Windows x64. The single ZIP contains `CyberSpine.exe`, `VERSION.txt`, `这个包的说明.txt`, and `runtime/` at its root.
 3. Double-click the extracted root `CyberSpine.exe`. Keep `runtime/` beside it. `VERSION.txt` records the commit, Beijing build time, and product version.
 
 Windows product versions follow `0.0.1.x`. This baseline maps Cargo `0.0.1` to Windows `0.0.1.0`. See [packaging and versioning](docs/winui3-client.md#打包与双击启动).
 
-**Windows PC validation is pending for this baseline.** The workflow is configured to check the downloadable ZIP and the bundled Codex handshake on a hosted runner. Clean extraction and double-click startup, all three dialogue services, plugin management and collection, and the workspace approval and receipt flow still need interactive [Windows acceptance](docs/winui3-client.md#windows-验收).
+**Windows PC validation is pending for this baseline.** The local packaging script checks the ZIP and the bundled Codex handshake. Clean extraction and double-click startup, all three dialogue services, plugin management and collection, and the workspace approval and receipt flow still need interactive [Windows acceptance](docs/winui3-client.md#windows-验收).
 
 ## Contributing
 

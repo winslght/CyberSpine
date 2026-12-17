@@ -8,17 +8,22 @@ param(
     [string] $VerifyZip,
 
     [Parameter(ParameterSetName = 'Build')]
-    [string] $DotNet = 'dotnet'
+    [string] $DotNet = 'dotnet',
+
+    [Parameter(ParameterSetName = 'Build')]
+    [ValidatePattern('^[0-9a-f]{40}$')]
+    [string] $PreviousPackageCommit
 )
 
 $ErrorActionPreference = 'Stop'
 $invariantCulture = [Globalization.CultureInfo]::InvariantCulture
 $versionFormat = "yyyy-MM-dd'T'HH:mm:sszzz"
 $manifestPath = 'runtime/SHA256SUMS.txt'
+$notesPath = '这个包的说明.txt'
 $codexDirectory = 'runtime/codex'
 $codexExecutable = "$codexDirectory/cyberspine-codex-app-server.exe"
 # Match these pins to the verified OpenAI archive. This version exceeds the 0.178.0
-# dialogue minimum. Windows CI also checks the isolated-tools handshake.
+# dialogue minimum. The local build also checks the isolated-tools handshake.
 $codexTag = 'rust-v0.180.0-alpha.2'
 $codexExecutableHash = '767505E219BA998D77089FF7A05C8B6003EABD807D9F5D7DC9C6DC79277F443F'
 $codexLicenseHash = 'D17F227E4DF5DA1600391338865CE0F3055211760A36688F816941D58232D8DC'
@@ -39,6 +44,7 @@ $guiExecutables = @(
 )
 $requiredFiles = $guiExecutables + $codexFiles + @(
     'VERSION.txt'
+    $notesPath
     $manifestPath
     'runtime/cyberspine_ui_bridge.dll'
     'runtime/CyberSpine.dll'
@@ -121,11 +127,11 @@ function Assert-Package([string] $Directory) {
         throw "Expected a package directory: $Directory"
     }
     $entries = @(Get-ChildItem -LiteralPath $Directory -Force)
-    $expected = @('CyberSpine.exe', 'VERSION.txt', 'runtime')
+    $expected = @('CyberSpine.exe', 'VERSION.txt', $notesPath, 'runtime')
     if ($entries.Count -ne $expected.Count -or (Compare-Object $expected $entries.Name -CaseSensitive) -or
         -not (Test-Path -LiteralPath (Join-Path $Directory 'runtime') -PathType Container)) {
         $actual = $entries.Name -join ', '
-        throw "Package root must contain only CyberSpine.exe, VERSION.txt and runtime/. Found: [$actual]"
+        throw "Package root must contain only [$($expected -join ', ')]. Found: [$actual]"
     }
     foreach ($file in $requiredFiles) {
         $path = Join-Path $Directory $file
@@ -160,6 +166,11 @@ function Assert-Package([string] $Directory) {
     $recorded = @(Get-Content -LiteralPath (Join-Path $Directory $manifestPath))
     if ($recorded.Count -ne $checksums.Count -or (Compare-Object $checksums $recorded -CaseSensitive)) {
         throw "Package contents do not match $manifestPath."
+    }
+    $notes = @(Get-Content -LiteralPath (Join-Path $Directory $notesPath) -Encoding utf8)
+    if ($notes.Count -ne 4 -or $notes[0] -cnotmatch '^改动：\S' -or $notes[1] -cnotmatch '^建议验证：\S' -or
+        $notes[2] -cnotmatch '^尚未验证：\S' -or $notes[3] -cnotmatch '^已知问题：\S') {
+        throw "Expected four nonempty lines with the required labels in $notesPath."
     }
     $version = @(Get-Content -LiteralPath (Join-Path $Directory 'VERSION.txt'))
     $built = [DateTimeOffset]::MinValue
@@ -279,6 +290,19 @@ function Write-PackageZip([string] $Directory, [string] $Path, [DateTimeOffset] 
     }
 }
 
+function Assert-PackageCodexHandshake([string] $Directory, [string] $ScratchRoot) {
+    $probeDir = Join-Path $ScratchRoot "cyberspine-probe-$([Guid]::NewGuid().ToString('N'))"
+    [void][IO.Directory]::CreateDirectory($probeDir)
+    try {
+        Copy-Item -LiteralPath (Join-Path $Directory $codexDirectory) -Destination $probeDir -Recurse
+        $codex = Join-Path $probeDir 'codex/cyberspine-codex-app-server.exe'
+        python (Join-Path $PSScriptRoot 'probe-codex-app-server.py') --codex $codex --scratch-root $probeDir | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'The packaged Codex failed the dialogue handshake.' }
+    } finally {
+        Remove-Item -LiteralPath $probeDir -Recurse -Force
+    }
+}
+
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $builds = Join-Path (Split-Path -Parent $repo) 'Builds'
 $dist = Join-Path $builds 'CyberSpinePackages'
@@ -309,12 +333,15 @@ try {
     $productVersion = Get-ClientVersion $stage
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Encoding utf8NoBOM `
         -Value "commit=$revision", "built_bjt=$built", "version=$productVersion"
+    & (Join-Path $PSScriptRoot 'Write-WindowsPackageNotes.ps1') -Repository $repo -Revision $revision `
+        -PreviousPackageCommit $PreviousPackageCommit -OutputPath (Join-Path $stage $notesPath)
     Set-Content -LiteralPath (Join-Path $stage $manifestPath) -Value @(Get-PackageChecksums $stage) -Encoding utf8NoBOM
 
     $stamp = $now.ToString('yyyyMMdd-HHmm', $invariantCulture)
     $zip = Join-Path $dist "CyberSpine-$stamp.zip"
     Write-PackageZip $stage $temporaryZip $now
     Assert-PackageZip $temporaryZip
+    Assert-PackageCodexHandshake $stage $cache
     [IO.File]::Move($temporaryZip, $zip, $true)
     Get-ChildItem -LiteralPath $dist -File -Force |
         Where-Object { $_.Name -cmatch '^CyberSpine-[0-9]{8}-[0-9]{4}\.zip$' } |

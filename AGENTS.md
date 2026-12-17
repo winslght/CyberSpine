@@ -57,9 +57,7 @@ Fact -> Hypothesis -> Proposal -> Approval -> ActionResult
   development and integration, `beta` for prerelease testing, and `main` for
   stable releases. Use separate worktrees for parallel tasks, squash temporary
   branches into `dev`, and advance `dev` → `beta` → `main` by fast-forward only.
-  [CI](.github/workflows/ci.yml) and the
-  [Windows package workflow](.github/workflows/windows-package.yml) both
-  target these three branches on push.
+  Compile and package the Windows client on a Windows PC using the steps below.
 - Research before choosing a protocol, dependency, Windows API, or storage
   format. Prefer a small spike with evidence over a large speculative design.
 - Each change needs tests proportional to risk. Privacy, approval binding,
@@ -79,8 +77,8 @@ Fact -> Hypothesis -> Proposal -> Approval -> ActionResult
   `0.0.1.2`. The package records the WinUI assembly version in `VERSION.txt`.
 - [Package-CyberSpine.ps1](tools/Package-CyberSpine.ps1) places the Windows
   ZIP in `Builds/CyberSpinePackages` and its build cache in `Builds/Cache`,
-  beside the repository. The downloadable artifact is a single ZIP with
-  `CyberSpine.exe`, `VERSION.txt`, and `runtime/` at its root. Extract the
+  beside the repository. The single ZIP has `CyberSpine.exe`, `VERSION.txt`,
+  `这个包的说明.txt`, and `runtime/` at its root. Extract the
   entire ZIP to a local folder and double-click the root `CyberSpine.exe`.
   See the [WinUI client guide](docs/winui3-client.md#打包与双击启动) for prerequisites
   and package verification.

@@ -20,17 +20,30 @@ WinUI 3 客户端从 Rust 后台读取活动、判断和工作区建议。双击
 
 ## 打包与双击启动
 
-在干净的 Git 工作区里打开 Windows x64 上的 PowerShell 7，使用 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、MSVC C++ 构建工具、Windows SDK 10.0.26100 和 .NET 10 SDK x64。从仓库根目录执行以下命令。
+在干净的 Git 工作区里打开 Windows x64 上的 PowerShell 7，使用 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、MSVC C++ 构建工具、Windows SDK 10.0.26100 和 .NET 10 SDK x64，并确保 `python` 指向 Python 3，用于集成 Codex 握手。首次打包从仓库根目录执行以下命令。
 
 ```powershell
 ./tools/Package-CyberSpine.ps1
 ```
 
+后续打包可从上一包的 `VERSION.txt` 读取 `commit=` 后面的完整 SHA，传给本次打包。
+
+```powershell
+$previous = (Select-String -LiteralPath 'C:\Builds\上一包解压目录\VERSION.txt' -Pattern '^commit=([0-9a-f]{40})$').Matches[0].Groups[1].Value
+./tools/Package-CyberSpine.ps1 -PreviousPackageCommit $previous
+```
+
+根目录的 `这个包的说明.txt` 含改动、建议验证、尚未验证和已知问题四行。改动取上一包至当前构建的 Git 提交标题。首次打包或历史无法比较时，改动行会写明原因。其余三行来自 [说明源文件](../tools/windows-package-notes.json)。
+
 成品位于仓库同级的 `Builds/CyberSpinePackages`。文件名是北京时间的 `CyberSpine-yyyyMMdd-HHmm.zip`。同一分钟成功重建会替换该分钟的包，发布后按文件名保留最新三个成品包。
 
 将整个 ZIP 解压到本机磁盘的新目录，双击根目录的 `CyberSpine.exe`。根目录还包含记录完整提交号、北京时间和产品版本的 `VERSION.txt`，以及完整的 `runtime` 目录。入口打开 `runtime/CyberSpine.exe`，WinUI 保持与 Rust 后台、托盘、桥接、DLL 和 XAML 资源同目录，并在冷启动前照常核对后台和托盘的构建指纹。
 
-[Windows 打包工作流](../.github/workflows/windows-package.yml)将展开的文件上传为单层 ZIP 产物，并配置了集成 Codex 握手、下载 ZIP 的 SHA-256 和包结构核验。下方真机步骤从成功工作流提供的 ZIP 开始。
+本地脚本在发布 ZIP 前校验结构、四行说明和包内 SHA-256 清单，并在临时目录核验集成 Codex 握手。拿到 ZIP 后可从仓库根目录再次核验。
+
+```powershell
+./tools/Package-CyberSpine.ps1 -VerifyZip 'C:\Builds\CyberSpinePackages\CyberSpine-yyyyMMdd-HHmm.zip'
+```
 
 根工作区 `Cargo.toml` 的 `[workspace.package].version` 是产品版本来源。Rust 使用三段 SemVer，当前 `0.0.1` 对应 Windows 的 `0.0.1.0`。后续数字尾号写作 Cargo 的 `0.0.1+数字`，WinUI 会将尾号写入程序集、文件版本和应用清单第四段。打包脚本从包内 WinUI 程序集读取版本并写入 `VERSION.txt`。内部插件按各自清单独立发布。
 

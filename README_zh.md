@@ -76,13 +76,13 @@ WinUI 3 已提供本地**插件商店**。可按插件名称或说明搜索，�
 
 ## Windows 解压试用
 
-1. 从成功的 [Windows 打包工作流](.github/workflows/windows-package.yml)运行记录中下载 `CyberSpine-yyyyMMdd-HHmm.zip` 产物。
-2. 在 Windows x64 上将整个 ZIP 解压到本机文件夹。ZIP 只有一层，根目录包含 `CyberSpine.exe`、`VERSION.txt` 和 `runtime/`。
+1. 在 Windows x64 PC 上按[本地打包步骤](docs/winui3-client.md#打包与双击启动)生成 `CyberSpine-yyyyMMdd-HHmm.zip`。
+2. 在 Windows x64 上将整个 ZIP 解压到本机文件夹。ZIP 只有一层，根目录包含 `CyberSpine.exe`、`VERSION.txt`、`这个包的说明.txt` 和 `runtime/`。
 3. 双击解压目录根部的 `CyberSpine.exe`，保留旁边的 `runtime/`。`VERSION.txt` 记录提交号、北京时间和产品版本。
 
 Windows 产品版本采用 `0.0.1.x` 格式，当前基线的 Cargo `0.0.1` 对应 Windows `0.0.1.0`。详见[打包与版本](docs/winui3-client.md#打包与双击启动)。
 
-**本基线仍待 Windows 真机验收。** 工作流配置了下载 ZIP 核验和集成 Codex 握手检查。干净目录解压双击、三个对话后端、插件管理和实际采集、工作区审批及回执仍需在交互式 [Windows 会话](docs/winui3-client.md#windows-验收)中验证。
+**本基线仍待 Windows 真机验收。** 本地打包脚本会核验 ZIP 和集成 Codex 握手。干净目录解压双击、三个对话后端、插件管理和实际采集、工作区审批及回执仍需在交互式 [Windows 会话](docs/winui3-client.md#windows-验收)中验证。
 
 ## 参与开发
 
