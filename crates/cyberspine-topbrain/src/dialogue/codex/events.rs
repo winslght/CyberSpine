@@ -74,6 +74,7 @@ pub enum Event {
     Status(ThreadStatus),
     RateLimits(RateLimits),
     Process(String),
+    ModelProcess(String),
     Error { error: ChatError, will_retry: bool },
 }
 
@@ -137,7 +138,7 @@ impl PlanText {
 fn emit_line(prefix: &str, text: &str, emit: &mut dyn FnMut(Event)) {
     let text = text.trim();
     if !text.is_empty() && text.len() <= MAX_PROCESS_LINE_BYTES {
-        emit(Event::Process(format!("{prefix}{text}")));
+        emit(Event::ModelProcess(format!("{prefix}{text}")));
     }
 }
 

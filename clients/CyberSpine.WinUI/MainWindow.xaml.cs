@@ -517,16 +517,33 @@ public sealed partial class MainWindow : Window
         _ => "消息暂时发不出去",
     };
 
-    private async void DialogueDetailsExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    private async void DialogueDetailsExpanding(Expander sender, ExpanderExpandingEventArgs args) =>
+        await LoadDialogueDetailsAsync(sender, usageLookup: false);
+
+    private async void UsageLookupExpanding(Expander sender, ExpanderExpandingEventArgs args) =>
+        await LoadDialogueDetailsAsync(sender, usageLookup: true);
+
+    private async Task LoadDialogueDetailsAsync(Expander sender, bool usageLookup)
     {
-        var messageId = sender.Tag is ulong id ? id : (ulong?)null;
+        var tag = sender.Tag;
+        var messageId = tag is ulong id ? id : (ulong?)null;
+        if (usageLookup && messageId is null)
+            return;
         var preview = messageId is null;
         var text = preview ? DialoguePreviewText : (TextBlock)sender.Content;
         var revision = preview ? ++previewRevision : 0;
         text.Text = "正在读取…";
         var result = await Task.Run(() => ResidentClient.ReadDialogueDetails(messageId));
-        if (closing.IsCancellationRequested || !sender.IsExpanded || (preview && revision != previewRevision))
+        if (closing.IsCancellationRequested || !sender.IsExpanded || !Equals(sender.Tag, tag) ||
+            (preview && revision != previewRevision))
             return;
+
+        if (usageLookup)
+        {
+            text.Text = result.Data?.Details?.SourceNotice ?? result.Error ?? result.Data?.Notice ??
+                "暂时看不到本机查询详情。请确认桌面已解锁且记录正在运行。";
+            return;
+        }
 
         text.Text = result.Data?.Details is { } details
             ? DescribeDialogueDetails(details, preview)

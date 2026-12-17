@@ -42,7 +42,7 @@ pub struct DialogueMessage {
     pub id: u64,
     pub at_ms: i64,
     pub role: DialogueRole,
-    /// Optional kind for resident-authored process lines. Readers may ignore unknown kinds.
+    /// Optional kind for resident-authored messages. Readers may ignore unknown kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub text: String,
@@ -232,7 +232,7 @@ pub struct DialogueDetails {
     pub backend: Option<DialogueBackendKind>,
     pub delivery: DialogueDelivery,
     pub activity: Option<String>,
-    /// Resident-authored explanation of the content in this send attempt.
+    /// Resident-authored explanation of the send attempt or local query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

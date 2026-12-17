@@ -81,7 +81,7 @@ internal sealed record JudgementCard(DecisionRow Row, Judgement? Judgement)
 
 internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, string Text,
     string? Backend, bool IsProcess = false, ulong? RecordMessageId = null, bool OpenConfirmation = false,
-    bool OpenReceipts = false, string? CodexSource = null, bool CanShareUsage = false)
+    bool OpenReceipts = false, string? CodexSource = null, bool CanShareUsage = false, bool HasUsageLookup = false)
 {
     public string Header => Role switch
     {
@@ -90,7 +90,7 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
         _ => $"提示 · {MainWindow.Time(AtMs)}",
     };
 
-    public FrameworkElement? Body => IsProcess ? null : DialogueMessageBody.Create(Text, Role == "assistant");
+    public FrameworkElement? Body => IsProcess ? null : DialogueMessageBody.Create(Text, Role == "assistant" && !HasUsageLookup);
 
     public Visibility BubbleVisibility => IsProcess ? Visibility.Collapsed : Visibility.Visible;
     public Visibility ProcessVisibility => IsProcess ? Visibility.Visible : Visibility.Collapsed;
@@ -99,6 +99,7 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
     public Visibility RecordVisibility => RecordMessageId.HasValue ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility UsageShareVisibility => CanShareUsage ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility UsageLookupVisibility => HasUsageLookup ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility DetailsVisibility => Role == "user" ? Visibility.Visible : Visibility.Collapsed;
 

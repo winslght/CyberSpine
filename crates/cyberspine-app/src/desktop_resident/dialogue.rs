@@ -541,7 +541,7 @@ impl DialogueInner {
                 });
                 return;
             }
-            Event::Process(text) => ("codex_process", text),
+            Event::Process(text) | Event::ModelProcess(text) => ("codex_process", text),
             Event::Error { error, will_retry } => {
                 ("codex_error", codex_event_error(error, will_retry))
             }
@@ -1526,9 +1526,13 @@ fn run_worker_turn(
                             ));
                             return Ok(false);
                         }
-                        usage = Some(query_usage(query));
-                        deliver("本机将在对话中直接显示查询结果。")?;
-                        return Ok(true);
+                        let result = query_usage(query);
+                        let succeeded = result.succeeded;
+                        usage = Some(result);
+                        if succeeded {
+                            deliver("本机将在对话中直接显示查询结果。")?;
+                        }
+                        return Ok(succeeded);
                     }
                     if needs_usage || usage.is_some() {
                         return Ok(false);
@@ -1559,10 +1563,12 @@ fn run_worker_turn(
                     workspace.open()
                 },
                 on_codex_event: &mut |event| {
-                    if job.cancel.is_cancelled() {
+                    if job.cancel.is_cancelled()
+                        || (needs_usage && matches!(event, Event::ModelProcess(_)))
+                    {
                         return;
                     }
-                    let at_ms = if let Event::Process(text) = &event {
+                    let at_ms = if let Event::Process(text) | Event::ModelProcess(text) = &event {
                         let Some((now, context)) = sample_session_context(observe, tracker) else {
                             return;
                         };
@@ -1638,13 +1644,13 @@ fn run_worker_turn(
     let tainted = sanitized
         .as_ref()
         .is_ok_and(|text| job.ticket.answer_tainted(text))
-        || usage
-            .as_ref()
-            .and_then(|result| result.evidence.as_deref())
-            .is_some_and(|text| {
-                job.ticket.answer_tainted(text)
-                    || !text.lines().all(|line| job.ticket.allows_text(line))
-            });
+        || usage.as_ref().is_some_and(|result| {
+            job.ticket.answer_tainted(&result.evidence)
+                || !result
+                    .evidence
+                    .lines()
+                    .all(|line| job.ticket.allows_text(line))
+        });
 
     let finish_ok = host.lock().ok().is_some_and(|mut h| {
         h.finish_ask(finish_clock, finish_session, job.ticket, outcome_tag)
@@ -1719,7 +1725,7 @@ fn run_worker_turn(
             && !tainted
             && !job.cancel.is_cancelled()
         {
-            details.source_notice = result.evidence.clone();
+            details.source_notice = Some(result.evidence.clone());
             if local_only {
                 details.backend = None;
             }
@@ -1799,12 +1805,7 @@ fn run_worker_turn(
         Ok(text) => {
             state.status_notice = None;
             let id = state.alloc_id();
-            let display_text = if usage
-                .as_ref()
-                .is_some_and(|result| result.evidence.is_some())
-            {
-                format!("{text}\n展开这条提问下的「查看这轮发了什么」可查看查询依据。")
-            } else if let Some(notice) = source_notice {
+            let display_text = if let Some(notice) = source_notice {
                 format!("{notice}\n\n{text}")
             } else {
                 text.clone()
@@ -1813,7 +1814,7 @@ fn run_worker_turn(
                 id,
                 at_ms: finish_clock.unix_ms,
                 role: DialogueRole::Assistant,
-                kind: None,
+                kind: usage.as_ref().map(|_| "usage_result".into()),
                 text: display_text,
                 backend: usage.is_none().then_some(job.backend),
                 codex_source: job.codex_source.filter(|_| usage.is_none()).map(
@@ -1822,8 +1823,15 @@ fn run_worker_turn(
                         codex::Source::Bundled => CodexSource::Bundled,
                     },
                 ),
-                context_used: usage.is_some() || activity.context_used,
+                context_used: usage
+                    .as_ref()
+                    .map_or(activity.context_used, |result| result.succeeded),
             });
+            if let Some(result) = &usage {
+                let mut details = empty_details(None, DialogueDelivery::NotSent);
+                details.source_notice = Some(result.evidence.clone());
+                state.details.insert(id, details);
+            }
             if usage.is_none() && job.backend == DialogueBackendKind::DeepSeek {
                 state.push_history(job.user_query, text);
             }
@@ -2652,6 +2660,8 @@ for line in sys.stdin:
             event("item/started", **scope, item={
                   "id": "lookup", "type": "dynamicToolCall", "tool": "query_app_usage",
                   "status": "inProgress"})
+            event("item/completed", **scope, item={"id": "comment", "type": "agentMessage",
+                  "phase": "commentary", "text": "预计用了 999 分钟。"})
             call("stale", {"app": app}, turnId="previous")
             call("lookup", {"app": app})
             send({"id": msg["id"], "result": {"turn": {"id": turn}}})
@@ -3449,8 +3459,14 @@ for line in sys.stdin:
                 .find(|message| message.role == DialogueRole::Assistant)
                 .unwrap();
             assert!(last.text.starts_with(answer), "{last:?}");
-            assert!(!last.text.contains("999"));
+            assert!(
+                !state
+                    .messages
+                    .iter()
+                    .any(|message| message.text.contains("999"))
+            );
             assert_eq!(last.backend, None);
+            assert_eq!(last.kind.as_deref(), Some("usage_result"));
             assert!(
                 state.messages.iter().any(|message| message.id > message_id
                     && message.id < last.id
@@ -3464,6 +3480,11 @@ for line in sys.stdin:
             assert_eq!(details.delivery, DialogueDelivery::Answered);
             assert!(details.activity.is_none());
             let activity = details.source_notice.unwrap();
+            let lookup = service.details(Some(last.id)).unwrap();
+            assert_eq!(lookup.source_notice.as_deref(), Some(activity.as_str()));
+            assert!(lookup.activity.is_none());
+            assert!(lookup.usage_share_payload.is_none());
+            assert!(activity.starts_with("工具调用 成功\n"), "{activity}");
             assert!(activity.contains(&evidence), "{activity}");
             assert!(!activity.contains("ChromeBeta.exe"), "{activity}");
             assert!(
@@ -3900,6 +3921,7 @@ for line in sys.stdin:
     struct UsageExecutor {
         call_tool: bool,
         calls: std::sync::atomic::AtomicUsize,
+        tool_succeeded: Mutex<Option<bool>>,
     }
 
     impl TurnExecutor for UsageExecutor {
@@ -3924,10 +3946,14 @@ for line in sys.stdin:
                     app: "Chrome".into(),
                     range: None,
                 });
-                assert!((access.read_record)(tool, &mut |text| {
+                let mut acknowledged = false;
+                let succeeded = (access.read_record)(tool, &mut |text| {
                     assert_eq!(text, "本机将在对话中直接显示查询结果。");
+                    acknowledged = true;
                     Ok(())
-                })?);
+                })?;
+                assert_eq!(succeeded, acknowledged);
+                *self.tool_succeeded.lock().unwrap() = Some(succeeded);
             }
             Ok("我查过了，Chrome 用了 999 分钟。".into())
         }
@@ -3978,6 +4004,7 @@ for line in sys.stdin:
             Arc::new(UsageExecutor {
                 call_tool: false,
                 calls: Default::default(),
+                tool_succeeded: Default::default(),
             }),
             Instant::now(),
         );
@@ -4057,7 +4084,7 @@ for line in sys.stdin:
                 assert_eq!(account, self.usage_account()?);
                 assert!(before_post());
                 self.posts.lock().unwrap().push(payload.into());
-                Ok("统计解释".into())
+                Ok("统计解释：Chrome 用了 999 分钟。".into())
             }
 
             fn execute(
@@ -4152,6 +4179,17 @@ for line in sys.stdin:
         let (token, payload) = preview(message_id);
         assert!(matches!(confirm(token.clone(), false), Reply::Accepted));
         wait();
+        let state = service.state().unwrap();
+        assert_eq!(
+            state.messages.last().unwrap().text,
+            "DeepSeek 已收到这条统计。"
+        );
+        assert!(
+            !state
+                .messages
+                .iter()
+                .any(|message| message.text.contains("999"))
+        );
         assert!(matches!(
             request(Request::Grant),
             Reply::Grant { description: None }
@@ -4261,6 +4299,7 @@ for line in sys.stdin:
             let executor = Arc::new(UsageExecutor {
                 call_tool,
                 calls: Default::default(),
+                tool_succeeded: Default::default(),
             });
             let service = Service::with_executor(
                 Arc::new(Mutex::new(host)),
@@ -4291,15 +4330,30 @@ for line in sys.stdin:
             assert!(!reply.text.contains("999"));
             assert_eq!(reply.backend, None);
             assert_eq!(reply.codex_source, None);
+            assert_eq!(reply.kind.as_deref(), Some("usage_result"));
             assert_eq!(executor.calls.load(Ordering::Relaxed), expected_calls);
+            assert_eq!(
+                *executor.tool_succeeded.lock().unwrap(),
+                (expected_calls != 0 && call_tool).then_some(readable),
+            );
             let details = service.details(Some(message_id)).unwrap();
             assert!(details.activity.is_none());
+            let lookup = service.details(Some(reply.id)).unwrap();
+            assert_eq!(lookup.source_notice, details.source_notice);
+            let evidence = lookup.source_notice.unwrap();
+            let expected_status = if expected_calls != 0 && !call_tool {
+                "未调用"
+            } else if readable {
+                "成功"
+            } else {
+                "失败"
+            };
+            assert!(evidence.starts_with(&format!("工具调用 {expected_status}\n")));
             if expected_calls == 0 {
                 assert_eq!(details.delivery, DialogueDelivery::NotSent);
                 assert_eq!(details.backend, None);
             }
             if expected_calls == 0 || call_tool {
-                let evidence = details.source_notice.unwrap();
                 for field in ["对象 Chrome", "日期（北京）", "时长", "记录覆盖", "完整性"]
                 {
                     assert!(evidence.contains(field), "{evidence}");

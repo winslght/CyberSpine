@@ -387,24 +387,20 @@ pub(super) fn run(
     state.request_pending = false;
     state.usage_share.sending = false;
     state.active_cancel = None;
-    let (role, text) = match reply {
-        Some(text) if answered => (DialogueRole::Assistant, text),
-        _ if attempted => (
-            DialogueRole::SystemNotice,
-            "已尝试向 DeepSeek 发送统计，暂时无法显示回复。".into(),
-        ),
-        _ => (
-            DialogueRole::SystemNotice,
-            "统计未发出。请检查 DeepSeek 账号和本机记录状态。".into(),
-        ),
+    let text = if answered {
+        "DeepSeek 已收到这条统计。"
+    } else if attempted {
+        "已尝试向 DeepSeek 发送统计，暂未确认对方收到。"
+    } else {
+        "统计未发出。请检查 DeepSeek 账号和本机记录状态。"
     };
     let id = state.alloc_id();
     state.push_message(DialogueMessage {
         id,
         at_ms: now.unix_ms,
-        role,
+        role: DialogueRole::SystemNotice,
         kind: None,
-        text,
+        text: text.into(),
         backend: Some(DialogueBackendKind::DeepSeek),
         codex_source: None,
         context_used: attempted,

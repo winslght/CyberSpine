@@ -105,7 +105,8 @@ internal static class DialogueTranscript
             if (message.Role is "user" or "assistant" or "system_notice")
                 rows.Add(new(message.Id, message.AtMs, message.Role, message.Text, message.Backend,
                     CodexSource: message.CodexSource,
-                    CanShareUsage: message is { Role: "user", Kind: "usage_share" }));
+                    CanShareUsage: message is { Role: "user", Kind: "usage_share" },
+                    HasUsageLookup: message is { Role: "assistant", Kind: "usage_result" }));
         }
         waitingForConfirmation = state.Busy && pendingProposalRow >= 0;
         if (waitingForConfirmation)

@@ -73,6 +73,10 @@
                                           Tag="{x:Bind Id}" Expanding="DialogueDetailsExpanding">
                                     <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                                 </Expander>
+                                <Expander Header="查看本机查询详情" Visibility="{x:Bind UsageLookupVisibility}"
+                                          Tag="{x:Bind Id}" Expanding="UsageLookupExpanding">
+                                    <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                </Expander>
                             </StackPanel>
                         </Border>
                         <StackPanel Visibility="{x:Bind ProcessVisibility}" Spacing="4" Margin="0,0,0,10">

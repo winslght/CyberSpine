@@ -246,24 +246,29 @@ impl Result {
             .requested
             .as_ref()
             .map_or_else(|| "起止时间无效".into(), format_range);
-        let mut coverage = "无可用范围".to_owned();
+        let mut coverage = "未查询".to_owned();
         let mut completeness = "无法判断";
         let mut duration_ms = None;
         let mut duration = "无可报告时长".to_owned();
         let (status, answer) = match (&self.outcome, &self.requested) {
             (Outcome::Recorded(usage), Some(range)) => {
                 let end = range.end.min(self.checked_until_ms);
-                if end < range.end {
-                    completeness = "截止查询时刻，时段尚未结束";
-                }
+                let complete = end == range.end
+                    && usage.coverage_ms.is_some()
+                    && usage.covered_ms == range.start.abs_diff(end);
+                coverage = "所问时段无覆盖".into();
+                completeness = "没有可用记录";
                 if let Some(span) = &usage.coverage_ms {
-                    coverage = format_range(span);
-                    completeness =
-                        if end < range.end || usage.covered_ms < range.start.abs_diff(end) {
-                            "部分，含未覆盖时段"
-                        } else {
-                            "覆盖所问时段"
-                        };
+                    coverage = format!(
+                        "首末 {}（累计覆盖 {}）",
+                        format_range(span),
+                        display_duration(usage.covered_ms)
+                    );
+                    completeness = if complete {
+                        "覆盖所问时段"
+                    } else {
+                        "部分，含未覆盖时段"
+                    };
                 }
                 if usage.segments > 0 {
                     duration_ms = Some(usage.duration_ms);
@@ -272,7 +277,7 @@ impl Result {
                         "{display}（{} 毫秒，{} 段）",
                         usage.duration_ms, usage.segments
                     );
-                    let qualifier = if completeness == "覆盖所问时段" {
+                    let qualifier = if complete {
                         ""
                     } else {
                         "记录覆盖不完整。"
@@ -302,7 +307,6 @@ impl Result {
                             self.app
                         )
                     } else {
-                        coverage = format!("最早保留记录 {first}");
                         format!("本机保留的活动记录从 {first} 才开始，所问时段没有可用记录。")
                     };
                     completeness = "所问时段开头缺少记录";
@@ -310,20 +314,20 @@ impl Result {
                 } else if usage.coverage_ms.is_none() {
                     (
                         "uncovered",
-                        "所问时段没有可用的活动记录，查不到用时。".into(),
+                        "本机有活动记录，但所问时段没有可用记录，查不到用时。".into(),
                     )
-                } else {
-                    let qualifier = if completeness == "覆盖所问时段" {
-                        ""
-                    } else {
-                        "其余时段缺少记录。"
-                    };
+                } else if !complete {
                     (
-                        "app_absent",
+                        "interrupted",
                         format!(
-                            "已记录的时段里没有 {} 的前台使用记录。{qualifier}",
+                            "所问时段的记录不完整。已覆盖的部分没有查到 {} 的前台用时。",
                             self.app
                         ),
+                    )
+                } else {
+                    (
+                        "app_absent",
+                        format!("已记录的时段里没有 {} 的前台使用记录。", self.app),
                     )
                 }
             }
@@ -338,19 +342,22 @@ impl Result {
             (Outcome::Future, _) => ("future", "查询的时段尚未发生，查不到用时。".into()),
             _ => ("unavailable", UNAVAILABLE.into()),
         };
+        let succeeded = matches!(&self.outcome, Outcome::Recorded(_));
+        let tool_status = if succeeded { "成功" } else { "失败" };
         let evidence = format!(
-            "对象 {}\n日期（北京） {date}\n时长 {duration}\n记录覆盖 {coverage}\n完整性 {completeness}",
+            "工具调用 {tool_status}\n对象 {}\n日期（北京） {date}\n时长 {duration}\n记录覆盖 {coverage}\n完整性 {completeness}",
             self.app
         );
         Rendered {
             status,
+            succeeded,
             answer,
-            evidence: Some(evidence),
+            evidence,
             statistics: match (&self.outcome, &self.requested) {
                 (Outcome::Recorded(usage), Some(_)) => Some(UsageStatistics {
                     object: self.app.clone(),
                     beijing_date: date,
-                    duration_ms: duration_ms.or((status == "app_absent").then_some(0)),
+                    duration_ms,
                     coverage: usage.coverage_ms.as_ref().map(format_range),
                     completeness,
                 }),
@@ -390,20 +397,27 @@ fn format_range(range: &Range<i64>) -> String {
 
 pub(super) struct Rendered {
     pub status: &'static str,
+    pub succeeded: bool,
     pub answer: String,
-    pub evidence: Option<String>,
+    pub evidence: String,
     pub statistics: Option<UsageStatistics>,
 }
 
 impl Rendered {
     pub fn unavailable(answer: &str, status: &'static str) -> Self {
+        let tool_status = if status == "not_called" {
+            "未调用"
+        } else {
+            "失败"
+        };
         Self {
             status,
+            succeeded: false,
             statistics: None,
             answer: answer.into(),
-            evidence: Some(format!(
-                "查询状态 {answer}\n对象 未确认\n日期 未确认\n时长 无可报告时长\n记录覆盖 未查询\n完整性 无法判断"
-            )),
+            evidence: format!(
+                "工具调用 {tool_status}\n对象 未确认\n日期 未确认\n时长 无可报告时长\n记录覆盖 未查询\n完整性 无法判断"
+            ),
         }
     }
 }
@@ -493,42 +507,73 @@ mod tests {
         let result = render(&args, recorded());
         assert_eq!(result.status, "found");
         assert_eq!(result.answer, "Chrome 记录到的前台用时为 1分15秒。");
-        let evidence = result.evidence.unwrap();
+        let evidence = result.evidence;
         for field in [
+            "工具调用 成功",
             "对象 Chrome",
             "日期（北京） 1970-01-03T00:00:00 ～ 1970-01-03T00:01:30",
             "时长 1分15秒（75000 毫秒，2 段）",
-            "记录覆盖 1970-01-03T00:00:00 ～ 1970-01-03T00:01:30",
+            "记录覆盖 首末 1970-01-03T00:00:00 ～ 1970-01-03T00:01:30",
             "完整性 覆盖所问时段",
         ] {
             assert!(evidence.contains(field), "{evidence}");
         }
 
-        for (data, status, reason) in [
-            (sample(None, None, 0, 0), "no_history", "还没有任何活动记录"),
+        let mut interrupted = sample(Some(DAY), Some(DAY..DAY + 90_000), 0, 0).unwrap();
+        interrupted.covered_ms = 60_000;
+        for (data, status, answer, tool_status) in [
+            (
+                sample(None, None, 0, 0),
+                "no_history",
+                "本机保留范围内还没有任何活动记录，查不到用时。",
+                "成功",
+            ),
             (
                 sample(Some(DAY + 60_000), Some(DAY + 60_000..DAY + 90_000), 0, 0),
                 "late_start",
-                "才开始",
+                "本机保留的活动记录从 1970-01-03T00:01:00 才开始，覆盖到的部分没查到 Chrome 的前台用时。",
+                "成功",
+            ),
+            (
+                Some(interrupted),
+                "interrupted",
+                "所问时段的记录不完整。已覆盖的部分没有查到 Chrome 的前台用时。",
+                "成功",
             ),
             (
                 sample(Some(DAY), Some(DAY..DAY + 90_000), 0, 0),
                 "app_absent",
-                "没有 Chrome",
+                "已记录的时段里没有 Chrome 的前台使用记录。",
+                "成功",
             ),
-            (None, "unavailable", "当前不可读"),
+            (None, "unavailable", UNAVAILABLE, "失败"),
         ] {
             let result = render(&args, data);
             assert_eq!(result.status, status);
-            assert!(result.answer.contains(reason), "{}", result.answer);
-            assert!(!result.answer.contains("0 分钟"));
-            assert!(result.evidence.unwrap().contains("无可报告时长"));
+            assert_eq!(result.answer, answer);
+            assert!(
+                result
+                    .evidence
+                    .starts_with(&format!("工具调用 {tool_status}"))
+            );
+            assert!(result.evidence.contains("无可报告时长"));
+            assert!(
+                result
+                    .statistics
+                    .as_ref()
+                    .and_then(|s| s.duration_ms)
+                    .is_none()
+            );
+            if status == "interrupted" {
+                assert!(result.evidence.contains("累计覆盖 1分0秒"));
+                assert!(result.evidence.contains("完整性 部分"));
+            }
         }
 
         args.range = Some(("1970-01-02T23:59".into(), "1970-01-03T00:02".into()));
         let result = render(&args, recorded());
         assert!(result.answer.contains("记录覆盖不完整"));
-        assert!(result.evidence.unwrap().contains("完整性 部分"));
+        assert!(result.evidence.contains("完整性 部分"));
         args.range = Some(("1970-01-02T23:59".into(), "1970-01-03T00:00".into()));
         assert_eq!(
             render(&args, sample(Some(DAY), None, 0, 0)).status,
