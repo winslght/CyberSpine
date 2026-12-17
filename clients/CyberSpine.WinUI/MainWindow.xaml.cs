@@ -11,14 +11,6 @@ namespace CyberSpine.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly DialogueBackendOption[] BackendOptions =
-    [
-        new("自动", "auto"),
-        new("已安装 Codex", "installed_codex"),
-        new("集成 Codex", "bundled_codex"),
-        new("DeepSeek", "deep_seek"),
-    ];
-
     private readonly DispatcherQueueTimer timer;
     private readonly DispatcherQueueTimer dialogueTimer;
     private readonly CancellationTokenSource lifetime = new();
@@ -28,7 +20,7 @@ public sealed partial class MainWindow : Window
     private int failures;
     private bool refreshing;
     private bool dialogueRefreshing;
-    private bool updatingBackend;
+    private string? dialoguePreference;
     private bool backendConnected;
     private bool dialogueBusy;
     private bool dialogueCommandInFlight;
@@ -71,10 +63,6 @@ public sealed partial class MainWindow : Window
             lifetime.Cancel();
             lifetime.Dispose();
         };
-        updatingBackend = true;
-        BackendSelector.ItemsSource = BackendOptions;
-        BackendSelector.SelectedIndex = 0;
-        updatingBackend = false;
         Root.Loaded += OnLoaded;
         Navigation.SelectedItem = Navigation.MenuItems[0];
     }
@@ -278,23 +266,28 @@ public sealed partial class MainWindow : Window
         var reply = result.Data;
         var state = reply is { Connected: true } ? reply.State : null;
         dialogueConnected = state is not null;
-        dialogueReady = state?.ActiveBackend is not null;
+        dialoguePreference = state?.Preference;
+        dialogueReady = state?.ActiveBackend is not null &&
+            dialoguePreference is "installed_codex" or "bundled_codex" or "deep_seek";
         dialogueCheckingCodex = state?.CodexChecking == true;
-        BackendOptions[1].SetNotice(state?.CodexInstalledNotice);
-        BackendOptions[2].SetNotice(state?.CodexBundledNotice);
-        BackendOptions[3].SetNotice(state?.DeepseekKeyStatus switch
+        InstalledCodexChoice.IsChecked = dialoguePreference == "installed_codex";
+        BundledCodexChoice.IsChecked = dialoguePreference == "bundled_codex";
+        DeepSeekChoice.IsChecked = dialoguePreference == "deep_seek";
+        ToolTipService.SetToolTip(InstalledCodexChoice, state?.CodexInstalledNotice);
+        ToolTipService.SetToolTip(BundledCodexChoice, state?.CodexBundledNotice);
+        var deepSeekNotice = state?.DeepseekKeyStatus switch
         {
-            "missing" => "还没填密钥。请到设置填写并保存。",
-            "invalid_stored" => "密钥格式有误。请到设置重新填写。",
-            "invalid_environment" => "环境变量里的密钥有误。请修改 DEEPSEEK_API_KEY，或到设置填写密钥。",
-            "unavailable" => "暂时读不到密钥。请到设置查看。",
+            "missing" => "还没填 DeepSeek 密钥。请到设置填写并保存。",
+            "invalid_stored" => "DeepSeek 密钥格式有误。请到设置重新填写。",
+            "invalid_environment" => "环境变量里的 DeepSeek 密钥有误。请修改 DEEPSEEK_API_KEY，或到设置填写密钥。",
+            "unavailable" => "暂时读不到 DeepSeek 密钥。请到设置查看。",
             _ => null,
-        });
+        };
+        ToolTipService.SetToolTip(DeepSeekChoice, deepSeekNotice);
         Settings.RenderDeepSeekKeyStatus(state?.DeepseekKeyStatus);
-        var needsDeepSeekKey = state is { DeepseekReady: false } &&
-            (state.Preference == "deep_seek" ||
-             state is { Preference: "auto", ActiveBackend: null, CodexSource: not "checking" });
-        DialogueKeySettingsButton.Visibility = Show(dialogueConnected && needsDeepSeekKey);
+        DialogueKeySettingsButton.Visibility = Show(state is { Preference: "deep_seek", DeepseekReady: false });
+        DialogueInitialSelection.Text = state?.InitialSelectionNotice ?? "";
+        DialogueInitialSelection.Visibility = Show(state?.InitialSelectionNotice is not null);
         if (reply?.SendReply is not null || reply?.Notice is not null)
             localDialogueError = reply?.Notice;
         if (state is null)
@@ -310,20 +303,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var preference = state.Preference == "codex" ? "auto" : state.Preference;
-        var matchedOption = BackendOptions.FirstOrDefault(o => o.Value == preference) ?? BackendOptions[0];
-        if (!Equals(BackendSelector.SelectedItem, matchedOption))
-        {
-            updatingBackend = true;
-            BackendSelector.SelectedItem = matchedOption;
-            updatingBackend = false;
-        }
-
         var destination = (state.ActiveBackend, state.DeepseekKeyStatus) switch
         {
             ("codex", _) => $"当前使用 {state.CodexSourceText}",
             ("deep_seek", "stored") => "发往 DeepSeek 云端（密钥来自 Windows 凭据管理器）",
             ("deep_seek", "environment") => "发往 DeepSeek 云端（密钥来自环境变量）",
+            (null, _) when state.CodexChecking && state.Preference is "auto" or "codex" =>
+                "首次打开，正在检查本机有哪些可用的对话服务…",
             (null, _) when state.CodexSource == "checking" && state.Preference != "deep_seek" => "正在检查 Codex…",
             _ => Destination(state.ActiveBackend),
         };
@@ -357,8 +343,7 @@ public sealed partial class MainWindow : Window
         dialogueBusy = state.Busy;
         ScheduleDialogueRead();
 
-        var notice = (needsDeepSeekKey ? state.StatusNotice : null)
-            ?? localDialogueError ?? reply?.Notice ?? state.StatusNotice;
+        var notice = localDialogueError ?? reply?.Notice ?? state.StatusNotice;
         RenderCodexStatus(state);
         ShowDialogueNotice(notice);
 
@@ -371,7 +356,7 @@ public sealed partial class MainWindow : Window
         if (closing.IsCancellationRequested || DialoguePage.Visibility != Visibility.Visible)
             return;
         if (!dialogueBusy && dialogueConnected && !dialogueCheckingCodex &&
-            BackendSelector.SelectedItem is DialogueBackendOption { Value: "deep_seek" })
+            dialoguePreference == "deep_seek")
             return;
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(dialogueBusy ? 350 : 1500);
         dialogueTimer.Start();
@@ -394,11 +379,10 @@ public sealed partial class MainWindow : Window
         if (DialogueCodexQuotaText.Text != quotaText)
             DialogueCodexQuotaText.Text = quotaText;
         DialogueCodexQuotaText.Visibility = Show(quotaText.Length != 0);
-        RecheckCodexButton.Visibility = Show(state is not null && state.Preference != "deep_seek");
+        RecheckCodexButton.Visibility = Show(state?.Preference is "installed_codex" or "bundled_codex");
         RecheckCodexButton.Content = dialogueCheckingCodex ? "正在检查 Codex…" : "重新检查 Codex";
 
-        var showLogin = state is { Preference: "bundled_codex" }
-            or { Preference: "auto", CodexBundledNeedsLogin: true };
+        var showLogin = state is { Preference: "bundled_codex" };
         BundledCodexLogin.Visibility = Show(showLogin);
         if (!showLogin)
         {
@@ -543,7 +527,9 @@ public sealed partial class MainWindow : Window
         var hasText = !string.IsNullOrWhiteSpace(DialogueInput.Text);
         SendDialogueButton.IsEnabled = dialogueReady && !dialogueCommandInFlight && !dialogueBusy && hasText;
         NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
-        BackendSelector.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        InstalledCodexChoice.IsEnabled = !dialogueCommandInFlight;
+        BundledCodexChoice.IsEnabled = !dialogueCommandInFlight;
+        DeepSeekChoice.IsEnabled = !dialogueCommandInFlight;
         RecheckCodexButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight && !dialogueBusy && !dialogueCheckingCodex;
         DialoguePreview.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
     }
@@ -608,16 +594,28 @@ public sealed partial class MainWindow : Window
             EndDialogueCommand(result);
     }
 
-    private async void BackendChanged(object sender, SelectionChangedEventArgs args)
+    private async void BackendClicked(object sender, RoutedEventArgs args)
     {
-        if (!updatingBackend && BackendSelector.SelectedItem is DialogueBackendOption option)
-            await SetDialogueBackendAsync(option.Value);
+        if (sender is not RadioButton { Tag: string backend })
+            return;
+
+        // The background confirms the active choice after it is saved.
+        InstalledCodexChoice.IsChecked = dialoguePreference == "installed_codex";
+        BundledCodexChoice.IsChecked = dialoguePreference == "bundled_codex";
+        DeepSeekChoice.IsChecked = dialoguePreference == "deep_seek";
+        if (!dialogueConnected)
+        {
+            ShowDialogueNotice("暂时连不上对话后台。请确认 CyberSpine 后台正在运行。");
+            return;
+        }
+        if (backend != dialoguePreference || backend == "deep_seek")
+            await SetDialogueBackendAsync(backend);
     }
 
     private async void RecheckCodexClicked(object sender, RoutedEventArgs args)
     {
-        if (BackendSelector.SelectedItem is DialogueBackendOption option)
-            await SetDialogueBackendAsync(option.Value);
+        if (dialoguePreference is "installed_codex" or "bundled_codex")
+            await SetDialogueBackendAsync(dialoguePreference);
     }
 
     private async Task SetDialogueBackendAsync(string backend)
@@ -626,7 +624,7 @@ public sealed partial class MainWindow : Window
             return;
 
         BeginDialogueCommand();
-        DialogueBackendInfo.Text = "正在切换对话服务…";
+        DialogueBackendInfo.Text = backend == dialoguePreference ? "正在检查对话服务…" : "正在切换对话服务…";
         var result = await Task.Run(() => ResidentClient.SetDialogueBackend(backend));
         if (!closing.IsCancellationRequested)
             EndDialogueCommand(result);

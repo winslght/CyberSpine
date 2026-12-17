@@ -47,6 +47,8 @@ pub struct DialogueMessage {
     pub kind: Option<String>,
     pub text: String,
     pub backend: Option<DialogueBackendKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_source: Option<CodexSource>,
     pub context_used: bool,
 }
 
@@ -122,6 +124,8 @@ pub struct DialogueState {
     pub codex_installed_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_bundled_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_selection_notice: Option<String>,
     /// Send gate for an outstanding local request or active server thread.
     pub busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +158,7 @@ impl DialogueState {
                 &self.status_notice,
                 &self.codex_installed_notice,
                 &self.codex_bundled_notice,
+                &self.initial_selection_notice,
             ]
             .into_iter()
             .flatten()
@@ -475,6 +480,7 @@ mod tests {
                 kind: None,
                 text: query,
                 backend: None,
+                codex_source: None,
                 context_used: true,
             });
             DialogueSendReply::Accepted { message_id: id }

@@ -1,5 +1,4 @@
 using Microsoft.UI.Xaml;
-using System.ComponentModel;
 
 namespace CyberSpine.WinUI;
 
@@ -80,32 +79,14 @@ internal sealed record JudgementCard(DecisionRow Row, Judgement? Judgement)
             : other.Judgement?.Id is null && Row.AtMs == other.Row.AtMs && Row.Source == other.Row.Source;
 }
 
-internal sealed class DialogueBackendOption(string label, string value) : INotifyPropertyChanged
-{
-    public string Label { get; } = label;
-    public string Value { get; } = value;
-    public string? Notice { get; private set; }
-    public Visibility NoticeVisibility => Notice is null ? Visibility.Collapsed : Visibility.Visible;
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    internal void SetNotice(string? notice)
-    {
-        if (Notice == notice)
-            return;
-        Notice = notice;
-        PropertyChanged?.Invoke(this, new(nameof(Notice)));
-        PropertyChanged?.Invoke(this, new(nameof(NoticeVisibility)));
-    }
-}
-
 internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, string Text,
     string? Backend, bool IsProcess = false, ulong? RecordMessageId = null, bool OpenConfirmation = false,
-    bool OpenReceipts = false)
+    bool OpenReceipts = false, string? CodexSource = null)
 {
     public string Header => Role switch
     {
         "user" => $"你 · {MainWindow.Time(AtMs)}",
-        "assistant" => $"{BackendLabel(Backend)} · {MainWindow.Time(AtMs)}",
+        "assistant" => $"{BackendLabel(Backend, CodexSource)} · {MainWindow.Time(AtMs)}",
         _ => $"提示 · {MainWindow.Time(AtMs)}",
     };
 
@@ -133,10 +114,12 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
         _ => new(0, 0, 0, 10),
     };
 
-    private static string BackendLabel(string? backend) => backend switch
+    private static string BackendLabel(string? backend, string? codexSource) => (backend, codexSource) switch
     {
-        "deep_seek" => "CyberSpine（DeepSeek）",
-        "codex" => "CyberSpine",
+        ("deep_seek", _) => "DeepSeek",
+        ("codex", "installed") => "已安装 Codex",
+        ("codex", "bundled") => "集成 Codex",
+        ("codex", _) => "Codex",
         _ => "CyberSpine",
     };
 }

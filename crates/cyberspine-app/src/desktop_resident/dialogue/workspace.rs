@@ -162,6 +162,7 @@ impl WorkspaceTurn<'_> {
                 kind: Some(kind.into()),
                 text,
                 backend: Some(DialogueBackendKind::Codex),
+                codex_source: None,
                 context_used: false,
             });
         }

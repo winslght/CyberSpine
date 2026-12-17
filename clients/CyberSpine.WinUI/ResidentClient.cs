@@ -63,7 +63,7 @@ internal sealed record Rule(long AtMs, string Assessment);
 internal sealed record ReadResult(Snapshot? Data, string? Error);
 
 internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string Text,
-    string? Backend, bool ContextUsed, string? Kind = null);
+    string? Backend, bool ContextUsed, string? Kind = null, string? CodexSource = null);
 internal sealed record CodexQuotaWindow(int RemainingPercent, long? DurationMinutes, long? ResetsAtUnixSeconds);
 internal sealed record CodexQuota(CodexQuotaWindow? Primary, CodexQuotaWindow? Secondary);
 
@@ -71,7 +71,8 @@ internal sealed record DialogueState(string Preference, string? ActiveBackend, b
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
     string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null,
     string? CodexStatus = null, CodexQuota? CodexQuota = null, bool CodexBundledNeedsLogin = false,
-    string? CodexInstalledNotice = null, string? CodexBundledNotice = null, bool CodexChecking = false)
+    string? CodexInstalledNotice = null, string? CodexBundledNotice = null, bool CodexChecking = false,
+    string? InitialSelectionNotice = null)
 {
     internal const string UnknownCodexSource = "Codex 来源未知";
 

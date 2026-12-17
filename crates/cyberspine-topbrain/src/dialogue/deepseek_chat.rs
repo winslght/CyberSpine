@@ -16,7 +16,7 @@ pub const MODEL_ENV: &str = "CYBERSPINE_DEEPSEEK_MODEL";
 const MAX_COMPLETION_TOKENS: u16 = 1024;
 
 mod credentials;
-pub use credentials::{KeyStatus, clear_key, key_status, save_key};
+pub use credentials::{KeyStatus, clear_key, environment_key_present, key_status, save_key};
 
 pub fn configuration() -> Result<(), ChatError> {
     key_status().configuration()

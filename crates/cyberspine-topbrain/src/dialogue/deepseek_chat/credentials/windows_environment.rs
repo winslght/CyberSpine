@@ -1,4 +1,4 @@
-use super::{API_KEY_ENV, KeyStatus, Secret};
+use super::{KeyStatus, Secret};
 use cyberspine_secrets::MAX_SECRET_BYTES;
 use std::{mem::size_of_val, ptr};
 use windows_sys::{
@@ -7,28 +7,57 @@ use windows_sys::{
             ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
             ERROR_UNSUPPORTED_TYPE,
         },
-        System::Registry::{
-            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ,
-            RRF_RT_REG_SZ, RRF_ZEROONFAILURE, RegGetValueW,
+        System::{
+            Environment::GetEnvironmentVariableW,
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ,
+                RRF_RT_REG_SZ, RRF_ZEROONFAILURE, RegGetValueW,
+            },
         },
     },
     core::PCWSTR,
     w,
 };
 
+const NAME: PCWSTR = w!("DEEPSEEK_API_KEY");
+const USER_PATH: PCWSTR = w!("Environment");
+const SYSTEM_PATH: PCWSTR = w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
+const FLAGS: u32 = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_ZEROONFAILURE;
+
+pub(super) fn present() -> bool {
+    // SAFETY: NAME is NUL-terminated. A zero-capacity query only requests the size.
+    let process_present = unsafe { GetEnvironmentVariableW(NAME, ptr::null_mut(), 0) } > 1;
+    process_present
+        || value_present(HKEY_CURRENT_USER, USER_PATH)
+        || value_present(HKEY_LOCAL_MACHINE, SYSTEM_PATH)
+}
+
+fn value_present(root: HKEY, path: PCWSTR) -> bool {
+    let mut bytes = 0;
+    // SAFETY: path and NAME are NUL-terminated. A null data pointer requests only the size.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            path,
+            NAME,
+            FLAGS,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    status == ERROR_SUCCESS && bytes > size_of::<u16>() as u32
+}
+
 pub(super) fn read() -> Result<Option<Secret>, KeyStatus> {
     // A long-running shell or tray can launch the resident with an old environment.
-    if let Some(key) = read_value(HKEY_CURRENT_USER, w!("Environment"))? {
+    if let Some(key) = read_value(HKEY_CURRENT_USER, USER_PATH)? {
         return Ok(Some(key));
     }
-    read_value(
-        HKEY_LOCAL_MACHINE,
-        w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
-    )
+    read_value(HKEY_LOCAL_MACHINE, SYSTEM_PATH)
 }
 
 fn read_value(root: HKEY, path: PCWSTR) -> Result<Option<Secret>, KeyStatus> {
-    let name: Vec<u16> = API_KEY_ENV.encode_utf16().chain([0]).collect();
     let mut buffer = [0u16; MAX_SECRET_BYTES + 1];
     let mut bytes = size_of_val(&buffer) as u32;
     // SAFETY: path and name are NUL-terminated. The buffer is writable for bytes bytes.
@@ -36,8 +65,8 @@ fn read_value(root: HKEY, path: PCWSTR) -> Result<Option<Secret>, KeyStatus> {
         RegGetValueW(
             root,
             path,
-            name.as_ptr(),
-            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_ZEROONFAILURE,
+            NAME,
+            FLAGS,
             ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
             &mut bytes,

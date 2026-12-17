@@ -29,14 +29,6 @@
                                      AutomationProperties.AccessibilityView="Raw"/>
                     </StackPanel>
                 </DataTemplate>
-                <DataTemplate x:Key="BackendOption" x:DataType="local:DialogueBackendOption">
-                    <StackPanel Spacing="3" MaxWidth="300">
-                        <TextBlock Text="{x:Bind Label}"/>
-                        <TextBlock Text="{x:Bind Notice, Mode=OneWay}"
-                                   Visibility="{x:Bind NoticeVisibility, Mode=OneWay}"
-                                   Style="{StaticResource Muted}" TextWrapping="Wrap"/>
-                    </StackPanel>
-                </DataTemplate>
                 <DataTemplate x:Key="ActivityBasis" x:DataType="local:ActivityBasis">
                     <Grid Margin="0,2">
                         <Button Click="ActivityBasisClicked" Visibility="{x:Bind ActionVisibility}"
@@ -137,28 +129,12 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <StackPanel Spacing="8">
-                        <Grid ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <ComboBox x:Name="BackendSelector" Header="对话服务"
-                                      SelectionChanged="BackendChanged"
-                                      MinWidth="200"
-                                      ItemTemplate="{StaticResource BackendOption}"
-                                      AutomationProperties.Name="选择对话服务"/>
-                            <TextBlock Grid.Column="1" x:Name="DialogueBackendInfo"
-                                       Style="{StaticResource Muted}"
-                                       TextWrapping="Wrap" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
-                            <Button Grid.Column="2" x:Name="NewDialogueButton"
-                                    Click="NewDialogueClicked" VerticalAlignment="Bottom">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <SymbolIcon Symbol="Add"/>
-                                    <TextBlock Text="新对话"/>
-                                </StackPanel>
-                            </Button>
-                        </Grid>
+                        <Button x:Name="NewDialogueButton" Click="NewDialogueClicked">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <SymbolIcon Symbol="Add"/>
+                                <TextBlock Text="新对话"/>
+                            </StackPanel>
+                        </Button>
                         <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
                                    TextWrapping="Wrap" Visibility="Collapsed"/>
                         <Button x:Name="RecheckCodexButton" Content="重新检查 Codex"
@@ -184,12 +160,6 @@
                                 <TextBlock x:Name="DialoguePreviewText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             </ScrollViewer>
                         </Expander>
-                        <InfoBar x:Name="DialogueNotice" IsOpen="False" IsClosable="False" Severity="Informational">
-                            <InfoBar.ActionButton>
-                                <Button x:Name="DialogueKeySettingsButton" Content="去设置" Click="OpenKeySettingsClicked"
-                                        Visibility="Collapsed" />
-                            </InfoBar.ActionButton>
-                        </InfoBar>
                     </StackPanel>
 
                     <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" HorizontalScrollMode="Disabled">
@@ -216,29 +186,62 @@
                         </StackPanel>
                     </ScrollViewer>
 
-                    <Grid Grid.Row="2" ColumnSpacing="10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="DialogueInput"
-                                 AcceptsReturn="True"
-                                 TextWrapping="Wrap"
-                                 MaxHeight="120"
-                                 PlaceholderText="和 CyberSpine 说点什么…（回车发送，Shift+回车换行）"
-                                 PreviewKeyDown="DialogueInputPreviewKeyDown"
-                                 TextChanged="DialogueInputTextChanged"
-                                 AutomationProperties.Name="输入对话内容"/>
-                        <Button Grid.Column="1" x:Name="SendDialogueButton"
-                                Click="SendDialogueClicked"
-                                VerticalAlignment="Bottom"
-                                IsEnabled="False">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <SymbolIcon Symbol="Send"/>
-                                <TextBlock Text="发送"/>
-                            </StackPanel>
-                        </Button>
-                    </Grid>
+                    <StackPanel Grid.Row="2" Spacing="8">
+                        <InfoBar x:Name="DialogueNotice" IsOpen="False" IsClosable="False" Severity="Informational">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="DialogueKeySettingsButton" Content="去设置" Click="OpenKeySettingsClicked"
+                                        Visibility="Collapsed" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="DialogueInput"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     MaxHeight="120"
+                                     PlaceholderText="和 CyberSpine 说点什么…（回车发送，Shift+回车换行）"
+                                     PreviewKeyDown="DialogueInputPreviewKeyDown"
+                                     TextChanged="DialogueInputTextChanged"
+                                     AutomationProperties.Name="输入对话内容"/>
+                            <Button Grid.Column="1" x:Name="SendDialogueButton"
+                                    Click="SendDialogueClicked"
+                                    VerticalAlignment="Bottom"
+                                    IsEnabled="False">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <SymbolIcon Symbol="Send"/>
+                                    <TextBlock Text="发送"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <Grid x:Name="BackendChoices" ColumnSpacing="8" AutomationProperties.Name="对话服务">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <RadioButton x:Name="InstalledCodexChoice" Tag="installed_codex"
+                                         GroupName="DialogueBackend" Click="BackendClicked" MinWidth="0">
+                                <TextBlock Text="已安装 Codex" TextWrapping="Wrap"/>
+                            </RadioButton>
+                            <RadioButton Grid.Column="1" x:Name="BundledCodexChoice" Tag="bundled_codex"
+                                         GroupName="DialogueBackend" Click="BackendClicked" MinWidth="0">
+                                <TextBlock Text="集成 Codex" TextWrapping="Wrap"/>
+                            </RadioButton>
+                            <RadioButton Grid.Column="2" x:Name="DeepSeekChoice" Tag="deep_seek"
+                                         GroupName="DialogueBackend" Click="BackendClicked" MinWidth="0">
+                                <TextBlock Text="DeepSeek" TextWrapping="Wrap"/>
+                            </RadioButton>
+                        </Grid>
+                        <TextBlock x:Name="DialogueBackendInfo" Style="{StaticResource Muted}"
+                                   AutomationProperties.LiveSetting="Polite"/>
+                        <TextBlock x:Name="DialogueInitialSelection" Style="{StaticResource Muted}"
+                                   Visibility="Collapsed"/>
+                        <TextBlock Text="换服务会开启新对话，之前的聊天记录不会发给新服务。"
+                                   Style="{StaticResource Muted}"/>
+                    </StackPanel>
                 </Grid>
 
                 <ScrollViewer x:Name="Scroll" Grid.Row="1" HorizontalScrollMode="Disabled" Visibility="Collapsed">

@@ -54,7 +54,7 @@ const MAX_GROUNDED_SEGMENTS: usize = 8;
 const MAX_GROUNDED_JUDGEMENTS: usize = 5;
 const MAX_GROUNDED_RULES: usize = 5;
 const MAX_GROUNDED_RECEIPTS: usize = 3;
-const BACKEND_ENV: &str = "CYBERSPINE_CHAT_BACKEND";
+const SAVE_SELECTION_ERROR: &str = "没能保存对话选择。请确认 CyberSpine 的设置目录可写后重试。";
 
 const SYSTEM_PROMPT: &str = "\
 你是 CyberSpine，一个住在用户 Windows 电脑里的数字个体，这台电脑就是你的身体\
@@ -104,6 +104,10 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
 
     fn deepseek_state(&self) -> (Result<(), ChatError>, Option<DeepSeekKeyStatus>) {
         (self.configuration(DialogueBackendKind::DeepSeek), None)
+    }
+
+    fn environment_key_present(&self) -> bool {
+        false
     }
 
     fn codex_options(&self) -> CodexOptions {
@@ -292,6 +296,10 @@ impl TurnExecutor for RealTurnExecutor {
         (key.configuration(), Some(status))
     }
 
+    fn environment_key_present(&self) -> bool {
+        deepseek_chat::environment_key_present()
+    }
+
     fn codex_options(&self) -> CodexOptions {
         self.codex
             .lock()
@@ -412,6 +420,8 @@ impl SessionTracker {
 #[derive(Default)]
 struct DialogueInner {
     preference: DialogueBackendPreference,
+    initial_selection_pending: bool,
+    initial_selection_notice: Option<&'static str>,
     request_pending: bool,
     route: Option<(DialogueBackendKind, Option<codex::Source>)>,
     codex_status: CodexThreadStatus,
@@ -434,6 +444,23 @@ impl DialogueInner {
             generation: 1,
             next_id: 1,
             ..Self::default()
+        }
+    }
+
+    fn clear_conversation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.request_pending = false;
+        self.route = None;
+        self.status_notice = None;
+        self.codex_status = CodexThreadStatus::Unknown;
+        self.codex_session_source = None;
+        self.codex_quota = None;
+        self.messages.clear();
+        self.details.clear();
+        self.history.clear();
+        self.auto_history.clear();
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.cancel();
         }
     }
 
@@ -489,6 +516,7 @@ impl DialogueInner {
             kind: Some(kind.into()),
             text,
             backend: Some(DialogueBackendKind::Codex),
+            codex_source: None,
             context_used: false,
         });
     }
@@ -603,14 +631,7 @@ impl Service {
         data_root: Option<&std::path::Path>,
     ) -> Self {
         let preference_path = data_root.map(|root| root.join("dialogue-provider.json"));
-        let preference = match std::env::var(BACKEND_ENV).as_deref() {
-            Ok("deepseek") => DialogueBackendPreference::DeepSeek,
-            _ => DialogueBackendPreference::Auto,
-        };
-        let preference = preference_path
-            .as_deref()
-            .and_then(load_preference)
-            .unwrap_or(preference);
+        let saved = preference_path.as_deref().and_then(load_preference);
         let mut service = Self::with_executor(
             host,
             overview,
@@ -618,11 +639,14 @@ impl Service {
             Arc::new(observe),
             Arc::new(clock),
             Arc::new(observe_codex),
-            preference,
+            saved.unwrap_or_default(),
             Arc::new(RealTurnExecutor::default()),
             resident_start,
         );
         service.preference_path = preference_path;
+        if let Ok(mut inner) = service.inner.lock() {
+            inner.initial_selection_pending = saved.is_none();
+        }
         service
     }
 
@@ -812,15 +836,52 @@ impl Service {
         )
     }
 
+    fn initialize_selection(&self, inner: &mut DialogueInner) {
+        if !inner.initial_selection_pending {
+            return;
+        }
+        let choice = if self.executor.environment_key_present() {
+            Some((
+                DialogueBackendPreference::DeepSeek,
+                "本机环境中已配置 DeepSeek 密钥，首次选用 DeepSeek。",
+            ))
+        } else if self.probe_pending.load(Ordering::Acquire) {
+            return;
+        } else {
+            first_choice_without_environment_key(
+                &self.executor.codex_options(),
+                self.executor.deepseek_state().0.is_ok(),
+            )
+        };
+        let Some((preference, reason)) = choice else {
+            return;
+        };
+        if let Some(path) = &self.preference_path
+            && save_preference(path, preference).is_err()
+        {
+            inner.status_notice = Some(SAVE_SELECTION_ERROR.into());
+            return;
+        }
+        inner.preference = preference;
+        inner.initial_selection_pending = false;
+        inner.initial_selection_notice = Some(reason);
+        inner.status_notice = None;
+    }
+
     fn build_state(&self, inner: &DialogueInner) -> DialogueState {
         let (deepseek, deepseek_key_status) = self.executor.deepseek_state();
         let options = self.executor.codex_options();
         let codex = options.for_preference(inner.preference);
         let backend = Self::choose_backend(inner.preference, &codex, deepseek);
-        let current_backend = inner
-            .route
-            .map(|(backend, _)| backend)
-            .or_else(|| backend.ok());
+        let checking = self.probe_pending.load(Ordering::Acquire);
+        let current_backend = if inner.initial_selection_pending {
+            None
+        } else {
+            inner
+                .route
+                .map(|(backend, _)| backend)
+                .or_else(|| backend.ok())
+        };
         let current_source = match inner.route {
             Some((_, Some(codex::Source::Installed))) => CodexSource::Installed,
             Some((_, Some(codex::Source::Bundled))) => CodexSource::Bundled,
@@ -837,7 +898,11 @@ impl Service {
                 (CodexSource::Installed, Some(codex::Source::Installed))
                     | (CodexSource::Bundled, Some(codex::Source::Bundled))
             );
-        let status_notice = if inner.preference != DialogueBackendPreference::DeepSeek
+        let status_notice = if inner.initial_selection_pending {
+            inner.status_notice.clone().or_else(|| {
+                (!checking).then(|| "目前三种对话服务都用不了。点击下方任一服务可查看原因。".into())
+            })
+        } else if inner.preference != DialogueBackendPreference::DeepSeek
             && codex.source == CodexSource::Checking
         {
             Some("正在检查这台电脑上的 Codex。".into())
@@ -869,7 +934,8 @@ impl Service {
             codex_source: current_source,
             codex_version: current_version,
             codex_bundled_needs_login: options.bundled.bundled_needs_login,
-            codex_checking: self.probe_pending.load(Ordering::Acquire),
+            codex_checking: checking,
+            initial_selection_notice: inner.initial_selection_notice.map(str::to_owned),
             codex_installed_notice: options.installed.notice,
             codex_bundled_notice: options.bundled.notice,
             busy: inner.busy(),
@@ -929,13 +995,17 @@ impl Drop for Service {
 
 impl DialogueHandler for Service {
     fn state(&self) -> Option<DialogueState> {
-        let inner = self.inner.lock().ok()?;
+        let mut inner = self.inner.lock().ok()?;
+        self.initialize_selection(&mut inner);
         Some(self.build_state(&inner))
     }
 
     fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails> {
         let (preference, history_messages, stored) = {
             let inner = self.inner.lock().ok()?;
+            if message_id.is_none() && inner.initial_selection_pending {
+                return Some(empty_details(None, DialogueDelivery::NotConfigured));
+            }
             (
                 inner.preference,
                 inner.history(inner.preference).len(),
@@ -998,6 +1068,9 @@ impl DialogueHandler for Service {
             let Ok(inner) = self.inner.lock() else {
                 return DialogueSendReply::Unavailable;
             };
+            if inner.initial_selection_pending {
+                return DialogueSendReply::NotConfigured;
+            }
             (inner.preference, inner.busy(), inner.generation)
         };
         if busy {
@@ -1111,6 +1184,7 @@ impl DialogueHandler for Service {
                 kind: None,
                 text: trimmed.to_owned(),
                 backend: None,
+                codex_source: None,
                 context_used: activity.context_used,
             });
             inner.details.insert(
@@ -1168,20 +1242,7 @@ impl DialogueHandler for Service {
     fn reset(&self) -> Option<DialogueState> {
         let (state, generation) = {
             let mut inner = self.inner.lock().ok()?;
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.request_pending = false;
-            inner.route = None;
-            inner.status_notice = None;
-            inner.codex_status = CodexThreadStatus::Unknown;
-            inner.codex_session_source = None;
-            inner.codex_quota = None;
-            inner.messages.clear();
-            inner.details.clear();
-            inner.history.clear();
-            inner.auto_history.clear();
-            if let Some(cancel) = inner.active_cancel.take() {
-                cancel.cancel();
-            }
+            inner.clear_conversation();
             (self.build_state(&inner), inner.generation)
         };
         if let Ok(tx_guard) = self.worker_tx.lock()
@@ -1201,25 +1262,18 @@ impl DialogueHandler for Service {
                     && save_preference(path, backend).is_err()
                 {
                     let mut state = self.build_state(&inner);
-                    state.status_notice =
-                        Some("没能保存对话选择。请确认 CyberSpine 的设置目录可写后重试。".into());
+                    state.status_notice = Some(SAVE_SELECTION_ERROR.into());
                     return Some(state);
                 }
                 inner.preference = backend;
-                inner.generation = inner.generation.wrapping_add(1);
-                inner.request_pending = false;
-                inner.route = None;
-                inner.status_notice = None;
-                inner.codex_status = CodexThreadStatus::Unknown;
-                inner.codex_session_source = None;
-                inner.codex_quota = None;
-                if let Some(cancel) = inner.active_cancel.take() {
-                    cancel.cancel();
-                }
+                inner.initial_selection_pending = false;
+                inner.initial_selection_notice = None;
+                inner.clear_conversation();
             }
             (self.build_state(&inner), inner.generation, changed)
         };
         if !changed
+            && backend != DialogueBackendPreference::DeepSeek
             && let Some(tx) = &self.probe_tx
             && !self.probe_pending.swap(true, Ordering::AcqRel)
         {
@@ -1238,6 +1292,29 @@ impl DialogueHandler for Service {
     }
 }
 
+fn first_choice_without_environment_key(
+    codex: &CodexOptions,
+    deepseek_ready: bool,
+) -> Option<(DialogueBackendPreference, &'static str)> {
+    use DialogueBackendPreference::{BundledCodex, DeepSeek, InstalledCodex};
+    if codex.installed.configuration.is_ok() {
+        return Some((
+            InstalledCodex,
+            "没有配置 DeepSeek 环境变量，已安装 Codex 可以用。",
+        ));
+    }
+    if codex.bundled.configuration.is_ok() {
+        return Some((
+            BundledCodex,
+            "没有配置 DeepSeek 环境变量，已安装 Codex 暂不可用，集成 Codex 可以用。",
+        ));
+    }
+    deepseek_ready.then_some((
+        DeepSeek,
+        "两种 Codex 都暂不可用，Windows 凭据管理器里的 DeepSeek 密钥可以用。",
+    ))
+}
+
 fn load_preference(path: &std::path::Path) -> Option<DialogueBackendPreference> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -1246,7 +1323,10 @@ fn load_preference(path: &std::path::Path) -> Option<DialogueBackendPreference> 
         .take(128)
         .read_to_end(&mut bytes)
         .ok()?;
-    serde_json::from_slice(&bytes).ok()
+    match serde_json::from_slice(&bytes).ok()? {
+        DialogueBackendPreference::Auto | DialogueBackendPreference::Codex => None,
+        explicit => Some(explicit),
+    }
 }
 
 fn save_preference(
@@ -1499,6 +1579,7 @@ fn run_worker_turn(
             kind: None,
             text: notice.to_owned(),
             backend: None,
+            codex_source: None,
             context_used: false,
         });
         return;
@@ -1524,6 +1605,7 @@ fn run_worker_turn(
             kind: None,
             text,
             backend: Some(job.backend),
+            codex_source: None,
             context_used: false,
         });
     }
@@ -1543,6 +1625,10 @@ fn run_worker_turn(
                 kind: None,
                 text: display_text,
                 backend: Some(job.backend),
+                codex_source: job.codex_source.map(|source| match source {
+                    codex::Source::Installed => CodexSource::Installed,
+                    codex::Source::Bundled => CodexSource::Bundled,
+                }),
                 context_used: activity.context_used,
             });
             if job.backend == DialogueBackendKind::DeepSeek {
@@ -1578,6 +1664,7 @@ fn run_worker_turn(
                     kind: None,
                     text: notice.to_owned(),
                     backend: Some(job.backend),
+                    codex_source: None,
                     context_used: false,
                 });
             }
@@ -2263,6 +2350,7 @@ mod tests {
     struct CapturingExecutor {
         deepseek_ready: bool,
         codex_ready: bool,
+        environment_key_present: bool,
         calls: Mutex<Vec<(DialogueBackendKind, usize, String)>>,
         gate: Mutex<Option<mpsc::Sender<()>>>,
         release: Mutex<Option<mpsc::Receiver<()>>>,
@@ -2276,6 +2364,10 @@ mod tests {
             }
             .then_some(())
             .ok_or(ChatError::NotConfigured)
+        }
+
+        fn environment_key_present(&self) -> bool {
+            self.environment_key_present
         }
 
         fn execute(
@@ -3252,7 +3344,6 @@ for line in sys.stdin:
                 .args(["--exact", test])
                 .env(codex::HARNESS_DIR_ENV, dir)
                 .env_remove(codex::MODEL_ENV)
-                .env_remove(BACKEND_ENV)
                 .env("CODEX_HOME", dir.join("home"))
                 .env(
                     "PATH",
@@ -3486,6 +3577,7 @@ for line in sys.stdin:
         let exec = Arc::new(CapturingExecutor {
             deepseek_ready: true,
             codex_ready: true,
+            environment_key_present: false,
             calls: Mutex::new(Vec::new()),
             gate: Mutex::new(None),
             release: Mutex::new(None),
@@ -3608,12 +3700,12 @@ for line in sys.stdin:
         let detail = service.details(Some(3)).unwrap();
         assert!(detail.activity.is_none());
         assert_eq!(calls[1].2, "再问一次");
-        assert_eq!(
-            service.details(Some(1)).unwrap().backend,
-            Some(DialogueBackendKind::DeepSeek)
-        );
-        service.reset().unwrap();
         assert!(service.details(Some(1)).is_none());
+        let deepseek = service
+            .set_backend(DialogueBackendPreference::DeepSeek)
+            .unwrap();
+        assert!(deepseek.messages.is_empty());
+        assert_eq!(service.details(None).unwrap().history_messages, 0);
     }
 
     struct ManualProviders;
@@ -3718,6 +3810,7 @@ for line in sys.stdin:
             ),
         ] {
             let state = service.set_backend(preference).unwrap();
+            assert!(state.messages.is_empty());
             assert_eq!(state.active_backend, Some(backend));
             if backend == DialogueBackendKind::Codex {
                 assert_eq!(state.codex_source, source);
@@ -3740,6 +3833,10 @@ for line in sys.stdin:
             assert_eq!(state.preference, preference);
             let reply = state.messages.last().unwrap();
             assert_eq!(reply.backend, Some(backend));
+            assert_eq!(
+                reply.codex_source,
+                (backend == DialogueBackendKind::Codex).then_some(source)
+            );
             assert_eq!(reply.text, answer);
             if backend == DialogueBackendKind::Codex {
                 assert!(
@@ -3785,7 +3882,6 @@ for line in sys.stdin:
             DialogueBackendPreference::BundledCodex,
             DialogueBackendPreference::InstalledCodex,
             DialogueBackendPreference::DeepSeek,
-            DialogueBackendPreference::Auto,
         ] {
             let service = open();
             assert_eq!(
@@ -3795,6 +3891,162 @@ for line in sys.stdin:
             assert_eq!(service.reset().unwrap().preference, preference);
             drop(service);
             assert_eq!(open().state().unwrap().preference, preference);
+        }
+    }
+
+    #[test]
+    fn provider_selection_migrates_legacy_settings() {
+        use super::super::tests::Scratch;
+        let scratch = Scratch::new();
+        let path = scratch.0.join("dialogue-provider.json");
+        assert_eq!(load_preference(&path), None);
+        for (json, expected) in [
+            (r#""auto""#, None),
+            (r#""codex""#, None),
+            ("not json", None),
+            (r#""deepseek""#, Some(DialogueBackendPreference::DeepSeek)),
+            (r#""deep_seek""#, Some(DialogueBackendPreference::DeepSeek)),
+            (
+                r#""installed_codex""#,
+                Some(DialogueBackendPreference::InstalledCodex),
+            ),
+            (
+                r#""bundled_codex""#,
+                Some(DialogueBackendPreference::BundledCodex),
+            ),
+        ] {
+            std::fs::write(&path, json).unwrap();
+            assert_eq!(load_preference(&path), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn first_open_with_environment_key_pins_deepseek_even_when_unavailable() {
+        use super::super::tests::Scratch;
+        let scratch = Scratch::new();
+        let now = test_clock();
+        let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
+        host.start(now);
+        let exec = Arc::new(CapturingExecutor {
+            deepseek_ready: false,
+            codex_ready: true,
+            environment_key_present: true,
+            calls: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
+            release: Mutex::new(None),
+        });
+        let mut service = Service::with_executor(
+            Arc::new(Mutex::new(host)),
+            Arc::new(StaticToday(Mutex::new(None))),
+            None,
+            Arc::new(move || Some((now, Session::Unlocked))),
+            Arc::new(move || Some(now)),
+            Arc::new(move || Some((now, Session::Unlocked, 0))),
+            DialogueBackendPreference::Auto,
+            exec.clone(),
+            Instant::now(),
+        );
+        let path = scratch.0.join("dialogue-provider.json");
+        save_preference(&path, DialogueBackendPreference::Auto).unwrap();
+        service.preference_path = Some(path.clone());
+        service.inner.lock().unwrap().initial_selection_pending = true;
+
+        assert_eq!(
+            service.send("你好".into()),
+            DialogueSendReply::NotConfigured
+        );
+        let state = service.state().unwrap();
+        assert_eq!(state.preference, DialogueBackendPreference::DeepSeek);
+        assert_eq!(state.active_backend, None);
+        assert!(state.codex_ready);
+        assert!(state.initial_selection_notice.unwrap().contains("环境"));
+        assert_eq!(
+            load_preference(&path),
+            Some(DialogueBackendPreference::DeepSeek)
+        );
+        assert_eq!(
+            service.send("你好".into()),
+            DialogueSendReply::NotConfigured
+        );
+        assert!(exec.calls.lock().unwrap().is_empty());
+
+        let state = service
+            .set_backend(DialogueBackendPreference::InstalledCodex)
+            .unwrap();
+        assert_eq!(state.active_backend, Some(DialogueBackendKind::Codex));
+        assert!(state.initial_selection_notice.is_none());
+        assert_eq!(
+            service.state().unwrap().preference,
+            DialogueBackendPreference::InstalledCodex
+        );
+    }
+
+    #[test]
+    fn first_open_without_environment_key_chooses_a_ready_service() {
+        let ready = || CodexState {
+            configuration: Ok(()),
+            ..CodexState::default()
+        };
+        let mut codex = CodexOptions::default();
+        assert_eq!(first_choice_without_environment_key(&codex, false), None);
+        assert_eq!(
+            first_choice_without_environment_key(&codex, true)
+                .unwrap()
+                .0,
+            DialogueBackendPreference::DeepSeek
+        );
+        codex.bundled = ready();
+        assert_eq!(
+            first_choice_without_environment_key(&codex, true)
+                .unwrap()
+                .0,
+            DialogueBackendPreference::BundledCodex
+        );
+        codex.installed = ready();
+        assert_eq!(
+            first_choice_without_environment_key(&codex, true)
+                .unwrap()
+                .0,
+            DialogueBackendPreference::InstalledCodex
+        );
+    }
+
+    #[test]
+    fn unavailable_provider_notices_distinguish_install_login_key_and_startup() {
+        for (source, error, wording) in [
+            (
+                codex::Source::Installed,
+                ChatError::NotConfigured,
+                "没找到已安装",
+            ),
+            (
+                codex::Source::Installed,
+                ChatError::InvalidCredential,
+                "没有可用的登录",
+            ),
+            (codex::Source::Installed, ChatError::Unavailable, "启动不了"),
+            (
+                codex::Source::Bundled,
+                ChatError::CodexExecutableMissing,
+                "缺少集成 Codex 文件",
+            ),
+            (
+                codex::Source::Bundled,
+                ChatError::InvalidCredential,
+                "还没登录",
+            ),
+            (codex::Source::Bundled, ChatError::Unavailable, "启动不了"),
+        ] {
+            assert!(codex_option_notice(source, error).contains(wording));
+        }
+        for (error, wording) in [
+            (ChatError::NotConfigured, "还没填 DeepSeek 密钥"),
+            (ChatError::InvalidCredential, "密钥格式有误"),
+            (ChatError::Unavailable, "无法读取 DeepSeek 密钥"),
+        ] {
+            assert!(
+                unconfigured_notice(DialogueBackendPreference::DeepSeek, error).contains(wording)
+            );
         }
     }
 
@@ -3823,6 +4075,7 @@ for line in sys.stdin:
         let exec = Arc::new(CapturingExecutor {
             deepseek_ready: true,
             codex_ready: false,
+            environment_key_present: false,
             calls: Mutex::new(Vec::new()),
             gate: Mutex::new(None),
             release: Mutex::new(None),
@@ -3948,6 +4201,7 @@ for line in sys.stdin:
         let exec = Arc::new(CapturingExecutor {
             deepseek_ready: true,
             codex_ready: false,
+            environment_key_present: false,
             calls: Mutex::new(Vec::new()),
             gate: Mutex::new(Some(entered_tx)),
             release: Mutex::new(Some(release_rx)),
@@ -4053,6 +4307,7 @@ for line in sys.stdin:
             let exec = Arc::new(CapturingExecutor {
                 deepseek_ready: false,
                 codex_ready: true,
+                environment_key_present: false,
                 calls: Mutex::new(Vec::new()),
                 gate: Mutex::new(None),
                 release: Mutex::new(None),

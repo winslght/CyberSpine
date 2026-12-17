@@ -48,6 +48,14 @@ pub fn key_status() -> KeyStatus {
     }
 }
 
+/// Presence is independent of the credential store's precedence and key validity.
+pub fn environment_key_present() -> bool {
+    #[cfg(windows)]
+    return windows_environment::present();
+    #[cfg(not(windows))]
+    env::var_os(API_KEY_ENV).is_some_and(|value| !value.is_empty())
+}
+
 pub fn save_key(bytes: &[u8]) -> Result<(), StoreError> {
     save(&mut CredentialManager, bytes)
 }
