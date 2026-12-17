@@ -121,12 +121,12 @@
                         <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Text="对话"
                                    AutomationProperties.HeadingLevel="Level1" TextWrapping="Wrap"/>
                         <Button Grid.Column="1" x:Name="RefreshButton" Click="RefreshClicked"
-                                IsEnabled="False" VerticalAlignment="Center">
-                            <StackPanel Orientation="Horizontal" Spacing="7"><SymbolIcon Symbol="Refresh"/><TextBlock x:Name="RefreshLabel" Text="刷新"/></StackPanel>
+                                IsEnabled="False" VerticalAlignment="Center" AutomationProperties.Name="重试连接">
+                            <StackPanel Orientation="Horizontal" Spacing="7"><SymbolIcon Symbol="Refresh"/><TextBlock x:Name="RefreshLabel" Text="重试连接"/></StackPanel>
                         </Button>
                     </Grid>
                     <InfoBar x:Name="StartupProgress" IsOpen="True" IsClosable="False"
-                             Title="正在连接后台" Message="窗口打开后即可输入，连接期间可以先写好消息。"/>
+                             Title="正在连接后台" Message="正在准备连接。可以先在「对话」里编辑消息。"/>
                     <InfoBar x:Name="Connection" IsOpen="True" IsClosable="False" Visibility="Collapsed"/>
                     <InfoBar x:Name="WorkspacePrompt" IsClosable="False" Severity="Informational">
                         <InfoBar.Content>

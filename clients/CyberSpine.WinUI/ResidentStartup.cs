@@ -18,6 +18,16 @@ internal enum ResidentStartupStatus
 
 internal static class ResidentStartup
 {
+    internal static (string Title, string Message, bool Slow) DescribeWait(TimeSpan elapsed, bool retryRequested)
+    {
+        var seconds = (long)elapsed.TotalSeconds;
+        var slow = seconds >= 15;
+        var title = slow ? "后台还没有回应" : "正在连接后台";
+        var status = $"已等 {seconds} 秒，仍在等后台回应连接请求。";
+        var action = retryRequested ? " 正在准备重试。" : slow ? " 可以点「重试连接」。" : "";
+        return (title, status + action + " 可以先在「对话」里编辑消息。", slow);
+    }
+
     internal static Task<string?> EnsureAvailableAsync(Func<bool, ResidentStartupStatus> probe, CancellationToken closing) =>
         EnsureAvailableAsync(probe, closing, AppContext.BaseDirectory, token => Task.Delay(250, token));
 

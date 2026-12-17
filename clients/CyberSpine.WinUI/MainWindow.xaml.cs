@@ -101,15 +101,15 @@ public sealed partial class MainWindow : Window
         UpdateConnectionVisibility();
         RefreshLabel.Text = "重试连接";
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RefreshButton, RefreshLabel.Text);
-        RenderStartupProgress();
-
         string? error;
         long observed;
         while (true)
         {
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(closing);
             startupAttempt = attempt;
+            startupWait.Restart();
             RefreshButton.IsEnabled = true;
+            RenderStartupProgress();
             (error, observed) = await Task.Run(async () =>
             {
                 var failure = await ResidentStartup.EnsureAvailableAsync(ResidentClient.StartupStatus, attempt.Token)
@@ -123,6 +123,7 @@ public sealed partial class MainWindow : Window
                 break;
         }
 
+        startupWait.Stop();
         snapshotError = null;
         connection.FinishStartup(error);
         Settings.SetStartupError(error);
@@ -148,6 +149,7 @@ public sealed partial class MainWindow : Window
             {
                 RefreshButton.IsEnabled = false;
                 attempt.Cancel();
+                RenderStartupProgress();
             }
             return;
         }
@@ -1001,7 +1003,6 @@ public sealed partial class MainWindow : Window
         LogPage.Visibility = Show(showLogs);
         AboutPage.Visibility = Show(showAbout);
         DailySummary.Visibility = Show(showSummary);
-        RefreshButton.Visibility = Show(!showSettings && !showSummary && !showLogs && !showAbout && !showPlugins);
         UpdateConnectionVisibility();
         DailySummary.SetActive(showSummary);
         if (showLogs || showAbout)

@@ -7,6 +7,7 @@ internal static class ResidentConnectionTests
         StartupErrorSurvivesFailedPollsAndClearsOnRecovery();
         ReadsFromBeforeDisconnectCannotRestoreOldCards();
         await StartupProbeDistinguishesReadyOccupiedAndAbsent();
+        await SlowStartupCanRecoverOrBeRetried();
     }
 
     private static void StartupErrorSurvivesFailedPollsAndClearsOnRecovery()
@@ -93,6 +94,53 @@ internal static class ResidentConnectionTests
         finally
         {
             directory.Delete();
+        }
+    }
+
+    private static async Task SlowStartupCanRecoverOrBeRetried()
+    {
+        var early = ResidentStartup.DescribeWait(TimeSpan.FromMilliseconds(14_999), retryRequested: false);
+        var slow = ResidentStartup.DescribeWait(TimeSpan.FromSeconds(15), retryRequested: false);
+        var retrying = ResidentStartup.DescribeWait(TimeSpan.FromSeconds(28), retryRequested: true);
+        var restarted = ResidentStartup.DescribeWait(TimeSpan.Zero, retryRequested: false);
+        Check(!early.Slow && early.Message.Contains("已等 14 秒") &&
+            slow.Slow && slow.Title == "后台还没有回应" && slow.Message.Contains("已等 15 秒") &&
+            slow.Message.Contains("回应连接请求") && slow.Message.Contains("重试连接") &&
+            slow.Message.Contains("编辑消息") && retrying.Message.Contains("正在准备重试") &&
+            retrying.Message.Contains("已等 28 秒") && !retrying.Message.Contains("重试连接") &&
+            !restarted.Slow && restarted.Message.Contains("已等 0 秒"),
+            "Startup gives actionable guidance at 15 seconds and shows elapsed time for the current attempt.");
+
+        var connection = new ResidentConnection();
+        foreach (var retry in new[] { false, true })
+        {
+            using var attempt = new CancellationTokenSource();
+            var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ready = false;
+            var wait = ResidentStartup.EnsureAvailableAsync(checkOwner => checkOwner ? ResidentStartupStatus.Occupied
+                : ready ? ResidentStartupStatus.Ready : ResidentStartupStatus.Absent,
+                attempt.Token, AppContext.BaseDirectory, token => releaseProbe.Task.WaitAsync(token));
+            Check(!wait.IsCompleted && !connection.Connected,
+                "A backend that has not answered stays pending and disconnected.");
+
+            if (retry)
+            {
+                attempt.Cancel();
+                Check(await wait is null && attempt.IsCancellationRequested && !connection.Connected,
+                    "Cancelling a probe to retry allows a fresh attempt without establishing a connection.");
+                wait = ResidentStartup.EnsureAvailableAsync(_ => ResidentStartupStatus.Ready, CancellationToken.None);
+            }
+            else
+            {
+                ready = true;
+                releaseProbe.SetResult();
+            }
+
+            var error = await wait;
+            connection.Observe(connection.BeginRead(), error is null);
+            Check(connection.Connected, retry ? "A fresh probe can connect after retry."
+                : "A late ready reply connects without requiring a click.");
+            connection.Observe(connection.BeginRead(), false);
         }
     }
 

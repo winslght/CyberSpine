@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -10,6 +11,7 @@ public sealed partial class MainWindow
     private readonly StartupTiming startup;
     private string? startupDialogueError;
     private bool startupConnectionStarted;
+    private readonly Stopwatch startupWait = new();
 
     private void OnFirstFrame(object? sender, RenderedEventArgs args)
     {
@@ -33,7 +35,6 @@ public sealed partial class MainWindow
             if (!startupConnectionStarted)
             {
                 startupConnectionStarted = true;
-                startupClock.Start();
                 _ = ConnectAsync();
             }
         });
@@ -79,24 +80,30 @@ public sealed partial class MainWindow
         var checkingDialogue = connection.Connected && !finished;
         var showError = connection.Connected && startupDialogueError is not null;
         StartupProgress.IsOpen = startingResident || checkingDialogue || showError;
-        if (!startingResident && !finished && connection.Connected && !startupClock.IsRunning)
+        if ((startingResident || checkingDialogue) && !startupClock.IsRunning)
             startupClock.Start();
         else if (!startingResident && !checkingDialogue)
             startupClock.Stop();
         if (!StartupProgress.IsOpen)
             return;
 
-        StartupProgress.Title = (startingResident, finished, showError) switch
+        if (startingResident)
         {
-            (true, _, _) => "正在连接后台",
-            (_, true, _) => "对话服务检测完成",
-            (_, _, true) => "暂时无法读取对话检测状态",
+            var wait = ResidentStartup.DescribeWait(startupWait.Elapsed, startupAttempt?.IsCancellationRequested == true);
+            StartupProgress.Title = wait.Title;
+            StartupProgress.Severity = wait.Slow ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
+            StartupProgress.Message = wait.Message;
+            return;
+        }
+
+        StartupProgress.Title = (finished, showError) switch
+        {
+            (true, _) => "对话服务检测完成",
+            (_, true) => "暂时无法读取对话检测状态",
             _ => "正在检测对话服务",
         };
         StartupProgress.Severity = showError ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
         var waiting = $"仍在等待，启动已用 {Math.Floor(startup.Elapsed.TotalSeconds):0} 秒。";
-        if (startingResident)
-            waiting += " 可在托盘菜单查看后台状态。";
         StartupProgress.Message = showError ? startupDialogueError! : waiting +
             (DialoguePage.Visibility == Visibility.Visible && startup.Has(StartupStage.InputReady)
                 ? " 可以先输入消息。" : "");
@@ -104,7 +111,11 @@ public sealed partial class MainWindow
 
     private void UpdateConnectionVisibility()
     {
-        Connection.Visibility = Show(!startingResident &&
-            (RefreshButton.Visibility == Visibility.Visible || connection.StartupError is not null));
+        var showRefresh = Navigation.SelectedItem is NavigationViewItem
+        {
+            Tag: not ("settings" or "daily-summary" or "logs" or "about" or "plugins"),
+        };
+        RefreshButton.Visibility = Show(startingResident || showRefresh);
+        Connection.Visibility = Show(!startingResident && (showRefresh || connection.StartupError is not null));
     }
 }
