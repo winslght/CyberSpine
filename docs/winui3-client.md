@@ -24,40 +24,60 @@ WinUI 3 客户端从 Rust 后台读取活动、判断和工作区建议。双击
 
 ## 打包与双击启动
 
-在干净的 Git 工作区里打开 Windows x64 上的 PowerShell 7，使用 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、MSVC C++ 构建工具、Windows SDK 10.0.26100 和 .NET 10 SDK x64，并确保 `python` 指向 Python 3，用于集成 Codex 握手。首次打包从仓库根目录执行以下命令。
+1. **准备 Windows x64 PC。** 打开 PowerShell 7，准备 Git、Rust MSVC 工具链（`x86_64-pc-windows-msvc`，最低 Rust 版本见 [Cargo.toml](../Cargo.toml)）、MSVC C++ 构建工具、Windows SDK 10.0.26100 和 x64 .NET SDK（精确版本见 [global.json](../global.json)）。确保 `python` 指向 Python 3，`tar` 命令可用，网络可获取构建依赖和脚本固定的集成 Codex 发行文件。
+2. **从 bundle 检出候选。** 将 bundle 复制到 PC，在新建的空目录打开 PowerShell 7。以下命令适用于包含完整历史的 bundle。将路径和分支引用换成交接记录里的值，`git bundle list-heads` 可列出引用。每条命令成功后再执行下一条。
 
-```powershell
-./tools/Package-CyberSpine.ps1
-```
+   ```powershell
+   $bundle = 'C:\交接\候选.bundle'
+   $candidateRef = 'refs/heads/候选分支'
+   git init
+   git bundle verify $bundle
+   git bundle list-heads $bundle
+   git fetch $bundle $candidateRef
+   git switch --detach FETCH_HEAD
+   git rev-parse HEAD
+   git ls-tree -r --name-only HEAD -- .github/workflows/ci.yml .github/workflows/windows-package.yml
+   git status --porcelain
+   ```
 
-后续打包可从上一包的 `VERSION.txt` 读取 `commit=` 后面的完整 SHA，传给本次打包。
+   确认 `HEAD` 与交接记录的完整 SHA 一致，且最后两条命令均无输出。候选可直接用于本机打包。
+3. **在仓库根目录本地编译和打包。** 运行 [Package-CyberSpine.ps1](../tools/Package-CyberSpine.ps1)，它会构建 WinUI、Rust 后台、桥接、托盘和根目录启动器。首次打包直接执行以下命令。
 
-```powershell
-$previous = (Select-String -LiteralPath 'C:\Builds\上一包解压目录\VERSION.txt' -Pattern '^commit=([0-9a-f]{40})$').Matches[0].Groups[1].Value
-./tools/Package-CyberSpine.ps1 -PreviousPackageCommit $previous
-```
+   ```powershell
+   ./tools/Package-CyberSpine.ps1
+   ```
 
-根目录的 `这个包的说明.txt` 含改动、建议验证、尚未验证和已知问题四行。改动取上一包至当前构建的 Git 提交标题。首次打包或历史无法比较时，改动行会写明原因。其余三行来自 [说明源文件](../tools/windows-package-notes.json)。
+   有上一包时，可将其中 `VERSION.txt` 的 `commit=` 后 40 位完整 SHA 传给本次打包。
 
-成品位于仓库同级的 `Builds/CyberSpinePackages`。文件名是北京时间的 `CyberSpine-yyyyMMdd-HHmm.zip`。同一分钟成功重建会替换该分钟的包，发布后按文件名保留最新三个成品包。
+   ```powershell
+   $previous = (Select-String -LiteralPath 'C:\Builds\上一包解压目录\VERSION.txt' -Pattern '^commit=([0-9a-f]{40})$').Matches[0].Groups[1].Value
+   ./tools/Package-CyberSpine.ps1 -PreviousPackageCommit $previous
+   ```
 
-将整个 ZIP 解压到本机磁盘的新目录，双击根目录的 `CyberSpine.exe`。根目录还包含记录完整提交号、北京时间和产品版本的 `VERSION.txt`，以及完整的 `runtime` 目录。入口打开 `runtime/CyberSpine.exe`，WinUI 保持与 Rust 后台、托盘、桥接、DLL 和 XAML 资源同目录，并在冷启动前照常核对后台和托盘的构建指纹。
+4. **核对成品和保留数量。** 脚本在发布成品前检查 ZIP 结构、四行说明和包内 SHA-256 清单，并在临时目录核验集成 Codex 握手。成品在仓库同级的 `Builds/CyberSpinePackages`，构建缓存放在 `Builds/Cache`。ZIP 名称为 `CyberSpine-yyyyMMdd-HHmm.zip`，用北京时间精确到分钟。同一分钟成功重建会替换同名包。写入成品后，脚本将本次成品与旧包一同按文件名倒序排列，只保留前三个符合该命名格式的 ZIP。可用脚本输出的实际路径再次核验 ZIP。
 
-本地脚本在发布 ZIP 前校验结构、四行说明和包内 SHA-256 清单，并在临时目录核验集成 Codex 握手。拿到 ZIP 后可从仓库根目录再次核验。
+   ```powershell
+   ./tools/Package-CyberSpine.ps1 -VerifyZip 'C:\Builds\CyberSpinePackages\CyberSpine-yyyyMMdd-HHmm.zip'
+   ```
 
-```powershell
-./tools/Package-CyberSpine.ps1 -VerifyZip 'C:\Builds\CyberSpinePackages\CyberSpine-yyyyMMdd-HHmm.zip'
-```
+5. **解压并读四行说明。** 将整个 ZIP 解压到本机磁盘的新目录。单个 ZIP 无额外包裹目录或内嵌 ZIP，解压根目录只有 `CyberSpine.exe`、`VERSION.txt`、`这个包的说明.txt` 和 `runtime/`。确认 `VERSION.txt` 的 `commit=` 与交接 SHA 一致、`built_bjt=` 为北京时间（`+08:00`）、`version=0.0.1.0` 对应当前产品版本。`这个包的说明.txt` 按顺序包含四个非空行。
+
+   - `改动：` 上一包的提交是当前提交的祖先时，列出区间内的短 SHA 和提交标题。同一提交、未提供上一包提交或历史无法比较时，写明相应原因。
+   - `建议验证：` 建议本次在 PC 上检查的内容。
+   - `尚未验证：` 交付时仍待验证的内容。
+   - `已知问题：` 随包记录的问题。
+
+   后三行来自[说明源文件](../tools/windows-package-notes.json)。源文件或条目不可用时，脚本会警告，并在相应行写明原因。可从仓库根目录复核刚解压的目录，检查失败时脚本以非零状态退出。
+
+   ```powershell
+   ./tools/Package-CyberSpine.ps1 -VerifyDirectory 'C:\Builds\CyberSpine 解压目录'
+   ```
+
+6. **在资源管理器双击。** 如已有旧包在运行，先从通知区退出旧托盘。保留完整的 `runtime/`，双击解压根目录的 `CyberSpine.exe`。启动器打开 `runtime/CyberSpine.exe`，WinUI 冷启动时检查配套后台和托盘的构建指纹。按[实机验收清单](#windows-验收)核对窗口、托盘和后台是否正常启动并连接。
 
 根工作区 `Cargo.toml` 的 `[workspace.package].version` 是产品版本来源。Rust 使用三段 SemVer，当前 `0.0.1` 对应 Windows 的 `0.0.1.0`。后续数字尾号写作 Cargo 的 `0.0.1+数字`，WinUI 会将尾号写入程序集、文件版本和应用清单第四段。打包脚本从包内 WinUI 程序集读取版本并写入 `VERSION.txt`。内部插件按各自清单独立发布。
 
 交付包采用 .NET 和 Windows App SDK 自包含发布。微软仍列出 Visual C++ x64 Redistributable 作为未打包应用的要求。首次发给其他机器前，应在干净的 Windows x64 会话里验证双击，记录 Visual C++ 运行库状态。微软文档列出各类部署的依赖。 [Windows App SDK 部署说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/deployment-architecture)
-
-从仓库根目录对已解压的目录独立核验。任一必需文件、根目录、PE 子系统、版本格式、PDB 或文件指纹检查失败，脚本以非零退出。
-
-```powershell
-./tools/Package-CyberSpine.ps1 -VerifyDirectory 'C:\Builds\CyberSpine 解压目录'
-```
 
 原 Gate 1 打包入口已由此脚本取代。[Gate 2](../tools/gate2-acceptance/README.md) 保留为 GPUI 历史试验和日志核对说明。
 
