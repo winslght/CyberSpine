@@ -906,7 +906,7 @@ public sealed partial class MainWindow : Window
 
     internal static string Time(long milliseconds, bool includeDate = false)
     {
-        // Backend day boundaries and GPUI both use Beijing time.
+        // The resident uses Beijing time for day boundaries.
         if (milliseconds is < -62135596800000 or > 253402271999999)
             return "时间不可用";
         return DateTimeOffset.FromUnixTimeMilliseconds(milliseconds).ToOffset(TimeSpan.FromHours(8))

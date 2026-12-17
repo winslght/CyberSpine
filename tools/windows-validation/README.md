@@ -1,6 +1,6 @@
 # One Windows validation session
 
-> These component checks include GPUI comparison evidence. Use the [WinUI acceptance checklist](../../docs/winui3-client.md#windows-验收) for interactive activity, approved actions, lifecycle and performance checks.
+> For desktop behavior, use the [WinUI acceptance checklist](../../docs/winui3-client.md#windows-验收) for interactive activity, approved actions, lifecycle and performance checks.
 
 Use a short, trusted checkout on a disposable standard-user interactive desktop
 with permission for the two sensors. Close private applications. Use an offline,
@@ -13,15 +13,13 @@ Keep missing prerequisites as gaps. Do not run a second resident.
 
 From the repo root, run one command at a time. Omit `-Execute` for a dry run
 (no child process, build, collection or file creation). Inventory also checks
-PATH and cache presence in dry mode. Common.ps1 is a sourced library.
+PATH in dry mode. Common.ps1 is a sourced library.
 
 ```powershell
 pwsh -NoProfile -File tools/windows-validation/Inventory.ps1 -Execute
 pwsh -NoProfile -File tools/windows-validation/Workspace.ps1 -Execute
 pwsh -NoProfile -File tools/windows-validation/Pipe.ps1 -Execute
 pwsh -NoProfile -File tools/windows-validation/Sensing.ps1 -Execute
-pwsh -NoProfile -File tools/windows-validation/Preview.ps1 -Execute
-pwsh -NoProfile -File tools/windows-validation/Preview.ps1 -Execute -Opaque
 ```
 
 Keep each single JSON object locally alongside commit, OS build, scale, theme,
@@ -36,14 +34,10 @@ inspect only this invocation's new .validation-GUID directory. Normal exit
 removes the staged files, target and temp tree. Forced shell termination can
 interrupt cleanup. Standard toolchain caches may update during execution.
 
-Inventory checks archive presence for the host pins and tool versions.
-Confirm VS workload and SDK independently. PATH/cache hits cannot establish
-linkability or complete transitive availability. Workspace uses the repo lock.
-Sensing stages an isolated local crate using the existing core and Windows
-adapter. Preview stages the host sources and adjusts the relative UI dependency,
-using the host lock if present or resolving offline in scratch. Compare lock
-hashes across runs. A temporary lock leaves reproducibility and lock review
-open. No live agent, real approvals or installed tray are needed.
+Inventory checks tool versions. Confirm the VS workload and SDK independently.
+Workspace uses the repo lock. Sensing stages an isolated local crate using the
+existing core and Windows adapter. The component checks can run without the
+resident, the installed tray or live approvals.
 
 ## Synthetic evidence runner (PowerShell 5.1 or later)
 
@@ -61,8 +55,8 @@ parallelism and fan noise; each test binary uses `--test-threads=1`. The
 Credential Manager test briefly writes and deletes a synthetic credential in
 the current profile; use a disposable profile. The current identity SID is
 passed only in the process environment during the pipe tests and restored
-afterwards. Interactive sensing and GPUI preview are reported as skipped: they
-need a user-present desktop and are never started by this runner.
+afterwards. The runner reports interactive sensing as skipped because it requires a
+user-present desktop.
 
 The summary and timestamped UTF-8 report in gitignored
 `target/windows-validation/` show commit, tree state, shell session, interactive
@@ -95,10 +89,8 @@ case unverified. References use line numbers under docs/ at this revision.
 | J2 | limb-containment.md:61 | Using a dedicated synthetic tree, trace suspended launch, assignment before first execution and resume. Exercise nested job refusal, assignment/thread lookup/resume failure, parent crash, timeout and junction escape. Require zero unassigned starts, escaped opens, surviving children or grandchildren and no handle growth across repeats. Never use the desktop shell as a child. |
 | S1 | windows-sensing.md:82 | Sensing polls 30 times at about 1 Hz after compilation. Watch for sensing-check.exe in Task Manager to time the switch. Keep a synthetic foreground app accessible, alternate two test apps and repeat with a user-operated lock/unlock during sampling. Require positive unlocked and foreground counts, plus locked > 0 for lock coverage. Each observed app must be basename-only and in an unlocked batch. Temporary counts are separate, unavailable sums both sensors. Check total 60. Missing states remain open. |
 | S2 | sensing-coalescing.md:54 windows-sensing.md:82 | Polling cannot prove WinEventHook delivery. With a wired adapter compare synthetic switch and burst counts against delivery, coalescing and loss counts. Trace zero protected calls during denied WTS, lock, disconnect, pause or disable, fresh samples after resume and no focus theft. Repeat windows-sensing.md steps 2–5 for other sensors, power, CPU warmup and hour-long resource deltas under separate consent. |
-| G1 | gpui-spike.md:113 | Preview in both modes. Require release link, windowSeen and exit 0 after manual Alt+F4 within 30 min. Compare actual visible Mica against opaque on supported Windows 11 and readable fallback with transparency off. Check accent after relaunch, light/dark/high contrast and remote fallback separately. Window presence alone cannot prove rendering. |
-| G2 | gpui-spike.md:113 | Follow gpui-spike.md PC acceptance 2–5 for each mode. Record four-button Tab/reverse order, Enter/Space, pointer, focus return, Narrator names/order, IME switching, minimize/restore, 100/125/150/200% mixed DPI and disconnect without clipping. Record five first-frame times excluding build, visible/minimized 5-minute CPU/GPU, memory and handle medians/peaks after warmup and churn. Editable IME and confirmation remain open. |
-| T1 | resident-lifecycle.md:152 | Tray is unwired. With a future integrated host verify one icon on simultaneous starts and Explorer recovery, pause stops calls, resume restores only grants, lock hides data, exit drains and removes icon, process and handles. Test restart paused after crash, failed drains, sleep, battery, time-zone changes, DPI/theme, focus and idle/burst power. Login persistence requires a separate authorized fixture. |
-| X1 | actions-approval.md:169 actions-approval.md:178 confirmed-action-executor.md:17 confirmed-action-flow.md:24 ui-confirmation-model.md:83 ui-shell.md:100 | IdentityUnverified is a stub. Require future native review with cancel focus, expiry/disconnect and spoof rejection, verified Explorer identity, reparse and replacement refusal, one contained open per approval and sanitized audit per confirmed-action-executor.md. Preview cannot settle these. |
+| T1 | resident-lifecycle.md:171 | On the packaged client verify one icon on simultaneous starts and Explorer recovery, pause stops calls, resume restores only grants, lock hides data, exit drains and removes icon, process and handles. Test restart paused after crash, failed drains, sleep, battery, time-zone changes, DPI/theme, focus and idle/burst power. Login persistence requires a separate authorized fixture. |
+| X1 | actions-approval.md:169 actions-approval.md:178 confirmed-action-executor.md:17 confirmed-action-flow.md:26 ui-confirmation-model.md:83 ui-shell.md:110 gpui-migration-status.md:23 | With the packaged WinUI client, verify focus, expiry, disconnect, peer identity and Explorer identity, reparse and replacement refusal, one contained open per approval and sanitized audit per confirmed-action-executor.md. See the WinUI acceptance checklist for interactive approval and receipts. |
 | X2 | actions-approval.md:172 | Physical durability requires a storage lab showing recovery, replay protection and rollback refusal after interruption. Workspace reopen tests cannot establish it. |
 | X3 | local-mind-replay.md:216 top-brain-provider.md:7 | Models and providers excluded. Require separate authorized synthetic runs measuring schema, cache token accounting, quality, cancellation, logging, latency, memory, foreground impact, cost and eligibility. |
 | C1 | provider-secrets.md:30 | Run the synthetic Credential Manager test in a disposable profile; record failures and repeat in a user session when session 0 limits apply. |

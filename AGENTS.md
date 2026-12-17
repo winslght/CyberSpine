@@ -118,5 +118,4 @@ the [optional, explicitly authorized DeepSeek trial](tools/gate2-acceptance/READ
 The Rust resident handles sensing, recording, judgment, execution, and audit
 in the Windows user session. The tray and current Windows package open the
 native C# / WinUI 3 client. Closing its window exits the frontend process
-while the Rust resident continues. New UI features target WinUI 3. Keep GPUI
-for maintenance and [comparison on Windows](docs/winui3-client.md#windows-验收).
+while the Rust resident continues. Use the [Windows acceptance checklist](docs/winui3-client.md#windows-验收) for WinUI 3.

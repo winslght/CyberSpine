@@ -12,7 +12,6 @@ separate entry point. The WinUI process exits when its window closes.
 | `CyberSpineResident.exe --launch` | Launches the Windows resident (`--agent --serve`) with local persistence and IPC. |
 | `cyberspine-tray.exe` | Tray launcher and lifecycle controls. Opens WinUI when the tray window control is enabled. |
 | `CyberSpine.exe` | Opens WinUI from the package root. The client is used for viewing activity and handling approvals and receipts through the Rust bridge and authenticated local pipe. See the [WinUI build](winui3-client.md). |
-| `cyberspine-ui-preview.exe` | Retained GPUI comparison client with approval and receipt views. |
 | `CyberSpineResident --diagnose` | Redacted local diagnostics. |
 
 See [local IPC](local-ipc.md) for Unix resident reads and
@@ -91,7 +90,7 @@ network or provider is unavailable.
 | `cyberspine-ipc` | [Authenticated Unix sockets and Windows named pipes](local-ipc.md) |
 | `cyberspine-resident` | [Portable lifecycle, work budgets and source admission](resident-lifecycle.md) |
 | `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider |
-| `cyberspine-ui` | [Portable view models and GPUI comparison client](gpui-spike.md) |
+| `cyberspine-ui` | [Portable view models](ui-shell.md) and log reading shared with the WinUI bridge |
 | `cyberspine-ui-bridge` | Read-only bridge DLL for [C# / WinUI 3](winui3-client.md) |
 | `cyberspine-tray` | Windows notification area and resident launching |
 | `cyberspine-executor` / `cyberspine-executor-win` | Portable execution contracts and Windows workspace opening |
@@ -103,7 +102,6 @@ Dependency direction:
 app -> agent/ui/mcp/acp/cognition -> context/actions/sensing/store/policy -> core
 sensing-win -> sensing -> core
 WinUI 3 -> ui-bridge -> authenticated IPC -> Rust resident
-GPUI -> ipc/core view models
 ```
 
 ## External boundaries
@@ -151,5 +149,4 @@ Every sensor declares:
 New desktop UI work uses Microsoft XAML controls in C# and WinUI 3.
 The first pages show today's overview, the recent activity timeline, and
 judgment reasons. Confirmation, receipts and useful tray status complete the
-initial desktop loop. GPUI remains available until the native client covers
-the workflow and passes the [Windows comparison](winui3-client.md).
+initial desktop loop. Use the [Windows acceptance checklist](winui3-client.md#windows-验收) to verify the packaged client.

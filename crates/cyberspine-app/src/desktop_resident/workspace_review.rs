@@ -826,7 +826,7 @@ impl WorkspaceReviews {
             let _ = dialogue.outcome.send(outcome);
         }
         recorded?;
-        // Keep the durable receipt compatible with existing GPUI readers.
+        // Keep the durable receipt compatible with existing receipt readers.
         // The original WinUI request gets the specific dispatch refusal.
         dispatch_denial.map_or(Ok(receipt), Err)
     }

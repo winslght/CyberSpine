@@ -1,4 +1,4 @@
-//! Resident status, situation, draft, daily focus and review feed displayed by the GPUI host.
+//! Resident status, situation, draft, daily focus and review feed projections.
 
 mod review;
 

@@ -1,12 +1,13 @@
-# 门槛 2 GPUI 历史验收
+# 门槛 2 试验与回执核对
 
 当前成品使用 [CyberSpine WinUI 打包流程](../../docs/winui3-client.md#打包与双击启动)。
-以下步骤用于复核旧版 GPUI 试验，其中 `cyberspine-ui-preview.exe` 负责批准、忽略和回读回执。
-复核时使用保留的历史试用包，记录 `VERSION.txt` 中的提交号。日志核对脚本保留在源码仓库。
+记录 `VERSION.txt` 中的提交号，用下方脚本核对日志。
 
 ## 试用确认卡
 
-不需要配置云端模型。在打包目录打开 PowerShell，运行以下命令，把最后一个参数换成你授权打开的现有文件夹。若托盘已运行，先从托盘菜单退出。
+当前试用请按 [WinUI 手动试用工作区批准](../../docs/winui3-client.md#手动试用工作区批准)。
+
+以下是旧版 GPUI 的历史流程，用当时的试用包复核。不需要配置云端模型。在打包目录打开 PowerShell，运行以下命令，把最后一个参数换成你授权打开的现有文件夹。若托盘已运行，先从托盘菜单退出。
 
 ```powershell
 .\cyberspine-tray.exe --workspace "试用工作区" "C:\Gate 2 Workspace"
@@ -30,25 +31,25 @@ cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement obse
 
 这项试验使用启动时明确授权的 DeepSeek 云端判断，最多发送两次请求。解锁后恢复工作区属于独立的本机规则试验。两个感知开关均需显式传入。若 Wi-Fi 或电源状态无法观测而使上下文未知，触发的轮次会在 `resident.log` 中记录 `ContextBlocked`，且不调用 DeepSeek。若已明确判定离线，则记录 `Offline`。
 
-等托盘托管的常驻连通后，通过托盘打开状态窗口，也可直接运行同目录的 `cyberspine-ui-preview.exe`。请真人操作托盘，批准须由真人在状态窗口内点击，或在窗口内用键盘激活「批准」。
+等托盘托管的常驻连通后，通过托盘打开 WinUI，进入「待确认」。请真人点击批准，或在窗口内用键盘激活批准按钮。
 
 ## 六步验收
 
-1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认动作」中找到「打开已登记的工作区」。先在源码仓库根目录用 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认初步判断有没有触发进一步判断、后者有没有建议打开工作区。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
+1. **触发卡片。** 在两个前台应用间切换并等待常驻采样，打开状态窗口，在「待确认」中找到「打开已登记的工作区」。先在源码仓库根目录用 Windows PowerShell 5.1 运行下面的命令，记下 `receipt_count` 的 `count`，首次验收时可以是 0。若没有卡片，查看 `resident.log` 的 `Desktop judgement round=` 行，确认初步判断有没有触发进一步判断、后者有没有建议打开工作区。也可查找 `Cannot open workspace review ledger` 或 `Cannot open pending review ledger`。若窗口打不开，查看 `tray.log` 的 `Tray click:`、`Tray menu selected: open-window` 和 `Status window stopped:`。
 
    ```powershell
    .\tools\gate2-acceptance\Check-Gate2.ps1
    ```
 
-2. **批准一次。** 让状态窗口保持前台至少一秒，等「批准」启用后操作一次。卡片应在刷新后退出待确认列表。若按钮未启用或提交被拒，先看窗口反馈，再查 `tray.log` 的 `Resident control state:` 和 `resident.log` 的 `Cannot open workspace review ledger`。批准若在执行前被阻止，可能没有执行事件。
-3. **确认实际打开和窗口回执。** 资源管理器应打开已登记目录。「最近执行回执」应增加一条带 UTC 时间的「打开工作区」记录，结果为「资源管理器已接受打开请求」。记下时间。若打开或回执失败，查 `resident.log` 最新的 `action=action_failed kind=open_workspace reason=… receipt=…`，以及成功打开但写回未确认的 `action=action_executed kind=open_workspace receipt=unavailable`。
+2. **批准一次。** 让 WinUI 窗口保持前台，按卡片提示批准一次。卡片应在刷新后退出待确认列表。若按钮未启用或提交被拒，先看窗口反馈，再查 `tray.log` 的 `Resident control state:` 和 `resident.log` 的 `Cannot open workspace review ledger`。批准若在执行前被阻止，可能没有执行事件。
+3. **确认实际打开和窗口回执。** 资源管理器应打开已登记目录。「最近打开记录」应增加一条回执，显示资源管理器已接受打开请求。记下时间。若打开或回执失败，查 `resident.log` 最新的 `action=action_failed kind=open_workspace reason=… receipt=…`，以及成功打开但写回未确认的 `action=action_executed kind=open_workspace receipt=unavailable`。
 4. **核对计数加一。** 将下面的 `0` 换成第 1 步记下的计数。预期 `receipt_count` 为原计数加一，`baseline_delta` 为 `PASS` 且 `delta=1`，`execution_writeback` 与 `action_failed` 均为 `PASS`。若失败，查看 `resident.log` 中的 `action=action_executed kind=open_workspace receipt=recorded` 和脚本标出的最新失败行号。
 
    ```powershell
    .\tools\gate2-acceptance\Check-Gate2.ps1 -BaselineCount 0
    ```
 
-5. **重启常驻后回读。** 正常停止并重启常驻，沿用原审批数据库和启动参数。重开状态窗口，「最近执行回执」应显示第 3 步相同的 UTC 时间和结果，资源管理器没有新增打开请求。沿用第 1 步基线重跑第 4 步命令，仍为 `delta=1`。若回执未回读，先看窗口反馈，并检查 `resident.log` 的 `Cannot open workspace review ledger`；若重启未连通，查看 `tray.log` 的 `Resident stopped:` 或 `Startup timed out waiting for authenticated resident IPC`。
+5. **重启常驻后回读。** 正常停止并重启常驻，沿用原审批数据库和启动参数。重开状态窗口，「最近打开记录」应显示第 3 步相同的时间和结果，资源管理器没有新增打开请求。沿用第 1 步基线重跑第 4 步命令，仍为 `delta=1`。若回执未回读，先看窗口反馈，并检查 `resident.log` 的 `Cannot open workspace review ledger`；若重启未连通，查看 `tray.log` 的 `Resident stopped:` 或 `Startup timed out waiting for authenticated resident IPC`。
 6. **忽略后核对没有执行。** 等任何冷却结束。在第 5 步新常驻的 5 分钟窗口内触发第二张卡片，点「忽略」。每次启动只授权一轮，若该轮已用完或超时，先用同一条托盘命令重新启动。应看到忽略反馈，卡片退出待确认列表，资源管理器没有新增打开请求，回执列表没有新增记录。继续沿用第 1 步基线重跑第 4 步命令，仍为 `delta=1`。若计数变化，检查 `resident.log` 新增的 `action=action_executed` 或 `action=action_failed` 行。忽略的确认与冷却反馈在状态窗口查看。
 
 ## 读脚本结果

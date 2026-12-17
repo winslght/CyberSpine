@@ -35,18 +35,14 @@ pub(super) fn prepare<'a>(
     client: ApprovalClient,
     session: u32,
 ) -> Result<Option<ApprovalCheck<'a>>, ApprovalFailure> {
-    let expected = match client {
-        // The existing GPUI host locates the resident beside its own executable.
-        // Restrict this route so that it can't be selected by the WinUI peer.
-        ApprovalClient::Legacy => std::env::current_exe()
-            .map_err(|_| RequesterUnverified)?
-            .with_file_name("cyberspine-ui-preview.exe"),
-        ApprovalClient::WinUi { .. } => winui_review_image(
-            std::env::var_os("CYBERSPINE_WINUI_REVIEW_IMAGE").map(Into::into),
-            std::env::current_exe,
-        )
-        .ok_or(WinUiNotEnabled)?,
+    let ApprovalClient::WinUi { window } = client else {
+        return Err(RequesterUnverified);
     };
+    let expected = winui_review_image(
+        std::env::var_os("CYBERSPINE_WINUI_REVIEW_IMAGE").map(Into::into),
+        std::env::current_exe,
+    )
+    .ok_or(WinUiNotEnabled)?;
     let pid = peer.facts.pid.ok_or(RequesterUnverified)?;
     // SAFETY: no borrowed pointers. A non-null result is a new owned handle.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
@@ -58,9 +54,6 @@ pub(super) fn prepare<'a>(
     check_server_image(&expected, process_image(&process)).map_err(|_| RequesterUnverified)?;
     check_peer(stream, &process, pid)?;
 
-    let ApprovalClient::WinUi { window } = client else {
-        return Ok(None);
-    };
     let window = usize::try_from(window)
         .ok()
         .filter(|&window| window != 0)

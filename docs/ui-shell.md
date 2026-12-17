@@ -1,6 +1,6 @@
 # Portable UI shell
 
-> Portable Rust view-model and GPUI design notes. See the [WinUI client guide](winui3-client.md) for current Windows activity, judgment and workspace approvals. The [historical Gate 2 trial](../tools/gate2-acceptance/README.md#试用确认卡) documents the GPUI comparison path.
+> Portable Rust view-model and GPUI design notes. See the [WinUI client guide](winui3-client.md) for current Windows activity, judgment and workspace approvals. The [historical Gate 2 trial](../tools/gate2-acceptance/README.md#试用确认卡) records the retired GPUI trial.
 
 `cyberspine_ui::shell::Shell` is an in-memory reducer for one resident
 session. It has no transport, storage, background tasks or clock source.
@@ -58,8 +58,7 @@ the previous episode. Before the first snapshot, the preview shows “No
 data (not connected)”. Use “Loop not run yet” only when the source can
 affirm that the loop has yet to run.
 
-The standalone GPUI preview starts disconnected. Live resident episode
-delivery is pending.
+The retired standalone GPUI preview started disconnected.
 
 ## Keyboard and review controls
 
@@ -110,9 +109,6 @@ is included in a row.
 
 ## Unverified Windows host work
 
-Build and run GPUI on an interactive Windows desktop. Verify IME composition,
-keyboard and screen reader navigation, activation and focus loss, high
-contrast and theme changes, reduced motion, per-monitor DPI scaling, Mica
-and opaque fallback, tray open/close and restore, lock and reconnect races,
-and idle and refresh performance. Test authenticated agent binding and
-expiry races before connecting any live decision control.
+Verify keyboard and screen reader navigation, focus, theme, scaling, tray
+open and close, reconnect, expiry and performance using the
+[WinUI acceptance checklist](winui3-client.md#windows-验收).

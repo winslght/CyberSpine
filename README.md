@@ -72,7 +72,7 @@ WinUI 3 already has a local **Plugin Store**. Search cards by name or descriptio
 - **Dialogue** · Choose **Installed Codex**, **Bundled Codex**, or **DeepSeek** below the message box. Replies identify the service that answered. CyberSpine answers application usage questions from local records and shows the query evidence in the turn details. See [dialogue setup and data details](docs/winui3-client.md#对话与插件商店).
 - **Model-assisted judgment** · An optional [DeepSeek trial](tools/gate2-acceptance/README.md#云端判断验收) exercises explicitly authorized cloud judgment. A small on-device model and live specialist-agent delegation are later goals.
 
-The current package launches **C# / WinUI 3**. The tray opens the same client when window opening is enabled. Closing its window exits the frontend process while the Rust resident continues running. GPUI is still kept for maintenance, comparison, and historical approval trials. The [roadmap](docs/roadmap.md) tracks the checks needed before GPUI retirement.
+The current package launches **C# / WinUI 3**. The tray opens the same client when window opening is enabled. Closing its window exits the frontend process while the Rust resident continues running. The [Windows acceptance checklist](docs/winui3-client.md#windows-验收) covers the package, activity, approvals, and receipts.
 
 ## Try it on Windows
 

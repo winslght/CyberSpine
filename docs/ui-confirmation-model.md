@@ -1,9 +1,9 @@
 # Portable confirmation model
 
-> This document describes the portable fixture model. The current GPUI approval and receipt workflow has its own [Windows acceptance steps](../tools/gate2-acceptance/README.md).
+> This document describes the portable fixture model. See the [WinUI acceptance steps](winui3-client.md#windows-验收) for interactive Windows approval and receipts.
 
 `cyberspine_ui::confirmation::ConfirmationModel` describes one presentation of
-one pending action. The GPUI fixture preview uses it through the shell
+one pending action. The historical GPUI fixture preview used it through the shell
 and review projection. An `Approved` outcome records local UI intent only.
 The resident agent retains responsibility for session authentication, exact
 proposal and parameter binding, policy, expiry, execution and audit.

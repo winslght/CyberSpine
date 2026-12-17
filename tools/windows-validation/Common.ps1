@@ -1,7 +1,7 @@
 # PowerShell 7.4+. Only fixed fields and validated numbers leave this module.
 function Invoke-Probe {
     param([string]$Name, [string]$Program, [string[]]$Arguments,
-          [int]$Seconds = 900, [switch]$Window)
+          [int]$Seconds = 900)
     $result = [ordered]@{ exit = $null; timeout = $false }
     $report.steps[$Name] = $result
     $process = [Diagnostics.Process]::new()
@@ -34,13 +34,6 @@ function Invoke-Probe {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        if ($Window) {
-            $result.windowSeen = $false
-            while (!$process.WaitForExit(200) -and $timer.Elapsed.TotalSeconds -lt $Seconds) {
-                $process.Refresh()
-                if ($process.MainWindowHandle -ne 0) { $result.windowSeen = $true }
-            }
-        }
         $remaining = [Math]::Max(0, [int](1000 * $Seconds - $timer.ElapsedMilliseconds))
         if (!$process.WaitForExit($remaining)) {
             $result.timeout = $true
@@ -48,7 +41,7 @@ function Invoke-Probe {
         }
         $result.exit = $process.ExitCode
         if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw 'drain' }
-        if ($result.exit -ne 0 -or ($Window -and !$result.windowSeen)) { throw 'probe' }
+        if ($result.exit -ne 0) { throw 'probe' }
         return $stdout.Result
     } finally {
         try {
@@ -64,12 +57,6 @@ function Get-Inventory {
     foreach ($tool in 'cl','link','rc','cmake','rustc','cargo','rustup') {
         $report.tools[$tool] = [bool](Get-Command "$tool.exe" -CommandType Application -ErrorAction SilentlyContinue)
     }
-    $cargoHome = $env:CARGO_HOME
-    if (!$cargoHome) { $cargoHome = "$HOME/.cargo" }
-    foreach ($package in 'gpui-kit-0.13.0','windows-0.62.2') {
-        $report.tools[$package] = [bool](Get-ChildItem -LiteralPath "$cargoHome/registry/cache" -Recurse -Filter "$package.crate" -File -ErrorAction SilentlyContinue)
-    }
-    $report.hostLock = Test-Path -LiteralPath "$hostDir/Cargo.lock"
     if (!$Execute) { return }
     foreach ($tool in 'rustc','cargo','cmake') {
         if ($report.tools[$tool]) {
@@ -87,15 +74,14 @@ function Get-Inventory {
 }
 
 function Invoke-Validation {
-    param($Case, [switch]$Execute, [switch]$Opaque)
+    param($Case, [switch]$Execute)
     $ErrorActionPreference = 'Stop'
     $target = 'x86_64-pc-windows-msvc'
     $root = [IO.Path]::GetFullPath("$PSScriptRoot/../..")
-    $hostDir = "$root/crates/cyberspine-ui/host"
     $identity = $null
     $scratch = $null
     $report = [ordered]@{
-        case = $Case; target = $target; execute = [bool]$Execute; opaque = [bool]$Opaque
+        case = $Case; target = $target; execute = [bool]$Execute
         status = 'planned'; steps = [ordered]@{}; tools = [ordered]@{}
     }
     try {
@@ -153,24 +139,6 @@ function Invoke-Validation {
                         $i++
                     }
                     if (!$report.foreground -or !$report.unlocked) { $report.status = 'incomplete' }
-                }
-                Preview {
-                    $toml = [IO.File]::ReadAllText("$hostDir/Cargo.toml").Replace('path = ".."', 'path = "../crates/cyberspine-ui"')
-                    [IO.File]::WriteAllText("$scratch/Cargo.toml", $toml)
-                    Copy-Item -LiteralPath "$hostDir/src" -Destination $scratch -Recurse
-                    $manifest = @('--manifest-path',"$scratch/Cargo.toml")
-                    if (Test-Path -LiteralPath "$hostDir/Cargo.lock") {
-                        Copy-Item -LiteralPath "$hostDir/Cargo.lock" -Destination $scratch
-                        $report.lock = 'provided'
-                    } else {
-                        $null = Invoke-Probe resolve cargo.exe (@('generate-lockfile','--offline') + $manifest)
-                        $report.lock = 'temporary'
-                    }
-                    $report.lockHash = (Get-FileHash -LiteralPath "$scratch/Cargo.lock").Hash
-                    $null = Invoke-Probe compile cargo.exe (@('build','--release') + $flags + $manifest) 3600
-                    $options = @()
-                    if ($Opaque) { $options += '--opaque' }
-                    $null = Invoke-Probe preview "$build/$target/release/cyberspine-ui-preview.exe" $options 1800 -Window
                 }
             }
         }

@@ -205,7 +205,7 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
             })
             .collect();
     } else {
-        // Match the GPUI fallback. An unavailable distribution is not an empty day.
+        // An unavailable distribution is not an empty day.
         snapshot.activity_preview = client.today_activity().map(ActivityPreview::from);
     }
     snapshot.judgements = client.recent_judgements().map(|rounds| {

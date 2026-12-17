@@ -1,6 +1,6 @@
 # Windows UI spike
 
-> GPUI comparison baseline and original spike record. GPUI still provides the current approval and receipt UI. New desktop features target [WinUI 3](winui3-client.md).
+> Historical GPUI spike. Its commands refer to the former source tree. Use the [WinUI 3 guide](winui3-client.md) for current approvals and receipts.
 
 ## Dependency decision
 

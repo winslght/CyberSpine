@@ -70,7 +70,7 @@ def main():
             continue
         raise SystemExit("lint missed " + bad)
     scripts = sorted(KIT.glob("*.ps1"))
-    for name in ("Workspace", "Inventory", "Sensing", "Pipe", "Preview"):
+    for name in ("Workspace", "Inventory", "Sensing", "Pipe"):
         source = (KIT / f"{name}.ps1").read_text()
         if "[switch]$Execute" not in source or f"Invoke-Validation '{name}' -Execute:$Execute" not in source:
             raise SystemExit(f"{name} lacks explicit execution switch")

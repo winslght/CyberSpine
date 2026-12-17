@@ -153,12 +153,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(role @ "--ui") => {
-            eprintln!(
-                "CyberSpineResident {role} is not implemented yet in the M0 foundation build; see docs/roadmap.md"
-            );
-            ExitCode::from(2)
-        }
         Some(other) => {
             eprintln!("unknown argument: {other}\n");
             print_help();
@@ -243,7 +237,6 @@ fn print_help() {
          CyberSpineResident --agent --ipc DIR --store DB --sensors JSON   Serve stored reads and a UI connection probe (Unix)\n  \
          CyberSpineResident --mcp-stdio --ipc DIR   Connect to local agent (Unix)\n  \
          --ipc-legacy DIR replaces --ipc DIR for single-token MCP development only\n  \
-         CyberSpineResident --ui             Native GPUI interface (planned, M3)\n  \
          CyberSpineResident --mcp-stdio      Read-only MCP (disconnected by default)\n  \
          CyberSpineResident --mcp-stdio --synthetic   Serve an isolated synthetic resident with history\n  \
          CyberSpineResident --mcp-stdio --store DB --sensors JSON [--approvals DB]   Serve audited agent reads\n  \

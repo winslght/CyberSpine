@@ -105,9 +105,7 @@ try {
     $credential = Invoke-SetPart (@('test','-p','cyberspine-secrets-win','--test','credential_manager') + $common + $testFlags)
     Add-Set 'Credential Manager synthetic' @($credential) 1
     $lines.Add('[Sensing interactive] status=SKIPPED reason=requires user-present desktop')
-    $lines.Add('[GPUI preview] status=SKIPPED reason=requires user-present desktop')
     $results.Add([pscustomobject]@{ Set = 'Sensing interactive'; Status = 'SKIPPED'; Passed = '-'; Failed = '-' })
-    $results.Add([pscustomobject]@{ Set = 'GPUI preview'; Status = 'SKIPPED'; Passed = '-'; Failed = '-' })
     New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
     $report = Join-Path $reportDir ("evidence-{0}-{1}.txt" -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), [guid]::NewGuid().ToString('N'))
     [IO.File]::WriteAllLines($report, $lines.ToArray(), [Text.Encoding]::UTF8)
