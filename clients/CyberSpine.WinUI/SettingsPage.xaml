@@ -70,7 +70,7 @@
                 <TextBlock Style="{StaticResource SettingsStatus}"
                            Text="安静（默认）只在概览静默记录建议。主动会在已打开的客户端提示工作区和原因。这两档均在你点「准备打开」后才生成待确认事项。代办会提前备好待确认事项，并在已打开的客户端提示。所有事项都要在「待确认」批准后才会打开工作区。" />
                 <TextBlock Style="{StaticResource SettingsStatus}"
-                           Text="目前适用于已启用的工作区建议，例如解锁和短暂切走后回到已登记应用。同一工作区的建议忽略后暂停 5 分钟，拒绝后暂停 30 分钟。应用切换判断中的 AI 建议、对话和其他动作各自沿用原有流程。" />
+                           Text="目前适用于已启用的工作区建议，例如解锁和短暂切走后回到已登记应用。忽略或等到建议过期后，5 分钟内不再主动提示打开同一个工作目录。拒绝后暂停 30 分钟。切换主动档位或重启后台后，剩余时间仍然有效。" />
                 <TextBlock x:Name="ProactivityNotice" Style="{StaticResource SettingsStatus}" Text="正在读取本机设置…" />
             </StackPanel>
         </Border>

@@ -3220,17 +3220,20 @@ mod tests {
             assert!(feed(4_000).is_empty());
 
             // The wall clock has already passed both ledger cooldowns. Each
-            // target must still respect its own monotonic 60-second boundary.
-            assert!(matches!(offer(70_000, 61_999, 0), Offer::Skipped));
-            assert!(matches!(offer(70_000, 62_000, 0), Offer::Pending));
-            assert!(matches!(offer(70_000, 62_999, 2), Offer::Skipped));
-            assert_eq!(feed(70_000).len(), 1);
-            assert!(matches!(offer(71_000, 63_000, 2), Offer::Pending));
-            let new_cards = feed(71_000);
+            // directory keeps its own 30-minute monotonic deadline.
+            let wall = 31 * 60_000;
+            let first = 2_000 + 30 * 60_000;
+            let second = 3_000 + 30 * 60_000;
+            assert!(matches!(offer(wall, first - 1, 0), Offer::Skipped));
+            assert!(matches!(offer(wall, first, 0), Offer::Pending));
+            assert!(matches!(offer(wall, second - 1, 2), Offer::Skipped));
+            assert_eq!(feed(wall).len(), 1);
+            assert!(matches!(offer(wall + 1_000, second, 2), Offer::Pending));
+            let new_cards = feed(wall + 1_000);
             assert_eq!(new_cards.len(), 2);
             assert_ne!(new_cards[0].proposal_id, editor.proposal_id);
             assert_ne!(new_cards[1].proposal_id, notes.proposal_id);
-            assert_eq!(feed(130_000), [new_cards[1].clone()]);
+            assert_eq!(feed(wall + 60_000), [new_cards[1].clone()]);
         }
 
         #[test]

@@ -260,3 +260,221 @@ fn quiet_timeout_and_explicit_ignore_both_defer_repeat_suggestions() {
         assert!(opened.lock().unwrap().is_empty());
     }
 }
+
+#[test]
+fn feedback_uses_elapsed_time_and_repeating_the_decision_keeps_the_original_deadline() {
+    for (level, rejected, duration) in [
+        (Level::Quiet, false, 300_000),
+        (Level::Active, true, 1_800_000),
+        (Level::Active, false, 300_000),
+        (Level::Delegate, true, 1_800_000),
+    ] {
+        let scratch = Scratch::new();
+        scratch.register_directory();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        proactivity_settings::save(&scratch.0, level).unwrap();
+        let mut reviews = open(&scratch, &opened);
+        let (wall, tick) = (2_000_000, 20_000);
+        reviews
+            .offer_suggestion(wall, tick, 0, ReviewReason::Unlock)
+            .unwrap();
+        let id = if level == Level::Delegate {
+            reviews
+                .current_review(wall)
+                .unwrap()
+                .unwrap()
+                .identity
+                .proposal_id
+        } else {
+            let hint = reviews.suggestion_hints(wall)[0].proposal_id;
+            if level == Level::Active && !rejected {
+                assert!(reviews.prepare_hint(hint, wall, tick).unwrap());
+                reviews
+                    .current_review(wall)
+                    .unwrap()
+                    .unwrap()
+                    .identity
+                    .proposal_id
+            } else {
+                hint
+            }
+        };
+        let decide = if rejected {
+            WorkspaceReviews::reject
+        } else {
+            WorkspaceReviews::dismiss
+        };
+        assert_eq!(decide(&mut reviews, id, wall, tick), Ok(true));
+        assert!(!matches!(
+            decide(&mut reviews, id, wall + 10_000, tick + 10_000),
+            Ok(true)
+        ));
+
+        proactivity_settings::save(&scratch.0, Level::Active).unwrap();
+        for changed_wall in [wall + duration + 60_000, wall - 60_000] {
+            assert!(matches!(
+                reviews.offer_suggestion(
+                    changed_wall,
+                    tick + duration - 1,
+                    0,
+                    ReviewReason::AppReturn
+                ),
+                Ok(Offer::Skipped)
+            ));
+        }
+        assert!(matches!(
+            reviews.offer_suggestion(
+                wall + duration,
+                tick + duration,
+                0,
+                ReviewReason::ForegroundActivity
+            ),
+            Ok(Offer::Suggested)
+        ));
+        assert!(opened.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn ignored_delegate_timeout_counts_five_minutes_from_card_expiry() {
+    let scratch = Scratch::new();
+    scratch.register_directory();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    proactivity_settings::save(&scratch.0, Level::Delegate).unwrap();
+    let mut reviews = open(&scratch, &opened);
+    let now = 100_000;
+    assert!(matches!(
+        reviews.offer_suggestion(now, 0, 0, ReviewReason::Unlock),
+        Ok(Offer::Pending)
+    ));
+    let expiry = reviews
+        .confirmation(now)
+        .unwrap()
+        .unwrap()
+        .details
+        .expires_at_ms;
+    let deadline = expiry + 300_000;
+    assert!(matches!(
+        reviews.offer_suggestion(deadline - 1, deadline - now - 1, 0, ReviewReason::AppReturn),
+        Ok(Offer::Skipped)
+    ));
+    drop(reviews);
+    let mut reviews = open(&scratch, &opened);
+    assert!(matches!(
+        reviews.offer_suggestion(deadline - 1, 1, 0, ReviewReason::AppReturn),
+        Ok(Offer::Skipped)
+    ));
+    assert!(matches!(
+        reviews.offer_suggestion(deadline, 2, 0, ReviewReason::AppReturn),
+        Ok(Offer::Pending)
+    ));
+}
+
+#[test]
+fn rejecting_one_directory_blocks_other_triggers_and_registration_aliases_across_restart() {
+    let scratch = Scratch::new();
+    let registration = scratch.register_directory();
+    let other_path = scratch.0.join("another");
+    std::fs::create_dir(&other_path).unwrap();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let open_aliases = |aliases: &[(&str, &Path)]| {
+        let bindings = aliases
+            .iter()
+            .map(|(app, path)| WorkspaceBinding {
+                app: (*app).into(),
+                registration: WorkspaceRegistration {
+                    display_name: format!("Open with {app}"),
+                    path: (*path).into(),
+                },
+            })
+            .collect::<Vec<_>>();
+        WorkspaceReviews::open_for_resume_with_opener(
+            &scratch.0.join("approvals.db"),
+            &bindings,
+            false,
+            || RecordingOpener(opened.clone()),
+        )
+        .unwrap()
+        .with_proactivity_root(scratch.0.clone())
+    };
+
+    let now = 100_000;
+    let mut reviews = open_aliases(&[
+        (APP, &registration.path),
+        ("OtherEditor.exe", &registration.path),
+        ("Other.exe", &other_path),
+    ]);
+    assert!(matches!(
+        reviews.offer_suggestion(now, 1, 0, ReviewReason::Unlock),
+        Ok(Offer::Suggested)
+    ));
+    assert!(matches!(
+        reviews.offer_suggestion(now, 1, 1, ReviewReason::AppReturn),
+        Ok(Offer::Skipped)
+    ));
+    let id = reviews.suggestion_hints(now)[0].proposal_id;
+    assert_eq!(reviews.reject(id, now, 1), Ok(true));
+    assert!(matches!(
+        reviews.offer_suggestion(now + 1, 2, 2, ReviewReason::AppReturn),
+        Ok(Offer::Suggested)
+    ));
+    drop(reviews);
+
+    proactivity_settings::save(&scratch.0, Level::Delegate).unwrap();
+    let mut reviews = open_aliases(&[("Renamed.exe", &registration.path)]);
+    // A restarted resident has a new elapsed clock. Changing the trigger,
+    // presentation, app binding and label still points to the same directory.
+    assert!(matches!(
+        reviews.offer_resume(now + 61_000, 1, 0, ReviewReason::Unlock),
+        Ok(Offer::Skipped)
+    ));
+    assert!(!reviews.offer_judgement(now + 61_000, 1, 947).unwrap());
+    assert!(matches!(
+        reviews.offer_suggestion(
+            now + 1_800_000 - 1,
+            1_800_000 - 61_000,
+            0,
+            ReviewReason::AppReturn
+        ),
+        Ok(Offer::Skipped)
+    ));
+    assert!(matches!(
+        reviews.offer_suggestion(
+            now + 1_800_000,
+            1_800_000 - 61_000 + 1,
+            0,
+            ReviewReason::AppReturn
+        ),
+        Ok(Offer::Pending)
+    ));
+}
+
+#[test]
+fn existing_feedback_table_keeps_live_app_scoped_deadline_on_upgrade() {
+    let scratch = Scratch::new();
+    scratch.register_directory();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    drop(open(&scratch, &opened));
+    let connection = rusqlite::Connection::open(scratch.0.join("approvals.db")).unwrap();
+    connection.execute_batch(
+        "DROP TABLE workspace_suggestion_feedback;
+         CREATE TABLE workspace_suggestion_feedback (scope TEXT PRIMARY KEY, until_ms INTEGER NOT NULL);",
+    ).unwrap();
+    let digest = cyberspine_policy::hex_digest(APP.to_ascii_lowercase().as_bytes());
+    connection
+        .execute(
+            "INSERT INTO workspace_suggestion_feedback VALUES (?1, ?2)",
+            (format!("w{}", &digest[..63]), 400_000),
+        )
+        .unwrap();
+
+    let mut reviews = open(&scratch, &opened);
+    assert!(matches!(
+        reviews.offer_suggestion(399_999, 10, 0, ReviewReason::Unlock),
+        Ok(Offer::Skipped)
+    ));
+    assert!(matches!(
+        reviews.offer_suggestion(400_000, 11, 0, ReviewReason::AppReturn),
+        Ok(Offer::Suggested)
+    ));
+}

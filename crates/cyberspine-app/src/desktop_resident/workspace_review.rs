@@ -20,6 +20,7 @@ use cyberspine_ipc::{
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
 use std::{
+    collections::BTreeMap,
     num::NonZeroU128,
     path::{Path, PathBuf},
     sync::mpsc::Sender,
@@ -32,7 +33,7 @@ use receipt_audit::ReceiptAudit;
 
 #[path = "workspace_review/proactivity.rs"]
 mod proactivity;
-use proactivity::Hint;
+use proactivity::{Hint, SuggestionCooldown};
 
 const REVIEW_MS: i64 = 60_000;
 const EXPLORER_OPENER_IDENTITY: [u8; 32] = *b"windows-explorer/shell-execute/1";
@@ -143,6 +144,7 @@ struct Target {
     last_expired_proposal_id: Option<u128>,
     dismissal: Option<WorkspaceDismissal>,
     hint: Option<Hint>,
+    suggestion_scope: String,
     label: Option<String>,
 }
 
@@ -156,6 +158,7 @@ pub struct WorkspaceReviews {
     dispatch_cancel: Option<Cancellation>,
     proactivity_root: Option<PathBuf>,
     proactivity_level: Level,
+    suggestion_cooldowns: BTreeMap<String, Option<SuggestionCooldown>>,
 }
 
 impl WorkspaceReviews {
@@ -270,6 +273,15 @@ impl WorkspaceReviews {
                     )
                     .map_err(|_| Error::Unavailable)?;
             }
+            let suggestion_scope = workspace.as_ref().map_or_else(
+                |_| key.clone(),
+                |(_, identity)| {
+                    format!(
+                        "directory:{}",
+                        cyberspine_policy::hex_digest(&identity.digest())
+                    )
+                },
+            );
             review_policy.approved_workspaces.insert(key);
             targets.push(Target {
                 app: app.map(str::to_owned),
@@ -279,6 +291,7 @@ impl WorkspaceReviews {
                 last_expired_proposal_id: None,
                 dismissal: None,
                 hint: None,
+                suggestion_scope,
                 label: registration
                     .ok()
                     .map(|entry| entry.display_name.trim().to_owned()),
@@ -293,6 +306,7 @@ impl WorkspaceReviews {
             dispatch_cancel: None,
             proactivity_root: None,
             proactivity_level: Level::Delegate,
+            suggestion_cooldowns: BTreeMap::new(),
         })
     }
 
@@ -456,6 +470,17 @@ impl WorkspaceReviews {
             }
             let id = pending.proposal_id;
             let trial = pending.trial.is_some();
+            if pending.automatic_suggestion
+                && matches!(
+                    self.book
+                        .workspace_review(&pending.challenge, now)
+                        .map_err(dismissal_error)?
+                        .status,
+                    Status::Closed(Outcome::Expired)
+                )
+            {
+                self.record_suggestion_feedback(pending.target, pending.expires, None, false)?;
+            }
             if trial {
                 self.receipt_audit
                     .prepare()
@@ -566,6 +591,14 @@ impl WorkspaceReviews {
         let Some(reason) = reason else {
             return Ok(Offer::Skipped);
         };
+        if proactivity::is_workspace_suggestion(reason) {
+            self.expire_hints(now)?;
+            if self.suggestion_feedback_blocks(target, now, tick)?
+                || self.suggestion_alias_busy(target)
+            {
+                return Ok(Offer::Skipped);
+            }
+        }
         let entry = self.targets.get(target).ok_or(Error::Unavailable)?;
         if (trial_path.is_none()
             && entry
@@ -902,7 +935,7 @@ impl WorkspaceReviews {
         self.refresh_proactivity(now);
         self.expire_special_reviews(now).map_err(|_| Unavailable)?;
 
-        if let Some(result) = self.decline_hint(proposal_id, now, rejection) {
+        if let Some(result) = self.decline_hint(proposal_id, now, tick, rejection) {
             return result;
         }
         if let Some(record) = self
@@ -952,11 +985,13 @@ impl WorkspaceReviews {
             }
             self.receipt_audit.prepare().map_err(|_| Unavailable)?;
         }
-        if pending.automatic_suggestion && self.proactivity_root.is_some() {
-            self.receipt_audit
-                .defer_suggestions(&self.targets[pending.target].action, now, rejection)
+        if proactivity::is_workspace_suggestion(pending.reason)
+            && self.targets[pending.target].workspace.is_ok()
+        {
+            self.record_suggestion_feedback(pending.target, now, Some(tick), rejection)
                 .map_err(|_| Unavailable)?;
         }
+        let pending = &self.pending[index];
         let decision = if rejection {
             self.book.reject(&pending.challenge, now)
         } else {
