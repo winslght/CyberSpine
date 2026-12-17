@@ -46,6 +46,17 @@ public sealed partial class PluginStorePage : UserControl
 
     private async void RefreshClicked(object sender, RoutedEventArgs args) => await RefreshAsync();
 
+    private void PluginSearchChanged(object sender, TextChangedEventArgs args) => RenderFilteredCards();
+
+    private void PluginStatusFilterChanged(object sender, SelectionChangedEventArgs args) => RenderFilteredCards();
+
+    private void ClearPluginFiltersClicked(object sender, RoutedEventArgs args)
+    {
+        PluginSearch.Focus(FocusState.Programmatic);
+        PluginSearch.Text = "";
+        PluginStatusFilter.SelectedIndex = 0;
+    }
+
     private Task RefreshAsync() => !active || changing
         ? Task.CompletedTask
         : refresh ??= ReadInventoryAsync();
@@ -156,17 +167,64 @@ public sealed partial class PluginStorePage : UserControl
             || !(previous.Enabled ?? []).SequenceEqual(current.Enabled ?? [])
             || (previous.Enabled is null) != (current.Enabled is null)))
         {
-            Cards.Children.Clear();
-            pluginActions.Clear();
-            foreach (var plugin in items)
-                Cards.Children.Add(CreateCard(plugin, current));
+            RenderFilteredCards();
+        }
+        else
+        {
+            UpdateControls();
+        }
+    }
 
-            ArrangeCards();
-            EmptyCatalog.Visibility = Show(items.Length == 0);
+    private void RenderFilteredCards()
+    {
+        if (inventory is not { Items: { } items } current)
+            return;
+
+        var keywords = PluginSearch.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var status = (PluginStatusFilter.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
+
+        Cards.Children.Clear();
+        pluginActions.Clear();
+        foreach (var plugin in items)
+        {
+            if (MatchesSearch(plugin, keywords) && MatchesStatus(plugin, current, status))
+                Cards.Children.Add(CreateCard(plugin, current));
         }
 
+        ArrangeCards();
+        var noMatches = Cards.Children.Count == 0;
+        if (noMatches)
+        {
+            EmptyCatalogMessage.Text = (items.Length, keywords.Length, status) switch
+            {
+                (0, _, _) => "商店里还没有插件。",
+                (_, 0, _) => "没有插件符合所选状态。",
+                (_, _, "all") => "没找到包含这些关键词的插件。",
+                _ => "所选状态下没有包含这些关键词的插件。",
+            };
+            ClearPluginFilters.Visibility = Show(keywords.Length > 0 || status != "all");
+        }
+        EmptyCatalog.Visibility = Show(noMatches);
         UpdateControls();
     }
+
+    private static bool MatchesSearch(PluginCard plugin, string[] keywords)
+    {
+        var name = NameOf(plugin);
+        var description = DescriptionOf(plugin);
+        return keywords.All(keyword =>
+            name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+            description?.Contains(keyword, StringComparison.OrdinalIgnoreCase) == true);
+    }
+
+    private static bool MatchesStatus(PluginCard plugin, PluginInventory current, string status) => status switch
+    {
+        "installed" => IsInstalled(plugin),
+        "installable" => PackageOptions(plugin, current).Install,
+        "enabled" => SwitchState(plugin, current).IsOn == true,
+        "disabled" => SwitchState(plugin, current).IsOn == false,
+        _ => true,
+    };
 
     private void SetStatus(string? message, InfoBarSeverity severity)
     {
@@ -208,9 +266,7 @@ public sealed partial class PluginStorePage : UserControl
         {
             Text = name, FontSize = 20, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
         });
-        var description = plugin.Id == PluginCard.AppWindow
-            ? "记录你用了哪些应用、用了多久，并读取当前窗口的简要内容。"
-            : plugin.Description;
+        var description = DescriptionOf(plugin);
         if (!string.IsNullOrWhiteSpace(description))
             preview.Children.Add(new TextBlock { Text = description, Style = (Style)Resources["PluginSecondary"] });
         var installation = InstallationText(plugin);
@@ -478,6 +534,10 @@ public sealed partial class PluginStorePage : UserControl
 
     private static string NameOf(PluginCard plugin) =>
         string.IsNullOrWhiteSpace(plugin.Name) ? plugin.Id : plugin.Name;
+
+    private static string DescriptionOf(PluginCard plugin) => plugin.Id == PluginCard.AppWindow
+        ? "记录你用了哪些应用、用了多久，并读取当前窗口的简要内容。"
+        : plugin.Description;
 
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 }

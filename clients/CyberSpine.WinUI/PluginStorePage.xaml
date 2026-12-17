@@ -49,9 +49,30 @@
         </StackPanel>
         <InfoBar x:Name="PluginStatus" IsClosable="False"/>
         <InfoBar x:Name="OperationFeedback" Severity="Error"/>
-        <StackPanel x:Name="Catalog" Visibility="Collapsed">
+        <StackPanel x:Name="Catalog" Spacing="12" Visibility="Collapsed">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" MaxWidth="400"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="PluginSearch" Header="搜索插件" PlaceholderText="输入插件名或说明里的词"
+                         TextChanged="PluginSearchChanged"/>
+                <ComboBox x:Name="PluginStatusFilter" Grid.Column="1" Header="插件状态"
+                          MinWidth="100" HorizontalAlignment="Stretch" SelectedIndex="0"
+                          SelectionChanged="PluginStatusFilterChanged">
+                    <ComboBoxItem Content="全部" Tag="all"/>
+                    <ComboBoxItem Content="已安装" Tag="installed"/>
+                    <ComboBoxItem Content="可安装" Tag="installable"/>
+                    <ComboBoxItem Content="已启用" Tag="enabled"/>
+                    <ComboBoxItem Content="已停用" Tag="disabled"/>
+                </ComboBox>
+            </Grid>
             <Grid x:Name="Cards" ColumnSpacing="12" RowSpacing="12"/>
-            <TextBlock x:Name="EmptyCatalog" Text="当前没有可显示的插件。" Style="{StaticResource PluginSecondary}"/>
+            <StackPanel x:Name="EmptyCatalog" Spacing="8" Visibility="Collapsed">
+                <TextBlock x:Name="EmptyCatalogMessage" Style="{StaticResource PluginSecondary}"
+                           AutomationProperties.LiveSetting="Polite"/>
+                <Button x:Name="ClearPluginFilters" Content="清除搜索和筛选" Click="ClearPluginFiltersClicked"/>
+            </StackPanel>
         </StackPanel>
     </StackPanel>
 </UserControl>
