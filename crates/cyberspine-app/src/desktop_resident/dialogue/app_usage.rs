@@ -1,6 +1,6 @@
 use cyberspine_agent::resident::Clock;
 use cyberspine_ipc::today::{RecordedAppUsage, TodayActivityProvider, history::valid_app};
-use cyberspine_topbrain::dialogue::codex::AppUsageQuery;
+use cyberspine_topbrain::dialogue::{codex::AppUsageQuery, deepseek_chat::UsageStatistics};
 use jiff::{Timestamp, civil::DateTime, tz::offset};
 use std::ops::Range;
 
@@ -248,6 +248,7 @@ impl Result {
             .map_or_else(|| "起止时间无效".into(), format_range);
         let mut coverage = "无可用范围".to_owned();
         let mut completeness = "无法判断";
+        let mut duration_ms = None;
         let mut duration = "无可报告时长".to_owned();
         let (status, answer) = match (&self.outcome, &self.requested) {
             (Outcome::Recorded(usage), Some(range)) => {
@@ -265,6 +266,7 @@ impl Result {
                         };
                 }
                 if usage.segments > 0 {
+                    duration_ms = Some(usage.duration_ms);
                     let display = display_duration(usage.duration_ms);
                     duration = format!(
                         "{display}（{} 毫秒，{} 段）",
@@ -344,6 +346,16 @@ impl Result {
             status,
             answer,
             evidence: Some(evidence),
+            statistics: match (&self.outcome, &self.requested) {
+                (Outcome::Recorded(usage), Some(_)) => Some(UsageStatistics {
+                    object: self.app.clone(),
+                    beijing_date: date,
+                    duration_ms: duration_ms.or((status == "app_absent").then_some(0)),
+                    coverage: usage.coverage_ms.as_ref().map(format_range),
+                    completeness,
+                }),
+                _ => None,
+            },
         }
     }
 }
@@ -380,12 +392,14 @@ pub(super) struct Rendered {
     pub status: &'static str,
     pub answer: String,
     pub evidence: Option<String>,
+    pub statistics: Option<UsageStatistics>,
 }
 
 impl Rendered {
     pub fn unavailable(answer: &str, status: &'static str) -> Self {
         Self {
             status,
+            statistics: None,
             answer: answer.into(),
             evidence: Some(format!(
                 "查询状态 {answer}\n对象 未确认\n日期 未确认\n时长 无可报告时长\n记录覆盖 未查询\n完整性 无法判断"

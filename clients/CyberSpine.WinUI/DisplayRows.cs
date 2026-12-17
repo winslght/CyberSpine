@@ -81,7 +81,7 @@ internal sealed record JudgementCard(DecisionRow Row, Judgement? Judgement)
 
 internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, string Text,
     string? Backend, bool IsProcess = false, ulong? RecordMessageId = null, bool OpenConfirmation = false,
-    bool OpenReceipts = false, string? CodexSource = null)
+    bool OpenReceipts = false, string? CodexSource = null, bool CanShareUsage = false)
 {
     public string Header => Role switch
     {
@@ -97,6 +97,8 @@ internal sealed record DialogueMessageRow(ulong Id, long AtMs, string Role, stri
     public Visibility ConfirmationVisibility => OpenConfirmation ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ReceiptsVisibility => OpenReceipts ? Visibility.Visible : Visibility.Collapsed;
     public Visibility RecordVisibility => RecordMessageId.HasValue ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility UsageShareVisibility => CanShareUsage ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility DetailsVisibility => Role == "user" ? Visibility.Visible : Visibility.Collapsed;
 

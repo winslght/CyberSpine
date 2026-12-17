@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use cyberspine_ipc::{
     DialogueBackendPreference, DialogueSendReply, DialogueState,
-    dialogue::{DialogueDetails, MAX_DIALOGUE_QUERY_BYTES},
+    dialogue::{DialogueDetails, MAX_DIALOGUE_QUERY_BYTES, UsageShareReply, UsageShareRequest},
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,7 @@ const MAX_REQUEST: u32 = (MAX_DIALOGUE_QUERY_BYTES as u32) * 6 + 256;
 enum DialogueAction {
     Send { query: String },
     Details { message_id: Option<u64> },
+    ShareUsage { request: UsageShareRequest },
     Reset,
     SetBackend { backend: DialogueBackendPreference },
 }
@@ -31,6 +32,8 @@ struct DialogueBridgeReply {
     state: Option<DialogueState>,
     details: Option<DialogueDetails>,
     notice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_share: Option<UsageShareReply>,
 }
 
 fn send_notice(
@@ -64,6 +67,7 @@ fn dialogue_reply(
     set_backend: impl FnOnce(DialogueBackendPreference) -> Option<DialogueState>,
 ) -> DialogueBridgeReply {
     match action {
+        Some(DialogueAction::ShareUsage { .. }) => unreachable!("handled by bridge"),
         None => {
             let state = read_state();
             DialogueBridgeReply {
@@ -71,6 +75,7 @@ fn dialogue_reply(
                 connected: state.is_some(),
                 send_reply: None,
                 details: None,
+                usage_share: None,
                 state,
                 notice: None,
             }
@@ -84,6 +89,7 @@ fn dialogue_reply(
                 state: None,
                 notice: details.is_none().then_some("暂时看不到这次的发送详情。"),
                 details,
+                usage_share: None,
             }
         }
         Some(DialogueAction::Send { query }) => {
@@ -95,6 +101,7 @@ fn dialogue_reply(
                 connected: send_reply.is_some() || state.is_some(),
                 send_reply,
                 details: None,
+                usage_share: None,
                 state,
                 notice,
             }
@@ -106,6 +113,7 @@ fn dialogue_reply(
                 connected: state.is_some(),
                 send_reply: None,
                 details: None,
+                usage_share: None,
                 notice: state
                     .is_none()
                     .then_some("暂时无法重置对话，请确认后台正在运行。"),
@@ -119,6 +127,7 @@ fn dialogue_reply(
                 connected: state.is_some(),
                 send_reply: None,
                 details: None,
+                usage_share: None,
                 notice: state
                     .is_none()
                     .then_some("暂时无法切换模型，请确认后台正在运行。"),
@@ -161,6 +170,7 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
                             send_reply: Some(reply),
                             state: None,
                             details: None,
+                            usage_share: None,
                             notice: send_notice(Some(reply), None),
                         });
                     }
@@ -171,6 +181,20 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
             let image = resident_image().map_err(|_| -2)?;
             let client =
                 ui_client(image).map(|client| client.with_frame_timeout(Duration::from_secs(2)));
+            if let Some(DialogueAction::ShareUsage { request }) = action {
+                let usage_share = client
+                    .as_ref()
+                    .and_then(|client| client.dialogue_share_usage(request));
+                return Ok(DialogueBridgeReply {
+                    version: 1,
+                    connected: usage_share.is_some(),
+                    send_reply: None,
+                    state: None,
+                    details: None,
+                    usage_share,
+                    notice: None,
+                });
+            }
             Ok(dialogue_reply(
                 action,
                 || client.as_ref()?.dialogue_state(),

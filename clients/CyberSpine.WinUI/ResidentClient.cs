@@ -89,16 +89,24 @@ internal sealed record DialogueState(string Preference, string? ActiveBackend, b
     };
 }
 internal sealed record DialogueDetails(string? Backend, string Delivery, string? Activity,
-    int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages, string? SourceNotice = null);
+    int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages, string? SourceNotice = null,
+    string? UsageSharePayload = null);
 internal sealed record DialogueReply(uint Version, bool Connected, JsonElement? SendReply,
-    DialogueState? State, string? Notice, DialogueDetails? Details = null);
+    DialogueState? State, string? Notice, DialogueDetails? Details = null, UsageShareReply? UsageShare = null);
+internal sealed record UsageShareReply(string Status, string? Token = null, string? Recipient = null,
+    string? Account = null, string? Payload = null, string? Description = null, string? Notice = null);
+internal sealed record UsageShareRequest(string Action,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? MessageId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Token = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Remember = null);
 internal sealed record DialogueReadResult(DialogueReply? Data, string? Error);
 
 internal sealed record DialogueCommand(
     string Action,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Query = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Backend = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? MessageId = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ulong? MessageId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UsageShareRequest? Request = null);
 
 internal static partial class ResidentClient
 {
@@ -265,6 +273,9 @@ internal static partial class ResidentClient
 
     internal static DialogueReadResult ReadDialogueDetails(ulong? messageId) =>
         CallDialogue(new DialogueCommand("details", MessageId: messageId));
+
+    internal static DialogueReadResult ShareUsage(UsageShareRequest request) =>
+        CallDialogue(new DialogueCommand("share_usage", Request: request));
 
     internal static DialogueReadResult ResetDialogue() => CallDialogue(new DialogueCommand("reset"));
 

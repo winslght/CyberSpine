@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using System.Globalization;
+using System.Text.Json;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.UI.Core;
 
@@ -497,6 +498,14 @@ public sealed partial class MainWindow : Window
         if (details.Backend is not null)
             lines.Add(Destination(details.Backend));
         lines.Add(status);
+        if (details.UsageSharePayload is { } payload)
+        {
+            lines.Add("统计分享附带的问题与统计");
+            lines.Add(FormatUsagePayload(payload));
+            if (details.SourceNotice is { } localEvidence)
+                lines.Add($"本机查询依据\n{localEvidence}");
+            return string.Join("\n", lines);
+        }
         if (details.Backend == "codex" && (details.Delivery is "preview" or "answered" or "unconfirmed"))
             lines.Add("同一段对话可能会沿用之前已发送的内容。");
         if (details.SourceNotice is { } sourceNotice)
@@ -524,10 +533,133 @@ public sealed partial class MainWindow : Window
         return string.Join("\n", lines);
     }
 
+    private string? usageShareToken;
+
+    private void HideUsageShare()
+    {
+        usageShareToken = null;
+        UsageSharePanel.Visibility = Visibility.Collapsed;
+        UsageShareRecipient.Text = "";
+        UsageShareContents.Text = "";
+        RememberUsageShare.IsChecked = false;
+    }
+
+    private async void PrepareUsageShareClicked(object sender, RoutedEventArgs args)
+    {
+        if (sender is not HyperlinkButton { Tag: ulong id } || dialogueBusy || dialogueCommandInFlight)
+            return;
+        HideUsageShare();
+        await SendUsageShareAsync(new("prepare", MessageId: id));
+    }
+
+    private async void ConfirmUsageShareClicked(object sender, RoutedEventArgs args)
+    {
+        if (usageShareToken is not { } token || dialogueBusy || dialogueCommandInFlight)
+            return;
+        var remember = RememberUsageShare.IsChecked == true;
+        HideUsageShare();
+        await SendUsageShareAsync(new("confirm", Token: token, Remember: remember));
+    }
+
+    private async void CancelUsageShareClicked(object sender, RoutedEventArgs args)
+    {
+        if (usageShareToken is not { } token || dialogueCommandInFlight)
+            return;
+        HideUsageShare();
+        await SendUsageShareAsync(new("cancel", Token: token));
+    }
+
+    private async Task SendUsageShareAsync(UsageShareRequest request)
+    {
+        BeginDialogueCommand();
+        var result = await Task.Run(() => ResidentClient.ShareUsage(request));
+        if (closing.IsCancellationRequested)
+            return;
+        switch (result.Data?.UsageShare)
+        {
+            case { Status: "confirmation", Token: { } token, Payload: { } payload } preview:
+                usageShareToken = token;
+                UsageShareRecipient.Text =
+                    $"收件方 DeepSeek（{preview.Recipient}）\n{preview.Account}\n将发送下面的问题和单日统计，以及答复说明和 API 请求参数。请求使用此密钥认证。";
+                UsageShareContents.Text = FormatUsagePayload(payload);
+                RememberUsageShare.IsChecked = false;
+                UsageSharePanel.Visibility = Visibility.Visible;
+                ShowDialogueNotice(null);
+                break;
+            case { Status: "accepted" }:
+                if (UsageGrantPanel.IsExpanded)
+                    await ReadUsageGrantAsync(new("grant"));
+                EndDialogueCommand(await Task.Run(ResidentClient.ReadDialogue));
+                return;
+            case { Status: "closed" }:
+                ShowDialogueNotice(null);
+                break;
+            default:
+                localDialogueError = result.Data?.UsageShare?.Notice ?? result.Error ?? "暂时无法连接本机统计发送服务。";
+                ShowDialogueNotice(localDialogueError);
+                break;
+        }
+        dialogueRevision++;
+        dialogueCommandInFlight = false;
+        UpdateDialogueControls();
+    }
+
+    private static string FormatUsagePayload(string payload)
+    {
+        using var document = JsonDocument.Parse(payload);
+        var item = document.RootElement;
+        var stats = item.GetProperty("statistics");
+        var duration = stats.GetProperty("duration_ms");
+        return string.Join("\n", new[]
+        {
+            $"问题 {item.GetProperty("question").GetString()}",
+            $"对象 {stats.GetProperty("object").GetString()}",
+            $"日期（北京） {stats.GetProperty("beijing_date").GetString()}",
+            $"时长 {(duration.ValueKind == JsonValueKind.Null ? "无可报告时长" : $"{duration.GetUInt64()} 毫秒")}",
+            $"记录覆盖 {stats.GetProperty("coverage").GetString() ?? "无可用范围"}",
+            $"完整性 {stats.GetProperty("completeness").GetString()}",
+        });
+    }
+
+    private async void UsageGrantsExpanding(Expander sender, ExpanderExpandingEventArgs args) =>
+        await ReadUsageGrantAsync(new("grant"));
+
+    private async void RevokeUsageGrantClicked(object sender, RoutedEventArgs args)
+    {
+        if (dialogueCommandInFlight)
+            return;
+        HideUsageShare();
+        BeginDialogueCommand();
+        await ReadUsageGrantAsync(new("revoke"));
+        dialogueRevision++;
+        dialogueCommandInFlight = false;
+        UpdateDialogueControls();
+    }
+
+    private int usageGrantRevision;
+
+    private async Task ReadUsageGrantAsync(UsageShareRequest request)
+    {
+        var revision = ++usageGrantRevision;
+        RevokeUsageGrantButton.IsEnabled = false;
+        UsageGrantText.Text = "正在读取…";
+        var result = await Task.Run(() => ResidentClient.ShareUsage(request));
+        if (closing.IsCancellationRequested || revision != usageGrantRevision)
+            return;
+        var grant = result.Data?.UsageShare;
+        UsageGrantText.Text = grant?.Status == "grant"
+            ? grant.Description ?? (request.Action == "revoke" ? "授权已撤销。下次分享时会重新确认。" : "没有记住的统计发送授权。")
+            : grant?.Notice ?? result.Error ?? "暂时无法读取统计发送授权。";
+        RevokeUsageGrantButton.Visibility = Show(grant?.Description is not null || request.Action == "revoke" && grant?.Status != "grant");
+        UpdateDialogueControls();
+    }
+
     private void UpdateDialogueControls()
     {
         var hasText = !string.IsNullOrWhiteSpace(DialogueInput.Text);
-        SendDialogueButton.IsEnabled = dialogueReady && !dialogueCommandInFlight && !dialogueBusy && hasText;
+        ConfirmUsageShareButton.IsEnabled = usageShareToken is not null && dialogueConnected && !dialogueCommandInFlight && !dialogueBusy;
+        RevokeUsageGrantButton.IsEnabled = !dialogueCommandInFlight;
+        SendDialogueButton.IsEnabled = usageShareToken is null && dialogueReady && !dialogueCommandInFlight && !dialogueBusy && hasText;
         NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         InstalledCodexChoice.IsEnabled = !dialogueCommandInFlight;
         BundledCodexChoice.IsEnabled = !dialogueCommandInFlight;
@@ -565,7 +697,7 @@ public sealed partial class MainWindow : Window
     private async Task SendQueryAsync(string rawQuery, bool clearInput)
     {
         var query = rawQuery.Trim();
-        if (string.IsNullOrEmpty(query) || dialogueBusy || dialogueCommandInFlight ||
+        if (string.IsNullOrEmpty(query) || usageShareToken is not null || dialogueBusy || dialogueCommandInFlight ||
             !dialogueReady || closing.IsCancellationRequested)
             return;
 
@@ -590,6 +722,7 @@ public sealed partial class MainWindow : Window
         if (dialogueCommandInFlight || closing.IsCancellationRequested)
             return;
 
+        HideUsageShare();
         BeginDialogueCommand();
         var result = await Task.Run(ResidentClient.ResetDialogue);
         if (!closing.IsCancellationRequested)
@@ -625,11 +758,16 @@ public sealed partial class MainWindow : Window
         if (!dialogueConnected || dialogueCommandInFlight || closing.IsCancellationRequested)
             return;
 
+        HideUsageShare();
         BeginDialogueCommand();
         DialogueBackendInfo.Text = backend == dialoguePreference ? "正在检查对话服务…" : "正在切换对话服务…";
         var result = await Task.Run(() => ResidentClient.SetDialogueBackend(backend));
         if (!closing.IsCancellationRequested)
+        {
             EndDialogueCommand(result);
+            if (UsageGrantPanel.IsExpanded)
+                await ReadUsageGrantAsync(new("grant"));
+        }
     }
 
     private async void DialogueInputPreviewKeyDown(object sender, KeyRoutedEventArgs args)

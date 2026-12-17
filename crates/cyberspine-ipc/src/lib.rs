@@ -216,6 +216,7 @@ enum View {
     JudgementRounds(Vec<JudgementRound>),
     DialogueState(DialogueState),
     DialogueDetails(dialogue::DialogueDetails),
+    DialogueUsageShare(dialogue::UsageShareReply),
     DialogueSendReply(DialogueSendReply),
 }
 
@@ -1205,6 +1206,9 @@ impl<L: Listener> ReadServer<L> {
                     DialogueCommand::Send { query, .. } => {
                         View::DialogueSendReply(handler.send(query))
                     }
+                    DialogueCommand::ShareUsage(request) => handler
+                        .share_usage(request)
+                        .map_or(View::Unavailable, View::DialogueUsageShare),
                     DialogueCommand::Reset => handler
                         .reset()
                         .filter(DialogueState::bounded)

@@ -67,6 +67,8 @@
                             <StackPanel Spacing="6">
                                 <TextBlock Text="{x:Bind Header}" FontSize="12" Style="{StaticResource Muted}" />
                                 <ContentPresenter Content="{x:Bind Body}" />
+                                <HyperlinkButton Content="发送这条统计" Tag="{x:Bind Id}"
+                                                 Visibility="{x:Bind UsageShareVisibility}" Click="PrepareUsageShareClicked"/>
                                 <Expander Header="查看这轮发了什么" Visibility="{x:Bind DetailsVisibility}"
                                           Tag="{x:Bind Id}" Expanding="DialogueDetailsExpanding">
                                     <TextBlock TextWrapping="Wrap" IsTextSelectionEnabled="True" />
@@ -167,6 +169,14 @@
                                 <TextBlock x:Name="DialoguePreviewText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             </ScrollViewer>
                         </Expander>
+                        <Expander x:Name="UsageGrantPanel" Header="统计发送授权" Expanding="UsageGrantsExpanding">
+                            <StackPanel Spacing="6">
+                                <TextBlock x:Name="UsageGrantText" TextWrapping="Wrap"
+                                           AutomationProperties.LiveSetting="Polite"/>
+                                <Button x:Name="RevokeUsageGrantButton" Content="撤销授权"
+                                        Visibility="Collapsed" Click="RevokeUsageGrantClicked"/>
+                            </StackPanel>
+                        </Expander>
                     </StackPanel>
 
                     <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" HorizontalScrollMode="Disabled">
@@ -214,6 +224,23 @@
                                         Visibility="Collapsed" />
                             </InfoBar.ActionButton>
                         </InfoBar>
+                        <Border x:Name="UsageSharePanel" Style="{StaticResource Card}"
+                                Visibility="Collapsed">
+                            <StackPanel Spacing="6">
+                                <TextBlock x:Name="UsageShareRecipient" TextWrapping="Wrap"
+                                           AutomationProperties.LiveSetting="Polite"/>
+                                <ScrollViewer MaxHeight="145" HorizontalScrollMode="Disabled">
+                                    <TextBlock x:Name="UsageShareContents" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+                                </ScrollViewer>
+                                <CheckBox x:Name="RememberUsageShare" Content="记住此账号和此应用的单日统计授权"/>
+                                <TextBlock Style="{StaticResource Muted}" TextWrapping="Wrap"
+                                           Text="授权限手动发送。换服务、换密钥或扩大范围时会重新确认。"/>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="ConfirmUsageShareButton" Content="确认发送" Click="ConfirmUsageShareClicked"/>
+                                    <Button Content="取消" Click="CancelUsageShareClicked"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
                         <Grid ColumnSpacing="10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>

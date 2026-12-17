@@ -215,6 +215,8 @@ pub struct DialogueDetails {
     /// Resident-authored explanation of the content in this send attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_share_payload: Option<String>,
     pub filtered_lines: usize,
     pub limited: bool,
     pub history_messages: usize,
@@ -227,16 +229,63 @@ impl DialogueDetails {
             .as_ref()
             .is_none_or(|text| text.len() <= MAX_DIALOGUE_CONTEXT_BYTES)
             && self
+                .usage_share_payload
+                .as_ref()
+                .is_none_or(|payload| payload.len() <= MAX_DIALOGUE_CONTEXT_BYTES)
+            && self
                 .source_notice
                 .as_ref()
                 .is_none_or(|text| text.len() <= MAX_DIALOGUE_NOTICE_BYTES)
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UsageShareRequest {
+    Prepare { message_id: u64 },
+    Confirm { token: String, remember: bool },
+    Cancel { token: String },
+    Grant,
+    Revoke,
+}
+
+impl UsageShareRequest {
+    fn bounded(&self) -> bool {
+        match self {
+            Self::Confirm { token, .. } | Self::Cancel { token } => {
+                token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UsageShareReply {
+    Confirmation {
+        token: String,
+        recipient: String,
+        account: String,
+        payload: String,
+    },
+    Grant {
+        description: Option<String>,
+    },
+    Accepted,
+    Closed,
+    Rejected {
+        notice: String,
+    },
+}
+
 pub trait DialogueHandler: Send + Sync {
     fn state(&self) -> Option<DialogueState>;
     fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails>;
     fn send(&self, query: String) -> DialogueSendReply;
+    fn share_usage(&self, _request: UsageShareRequest) -> Option<UsageShareReply> {
+        None
+    }
     fn reset(&self) -> Option<DialogueState>;
     fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState>;
 }
@@ -253,6 +302,8 @@ pub(super) enum DialogueMethod {
     Reset,
     #[serde(rename = "dialogue_set_backend")]
     SetBackend,
+    #[serde(rename = "dialogue_share_usage")]
+    ShareUsage,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,6 +320,8 @@ pub(super) struct DialogueFrame {
     pub(super) backend: Option<DialogueBackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) message_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) usage_share: Option<UsageShareRequest>,
 }
 
 pub(super) enum DialogueCommand {
@@ -277,6 +330,7 @@ pub(super) enum DialogueCommand {
     Send { query: String, request_id: u64 },
     Reset,
     SetBackend { backend: DialogueBackendPreference },
+    ShareUsage(UsageShareRequest),
 }
 
 impl DialogueFrame {
@@ -284,7 +338,18 @@ impl DialogueFrame {
         if self.method != DialogueMethod::Details && self.message_id.is_some() {
             return None;
         }
+        if self.method != DialogueMethod::ShareUsage && self.usage_share.is_some() {
+            return None;
+        }
         match self.method {
+            DialogueMethod::ShareUsage => {
+                let request = self.usage_share?;
+                (self.query.is_none()
+                    && self.request_id.is_none()
+                    && self.backend.is_none()
+                    && request.bounded())
+                .then_some(DialogueCommand::ShareUsage(request))
+            }
             DialogueMethod::State => {
                 (self.query.is_none() && self.request_id.is_none() && self.backend.is_none())
                     .then_some(DialogueCommand::State)
@@ -328,6 +393,7 @@ impl<C: Connector> ReadClient<C> {
             request_id: None,
             backend: None,
             message_id: None,
+            usage_share: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -350,6 +416,7 @@ impl<C: Connector> ReadClient<C> {
             request_id: None,
             backend: None,
             message_id,
+            usage_share: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -375,12 +442,36 @@ impl<C: Connector> ReadClient<C> {
             request_id: Some(next_request_id()),
             backend: None,
             message_id: None,
+            usage_share: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
             .ok()?
         {
             View::DialogueSendReply(reply) => Some(reply),
+            _ => None,
+        }
+    }
+
+    pub fn dialogue_share_usage(&self, request: UsageShareRequest) -> Option<UsageShareReply> {
+        if self.role != Role::Ui || !request.bounded() {
+            return None;
+        }
+        let frame = DialogueFrame {
+            version: VERSION,
+            token: self.token,
+            method: DialogueMethod::ShareUsage,
+            query: None,
+            request_id: None,
+            backend: None,
+            message_id: None,
+            usage_share: Some(request),
+        };
+        match self
+            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
+            .ok()?
+        {
+            View::DialogueUsageShare(reply) => Some(reply),
             _ => None,
         }
     }
@@ -397,6 +488,7 @@ impl<C: Connector> ReadClient<C> {
             request_id: None,
             backend: None,
             message_id: None,
+            usage_share: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -422,6 +514,7 @@ impl<C: Connector> ReadClient<C> {
             request_id: None,
             backend: Some(backend),
             message_id: None,
+            usage_share: None,
         };
         match self
             .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
@@ -462,6 +555,7 @@ mod tests {
                     DialogueDelivery::Preview
                 },
                 activity: Some("今天还没有记录".into()),
+                usage_share_payload: None,
                 source_notice: sent.then(|| "这轮附带了当日活动小结。".into()),
                 filtered_lines: 0,
                 limited: false,
@@ -484,6 +578,11 @@ mod tests {
                 context_used: true,
             });
             DialogueSendReply::Accepted { message_id: id }
+        }
+
+        fn share_usage(&self, request: UsageShareRequest) -> Option<UsageShareReply> {
+            matches!(request, UsageShareRequest::Revoke)
+                .then_some(UsageShareReply::Grant { description: None })
         }
 
         fn reset(&self) -> Option<DialogueState> {
@@ -640,6 +739,16 @@ mod tests {
             let st = exchange!(dialogue_set_backend, preference).unwrap();
             assert_eq!(st.preference, preference);
         }
+        assert!(matches!(
+            exchange!(dialogue_share_usage, UsageShareRequest::Revoke),
+            Some(UsageShareReply::Grant { description: None })
+        ));
+        let (_, mcp_client) = pair(Role::Mcp).unwrap();
+        assert!(
+            mcp_client
+                .dialogue_share_usage(UsageShareRequest::Revoke)
+                .is_none()
+        );
         let st = exchange!(dialogue_reset).unwrap();
         assert!(st.messages.is_empty());
 

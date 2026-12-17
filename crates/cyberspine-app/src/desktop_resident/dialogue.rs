@@ -42,6 +42,7 @@ use std::{
 use super::{Host, WorkspaceReviews, elapsed_ms, weekly_counts::beijing_day_start};
 
 mod app_usage;
+mod usage_share;
 mod workspace;
 use workspace::WorkspaceTurn;
 
@@ -124,6 +125,20 @@ pub(super) trait TurnExecutor: Send + Sync + 'static {
     }
 
     fn refresh_codex(&self, _cancel: &Cancellation) {}
+
+    fn usage_account(&self) -> Result<[u8; 32], ChatError> {
+        deepseek_chat::usage_account()
+    }
+
+    fn send_usage(
+        &self,
+        payload: &str,
+        account: [u8; 32],
+        cancel: &Cancellation,
+        before_post: &mut dyn FnMut() -> bool,
+    ) -> Result<String, ChatError> {
+        deepseek_chat::send_usage(payload, account, TURN_TIMEOUT, cancel, before_post)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn execute(
@@ -433,6 +448,7 @@ struct DialogueInner {
     history: VecDeque<ChatTurn>,
     auto_history: VecDeque<ChatTurn>,
     active_cancel: Option<Cancellation>,
+    usage_share: usage_share::State,
 }
 
 impl DialogueInner {
@@ -455,6 +471,9 @@ impl DialogueInner {
         self.codex_quota = None;
         self.messages.clear();
         self.details.clear();
+        self.usage_share.samples.clear();
+        self.usage_share.pending = None;
+        self.usage_share.sending = false;
         self.history.clear();
         self.auto_history.clear();
         if let Some(cancel) = self.active_cancel.take() {
@@ -544,6 +563,7 @@ impl DialogueInner {
                 .position(|message| message.kind.as_deref() == Some("codex_process"));
             if let Some(removed) = self.messages.remove(oldest_process.unwrap_or(0)) {
                 self.details.remove(&removed.id);
+                self.usage_share.samples.remove(&removed.id);
             }
         }
     }
@@ -579,6 +599,7 @@ impl DialogueInner {
 enum WorkerCmd {
     Turn(Box<TurnJob>),
     ResetCodex { generation: u64 },
+    ShareUsage(Box<usage_share::Job>),
     Shutdown,
 }
 
@@ -645,6 +666,7 @@ impl Service {
         service.preference_path = preference_path;
         if let Ok(mut inner) = service.inner.lock() {
             inner.initial_selection_pending = saved.is_none();
+            inner.usage_share.path = data_root.map(|root| root.join("dialogue-usage-grant.json"));
         }
         service
     }
@@ -742,6 +764,15 @@ impl Service {
                         drop(codex_session);
                         break;
                     }
+                    WorkerCmd::ShareUsage(job) => usage_share::run(
+                        *job,
+                        &worker_host,
+                        &*worker_observe_codex,
+                        &worker_tracker,
+                        &worker_inner,
+                        &*worker_executor,
+                        &*worker_clock,
+                    ),
                     WorkerCmd::Turn(job) => {
                         if job.backend == DialogueBackendKind::Codex
                             && !matches!(job.usage, Some(app_usage::Intent::Query(_)))
@@ -763,8 +794,11 @@ impl Service {
                                 }
                             }
                         }
-                        let observe_deepseek =
-                            || worker_observe().map(|(now, session)| (now, session, 0));
+                        let observe_deepseek = || {
+                            worker_observe_codex().or_else(|| {
+                                worker_observe().map(|(now, session)| (now, session, 0))
+                            })
+                        };
                         let observe: &TurnObservation<'_> =
                             if job.backend == DialogueBackendKind::Codex {
                                 &*worker_observe_codex
@@ -858,7 +892,7 @@ impl Service {
             return;
         };
         if let Some(path) = &self.preference_path
-            && save_preference(path, preference).is_err()
+            && save_json(path, &preference).is_err()
         {
             inner.status_notice = Some(SAVE_SELECTION_ERROR.into());
             return;
@@ -1022,7 +1056,11 @@ impl DialogueHandler for Service {
                 empty_details(Some(backend), DialogueDelivery::Preview)
             }
         };
-        if message_id.is_some() && details.activity.is_none() && details.source_notice.is_none() {
+        if message_id.is_some()
+            && details.activity.is_none()
+            && details.source_notice.is_none()
+            && details.usage_share_payload.is_none()
+        {
             return Some(details);
         }
         let scope = (self.observe)().and_then(|(now, session)| {
@@ -1046,14 +1084,14 @@ impl DialogueHandler for Service {
                 details.activity = activity.context_used.then_some(activity.text);
             }
         }
-        if details
-            .activity
-            .as_ref()
-            .is_some_and(|text| taint.contains_taint(text))
-            || details
-                .source_notice
-                .as_deref()
-                .is_some_and(|text| taint.contains_taint(text))
+        if [
+            &details.activity,
+            &details.source_notice,
+            &details.usage_share_payload,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| taint.contains_taint(text))
         {
             return Some(empty_details(details.backend, DialogueDelivery::Denied));
         }
@@ -1094,7 +1132,10 @@ impl DialogueHandler for Service {
             (DialogueBackendKind::Codex, CodexSource::Bundled) => Some(codex::Source::Bundled),
             _ => None,
         };
-        let observe_deepseek = || (self.observe)().map(|(now, session)| (now, session, 0));
+        let observe_deepseek = || {
+            (self.observe_codex)()
+                .or_else(|| (self.observe)().map(|(now, session)| (now, session, 0)))
+        };
         let observe: &TurnObservation<'_> = if backend == DialogueBackendKind::Codex {
             &*self.observe_codex
         } else {
@@ -1247,6 +1288,13 @@ impl DialogueHandler for Service {
         DialogueSendReply::Accepted { message_id }
     }
 
+    fn share_usage(
+        &self,
+        request: cyberspine_ipc::dialogue::UsageShareRequest,
+    ) -> Option<cyberspine_ipc::dialogue::UsageShareReply> {
+        Some(usage_share::handle(self, request))
+    }
+
     fn reset(&self) -> Option<DialogueState> {
         let (state, generation) = {
             let mut inner = self.inner.lock().ok()?;
@@ -1266,8 +1314,15 @@ impl DialogueHandler for Service {
             let mut inner = self.inner.lock().ok()?;
             let changed = inner.preference != backend;
             if changed {
+                if inner.preference == DialogueBackendPreference::DeepSeek
+                    && inner.usage_share.revoke().is_err()
+                {
+                    let mut state = self.build_state(&inner);
+                    state.status_notice = Some("暂时无法清除统计发送授权，请检查设置目录。".into());
+                    return Some(state);
+                }
                 if let Some(path) = &self.preference_path
-                    && save_preference(path, backend).is_err()
+                    && save_json(path, &backend).is_err()
                 {
                     let mut state = self.build_state(&inner);
                     state.status_notice = Some(SAVE_SELECTION_ERROR.into());
@@ -1337,10 +1392,7 @@ fn load_preference(path: &std::path::Path) -> Option<DialogueBackendPreference> 
     }
 }
 
-fn save_preference(
-    path: &std::path::Path,
-    preference: DialogueBackendPreference,
-) -> std::io::Result<()> {
+fn save_json(path: &std::path::Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     use std::{
         io::Write,
         sync::atomic::{AtomicU64, Ordering},
@@ -1352,7 +1404,7 @@ fn save_preference(
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let mut file = std::fs::File::create_new(&staging)?;
-    let written = serde_json::to_writer(&mut file, &preference)
+    let written = serde_json::to_writer(&mut file, value)
         .map_err(std::io::Error::other)
         .and_then(|()| file.flush())
         .and_then(|()| file.sync_all());
@@ -1481,6 +1533,9 @@ fn run_worker_turn(
                         deliver("本机将在对话中直接显示查询结果。")?;
                         return Ok(true);
                     }
+                    if needs_usage || usage.is_some() {
+                        return Ok(false);
+                    }
                     let label = record_label(&tool);
                     let result = read_local_record(
                         tool,
@@ -1500,7 +1555,12 @@ fn run_worker_turn(
                     read_denied |= !result;
                     Ok(result)
                 },
-                open_workspace: &mut || workspace.open(),
+                open_workspace: &mut || {
+                    if needs_usage {
+                        return Err(ChatError::ForbiddenAction);
+                    }
+                    workspace.open()
+                },
                 on_codex_event: &mut |event| {
                     if job.cancel.is_cancelled() {
                         return;
@@ -1577,6 +1637,7 @@ fn run_worker_turn(
             )
         });
 
+    let share_scope = job.ticket.scope();
     let tainted = sanitized
         .as_ref()
         .is_ok_and(|text| job.ticket.answer_tainted(text))
@@ -1635,6 +1696,26 @@ fn run_worker_turn(
             None => notice.to_owned(),
         }
     });
+    if local_only
+        && finish_ok
+        && !tainted
+        && !job.cancel.is_cancelled()
+        && let Some(statistics) = usage.as_mut().and_then(|result| result.statistics.take())
+        && let Some(message) = state
+            .messages
+            .iter_mut()
+            .find(|msg| msg.id == job.message_id)
+    {
+        message.kind = Some("usage_share".into());
+        state.usage_share.samples.insert(
+            job.message_id,
+            usage_share::Sample {
+                question: job.user_query.clone(),
+                statistics,
+                scope: share_scope,
+            },
+        );
+    }
     if let Some(details) = state.details.get_mut(&job.message_id) {
         details.delivery = delivery;
         details.source_notice.clone_from(&source_notice);
@@ -1933,6 +2014,7 @@ fn empty_details(
         delivery,
         activity: None,
         source_notice: None,
+        usage_share_payload: None,
         filtered_lines: 0,
         limited: false,
         history_messages: 0,
@@ -3934,6 +4016,198 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn usage_share_remembers_revokes_and_reconfirms_on_route_change() {
+        use cyberspine_ipc::dialogue::{UsageShareReply as Reply, UsageShareRequest as Request};
+        use std::sync::atomic::AtomicU8;
+
+        #[derive(Default)]
+        struct ShareExecutor {
+            account: AtomicU8,
+            posts: Mutex<Vec<String>>,
+        }
+
+        impl TurnExecutor for ShareExecutor {
+            fn configuration(&self, _: DialogueBackendKind) -> Result<(), ChatError> {
+                Ok(())
+            }
+
+            fn usage_account(&self) -> Result<[u8; 32], ChatError> {
+                Ok([self.account.load(Ordering::Relaxed); 32])
+            }
+
+            fn send_usage(
+                &self,
+                payload: &str,
+                account: [u8; 32],
+                _: &Cancellation,
+                before_post: &mut dyn FnMut() -> bool,
+            ) -> Result<String, ChatError> {
+                assert_eq!(account, self.usage_account()?);
+                assert!(before_post());
+                self.posts.lock().unwrap().push(payload.into());
+                Ok("统计解释".into())
+            }
+
+            fn execute(
+                &self,
+                _: DialogueBackendKind,
+                _: &[ChatTurn],
+                _: &str,
+                _: Duration,
+                _: &Cancellation,
+                _: &mut Option<CodexSession>,
+                _: TurnAccess<'_>,
+            ) -> Result<String, ChatError> {
+                panic!("使用统计走独立发送路径");
+            }
+        }
+
+        let now = test_clock();
+        let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
+        host.start(now);
+        let executor = Arc::new(ShareExecutor::default());
+        let service = Service::with_executor(
+            Arc::new(Mutex::new(host)),
+            Arc::new(ChromeToday {
+                now,
+                readable: true,
+            }),
+            None,
+            Arc::new(move || Some((now, Session::Unlocked))),
+            Arc::new(move || Some(now)),
+            Arc::new(move || Some((now, Session::Unlocked, 7))),
+            DialogueBackendPreference::DeepSeek,
+            executor.clone(),
+            Instant::now(),
+        );
+        let dir =
+            std::env::temp_dir().join(format!("cyberspine-usage-grant-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TestDirectory(dir);
+        service.inner.lock().unwrap().usage_share.path = Some(dir.0.join("grant.json"));
+
+        let wait = || {
+            for _ in 0..250 {
+                if !service.state().unwrap().busy {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("worker still busy");
+        };
+        let question = "今天 Chrome 用了多久";
+        let DialogueSendReply::Accepted { message_id } = service.send(question.into()) else {
+            panic!("expected local answer");
+        };
+        wait();
+        assert!(executor.posts.lock().unwrap().is_empty());
+
+        let request = |command| service.share_usage(command).unwrap();
+        let prepare = |message_id| request(Request::Prepare { message_id });
+        let confirm = |token: String, remember| request(Request::Confirm { token, remember });
+        let preview = |message_id| match prepare(message_id) {
+            Reply::Confirmation {
+                token,
+                payload,
+                recipient,
+                ..
+            } => {
+                assert_eq!(recipient, "https://api.deepseek.com/chat/completions");
+                let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(value["question"], question);
+                assert_eq!(value["statistics"]["duration_ms"], 75_000);
+                assert_eq!(value["statistics"].as_object().unwrap().len(), 5);
+                (token, payload)
+            }
+            other => panic!("expected preview, got {other:?}"),
+        };
+        let (token, _) = preview(message_id);
+        assert!(matches!(
+            request(Request::Cancel {
+                token: token.clone()
+            }),
+            Reply::Closed
+        ));
+        assert!(matches!(confirm(token, true), Reply::Rejected { .. }));
+        assert!(executor.posts.lock().unwrap().is_empty());
+
+        let (token, payload) = preview(message_id);
+        assert!(matches!(confirm(token.clone(), false), Reply::Accepted));
+        wait();
+        assert!(matches!(
+            request(Request::Grant),
+            Reply::Grant { description: None }
+        ));
+        assert!(matches!(confirm(token, true), Reply::Rejected { .. }));
+        assert_eq!(
+            executor.posts.lock().unwrap().as_slice(),
+            std::slice::from_ref(&payload)
+        );
+
+        let (token, _) = preview(message_id);
+        assert!(matches!(confirm(token, true), Reply::Accepted));
+        wait();
+        assert!(
+            matches!(request(Request::Grant), Reply::Grant { description: Some(text) }
+            if text.contains("chrome") && text.contains("手动发送"))
+        );
+        assert!(dir.0.join("grant.json").is_file());
+        assert!(matches!(prepare(message_id), Reply::Accepted));
+        wait();
+        assert_eq!(
+            executor.posts.lock().unwrap().as_slice(),
+            &[payload.clone(), payload.clone(), payload]
+        );
+
+        assert!(matches!(
+            request(Request::Revoke),
+            Reply::Grant { description: None }
+        ));
+        assert!(!dir.0.join("grant.json").exists());
+        let (token, _) = preview(message_id);
+        executor.account.store(1, Ordering::Relaxed);
+        assert!(matches!(confirm(token, true), Reply::Rejected { .. }));
+        assert_eq!(executor.posts.lock().unwrap().len(), 3);
+
+        let (token, _) = preview(message_id);
+        assert!(matches!(confirm(token, true), Reply::Accepted));
+        wait();
+        executor.account.store(2, Ordering::Relaxed);
+        let (token, _) = preview(message_id);
+        assert!(!dir.0.join("grant.json").exists());
+        assert!(matches!(confirm(token, true), Reply::Accepted));
+        wait();
+        service
+            .set_backend(DialogueBackendPreference::InstalledCodex)
+            .unwrap();
+        assert!(matches!(prepare(message_id), Reply::Rejected { .. }));
+        service
+            .set_backend(DialogueBackendPreference::DeepSeek)
+            .unwrap();
+        assert!(matches!(prepare(message_id), Reply::Rejected { .. }));
+        assert!(matches!(
+            request(Request::Grant),
+            Reply::Grant { description: None }
+        ));
+        let DialogueSendReply::Accepted {
+            message_id: fresh_id,
+        } = service.send(question.into())
+        else {
+            panic!("expected local answer in the new conversation");
+        };
+        assert_ne!(fresh_id, message_id);
+        wait();
+        preview(fresh_id);
+        assert_eq!(executor.posts.lock().unwrap().len(), 5);
+    }
+
+    #[test]
     fn usage_answers_locally_or_gives_the_actual_failure_reason() {
         for (preference, question, call_tool, readable, expected_calls, answer) in [
             (
@@ -4113,7 +4387,7 @@ for line in sys.stdin:
             Instant::now(),
         );
         let path = scratch.0.join("dialogue-provider.json");
-        save_preference(&path, DialogueBackendPreference::Auto).unwrap();
+        save_json(&path, &DialogueBackendPreference::Auto).unwrap();
         service.preference_path = Some(path.clone());
         service.inner.lock().unwrap().initial_selection_pending = true;
 

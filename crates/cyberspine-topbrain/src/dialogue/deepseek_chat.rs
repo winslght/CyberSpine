@@ -36,29 +36,122 @@ pub fn send(
         user_message,
         timeout,
         cancel,
+        chat_configuration,
+        |body, auth, included, timeout, cancel| {
+            on_attempt(included);
+            post_chat(body, auth, timeout, cancel)
+        },
+    )
+}
+
+fn chat_configuration() -> Result<(Secret, OsString), ChatError> {
+    let (_, key) = credentials::resolve().map_err(KeyStatus::chat_error)?;
+    let model = env::var_os(MODEL_ENV)
+        .filter(|model| !model.is_empty())
+        .unwrap_or_else(|| MODEL.into());
+    Ok((key, model))
+}
+
+fn post_chat(
+    body: &[u8],
+    auth: &str,
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Result<Vec<u8>, TransportError> {
+    let endpoint = usage_endpoint();
+    curl::post(
+        curl::Post {
+            url: &endpoint,
+            scheme: Scheme::Https,
+            authorization: auth,
+            body,
+            success: 200..=299,
+        },
+        timeout,
+        cancel,
+        curl::system_curl as fn() -> Result<Command, TransportError>,
+    )
+    .map(|(_, bytes)| bytes)
+}
+
+pub fn usage_endpoint() -> String {
+    format!("{BASE_URL}{PATH}")
+}
+
+const USAGE_PROMPT: &str = "用中文解释所给统计。只根据本轮数据回答；有缺口时如实说明。";
+
+#[derive(Clone, serde::Serialize)]
+pub struct UsageStatistics {
+    pub object: String,
+    pub beijing_date: String,
+    pub duration_ms: Option<u64>,
+    pub coverage: Option<String>,
+    pub completeness: &'static str,
+}
+
+pub fn usage_payload(question: &str, stats: &UsageStatistics) -> String {
+    json!({"question": question, "statistics": stats}).to_string()
+}
+
+fn account_id(key: &Secret) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"CyberSpine DeepSeek statistics account v1\0");
+    hash.update(key.expose());
+    hash.finalize().into()
+}
+
+pub fn usage_account() -> Result<[u8; 32], ChatError> {
+    let (_, key) = credentials::resolve().map_err(KeyStatus::chat_error)?;
+    Ok(account_id(&key))
+}
+
+pub fn send_usage(
+    payload: &str,
+    account: [u8; 32],
+    timeout: Duration,
+    cancel: &Cancellation,
+    before_post: &mut dyn FnMut() -> bool,
+) -> Result<String, ChatError> {
+    send_usage_with(
+        payload,
+        account,
+        timeout,
+        cancel,
+        before_post,
+        chat_configuration,
+        post_chat,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_usage_with(
+    payload: &str,
+    account: [u8; 32],
+    timeout: Duration,
+    cancel: &Cancellation,
+    before_post: &mut dyn FnMut() -> bool,
+    configuration: impl FnOnce() -> Result<(Secret, OsString), ChatError>,
+    post: impl FnOnce(&[u8], &str, Duration, &Cancellation) -> Result<Vec<u8>, TransportError>,
+) -> Result<String, ChatError> {
+    send_with(
+        USAGE_PROMPT,
+        &[],
+        payload,
+        timeout,
+        cancel,
         || {
-            let (_, key) = credentials::resolve().map_err(KeyStatus::chat_error)?;
-            let model = env::var_os(MODEL_ENV)
-                .filter(|model| !model.is_empty())
-                .unwrap_or_else(|| MODEL.into());
+            let (key, model) = configuration()?;
+            if account_id(&key) != account {
+                return Err(ChatError::InvalidCredential);
+            }
             Ok((key, model))
         },
-        |body, auth, included_history, timeout, cancel| {
-            on_attempt(included_history);
-            let endpoint = format!("{BASE_URL}{PATH}");
-            curl::post(
-                curl::Post {
-                    url: &endpoint,
-                    scheme: Scheme::Https,
-                    authorization: auth,
-                    body,
-                    success: 200..=299,
-                },
-                timeout,
-                cancel,
-                curl::system_curl as fn() -> Result<Command, TransportError>,
-            )
-            .map(|(_, bytes)| bytes)
+        |body, auth, _, timeout, cancel| {
+            if cancel.is_cancelled() || !before_post() {
+                return Err(TransportError::Cancelled);
+            }
+            post(body, auth, timeout, cancel)
         },
     )
 }
@@ -164,6 +257,64 @@ mod tests {
             Secret::new(b"fixture".as_slice().into()).unwrap(),
             MODEL.into(),
         ))
+    }
+
+    #[test]
+    fn usage_share_http_body_matches_preview_and_pins_account() {
+        let payload = usage_payload(
+            "今天 Chrome 用了多久？",
+            &UsageStatistics {
+                object: "Chrome".into(),
+                beijing_date: "2026-12-17T00:00:00 ～ 2026-12-17T12:00:00".into(),
+                duration_ms: Some(75_000),
+                coverage: None,
+                completeness: "部分",
+            },
+        );
+        let statistics: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            statistics,
+            json!({
+                "question": "今天 Chrome 用了多久？",
+                "statistics": {
+                    "object": "Chrome", "beijing_date": "2026-12-17T00:00:00 ～ 2026-12-17T12:00:00",
+                    "duration_ms": 75_000, "coverage": null, "completeness": "部分"
+                },
+            })
+        );
+        let account = account_id(&synthetic_configuration().unwrap().0);
+        let run = |expected, admit, should_post: bool| {
+            send_usage_with(
+                &payload,
+                expected,
+                Duration::from_secs(1),
+                &Cancellation::default(),
+                &mut || admit,
+                synthetic_configuration,
+                |body, auth, _, _| {
+                    assert!(should_post);
+                    assert_eq!(auth, "Bearer fixture");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(body).unwrap(),
+                        json!({
+                            "model": MODEL, "stream": false, "max_tokens": MAX_COMPLETION_TOKENS,
+                            "thinking": {"type": "disabled"},
+                            "messages": [
+                                {"role": "system", "content": USAGE_PROMPT},
+                                {"role": "user", "content": payload},
+                            ],
+                        })
+                    );
+                    Ok(json!({"choices": [{"finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "记录有缺口"}}]})
+                    .to_string()
+                    .into_bytes())
+                },
+            )
+        };
+        assert_eq!(run(account, true, true), Ok("记录有缺口".into()));
+        assert_eq!(run([0; 32], true, false), Err(ChatError::InvalidCredential));
+        assert_eq!(run(account, false, false), Err(ChatError::Cancelled));
     }
 
     #[test]
