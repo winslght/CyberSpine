@@ -10,7 +10,7 @@ mod reading;
 #[cfg(all(windows, feature = "native-tray"))]
 pub(crate) use reading::{PublishedStatus, create_settings_event};
 #[cfg(windows)]
-pub use reading::{read_status_window, settings_event};
+pub use reading::{read_status_window, resident_launch_failed, settings_event};
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]

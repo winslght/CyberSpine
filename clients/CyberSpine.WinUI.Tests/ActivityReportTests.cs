@@ -13,6 +13,7 @@ internal static class ActivityReportTests
         Run(nameof(GapsHaveSeparateRowsAndPlainLanguage), GapsHaveSeparateRowsAndPlainLanguage);
         Run(nameof(RecentWindowStaysInsideTheSelectedDay), RecentWindowStaysInsideTheSelectedDay);
         ResidentConnectionTests.Run().GetAwaiter().GetResult();
+        StartupTimingTests.Run().GetAwaiter().GetResult();
     }
 
     private static void TimelineClipsRecordsAndLocatesTransitions()

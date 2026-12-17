@@ -2,6 +2,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace CyberSpine.WinUI;
@@ -10,11 +11,17 @@ public partial class App : Application
 {
     private const string InstanceKey = "CyberSpine.WinUI.MainWindow";
     private readonly DispatcherQueue uiQueue = DispatcherQueue.GetForCurrentThread();
+    private readonly StartupTiming startup;
     private MainWindow? window;
 
     [STAThread]
     private static int Main()
     {
+        var entered = Stopwatch.GetTimestamp();
+        var enteredAt = DateTimeOffset.UtcNow;
+        var inherited = Environment.GetEnvironmentVariable(StartupTiming.LaunchCounterVariable);
+        // Do not pass this launch's measurement to the tray or any later child.
+        Environment.SetEnvironmentVariable(StartupTiming.LaunchCounterVariable, null);
         WinRT.ComWrappersSupport.InitializeComWrappers();
 
         // The owner can exit between the SDK's key claim and its instance lookup.
@@ -26,11 +33,12 @@ public partial class App : Application
         if (!instance.IsCurrent)
             return RedirectLaunch(instance);
 
+        var startup = new StartupTiming(entered, enteredAt, inherited);
         Start(initialization =>
         {
             SynchronizationContext.SetSynchronizationContext(
                 new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
-            _ = new App();
+            _ = new App(startup);
         });
         return 0;
     }
@@ -51,15 +59,16 @@ public partial class App : Application
         }
     }
 
-    public App()
+    private App(StartupTiming startup)
     {
+        this.startup = startup;
         InitializeComponent();
         AppInstance.GetCurrent().Activated += OnRedirectedLaunch;
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        window = new MainWindow();
+        window = new MainWindow(startup);
         window.Closed += OnWindowClosed;
         window.Activate();
     }
@@ -87,6 +96,8 @@ public partial class App : Application
     {
         window = null;
         AppInstance.GetCurrent().Activated -= OnRedirectedLaunch;
+        // All timing writes run off the dispatcher. Finish pending writes before the process exits.
+        startup.Saved.GetAwaiter().GetResult();
         Exit();
     }
 }

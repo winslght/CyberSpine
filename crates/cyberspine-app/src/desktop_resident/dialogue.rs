@@ -872,7 +872,7 @@ impl Service {
         )
     }
 
-    fn initialize_selection(&self, inner: &mut DialogueInner) {
+    fn initialize_selection(&self, inner: &mut DialogueInner, checking: bool) {
         if !inner.initial_selection_pending {
             return;
         }
@@ -881,7 +881,7 @@ impl Service {
                 DialogueBackendPreference::DeepSeek,
                 "本机环境中已配置 DeepSeek 密钥，首次选用 DeepSeek。",
             ))
-        } else if self.probe_pending.load(Ordering::Acquire) {
+        } else if checking {
             return;
         } else {
             first_choice_without_environment_key(
@@ -905,11 +905,18 @@ impl Service {
     }
 
     fn build_state(&self, inner: &DialogueInner) -> DialogueState {
+        self.build_state_with_probe_status(inner, self.probe_pending.load(Ordering::Acquire))
+    }
+
+    fn build_state_with_probe_status(
+        &self,
+        inner: &DialogueInner,
+        checking: bool,
+    ) -> DialogueState {
         let (deepseek, deepseek_key_status) = self.executor.deepseek_state();
         let options = self.executor.codex_options();
         let codex = options.for_preference(inner.preference);
         let backend = Self::choose_backend(inner.preference, &codex, deepseek);
-        let checking = self.probe_pending.load(Ordering::Acquire);
         let current_backend = if inner.initial_selection_pending {
             None
         } else {
@@ -1025,8 +1032,10 @@ impl Drop for Service {
 impl DialogueHandler for Service {
     fn state(&self) -> Option<DialogueState> {
         let mut inner = self.inner.lock().ok()?;
-        self.initialize_selection(&mut inner);
-        Some(self.build_state(&inner))
+        // A probe that finishes mid-read must not report completion before initial selection runs.
+        let checking = self.probe_pending.load(Ordering::Acquire);
+        self.initialize_selection(&mut inner, checking);
+        Some(self.build_state_with_probe_status(&inner, checking))
     }
 
     fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails> {

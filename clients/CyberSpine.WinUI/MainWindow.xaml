@@ -120,11 +120,14 @@
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Text="对话"
                                    AutomationProperties.HeadingLevel="Level1" TextWrapping="Wrap"/>
-                        <Button Grid.Column="1" x:Name="RefreshButton" Click="RefreshClicked" VerticalAlignment="Center">
+                        <Button Grid.Column="1" x:Name="RefreshButton" Click="RefreshClicked"
+                                IsEnabled="False" VerticalAlignment="Center">
                             <StackPanel Orientation="Horizontal" Spacing="7"><SymbolIcon Symbol="Refresh"/><TextBlock x:Name="RefreshLabel" Text="刷新"/></StackPanel>
                         </Button>
                     </Grid>
-                    <InfoBar x:Name="Connection" IsOpen="True" IsClosable="False" Title="正在连接后台"/>
+                    <InfoBar x:Name="StartupProgress" IsOpen="True" IsClosable="False"
+                             Title="正在连接后台" Message="窗口打开后即可输入，连接期间可以先写好消息。"/>
+                    <InfoBar x:Name="Connection" IsOpen="True" IsClosable="False" Visibility="Collapsed"/>
                     <InfoBar x:Name="WorkspacePrompt" IsClosable="False" Severity="Informational">
                         <InfoBar.Content>
                             <StackPanel x:Name="WorkspacePromptActions" Orientation="Horizontal" Spacing="8">
@@ -613,10 +616,15 @@
                                     <ComboBoxItem Content="判断"/>
                                     <ComboBoxItem Content="执行"/>
                                     <ComboBoxItem Content="看到"/>
+                                    <ComboBoxItem Content="启动耗时"/>
                                 </ComboBox>
                                 <Button x:Name="LogRefreshButton" Content="刷新日志" Click="LogRefreshClicked"/>
                             </StackPanel>
-                            <TextBlock Text="原日志可能包含应用名和使用时长，仅在本机显示，最新记录在前。"
+                            <TextBox x:Name="StartupLogTime" Visibility="Collapsed" MaxLength="23"
+                                     Header="按北京时间查找"
+                                     PlaceholderText="例如 2026-12-17 或 2026-12-17 12:30"
+                                     KeyDown="StartupLogTimeKeyDown"/>
+                            <TextBlock x:Name="RawLogHelp" Text="原日志可能包含应用名和使用时长，仅在本机显示，最新记录在前。"
                                        Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                             <Button Content="打开日志目录" Click="OpenLogDirectoryClicked"/>
                             <TextBlock x:Name="LogDirectoryStatus" TextWrapping="Wrap" Visibility="Collapsed"
@@ -626,7 +634,7 @@
                             <ItemsControl x:Name="LogLines">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding}" TextWrapping="Wrap" IsTextSelectionEnabled="False" Margin="0,0,0,8"/>
+                                        <TextBlock Text="{Binding}" TextWrapping="Wrap" IsTextSelectionEnabled="True" Margin="0,0,0,8"/>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>

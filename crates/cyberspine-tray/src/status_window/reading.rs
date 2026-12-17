@@ -23,6 +23,12 @@ use super::StatusWindowReading;
 
 const SETTINGS_CHANGED: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.SettingsChanged");
 
+const RESIDENT_LAUNCH_FAILED: PCWSTR = w!(r"Local\CyberSpine.ResidentLaunch.v1.Failed");
+
+pub fn resident_launch_failed() -> bool {
+    is_published(RESIDENT_LAUNCH_FAILED).unwrap_or(false)
+}
+
 const EVENTS: [(StatusWindowReading, PCWSTR); 17] = {
     use StatusWindowReading::*;
     [
@@ -161,6 +167,11 @@ impl PublishedStatus {
     pub(crate) fn new(state: StatusWindowReading) -> io::Result<Self> {
         let name = EVENTS.iter().find(|(value, _)| *value == state).unwrap().1;
         Self::create(name)
+    }
+
+    #[cfg(feature = "native-tray")]
+    pub(crate) fn resident_launch_failed() -> io::Result<Self> {
+        Self::create(RESIDENT_LAUNCH_FAILED)
     }
 
     fn create(name: PCWSTR) -> io::Result<Self> {

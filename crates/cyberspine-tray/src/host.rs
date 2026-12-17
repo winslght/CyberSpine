@@ -203,8 +203,8 @@ impl<T> ResidentLaunch<T> {
     }
 
     #[cfg(windows)]
-    pub(super) fn awaiting_connection(&self) -> bool {
-        matches!(self, Self::Starting(_))
+    pub(super) fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
     }
 
     pub(super) fn child(&self) -> Option<&T> {

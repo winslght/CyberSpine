@@ -53,27 +53,31 @@ internal static class ResidentConnectionTests
         using var closing = new CancellationTokenSource();
         try
         {
-            Task<string?> Ensure(Func<bool, ResidentStartupStatus> probe, TimeSpan wait) =>
-                ResidentStartup.EnsureAvailableAsync(probe, closing.Token, directory.FullName, wait);
+            Task<string?> Ensure(Func<bool, ResidentStartupStatus> probe) =>
+                ResidentStartup.EnsureAvailableAsync(probe, closing.Token, directory.FullName,
+                    _ => Task.CompletedTask);
 
             var ready = await Ensure(checkOwner => checkOwner
-                ? ResidentStartupStatus.Ready : throw new InvalidOperationException(), TimeSpan.Zero);
+                ? ResidentStartupStatus.Ready : throw new InvalidOperationException());
             Check(ready is null, "An already connected window needs no local launcher.");
 
             var polls = 0;
             var recovered = await Ensure(checkOwner => checkOwner ? ResidentStartupStatus.Occupied
-                : ++polls == 1 ? ResidentStartupStatus.Absent : ResidentStartupStatus.Ready, TimeSpan.FromSeconds(5));
-            Check(recovered is null && polls == 2, "An occupied backend can become ready without launching a second backend.");
+                : ++polls < 100 ? ResidentStartupStatus.Absent : ResidentStartupStatus.Ready);
+            Check(recovered is null && polls == 100,
+                "An occupied backend can remain pending across many probes and eventually connect.");
 
-            var occupied = await Ensure(_ => ResidentStartupStatus.Occupied, TimeSpan.Zero);
-            Check(occupied is not null && occupied.Contains("原托盘") && occupied.Contains("重试连接"),
-                "An occupied backend that never replies must give a recovery action.");
+            polls = 0;
+            var failed = await Ensure(checkOwner => checkOwner ? ResidentStartupStatus.Occupied
+                : ++polls == 1 ? ResidentStartupStatus.ResidentLaunchFailed : throw new InvalidOperationException());
+            Check(failed is not null && failed.Contains("后台启动失败") && failed.Contains("托盘") && polls == 1,
+                "A tray-reported failure ends the wait at the first observation.");
 
-            var absent = await Ensure(_ => ResidentStartupStatus.Absent, TimeSpan.Zero);
+            var absent = await Ensure(_ => ResidentStartupStatus.Absent);
             Check(absent is not null && absent.Contains("CyberSpineResident.exe") && absent.Contains("补齐"),
                 "An absent backend with missing paired files must say which file to restore.");
 
-            var bridge = await Ensure(_ => ResidentStartupStatus.BridgeUnavailable, TimeSpan.Zero);
+            var bridge = await Ensure(_ => ResidentStartupStatus.BridgeUnavailable);
             Check(bridge is not null && bridge.Contains("重新构建"),
                 "An unusable bridge must explain how to restore the client.");
 
@@ -83,7 +87,7 @@ internal static class ResidentConnectionTests
                     return ResidentStartupStatus.Occupied;
                 closing.Cancel();
                 return ResidentStartupStatus.Absent;
-            }, TimeSpan.FromSeconds(5));
+            });
             Check(cancelled is null, "Closing the window must cancel the startup wait.");
         }
         finally

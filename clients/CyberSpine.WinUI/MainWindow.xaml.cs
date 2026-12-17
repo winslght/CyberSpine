@@ -3,6 +3,7 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using Windows.ApplicationModel.DataTransfer;
@@ -14,8 +15,10 @@ public sealed partial class MainWindow : Window
 {
     private readonly DispatcherQueueTimer timer;
     private readonly DispatcherQueueTimer dialogueTimer;
+    private readonly DispatcherQueueTimer startupClock;
     private readonly CancellationTokenSource lifetime = new();
     private bool startingResident = true;
+    private CancellationTokenSource? startupAttempt;
     private readonly ResidentConnection connection = new();
     private bool backendConnected => connection.Connected;
     private bool haveSnapshot;
@@ -38,11 +41,16 @@ public sealed partial class MainWindow : Window
     private string? localDialogueError;
     private DialogueMessageRow[] dialogueRows = [];
 
-    public MainWindow()
+    internal MainWindow(StartupTiming startup)
     {
+        this.startup = startup;
         InitializeComponent();
         AppWindow.Resize(new(1120, 790));
         closing = lifetime.Token;
+        startupClock = DispatcherQueue.CreateTimer();
+        startupClock.Interval = TimeSpan.FromSeconds(1);
+        startupClock.IsRepeating = true;
+        startupClock.Tick += (_, _) => RenderStartupProgress();
         timer = DispatcherQueue.CreateTimer();
         timer.IsRepeating = false;
         timer.Tick += Poll;
@@ -60,6 +68,8 @@ public sealed partial class MainWindow : Window
         Settings.ProactivitySaved += OnProactivitySaved;
         Closed += (_, _) =>
         {
+            startupClock.Stop();
+            Microsoft.UI.Xaml.Media.CompositionTarget.Rendered -= OnFirstFrame;
             timer.Stop();
             livePollTimer.Stop();
             liveLeaseTimer.Stop();
@@ -73,13 +83,13 @@ public sealed partial class MainWindow : Window
         UpdateDialogueControls();
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs args)
+    private void OnLoaded(object sender, RoutedEventArgs args)
     {
         Root.Loaded -= OnLoaded;
         if (closing.IsCancellationRequested)
             return;
 
-        await ConnectAsync();
+        Microsoft.UI.Xaml.Media.CompositionTarget.Rendered += OnFirstFrame;
     }
 
     private async Task ConnectAsync()
@@ -87,20 +97,41 @@ public sealed partial class MainWindow : Window
         startingResident = true;
         timer.Stop();
         livePollTimer.Stop();
-        Connection.Title = "正在连接或启动后台";
-        Connection.Message = "";
-        Connection.Severity = InfoBarSeverity.Informational;
-        RefreshButton.IsEnabled = false;
-        var error = await Task.Run(() => ResidentStartup.EnsureAvailableAsync(ResidentClient.StartupStatus, closing));
-        if (closing.IsCancellationRequested)
-            return;
+        connection.FinishStartup(null);
+        UpdateConnectionVisibility();
+        RefreshLabel.Text = "重试连接";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RefreshButton, RefreshLabel.Text);
+        RenderStartupProgress();
+
+        string? error;
+        long observed;
+        while (true)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(closing);
+            startupAttempt = attempt;
+            RefreshButton.IsEnabled = true;
+            (error, observed) = await Task.Run(async () =>
+            {
+                var failure = await ResidentStartup.EnsureAvailableAsync(ResidentClient.StartupStatus, attempt.Token)
+                    .ConfigureAwait(false);
+                return (failure, Stopwatch.GetTimestamp());
+            });
+            startupAttempt = null;
+            if (closing.IsCancellationRequested)
+                return;
+            if (!attempt.IsCancellationRequested)
+                break;
+        }
 
         snapshotError = null;
         connection.FinishStartup(error);
         Settings.SetStartupError(error);
         startingResident = false;
-        ObserveConnection(connection.BeginRead(), error is null);
+        if (error is not null)
+            startup.Mark(StartupStage.ResidentError, observed: observed);
+        ObserveConnection(connection.BeginRead(), error is null, observed);
         RenderConnection();
+        RenderStartupProgress();
 
         await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
     }
@@ -109,8 +140,17 @@ public sealed partial class MainWindow : Window
     private async void PollDialogue(DispatcherQueueTimer sender, object args) => await RefreshDialogueAsync();
     private async void RefreshClicked(object sender, RoutedEventArgs args)
     {
-        if (startingResident || refreshing || closing.IsCancellationRequested)
+        if (refreshing || closing.IsCancellationRequested)
             return;
+        if (startingResident)
+        {
+            if (startupAttempt is { IsCancellationRequested: false } attempt)
+            {
+                RefreshButton.IsEnabled = false;
+                attempt.Cancel();
+            }
+            return;
+        }
 
         if (connection.Connected)
             await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
@@ -186,13 +226,13 @@ public sealed partial class MainWindow : Window
             var snapshotTask = Task.Run(ResidentClient.Read);
             var revision = dialogueRevision;
             var sequence = ++dialogueReadSequence;
-            var dialogueTask = Task.Run(ResidentClient.ReadDialogue);
+            var dialogueTask = ReadDialogueAsync(revision, sequence);
             var result = await snapshotTask;
             if (closing.IsCancellationRequested)
                 return;
             ObserveConnection(read, result.Data is { Connected: true });
             Render(result, read, snapshotDay, proactivityRevision, review?.ProposalId);
-            ApplyDialogueRead(await dialogueTask, revision, sequence);
+            await dialogueTask;
             await recordingRead;
             failures = connection.Connected ? 0 : Math.Min(failures + 1, 3);
         }
@@ -221,7 +261,7 @@ public sealed partial class MainWindow : Window
         {
             var revision = dialogueRevision;
             var sequence = ++dialogueReadSequence;
-            ApplyDialogueRead(await Task.Run(ResidentClient.ReadDialogue), revision, sequence);
+            await ReadDialogueAsync(revision, sequence);
         }
         finally
         {
@@ -230,7 +270,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ObserveConnection(long read, bool? connected)
+    private void ObserveConnection(long read, bool? connected, long? observed = null)
     {
         var startupError = connection.StartupError;
         var wasConnected = connection.Connected;
@@ -240,10 +280,13 @@ public sealed partial class MainWindow : Window
             liveSnapshot = null;
             dialogueRevision++;
             RenderDialogue(new(null, null));
+            RenderStartupProgress();
             RenderLive();
         }
         if (!wasConnected && connection.Connected)
         {
+            startup.Mark(StartupStage.ResidentConnected, observed: observed);
+            RenderStartupProgress();
             snapshotError = null;
             if (HistoryPage.Visibility == Visibility.Visible)
                 _ = ReadTodayAsync();
@@ -260,7 +303,9 @@ public sealed partial class MainWindow : Window
             ? partial ? "后台已连接，部分数据暂不可用" : "后台已连接"
             : "后台未连接";
         Connection.Message = connection.Message(snapshotError);
-        Connection.Severity = connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
+        Connection.Severity = connection.StartupError is not null ? InfoBarSeverity.Error
+            : connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
+        UpdateConnectionVisibility();
         var action = connected ? "刷新" : "重试连接";
         RefreshLabel.Text = action;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RefreshButton, action);
@@ -307,15 +352,22 @@ public sealed partial class MainWindow : Window
         var revision = ++dialogueRevision;
         localDialogueError = null;
         var sequence = ++dialogueReadSequence;
-        ApplyDialogueRead(await Task.Run(ResidentClient.ReadDialogue), revision, sequence);
+        await ReadDialogueAsync(revision, sequence);
     }
 
-    private void ApplyDialogueRead(DialogueReadResult result, int revision, long sequence)
+    private async Task ReadDialogueAsync(int revision, long sequence)
+    {
+        var (result, observed) = await Task.Run(() => (ResidentClient.ReadDialogue(), Stopwatch.GetTimestamp()));
+        ApplyDialogueRead(result, revision, sequence, observed);
+    }
+
+    private void ApplyDialogueRead(DialogueReadResult result, int revision, long sequence, long observed)
     {
         if (closing.IsCancellationRequested || revision != dialogueRevision || dialogueCommandInFlight ||
             sequence <= lastRenderedDialogueRead)
             return;
         lastRenderedDialogueRead = sequence;
+        ObserveStartupDialogue(result, observed);
         RenderDialogue(result);
     }
 
@@ -417,10 +469,11 @@ public sealed partial class MainWindow : Window
     private void ScheduleDialogueRead()
     {
         dialogueTimer.Stop();
-        if (closing.IsCancellationRequested || DialoguePage.Visibility != Visibility.Visible)
+        if (closing.IsCancellationRequested || (DialoguePage.Visibility != Visibility.Visible &&
+            (!connection.Connected || startup.Has(StartupStage.DialogueChecked))))
             return;
-        if (!dialogueBusy && dialogueConnected && !dialogueCheckingCodex &&
-            dialoguePreference == "deep_seek")
+        if (startup.Has(StartupStage.DialogueChecked) && !dialogueBusy && dialogueConnected &&
+            !dialogueCheckingCodex && dialoguePreference == "deep_seek")
             return;
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(dialogueBusy ? 350 : 1500);
         dialogueTimer.Start();
@@ -925,6 +978,8 @@ public sealed partial class MainWindow : Window
         Heading.Text = (string)item.Content;
         var isDialogue = item.Tag is "dialogue";
         DialoguePage.Visibility = Show(isDialogue);
+        if (isDialogue && startup.Has(StartupStage.WindowShown) && !startup.Has(StartupStage.InputReady))
+            QueueInputReady();
         ScheduleDialogueRead();
         Scroll.Visibility = Show(!isDialogue);
         HomePage.Visibility = Show(item.Tag is "home");
@@ -946,7 +1001,8 @@ public sealed partial class MainWindow : Window
         LogPage.Visibility = Show(showLogs);
         AboutPage.Visibility = Show(showAbout);
         DailySummary.Visibility = Show(showSummary);
-        Connection.Visibility = RefreshButton.Visibility = Show(!showSettings && !showSummary && !showLogs && !showAbout && !showPlugins);
+        RefreshButton.Visibility = Show(!showSettings && !showSummary && !showLogs && !showAbout && !showPlugins);
+        UpdateConnectionVisibility();
         DailySummary.SetActive(showSummary);
         if (showLogs || showAbout)
         {

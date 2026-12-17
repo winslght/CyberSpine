@@ -13,17 +13,16 @@ internal enum ResidentStartupStatus
     DiscoveryFailed = -1,
     InvalidInstallPath = -2,
     BridgeUnavailable = -3,
+    ResidentLaunchFailed = -4,
 }
 
 internal static class ResidentStartup
 {
-    private const string OccupiedMessage = "已有 CyberSpine 后台在运行或启动中，但这个窗口连不上。客户端会自动重连。如果仍未连接，请从原托盘退出，再点「重试连接」。";
-
     internal static Task<string?> EnsureAvailableAsync(Func<bool, ResidentStartupStatus> probe, CancellationToken closing) =>
-        EnsureAvailableAsync(probe, closing, AppContext.BaseDirectory, TimeSpan.FromSeconds(15));
+        EnsureAvailableAsync(probe, closing, AppContext.BaseDirectory, token => Task.Delay(250, token));
 
     internal static async Task<string?> EnsureAvailableAsync(Func<bool, ResidentStartupStatus> probe,
-        CancellationToken closing, string directory, TimeSpan waitLimit)
+        CancellationToken closing, string directory, Func<CancellationToken, Task> nextProbe)
     {
         if (closing.IsCancellationRequested)
             return null;
@@ -31,17 +30,8 @@ internal static class ResidentStartup
         var status = probe(true);
         if (status == ResidentStartupStatus.Ready)
             return null;
-        if (status is not (ResidentStartupStatus.Absent or ResidentStartupStatus.Occupied))
-        {
-            return status switch
-            {
-                ResidentStartupStatus.InvalidInstallPath =>
-                    "后台位置无法读取。请把整套 CyberSpine 放在本机磁盘，并检查原来指定的后台路径。",
-                ResidentStartupStatus.BridgeUnavailable =>
-                    "客户端组件缺失或版本不匹配。请重新构建整套 CyberSpine。",
-                _ => "无法确认后台是否在运行。请检查程序文件的访问权限后重开窗口。",
-            };
-        }
+        if (ProbeError(status) is { } discoveryError)
+            return discoveryError;
 
         string? fileName = null;
         try
@@ -59,20 +49,19 @@ internal static class ResidentStartup
             if (trayFile is not null && tray is null)
                 return "Windows 没有打开 CyberSpine 托盘。请点「重试连接」。";
 
-            var wait = Stopwatch.StartNew();
-            while (!closing.IsCancellationRequested && wait.Elapsed < waitLimit)
+            while (true)
             {
-                if (probe(false) == ResidentStartupStatus.Ready)
+                closing.ThrowIfCancellationRequested();
+                var observed = probe(false);
+                if (observed == ResidentStartupStatus.Ready)
                     return null;
+                if (ProbeError(observed) is { } probeError)
+                    return probeError;
                 if (tray is { HasExited: true } && tray.ExitCode != 0)
                     return $"CyberSpine 托盘启动失败（退出代码 {tray.ExitCode}）。请点「重试连接」。";
 
-                await Task.Delay(250, closing).ConfigureAwait(false);
+                await nextProbe(closing).ConfigureAwait(false);
             }
-
-            if (status == ResidentStartupStatus.Occupied)
-                return OccupiedMessage;
-            return "等待后台连接超时。请在任务栏右下角打开 CyberSpine 托盘菜单查看或重试启动后台。这个窗口会继续尝试连接。";
         }
         catch (OperationCanceledException) when (closing.IsCancellationRequested)
         {
@@ -95,6 +84,18 @@ internal static class ResidentStartup
             return $"无法读取同目录的 {fileName}。请检查文件权限，再重开窗口。";
         }
     }
+
+    private static string? ProbeError(ResidentStartupStatus status) => status switch
+    {
+        ResidentStartupStatus.Ready or ResidentStartupStatus.Absent or ResidentStartupStatus.Occupied => null,
+        ResidentStartupStatus.InvalidInstallPath =>
+            "后台位置无法读取。请把整套 CyberSpine 放在本机磁盘，并检查原来指定的后台路径。",
+        ResidentStartupStatus.BridgeUnavailable =>
+            "客户端组件缺失或版本不匹配。请重新构建整套 CyberSpine。",
+        ResidentStartupStatus.ResidentLaunchFailed =>
+            "托盘报告后台启动失败或已经退出。请在任务栏右下角的 CyberSpine 托盘菜单查看原因并重试。",
+        _ => "无法确认后台是否在运行。请检查程序文件的访问权限后重开窗口。",
+    };
 
     private static FileStream OpenPairedFile(string directory, string name, string metadata)
     {

@@ -23,7 +23,8 @@ pub use resident_log::{open_log_directory, open_resident_log};
 mod status_window;
 #[cfg(windows)]
 pub use status_window::{
-    StatusWindowReading, WindowSettings, read_status_window, settings_event, update_window_settings,
+    StatusWindowReading, WindowSettings, read_status_window, resident_launch_failed,
+    settings_event, update_window_settings,
 };
 #[cfg(all(windows, feature = "native-tray"))]
 pub mod windows;

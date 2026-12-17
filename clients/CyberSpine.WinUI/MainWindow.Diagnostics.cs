@@ -1,5 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.System;
 
 namespace CyberSpine.WinUI;
 
@@ -24,19 +26,36 @@ public sealed partial class MainWindow : Window
             await RefreshLogAsync();
     }
 
+    private async void StartupLogTimeKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key != VirtualKey.Enter)
+            return;
+        args.Handled = true;
+        await RefreshLogAsync();
+    }
+
     private async Task RefreshLogAsync()
     {
         if (logReading || closing.IsCancellationRequested || LogFilter.SelectedIndex < 0)
             return;
 
-        var filter = LogFilters[LogFilter.SelectedIndex];
+        var index = LogFilter.SelectedIndex;
+        var showStartup = index == LogFilters.Length;
+        StartupLogTime.Visibility = Show(showStartup);
+        RawLogHelp.Visibility = Show(!showStartup);
         logReading = true;
-        LogFilter.IsEnabled = LogRefreshButton.IsEnabled = false;
+        StartupLogTime.IsEnabled = LogFilter.IsEnabled = LogRefreshButton.IsEnabled = false;
         LogStatus.Text = "正在读取日志…";
         LogLines.ItemsSource = null;
         try
         {
-            var result = await Task.Run(() => ResidentClient.ReadRawLog(filter));
+            if (showStartup)
+            {
+                await RefreshStartupHistoryAsync(StartupLogTime.Text.Trim());
+                return;
+            }
+
+            var result = await Task.Run(() => ResidentClient.ReadRawLog(LogFilters[index]));
             if (closing.IsCancellationRequested)
                 return;
 
@@ -55,8 +74,26 @@ public sealed partial class MainWindow : Window
         {
             logReading = false;
             if (!closing.IsCancellationRequested)
-                LogFilter.IsEnabled = LogRefreshButton.IsEnabled = true;
+                StartupLogTime.IsEnabled = LogFilter.IsEnabled = LogRefreshButton.IsEnabled = true;
         }
+    }
+
+    private async Task RefreshStartupHistoryAsync(string prefix)
+    {
+        await startup.Saved;
+        var history = await Task.Run(() => StartupTiming.ReadHistory(prefix));
+        if (closing.IsCancellationRequested)
+            return;
+
+        LogLines.ItemsSource = history;
+        LogStatus.Text = history switch
+        {
+            null => "无法读取本机启动耗时记录。请稍后刷新。",
+            { Length: 0 } => "没有匹配的启动记录。按回车或点「刷新日志」查询，清空时间可查看最近记录。",
+            _ => $"显示 {history.Length} 条启动记录，最多保留最近 {StartupTiming.HistoryLimit} 次启动。各阶段均从该次启动入口计时。",
+        };
+        if (startup.WriteFailed)
+            LogStatus.Text += " 本次启动日志未能完整保存或清理。";
     }
 
     private void OpenLogDirectoryClicked(object sender, RoutedEventArgs args)

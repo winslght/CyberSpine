@@ -136,7 +136,8 @@ fn ui_client(image: PathBuf) -> Option<Client> {
 }
 
 /// Startup status: 0 = no ready reply/owner, 1 = ready, 2 = owner seen,
-/// -1 = discovery error, -2 = invalid install path or image configuration.
+/// -1 = discovery error, -2 = invalid install path or image configuration,
+/// -4 = tray confirmed a resident launch failure.
 /// Pass check_owner=0 to wait for readiness without opening the ownership lock.
 #[unsafe(no_mangle)]
 pub extern "C" fn cyberspine_startup_status_v1(check_owner: u32) -> i32 {
@@ -148,6 +149,9 @@ pub extern "C" fn cyberspine_startup_status_v1(check_owner: u32) -> i32 {
             .is_some_and(|client| client.with_frame_timeout(Duration::from_secs(1)).probe())
         {
             return 1;
+        }
+        if cyberspine_tray::resident_launch_failed() {
+            return -4;
         }
         if check_owner == 0 {
             return 0;

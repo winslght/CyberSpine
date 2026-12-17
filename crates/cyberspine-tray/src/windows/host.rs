@@ -49,7 +49,6 @@ use super::{
 
 const PAUSING_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const STARTUP_WAIT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Runs the standalone host on its Windows message-loop thread until the tray quits.
@@ -311,8 +310,7 @@ pub(super) fn run(
 
     // A failed tray setup must not start background collection.
     launch.start(start);
-    let mut startup_at = Instant::now();
-    let mut timeout_reported = false;
+    let mut resident_launch_failure = None;
     let mut run_loop = || -> Result<()> {
         let mut shown = Some(initial);
         let mut attempted = initial;
@@ -328,20 +326,14 @@ pub(super) fn run(
             let desired = read.view_at(now);
             let availability = read.launch_availability(now);
             launch.observe(availability);
-            let launch_entry = if launch.awaiting_connection()
-                && now.duration_since(startup_at) >= STARTUP_WAIT
-            {
-                if !timeout_reported {
-                    diagnostics::record(
-                        &log,
-                        format_args!("Startup timed out waiting for authenticated resident IPC"),
-                    );
-                    timeout_reported = true;
+            if launch.failed() && availability != LaunchAvailability::Connected {
+                if resident_launch_failure.is_none() {
+                    resident_launch_failure = PublishedStatus::resident_launch_failed().ok();
                 }
-                ("后台程序连接超时（请查看日志）", false)
             } else {
-                launch.entry(availability)
-            };
+                resident_launch_failure = None;
+            }
+            let launch_entry = launch.entry(availability);
             let show_launch = availability != LaunchAvailability::Connected;
             if launch_visible != show_launch {
                 if show_launch {
@@ -427,10 +419,7 @@ pub(super) fn run(
             let tray_relaunched = wake == WAIT_OBJECT_0 + 5;
             if wake == WAIT_OBJECT_0 + 3 || tray_relaunched {
                 let availability = latest.lock().unwrap().0.launch_availability(Instant::now());
-                if launch.begin(availability, start) {
-                    startup_at = Instant::now();
-                    timeout_reported = false;
-                }
+                launch.begin(availability, start);
             }
             if tray_relaunched {
                 duplicate_notice = true;
