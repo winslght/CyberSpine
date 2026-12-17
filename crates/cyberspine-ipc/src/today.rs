@@ -194,6 +194,11 @@ impl OverviewActivity {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecordedAppUsage {
     pub retained_from_ms: i64,
+    pub first_retained_span_ms: Option<i64>,
+    /// First and last recorded boundaries inside the requested window.
+    pub coverage_ms: Option<std::ops::Range<i64>>,
+    /// Union of recorded foreground and lock spans inside the window.
+    pub covered_ms: u64,
     pub duration_ms: u64,
     pub segments: usize,
 }

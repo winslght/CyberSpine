@@ -14,18 +14,43 @@ impl Timeline {
 
 impl Recorder {
     fn app_usage(&self, app: &str, range: Range<i64>) -> Option<RecordedAppUsage> {
-        if self.failed || range.is_empty() {
+        if self.failed || range.start > range.end {
             return None;
         }
         let mut usage = RecordedAppUsage {
             retained_from_ms: self.retained_from_ms(),
+            first_retained_span_ms: None,
+            coverage_ms: None,
+            covered_ms: 0,
             duration_ms: 0,
             segments: 0,
         };
         let start = range.start.max(usage.retained_from_ms);
+        let disk_first: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT MIN(start_ms) FROM segments WHERE end_ms > ?1 AND end_ms > start_ms",
+                [usage.retained_from_ms],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let live_first = self
+            .active
+            .as_ref()
+            .filter(|run| run.keep() && run.last.at > usage.retained_from_ms)
+            .map(|run| run.start);
+        usage.first_retained_span_ms = disk_first
+            .into_iter()
+            .chain(live_first)
+            .min()
+            .map(|first| first.max(usage.retained_from_ms));
+
         if start < range.end {
             let app = without_exe(app);
             self.visit_range(start, range.end, |segment| {
+                let end = segment.end_ms();
+                usage.coverage_ms.get_or_insert(segment.start_ms..end).end = end;
+                usage.covered_ms += segment.duration_ms;
                 if segment
                     .app
                     .as_deref()
@@ -95,6 +120,9 @@ mod tests {
             usage("Chrome", 2_000, 28_000),
             Some(RecordedAppUsage {
                 retained_from_ms: at(-86_400_000).unix_ms,
+                first_retained_span_ms: Some(at(-2_000).unix_ms),
+                coverage_ms: Some(at(2_000).unix_ms..at(27_000).unix_ms),
+                covered_ms: 24_000,
                 duration_ms: 16_000,
                 segments: 3,
             })

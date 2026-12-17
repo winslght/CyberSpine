@@ -69,7 +69,7 @@ WinUI 3 已提供本地**插件商店**。可按插件名称或说明搜索，�
 
 - **活动、判断和日志**　Rust 后台记录 Windows 前台活动。在 [WinUI 3 客户端](docs/winui3-client.md)可从概览点开最近判断并查看来源和理由。「今天」可按北京时间定位今天或昨天的时段，「日志」可查看后台近期原日志行。
 - **第一个帮忙场景**　启用工作区恢复后，后台可在 Windows 解锁时建议重新打开已登记的目录。在 WinUI 3 的[「待确认」](docs/winui3-client.md#手动试用工作区批准)核对建议、批准打开，并查看后台记录的结果。[Windows 验收清单](docs/winui3-client.md#windows-验收)也覆盖忽略、拒绝和过期场景。
-- **对话**　在 WinUI 3 中可选择**已安装 Codex**、**集成 Codex**或 **DeepSeek**。「自动」按这个顺序优先使用就绪的服务。已安装 Codex 可沿用兼容的本机登录，集成 Codex 随 ZIP 提供并单独登录，DeepSeek 需要 API 密钥。两种 Codex 都可按权限查询本机记录。显式选择 DeepSeek 时，消息可按权限附带活动上下文。自动回退到 DeepSeek 时只发送对话内容。详见[对话设置与发送范围](docs/winui3-client.md#对话与插件商店)。
+- **对话**　在输入框下方可选择**已安装 Codex**、**集成 Codex**或 **DeepSeek**。普通回复显示实际作答的服务。应用用时由 CyberSpine 根据本机记录回答，可展开这轮详情核对查询依据。详见[对话设置与发送范围](docs/winui3-client.md#对话与插件商店)。
 - **模型辅助判断**　当前用可选的 [DeepSeek 试验](tools/gate2-acceptance/README.md#云端判断验收)验证显式授权的云端判断。本机小模型和实机调度专业 Agent 属于后续目标。
 
 当前试用包启动 **C# / WinUI 3**。允许托盘开窗时，托盘也打开同一个客户端。关窗后前端进程退出，Rust 后台继续运行。GPUI 仍用于维护、对照和历史审批试验。[开发路线](docs/roadmap.md)记录 GPUI 退役前要完成的验证。

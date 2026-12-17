@@ -1872,7 +1872,7 @@ for line in sys.stdin:
                 }),
             ]
         );
-        assert!(events.contains(&Event::Process("正在查应用用了多久。".into())));
+        assert!(events.contains(&Event::Process("Codex 请求查询应用用时。".into())));
         let r2 = session
             .ask_turn(
                 "第二句",

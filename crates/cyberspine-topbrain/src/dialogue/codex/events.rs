@@ -238,7 +238,7 @@ impl TurnProgress {
 fn item_process_line(method: &str, item: &Value) -> Option<&'static str> {
     match (method, item["type"].as_str()?, item["status"].as_str()) {
         ("item/started", "dynamicToolCall", _) if item["tool"] == super::QUERY_APP_USAGE_TOOL => {
-            Some("正在查应用用了多久。")
+            Some("Codex 请求查询应用用时。")
         }
         ("item/started", "commandExecution", _) => Some("Codex 正在处理命令请求。"),
         ("item/completed", "commandExecution", Some("declined")) => Some("已拒绝运行命令。"),
