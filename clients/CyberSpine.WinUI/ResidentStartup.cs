@@ -17,14 +17,18 @@ internal enum ResidentStartupStatus
 
 internal static class ResidentStartup
 {
-    private const string OccupiedMessage = "已有 CyberSpine 后台在运行或启动中，但这个窗口连不上。请等一会儿。如果仍未连接，请退出原来的后台，再重开此窗口。";
+    private const string OccupiedMessage = "已有 CyberSpine 后台在运行或启动中，但这个窗口连不上。客户端会自动重连。如果仍未连接，请从原托盘退出，再点「重试连接」。";
 
-    internal static async Task<string?> EnsureAvailableAsync(CancellationToken closing)
+    internal static Task<string?> EnsureAvailableAsync(Func<bool, ResidentStartupStatus> probe, CancellationToken closing) =>
+        EnsureAvailableAsync(probe, closing, AppContext.BaseDirectory, TimeSpan.FromSeconds(15));
+
+    internal static async Task<string?> EnsureAvailableAsync(Func<bool, ResidentStartupStatus> probe,
+        CancellationToken closing, string directory, TimeSpan waitLimit)
     {
         if (closing.IsCancellationRequested)
             return null;
 
-        var status = ResidentClient.StartupStatus(checkOwner: true);
+        var status = probe(true);
         if (status == ResidentStartupStatus.Ready)
             return null;
         if (status is not (ResidentStartupStatus.Absent or ResidentStartupStatus.Occupied))
@@ -42,7 +46,6 @@ internal static class ResidentStartup
         string? fileName = null;
         try
         {
-            var directory = AppContext.BaseDirectory;
             // Keep both checked files open without write/delete sharing until the tray
             // has created its child and the child has answered the authenticated probe.
             using var residentFile = status == ResidentStartupStatus.Absent
@@ -54,15 +57,15 @@ internal static class ResidentStartup
             closing.ThrowIfCancellationRequested();
             using var tray = trayFile is null ? null : StartTray(trayFile.Name, directory);
             if (trayFile is not null && tray is null)
-                return "Windows 没有打开 CyberSpine 托盘。请重开窗口再试。";
+                return "Windows 没有打开 CyberSpine 托盘。请点「重试连接」。";
 
             var wait = Stopwatch.StartNew();
-            while (!closing.IsCancellationRequested && wait.Elapsed < TimeSpan.FromSeconds(15))
+            while (!closing.IsCancellationRequested && wait.Elapsed < waitLimit)
             {
-                if (ResidentClient.StartupStatus(checkOwner: false) == ResidentStartupStatus.Ready)
+                if (probe(false) == ResidentStartupStatus.Ready)
                     return null;
                 if (tray is { HasExited: true } && tray.ExitCode != 0)
-                    return $"CyberSpine 托盘启动失败（退出代码 {tray.ExitCode}）。请重开窗口再试。";
+                    return $"CyberSpine 托盘启动失败（退出代码 {tray.ExitCode}）。请点「重试连接」。";
 
                 await Task.Delay(250, closing).ConfigureAwait(false);
             }

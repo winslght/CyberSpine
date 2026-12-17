@@ -8,51 +8,49 @@ public sealed partial class MainWindow
     private readonly DispatcherQueueTimer livePollTimer;
     private readonly DispatcherQueueTimer liveLeaseTimer;
     private Live? liveSnapshot;
-    private bool? liveConnected;
     private long liveDeadline;
     private int liveFailures;
     private bool readingLive;
 
     private async Task RefreshLiveAsync()
     {
-        if (readingLive || closing.IsCancellationRequested)
+        if (startingResident || readingLive || closing.IsCancellationRequested)
             return;
 
         readingLive = true;
         livePollTimer.Stop();
         try
         {
+            var read = connection.BeginRead();
             var started = Environment.TickCount64;
             var reply = await Task.Run(ResidentClient.ReadLive);
-            if (closing.IsCancellationRequested)
+            if (startingResident || closing.IsCancellationRequested)
                 return;
 
-            liveConnected = reply.Connected;
-            liveSnapshot = reply.Live;
+            var wasConnected = connection.Connected;
+            ObserveConnection(read, reply.Connected);
+            liveSnapshot = connection.Connected ? reply.Live : null;
             var received = Environment.TickCount64;
             var remaining = (liveSnapshot?.FreshForMs ?? 0) - (received - started);
             liveDeadline = received + Math.Max(0, remaining);
             liveFailures = reply.Connected == true ? 0 : Math.Min(3, liveFailures + 1);
-            if (reply.Connected == false)
+            if (wasConnected && !connection.Connected)
             {
-                backendConnected = false;
-                Connection.Title = "后台未连接";
-                Connection.Message = "客户端会自动重连。";
-                Connection.Severity = InfoBarSeverity.Warning;
+                haveSnapshot = false;
+                snapshotError = null;
                 RenderOverviewCards(null);
                 RenderJudgements(null, []);
                 RenderReviews(null, null);
             }
-            else if (reply.Connected == true && !backendConnected)
-            {
+            RenderConnection();
+            if (!wasConnected && connection.Connected)
                 _ = RefreshAsync();
-            }
             RenderLive();
         }
         finally
         {
             readingLive = false;
-            if (!closing.IsCancellationRequested)
+            if (!startingResident && !closing.IsCancellationRequested)
             {
                 livePollTimer.Interval = TimeSpan.FromSeconds(liveFailures switch { 0 => 2, 1 => 3, 2 => 8, _ => 16 });
                 livePollTimer.Start();
@@ -75,7 +73,7 @@ public sealed partial class MainWindow
             ? $"{foreground.App} · 已记录 {ActivityDuration(foreground.DurationMs)}"
             : live switch
             {
-                _ when liveConnected == false => "后台未连接",
+                _ when !startingResident && !connection.Connected => "后台未连接",
                 { Recording: "pausing" } => "正在暂停记录",
                 { Recording: "paused" } => "记录已暂停",
                 _ when foregroundState == "not_installed" => "还没安装记录前台应用的插件",

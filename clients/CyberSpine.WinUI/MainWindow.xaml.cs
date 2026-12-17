@@ -16,13 +16,16 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherQueueTimer dialogueTimer;
     private readonly CancellationTokenSource lifetime = new();
     private bool startingResident = true;
-    private string? startupError;
+    private readonly ResidentConnection connection = new();
+    private bool backendConnected => connection.Connected;
+    private bool haveSnapshot;
+    private bool snapshotPartial;
+    private string? snapshotError;
     private readonly CancellationToken closing;
     private int failures;
     private bool refreshing;
     private bool dialogueRefreshing;
     private string? dialoguePreference;
-    private bool backendConnected;
     private bool dialogueBusy;
     private bool dialogueCommandInFlight;
     private bool dialogueConnected;
@@ -67,6 +70,7 @@ public sealed partial class MainWindow : Window
         };
         Root.Loaded += OnLoaded;
         Navigation.SelectedItem = Navigation.MenuItems[0];
+        UpdateDialogueControls();
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs args)
@@ -75,20 +79,29 @@ public sealed partial class MainWindow : Window
         if (closing.IsCancellationRequested)
             return;
 
+        await ConnectAsync();
+    }
+
+    private async Task ConnectAsync()
+    {
+        startingResident = true;
+        timer.Stop();
+        livePollTimer.Stop();
         Connection.Title = "正在连接或启动后台";
+        Connection.Message = "";
+        Connection.Severity = InfoBarSeverity.Informational;
         RefreshButton.IsEnabled = false;
-        startupError = await Task.Run(() => ResidentStartup.EnsureAvailableAsync(closing));
+        var error = await Task.Run(() => ResidentStartup.EnsureAvailableAsync(ResidentClient.StartupStatus, closing));
         if (closing.IsCancellationRequested)
             return;
 
+        snapshotError = null;
+        connection.FinishStartup(error);
+        Settings.SetStartupError(error);
         startingResident = false;
-        if (startupError is not null)
-        {
-            Connection.Title = "后台未连接";
-            Connection.Message = startupError;
-            Connection.Severity = InfoBarSeverity.Warning;
-            Settings.SetStartupError(startupError);
-        }
+        ObserveConnection(connection.BeginRead(), error is null);
+        RenderConnection();
+
         await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
     }
 
@@ -96,8 +109,15 @@ public sealed partial class MainWindow : Window
     private async void PollDialogue(DispatcherQueueTimer sender, object args) => await RefreshDialogueAsync();
     private async void RefreshClicked(object sender, RoutedEventArgs args)
     {
-        await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
-        if (HistoryPage.Visibility == Visibility.Visible)
+        if (startingResident || refreshing || closing.IsCancellationRequested)
+            return;
+
+        if (connection.Connected)
+            await Task.WhenAll(RefreshAsync(), RefreshLiveAsync());
+        else
+            await ConnectAsync();
+
+        if (!closing.IsCancellationRequested && HistoryPage.Visibility == Visibility.Visible)
             await ReadTodayAsync();
     }
 
@@ -162,6 +182,7 @@ public sealed partial class MainWindow : Window
             var recordingRead = RefreshUsageRecordingAsync();
             var snapshotDay = BeijingDay();
             var proactivityRevision = suggestionRevision;
+            var read = connection.BeginRead();
             var snapshotTask = Task.Run(ResidentClient.Read);
             var revision = dialogueRevision;
             var sequence = ++dialogueReadSequence;
@@ -169,23 +190,19 @@ public sealed partial class MainWindow : Window
             var result = await snapshotTask;
             if (closing.IsCancellationRequested)
                 return;
-            if (result.Data is { Connected: true } && startupError is not null)
-            {
-                startupError = null;
-                Settings.SetStartupError(null);
-            }
-            Render(startupError is null ? result : result with { Error = startupError }, snapshotDay,
-                proactivityRevision, review?.ProposalId);
+            ObserveConnection(read, result.Data is { Connected: true });
+            Render(result, read, snapshotDay, proactivityRevision, review?.ProposalId);
             ApplyDialogueRead(await dialogueTask, revision, sequence);
             await recordingRead;
-            failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
+            failures = connection.Connected ? 0 : Math.Min(failures + 1, 3);
         }
         finally
         {
             refreshing = false;
             if (!closing.IsCancellationRequested)
             {
-                RefreshButton.IsEnabled = StartTrialButton.IsEnabled = true;
+                RefreshButton.IsEnabled = true;
+                StartTrialButton.IsEnabled = connection.Connected;
                 ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePromptActions.IsEnabled = true;
                 timer.Interval = TimeSpan.FromSeconds(failures switch { 0 => 5, 1 => 8, 2 => 16, _ => 30 });
                 timer.Start();
@@ -195,7 +212,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RefreshDialogueAsync()
     {
-        if (dialogueRefreshing || closing.IsCancellationRequested)
+        if (startingResident || dialogueRefreshing || closing.IsCancellationRequested)
             return;
 
         dialogueTimer.Stop();
@@ -213,19 +230,51 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Render(ReadResult result, DateTime snapshotDay, int proactivityRevision, string? submittedReviewId)
+    private void ObserveConnection(long read, bool? connected)
     {
-        var connected = liveConnected ?? (result.Data is { Connected: true });
-        var data = connected ? result.Data : null;
-        backendConnected = connected;
-        var partial = connected && (data?.Live is null || data.ActivityPreview is null || data.Judgements is null);
-        var title = connected ? partial ? "后台已连接，部分数据暂不可用" : "后台已连接" : "后台未连接";
-        var message = result.Error ?? (connected ? "" : "请确认后台正在运行。客户端会自动重连。");
-        if (Connection.Title != title)
-            Connection.Title = title;
-        if (Connection.Message != message)
-            Connection.Message = message;
+        var startupError = connection.StartupError;
+        var wasConnected = connection.Connected;
+        connection.Observe(read, connected);
+        if (wasConnected && !connection.Connected)
+        {
+            liveSnapshot = null;
+            dialogueRevision++;
+            RenderDialogue(new(null, null));
+            RenderLive();
+        }
+        if (!wasConnected && connection.Connected)
+        {
+            snapshotError = null;
+            if (HistoryPage.Visibility == Visibility.Visible)
+                _ = ReadTodayAsync();
+        }
+        if (startupError is not null && connection.StartupError is null)
+            Settings.SetStartupError(null);
+    }
+
+    private void RenderConnection()
+    {
+        var connected = connection.Connected;
+        var partial = connected && (!haveSnapshot || snapshotPartial);
+        Connection.Title = connected
+            ? partial ? "后台已连接，部分数据暂不可用" : "后台已连接"
+            : "后台未连接";
+        Connection.Message = connection.Message(snapshotError);
         Connection.Severity = connected && !partial ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
+        var action = connected ? "刷新" : "重试连接";
+        RefreshLabel.Text = action;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RefreshButton, action);
+        StartTrialButton.IsEnabled = connected && !refreshing;
+    }
+
+    private void Render(ReadResult result, long read, DateTime snapshotDay, int proactivityRevision, string? submittedReviewId)
+    {
+        var data = connection.CanShowSnapshot(read, result.Data is { Connected: true }) ? result.Data : null;
+        haveSnapshot = data is not null;
+        snapshotPartial = data is { Live: null } or { ActivityPreview: null } or { Judgements: null }
+            or { Reviews: null } or { Receipts: null };
+        snapshotError = result.Error;
+        RenderConnection();
 
         RenderOverviewCards(data, snapshotDay);
 
@@ -275,7 +324,8 @@ public sealed partial class MainWindow : Window
         var reply = result.Data;
         var state = reply is { Connected: true } ? reply.State : null;
         dialogueConnected = state is not null;
-        dialoguePreference = state?.Preference;
+        if (state is not null)
+            dialoguePreference = state.Preference;
         dialogueReady = state?.ActiveBackend is not null &&
             dialoguePreference is "installed_codex" or "bundled_codex" or "deep_seek";
         dialogueCheckingCodex = state?.CodexChecking == true;
@@ -306,7 +356,11 @@ public sealed partial class MainWindow : Window
             SetDialogueProgress(null);
             DialogueBackendInfo.Text = "发往哪里：暂时无法确认";
             DialoguePreview.IsExpanded = false;
-            ShowDialogueNotice(result.Error ?? reply?.Notice ?? "暂时连不上对话后台。请确认 CyberSpine 后台正在运行。");
+            DialogueEmptyState.Visibility = Visibility.Collapsed;
+            var unavailable = connection.Connected
+                ? "暂时无法读取对话状态。请刷新后重试。"
+                : connection.Message();
+            ShowDialogueNotice(connection.StartupError ?? result.Error ?? reply?.Notice ?? unavailable);
             RenderCodexStatus(null);
             UpdateDialogueControls();
             return;
@@ -668,9 +722,9 @@ public sealed partial class MainWindow : Window
         RevokeUsageGrantButton.IsEnabled = !dialogueCommandInFlight;
         SendDialogueButton.IsEnabled = usageShareToken is null && dialogueReady && !dialogueCommandInFlight && !dialogueBusy && hasText;
         NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
-        InstalledCodexChoice.IsEnabled = !dialogueCommandInFlight;
-        BundledCodexChoice.IsEnabled = !dialogueCommandInFlight;
-        DeepSeekChoice.IsEnabled = !dialogueCommandInFlight;
+        InstalledCodexChoice.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        BundledCodexChoice.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
+        DeepSeekChoice.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         RecheckCodexButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight && !dialogueBusy && !dialogueCheckingCodex;
         DialoguePreview.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
     }

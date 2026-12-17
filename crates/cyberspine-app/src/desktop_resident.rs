@@ -3185,6 +3185,9 @@ mod tests {
                 assert!(matches!(offer(1_000, 1_000, target), Offer::Pending));
             }
             let cards = feed(1_000);
+            // A new frontend owns a fresh IPC client. The resident still owns
+            // the same proposals, including their original IDs and deadlines.
+            assert_eq!(feed(1_500), cards);
             let [editor, terminal, notes] = cards.as_slice() else {
                 panic!("expected three pending suggestions, got {cards:?}");
             };

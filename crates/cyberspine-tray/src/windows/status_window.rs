@@ -41,7 +41,7 @@ use crate::{
     },
 };
 
-use super::{diagnostics, lifecycle::ProcessJob};
+use super::diagnostics;
 
 pub(super) struct WindowLauncher {
     inherited_preference: WindowPreference,
@@ -102,9 +102,16 @@ impl WindowLauncher {
         self.child.as_ref()
     }
 
-    pub(super) fn open_requested(&mut self, job: &ProcessJob, log: &File) -> bool {
-        if self.child.is_some() || !self.preference.allows_opening() {
+    pub(super) fn open_requested(&mut self, log: &File) -> bool {
+        if !self.preference.allows_opening() {
             return false;
+        }
+        if let Some(child) = &mut self.child {
+            // The open event can win the wait against an already exited child.
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                return false;
+            }
+            self.child_exited(log);
         }
         self.failure = None;
         let result = check_window_image(&self.winui)
@@ -114,7 +121,7 @@ impl WindowLauncher {
                     log,
                     format_args!("Opening status window: {WINDOW_EXECUTABLE}"),
                 );
-                open(&self.winui, job).map_err(|error| (WindowFailure::Start, error))
+                open(&self.winui).map_err(|error| (WindowFailure::Start, error))
             });
         match result {
             Ok(child) => self.child = child,
@@ -165,7 +172,7 @@ fn image_failure(error: &io::Error) -> WindowFailure {
     }
 }
 
-fn open(image: &Path, job: &ProcessJob) -> io::Result<Option<Child>> {
+fn open(image: &Path) -> io::Result<Option<Child>> {
     // Serialize the check and spawn across tray hosts in this Windows session.
     // SAFETY: the UTF-16 name is NUL-terminated; attributes may be NULL.
     let lock = unsafe { CreateMutexW(null(), 0, w!(r"Local\CyberSpine.StatusWindowLaunch")) };
@@ -184,7 +191,8 @@ fn open(image: &Path, job: &ProcessJob) -> io::Result<Option<Child>> {
         if running {
             return Ok(None);
         }
-        job.spawn(&mut launch_command(image)).map(Some)
+        // The frontend owns its lifetime and can report a stopped resident.
+        launch_command(image).spawn().map(Some)
     });
     // SAFETY: this thread acquired the mutex and releases it before closing.
     unsafe { ReleaseMutex(lock.as_raw_handle()) };

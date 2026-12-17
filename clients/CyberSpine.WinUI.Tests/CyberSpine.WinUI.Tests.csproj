@@ -3,8 +3,11 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../CyberSpine.WinUI/ActivityReport.cs" Link="ActivityReport.cs"/>
+    <Compile Include="../CyberSpine.WinUI/ResidentConnection.cs" Link="ResidentConnection.cs"/>
+    <Compile Include="../CyberSpine.WinUI/ResidentStartup.cs" Link="ResidentStartup.cs"/>
   </ItemGroup>
 </Project>

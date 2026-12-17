@@ -52,7 +52,7 @@ impl ProcessJob {
         Ok(job)
     }
 
-    pub(super) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
+    fn spawn(&self, command: &mut Command) -> io::Result<Child> {
         let mut child = command.spawn()?;
         // SAFETY: both handles are live. The resident is waiting on stdin.
         if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) } == 0 {

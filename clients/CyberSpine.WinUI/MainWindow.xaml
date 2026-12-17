@@ -117,7 +117,7 @@
                         <TextBlock x:Name="Heading" FontSize="28" FontWeight="SemiBold" Text="对话"
                                    AutomationProperties.HeadingLevel="Level1" TextWrapping="Wrap"/>
                         <Button Grid.Column="1" x:Name="RefreshButton" Click="RefreshClicked" VerticalAlignment="Center">
-                            <StackPanel Orientation="Horizontal" Spacing="7"><SymbolIcon Symbol="Refresh"/><TextBlock Text="刷新"/></StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="7"><SymbolIcon Symbol="Refresh"/><TextBlock x:Name="RefreshLabel" Text="刷新"/></StackPanel>
                         </Button>
                     </Grid>
                     <InfoBar x:Name="Connection" IsOpen="True" IsClosable="False" Title="正在连接后台"/>
@@ -205,7 +205,7 @@
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
-                            <Border x:Name="DialogueEmptyState" Style="{StaticResource Card}">
+                            <Border x:Name="DialogueEmptyState" Style="{StaticResource Card}" Visibility="Collapsed">
                                 <StackPanel Spacing="12">
                                     <TextBlock Text="可以直接问我你今天用了哪些应用、各用了多久，或者最近一次判断是怎么来的。"
                                                TextWrapping="Wrap"/>

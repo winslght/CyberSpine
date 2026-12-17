@@ -93,7 +93,7 @@ public sealed partial class MainWindow
 
     private void UpdateOverviewActivityNotice()
     {
-        var connected = liveConnected ?? backendConnected;
+        var connected = backendConnected;
         var activity = overviewActivity;
         var live = liveSnapshot ?? overviewSnapshotLive;
         var foregroundState = PluginState(live?.Plugins, "foreground-perception");

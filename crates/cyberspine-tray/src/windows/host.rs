@@ -61,7 +61,7 @@ pub(super) fn run(
     let log = diagnostics::open("tray.log")
         .map_err(|error| format!("Cannot open tray.log ({})", error.kind()))?;
     let job = ProcessJob::new()
-        .map_err(|error| format!("Cannot create desktop process job ({})", error.kind()))?;
+        .map_err(|error| format!("Cannot create resident process job ({})", error.kind()))?;
     let image = resident_launch::sibling_launcher(tray_image);
     let setting = std::env::var_os(STATUS_WINDOW_SETTING);
     let preference = WindowPreference::from_setting(setting.as_deref());
@@ -424,14 +424,15 @@ pub(super) fn run(
             }
             status_refreshed = wake == WAIT_OBJECT_0 + 1;
             let opening = wake == WAIT_OBJECT_0 + 2;
-            if wake == WAIT_OBJECT_0 + 3 {
+            let tray_relaunched = wake == WAIT_OBJECT_0 + 5;
+            if wake == WAIT_OBJECT_0 + 3 || tray_relaunched {
                 let availability = latest.lock().unwrap().0.launch_availability(Instant::now());
                 if launch.begin(availability, start) {
                     startup_at = Instant::now();
                     timeout_reported = false;
                 }
             }
-            if wake == WAIT_OBJECT_0 + 5 {
+            if tray_relaunched {
                 duplicate_notice = true;
                 let _ = tray.set_tooltip(Some(session_tooltip(true)));
                 diagnostics::record(&log, format_args!("Duplicate launch; existing tray kept"));
@@ -469,7 +470,7 @@ pub(super) fn run(
                 duplicate_notice = false;
                 let _ = tray.set_tooltip(Some(session_tooltip(false)));
             }
-            let open_attempted = opening && window.open_requested(&job, &log);
+            let open_attempted = opening && window.open_requested(&log);
             if update_window {
                 let (reading, entry, failure) = window.status();
                 if entry != shown_open {
