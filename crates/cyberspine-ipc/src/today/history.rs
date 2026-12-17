@@ -158,6 +158,12 @@ pub enum HistoryQuery {
         limit: usize,
         snapshot: Option<HistorySnapshot>,
     },
+    /// Return the ordinary timeline page containing this instant in the day snapshot.
+    Locate {
+        at_ms: i64,
+        limit: usize,
+        snapshot: HistorySnapshot,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +255,19 @@ impl HistoryQuery {
         };
         let range = match self {
             Self::Summary { day_start_ms } => return day_start_ms.is_none_or(aligned),
+            Self::Locate {
+                at_ms,
+                limit,
+                snapshot,
+            } => {
+                return (1..=MAX_PAGE_SIZE).contains(limit)
+                    && ActivityRange::beijing_day_start(*at_ms).is_some_and(|day| {
+                        day.checked_add(DAY_MS).is_some_and(|end| {
+                            (day..=end).contains(&snapshot.as_of_ms) && *at_ms < snapshot.as_of_ms
+                        })
+                    })
+                    && snapshot.valid_revision();
+            }
             Self::Page { day_start_ms, .. } if aligned(*day_start_ms) => ActivityRange {
                 start_ms: *day_start_ms,
                 end_ms: day_start_ms + DAY_MS,
@@ -266,17 +285,13 @@ impl HistoryQuery {
             && (offset == 0 || snapshot.is_some())
             && snapshot.is_none_or(|snapshot| {
                 (range.start_ms..=range.end_ms).contains(&snapshot.as_of_ms)
-                    && snapshot.revision.len() == 16
-                    && snapshot
-                        .revision
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit())
+                    && snapshot.valid_revision()
             })
     }
 
     pub fn page(&self) -> Option<HistoryPage<'_>> {
         match self {
-            Self::Summary { .. } => None,
+            Self::Summary { .. } | Self::Locate { .. } => None,
             Self::Page {
                 app,
                 scope,
@@ -299,7 +314,7 @@ impl HistoryQuery {
     pub const fn reply_limit(&self) -> usize {
         match self {
             Self::Summary { .. } => MAX_SUMMARY_REPLY,
-            Self::Page { .. } | Self::Range { .. } => MAX_PAGE_REPLY,
+            Self::Page { .. } | Self::Range { .. } | Self::Locate { .. } => MAX_PAGE_REPLY,
         }
     }
 
@@ -309,22 +324,42 @@ impl HistoryQuery {
                 apps.len() <= MAX_SUMMARY_APPS && apps.iter().all(|app| valid_app(&app.app))
             }
             (
-                Self::Page { offset, limit, .. } | Self::Range { offset, limit, .. },
+                Self::Page { limit, .. } | Self::Range { limit, .. } | Self::Locate { limit, .. },
                 HistoryReply::Page {
+                    bounds,
+                    snapshot,
                     segments,
-                    offset: returned_offset,
+                    offset,
                     total,
                     has_more,
                     ..
                 },
             ) => {
-                offset == returned_offset
-                    && *total <= MAX_HISTORY_SEGMENTS
+                *total <= MAX_HISTORY_SEGMENTS
+                    && *offset <= MAX_HISTORY_SEGMENTS
                     && segments.len() == total.saturating_sub(*offset).min(*limit)
                     && *has_more == (*offset + segments.len() < *total)
                     && segments
                         .iter()
                         .all(|segment| segment.app.as_deref().is_none_or(valid_app))
+                    && match self {
+                        Self::Locate {
+                            at_ms,
+                            snapshot: expected,
+                            ..
+                        } => {
+                            snapshot == expected
+                                && ActivityRange::beijing_day_start(*at_ms)
+                                    == Some(bounds.day_start_ms)
+                                && offset.is_multiple_of(*limit)
+                                && segments.iter().any(|segment| {
+                                    (segment.start_ms..segment.end_ms()).contains(at_ms)
+                                })
+                        }
+                        _ => self
+                            .page()
+                            .is_some_and(|(_, _, expected, _, _)| *offset == expected),
+                    }
             }
             (
                 _,
@@ -335,6 +370,12 @@ impl HistoryQuery {
             ) => true,
             _ => false,
         }
+    }
+}
+
+impl HistorySnapshot {
+    fn valid_revision(&self) -> bool {
+        self.revision.len() == 16 && self.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
     }
 }
 

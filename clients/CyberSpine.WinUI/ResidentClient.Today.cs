@@ -27,6 +27,9 @@ internal static partial class ResidentClient
         string scope, string? app, int offset, int limit) =>
         ReadActivity(new { view = "page", bounds.DayStartMs, snapshot, scope, app, offset, limit });
 
+    internal static ActivityHistoryReply LocateActivity(long atMs, ActivityRevision snapshot, int limit) =>
+        ReadActivity(new { view = "locate", atMs, snapshot, limit });
+
     private static unsafe ActivityHistoryReply ReadActivity<T>(T query)
     {
         var request = JsonSerializer.SerializeToUtf8Bytes(query, JsonOptions);

@@ -334,6 +334,15 @@
                                 <ComboBoxItem Content="昨天"/>
                             </ComboBox>
                             <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                            <StackPanel x:Name="ActivityLocator" Spacing="4" Visibility="Collapsed">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <TextBox x:Name="ActivityClock" Width="192" MaxLength="8" Header="按时刻定位（北京时间）"
+                                             PlaceholderText="例如 14:30:15" PreviewKeyDown="ActivityClockKeyDown"/>
+                                    <Button x:Name="ActivityLocate" Content="定位" Click="ActivityLocateClicked" VerticalAlignment="Bottom"/>
+                                </StackPanel>
+                                <TextBlock x:Name="ActivityLocateNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"
+                                           AutomationProperties.LiveSetting="Polite"/>
+                            </StackPanel>
                             <Border x:Name="HistorySummary" Style="{StaticResource Card}" Visibility="Collapsed">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="用时（点开看时段）" Style="{StaticResource Section}"
@@ -351,7 +360,8 @@
                                                     AutomationProperties.HeadingLevel="Level2">
                                         <TextBlock x:Name="PeriodHeading" Style="{StaticResource Section}" TextWrapping="Wrap"/>
                                     </ContentControl>
-                                    <TextBlock x:Name="PeriodNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                    <TextBlock x:Name="PeriodNotice" Style="{StaticResource Muted}" TextWrapping="Wrap"
+                                               AutomationProperties.LiveSetting="Polite"/>
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button x:Name="ActivityPrevious" Content="上一页" Click="ActivityPreviousClicked"/>
                                         <Button x:Name="ActivityNext" Content="下一页" Click="ActivityNextClicked"/>

@@ -25,6 +25,62 @@ fn history_query_checks_day_scope_filter_cursor_and_limits() {
 }
 
 #[test]
+fn locate_requires_a_time_before_the_snapshot_and_a_page_containing_it() {
+    let day = 57_600_000;
+    let query = |at_ms, limit| HistoryQuery::Locate {
+        at_ms,
+        limit,
+        snapshot: HistorySnapshot {
+            as_of_ms: day + 10_000,
+            revision: "b".repeat(16),
+        },
+    };
+    assert!(query(day, 25).valid());
+    assert!(query(day + 9_999, 25).valid());
+    assert!(!query(day + 10_000, 25).valid());
+    assert!(!query(day - 1, 25).valid());
+    assert!(!query(day, 0).valid());
+    assert!(!query(day, MAX_PAGE_SIZE + 1).valid());
+
+    let request = query(day + 1_000, 25);
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["view"], "locate");
+    assert_eq!(json["at_ms"], day + 1_000);
+    assert!(
+        serde_json::from_value::<HistoryQuery>(json)
+            .unwrap()
+            .valid()
+    );
+    let reply = |range: ActivityRange, offset| HistoryReply::Page {
+        bounds: HistoryBounds {
+            day_start_ms: day,
+            retained_from_day_start_ms: day,
+        },
+        snapshot: HistorySnapshot {
+            as_of_ms: day + 10_000,
+            revision: "b".repeat(16),
+        },
+        segments: vec![HistorySegment::gap(range, GapReason::Paused)],
+        offset,
+        total: offset + 1,
+        has_more: false,
+    };
+    let range = ActivityRange {
+        start_ms: day + 1_000,
+        end_ms: day + 2_000,
+    };
+    assert!(request.accepts(&reply(range, 25)));
+    assert!(!request.accepts(&reply(range, 24)));
+    assert!(!request.accepts(&reply(
+        ActivityRange {
+            start_ms: day,
+            end_ms: day + 1_000
+        },
+        25
+    )));
+}
+
+#[test]
 fn maximum_history_responses_fit_their_frame_and_dll_caps() {
     let bounds = HistoryBounds {
         day_start_ms: i64::MIN,
@@ -153,6 +209,23 @@ fn only_authenticated_ui_requests_reach_the_history_provider() {
         });
     }
     assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+    let (server, client) = pair(Role::Ui).unwrap();
+    let server = server.with_today_activity_provider(provider.clone());
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.serve_one(&reads).unwrap());
+        assert!(matches!(
+            client.activity_history(HistoryQuery::Locate {
+                at_ms: DAY,
+                limit: 25,
+                snapshot: HistorySnapshot {
+                    as_of_ms: DAY + 10_000,
+                    revision: "b".repeat(16),
+                },
+            }),
+            Some(HistoryReply::NoRecords { .. })
+        ));
+    });
+    assert_eq!(provider.0.load(Ordering::Relaxed), 2);
 }
 
 #[test]

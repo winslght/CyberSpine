@@ -33,6 +33,9 @@ impl Recorder {
             HistoryQuery::Summary { day_start_ms } => day_range(day_start_ms.unwrap_or(today))?,
             HistoryQuery::Page { day_start_ms, .. } => day_range(*day_start_ms)?,
             HistoryQuery::Range { range, .. } => *range,
+            HistoryQuery::Locate { at_ms, .. } => {
+                day_range(ActivityRange::beijing_day_start(*at_ms)?)?
+            }
         };
         let bounds = HistoryBounds {
             day_start_ms: ActivityRange::beijing_day_start(range.start_ms)?,
@@ -49,7 +52,10 @@ impl Recorder {
         let start = range.start_ms.max(bounds.retained_from_day_start_ms);
         let end = range.end_ms.min(known_through).max(start);
         let page = query.page();
-        let previous = page.and_then(|(_, _, _, _, snapshot)| snapshot);
+        let previous = match query {
+            HistoryQuery::Locate { snapshot, .. } => Some(snapshot),
+            _ => page.and_then(|(_, _, _, _, snapshot)| snapshot),
+        };
         let as_of_ms = previous.map_or(end, |snapshot| snapshot.as_of_ms);
         if as_of_ms > end {
             return Some(HistoryReply::Changed { bounds });
@@ -60,19 +66,18 @@ impl Recorder {
 
         let mut digest = DefaultHasher::new();
         (range, as_of_ms).hash(&mut digest);
-        let mut count = 0;
-        let mut summary = Totals::default();
-        let (mut total, mut segments) = (0, Vec::new());
-
         // Read evidence on both sides before clipping. A query wholly
         // inside an old hole must still see the two records that bound it.
         let evidence_range = ActivityRange {
             start_ms: bounds.retained_from_day_start_ms,
             end_ms: known_through,
         };
-        for segment in self.classified_segments(evidence_range, window).ok()? {
-            count += 1;
-            if count > MAX_HISTORY_SEGMENTS || !segment.app.as_deref().is_none_or(valid_app) {
+        let mut segments = self.classified_segments(evidence_range, window).ok()?;
+        if segments.len() > MAX_HISTORY_SEGMENTS {
+            return None;
+        }
+        for segment in &segments {
+            if !segment.app.as_deref().is_none_or(valid_app) {
                 return None;
             }
             (
@@ -82,16 +87,6 @@ impl Recorder {
                 segment.gap_reason,
             )
                 .hash(&mut digest);
-            if let Some((app, scope, offset, limit, _)) = page {
-                if matches_scope(&segment, scope, app) {
-                    if (offset..offset + limit).contains(&total) {
-                        segments.push(segment);
-                    }
-                    total += 1;
-                }
-            } else {
-                summary.add(&segment);
-            }
         }
         let snapshot = HistorySnapshot {
             as_of_ms,
@@ -100,21 +95,40 @@ impl Recorder {
         if previous.is_some_and(|previous| *previous != snapshot) {
             return Some(HistoryReply::Changed { bounds });
         }
-        if count == 0 {
+        if segments.is_empty() {
             return Some(HistoryReply::NoRecords { bounds });
         }
-        if let Some((_, _, offset, _, _)) = page {
-            Some(HistoryReply::Page {
-                bounds,
-                snapshot,
-                has_more: offset + segments.len() < total,
-                segments,
-                offset,
-                total,
-            })
+
+        let (offset, limit) = if let HistoryQuery::Locate { at_ms, limit, .. } = query {
+            // Classified segments are disjoint and sorted. At a transition,
+            // the segment starting at the requested instant owns the hit.
+            let index = segments.partition_point(|segment| segment.end_ms() <= *at_ms);
+            if segments
+                .get(index)
+                .is_none_or(|segment| segment.start_ms > *at_ms)
+            {
+                return Some(HistoryReply::NoRecords { bounds });
+            }
+            (index / limit * limit, *limit)
+        } else if let Some((app, scope, offset, limit, _)) = page {
+            segments.retain(|segment| matches_scope(segment, scope, app));
+            (offset, limit)
         } else {
-            Some(summary.finish(bounds, snapshot))
-        }
+            let mut summary = Totals::default();
+            for segment in &segments {
+                summary.add(segment);
+            }
+            return Some(summary.finish(bounds, snapshot));
+        };
+        let total = segments.len();
+        Some(HistoryReply::Page {
+            bounds,
+            snapshot,
+            has_more: offset + limit < total,
+            segments: segments.into_iter().skip(offset).take(limit).collect(),
+            offset,
+            total,
+        })
     }
 
     fn classified_segments(

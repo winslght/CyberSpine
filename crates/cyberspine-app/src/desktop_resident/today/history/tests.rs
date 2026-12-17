@@ -248,6 +248,103 @@ fn paging_past_two_full_windows_returns_each_record_once() {
     assert_eq!((offset, duration), (401, active_ms));
 }
 
+#[test]
+fn locate_returns_the_normal_page_and_keeps_gap_reasons_and_snapshot() {
+    let mut recorder = Recorder::open(std::path::Path::new(":memory:"), at(0)).unwrap();
+    for index in 1..=32 {
+        insert(
+            &recorder,
+            Some("Editor.exe"),
+            index * 1_000,
+            (index + 1) * 1_000,
+        );
+    }
+    insert(&recorder, None, 33_000, 34_000);
+    let revision = ControlRevision::new_instance().unwrap();
+    for (ms, reason) in [
+        (34_000, GapReason::Paused),
+        (35_000, GapReason::ForegroundUnavailable),
+        (36_000, GapReason::ForegroundUnavailable),
+    ] {
+        recorder.observe(at(ms), ms, revision, Some(Reading::Unavailable(reason)));
+    }
+    let now = at(36_000);
+    let Some(HistoryReply::Summary {
+        bounds, snapshot, ..
+    }) = recorder.history(now, &SUMMARY)
+    else {
+        panic!("expected a summary");
+    };
+    let locate = |recorder: &Recorder, ms| {
+        recorder.history(
+            now,
+            &HistoryQuery::Locate {
+                at_ms: at(ms).unix_ms,
+                limit: 25,
+                snapshot: HistorySnapshot {
+                    as_of_ms: snapshot.as_of_ms,
+                    revision: snapshot.revision.clone(),
+                },
+            },
+        )
+    };
+    for (ms, expected_offset, expected_reason, expected_app) in [
+        (1_000, 0, None, Some("Editor.exe")),
+        (26_000, 25, None, Some("Editor.exe")),
+        (33_000, 25, Some(GapReason::Locked), None),
+        (34_000, 25, Some(GapReason::Paused), None),
+        (35_000, 25, Some(GapReason::ForegroundUnavailable), None),
+    ] {
+        let located = locate(&recorder, ms);
+        let Some(HistoryReply::Page {
+            offset,
+            segments,
+            has_more,
+            ..
+        }) = &located
+        else {
+            panic!("expected the page containing {ms}, got {located:?}");
+        };
+        assert_eq!(
+            (*offset, *has_more),
+            (expected_offset, expected_offset == 0)
+        );
+        let hit = segments
+            .iter()
+            .find(|segment| (segment.start_ms..segment.end_ms()).contains(&at(ms).unix_ms))
+            .unwrap();
+        assert_eq!((hit.start_ms, hit.duration_ms), (at(ms).unix_ms, 1_000));
+        assert_eq!(
+            (hit.gap_reason, hit.app.as_deref()),
+            (expected_reason, expected_app)
+        );
+        let page = recorder.history(
+            now,
+            &HistoryQuery::Page {
+                day_start_ms: bounds.day_start_ms,
+                app: None,
+                scope: HistoryScope::Timeline,
+                offset: expected_offset,
+                limit: 25,
+                snapshot: Some(HistorySnapshot {
+                    as_of_ms: snapshot.as_of_ms,
+                    revision: snapshot.revision.clone(),
+                }),
+            },
+        );
+        assert_eq!(located, page);
+    }
+    assert_eq!(
+        locate(&recorder, 0),
+        Some(HistoryReply::NoRecords { bounds })
+    );
+    insert(&recorder, Some("Earlier.exe"), 0, 1_000);
+    assert_eq!(
+        locate(&recorder, 35_000),
+        Some(HistoryReply::Changed { bounds })
+    );
+}
+
 fn range(start: i64, end: i64, scope: HistoryScope) -> HistoryQuery {
     HistoryQuery::Range {
         range: range_bounds(start, end),
