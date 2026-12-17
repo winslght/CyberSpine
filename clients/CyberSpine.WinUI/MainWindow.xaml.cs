@@ -692,6 +692,7 @@ public sealed partial class MainWindow : Window
         if (args.SelectedItem is not NavigationViewItem item)
             return;
 
+        var overviewJudgement = pendingOverviewJudgement;
         Heading.Text = (string)item.Content;
         var isDialogue = item.Tag is "dialogue";
         DialoguePage.Visibility = Show(isDialogue);
@@ -702,6 +703,8 @@ public sealed partial class MainWindow : Window
         if (item.Tag is not "history")
             pendingActivityDrill = null;
         JudgementPage.Visibility = Show(item.Tag is "judgements");
+        if (item.Tag is not "judgements")
+            pendingOverviewJudgement = null;
         ReviewPage.Visibility = Show(item.Tag is "reviews");
         var showPlugins = item.Tag is "plugins";
         PluginStore.Visibility = Show(showPlugins);
@@ -730,7 +733,15 @@ public sealed partial class MainWindow : Window
         if (item.Tag is "history" && HistoryPage.Visibility == Visibility.Visible)
             await ReadTodayAsync();
         if (item.Tag is "judgements")
+        {
             await RefreshJudgementHistoryAsync();
+            if (overviewJudgement is not null && ReferenceEquals(pendingOverviewJudgement, overviewJudgement))
+            {
+                pendingOverviewJudgement = null;
+                if (!closing.IsCancellationRequested && selectedJudgementDay is null)
+                    BringOverviewJudgementIntoView(overviewJudgement);
+            }
+        }
     }
 
     internal static string Time(long milliseconds, bool includeDate = false)

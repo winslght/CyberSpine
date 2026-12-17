@@ -10,7 +10,7 @@ namespace CyberSpine.WinUI;
 internal sealed record Snapshot(uint Version, bool Connected, Live? Live,
     [property: JsonPropertyName("history")] ActivityPreview? ActivityPreview,
     Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null,
-    OverviewCards? OverviewCards = null);
+    OverviewCards? OverviewCards = null, bool RulesReadable = false);
 internal sealed record ActivityPreview(ulong? TotalMs = null, AppTotal[]? Apps = null,
     bool MoreApps = false, Segment[]? Recent = null);
 internal sealed record OverviewCards(OverviewCardLine Situation, OverviewCardLine Draft,

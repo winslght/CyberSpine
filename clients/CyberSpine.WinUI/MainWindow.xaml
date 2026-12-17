@@ -65,16 +65,6 @@
                         <TextBlock Grid.Column="1" Text="{x:Bind Duration}" VerticalAlignment="Center"/>
                     </Grid>
                 </DataTemplate>
-                <DataTemplate x:Key="DecisionRow" x:DataType="local:DecisionRow">
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,8">
-                        <StackPanel Spacing="7">
-                            <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                            <TextBlock Text="{x:Bind Facts}" Visibility="{x:Bind FactsVisibility}" Style="{StaticResource Muted}"/>
-                            <TextBlock Text="{x:Bind Assessment}" TextWrapping="Wrap"/>
-                            <TextBlock Text="{x:Bind Suggestion}" Visibility="{x:Bind SuggestionVisibility}" TextWrapping="Wrap"/>
-                        </StackPanel>
-                    </Border>
-                </DataTemplate>
                 <DataTemplate x:Key="DialogueMessageRow" x:DataType="local:DialogueMessageRow">
                     <Grid>
                         <Border Style="{StaticResource Card}"
@@ -285,19 +275,36 @@
                                     <HyperlinkButton Content="查看今天的全部时段" Click="OpenTodayClicked"/>
                                 </StackPanel>
                             </Expander>
-                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                                <Expander.Header>
-                                    <StackPanel Spacing="4">
-                                        <TextBlock Text="当前情况" Style="{StaticResource Section}"/>
-                                        <TextBlock x:Name="SituationLine" Text="正在读取…" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </Expander.Header>
-                                <StackPanel Spacing="8">
-                                    <TextBlock x:Name="SituationBasis" TextWrapping="Wrap"/>
-                                    <HyperlinkButton x:Name="SituationRecords" Content="查看判断记录"
-                                                     Click="SituationRecordsClicked" Visibility="Collapsed"/>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="当前情况" Style="{StaticResource Section}"/>
+                                    <TextBlock x:Name="SituationLine" Text="正在读取…" TextWrapping="Wrap"/>
                                 </StackPanel>
-                            </Expander>
+                            </Border>
+                            <Border Style="{StaticResource Card}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="最近判断与变化" Style="{StaticResource Section}"
+                                               AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="OverviewJudgementsNotice" Text="正在读取…"
+                                               Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                                    <ItemsControl x:Name="OverviewJudgements">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="local:OverviewJudgementRow">
+                                                <Button Tag="{Binding}" Click="OverviewJudgementClicked"
+                                                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                                        Margin="0,0,0,4" AutomationProperties.Name="{x:Bind ActionName}">
+                                                    <StackPanel Spacing="3">
+                                                        <TextBlock Text="{x:Bind Heading}" Style="{StaticResource Muted}"/>
+                                                        <TextBlock Text="{x:Bind What}" TextWrapping="Wrap"/>
+                                                        <TextBlock Text="{x:Bind Result}" TextWrapping="Wrap"
+                                                                   Visibility="{x:Bind ResultVisibility}"/>
+                                                    </StackPanel>
+                                                </Button>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
                             <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                                 <Expander.Header>
                                     <StackPanel Spacing="4">
@@ -317,19 +324,6 @@
                                 <StackPanel Spacing="8">
                                     <TextBlock x:Name="WeeklyNotice" Style="{StaticResource Muted}"/>
                                     <ItemsControl x:Name="WeeklyDays" ItemTemplate="{StaticResource OverviewBar}"/>
-                                </StackPanel>
-                            </Expander>
-                            <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                                <Expander.Header>
-                                    <StackPanel Spacing="4">
-                                        <TextBlock Text="最近判断" Style="{StaticResource Section}"/>
-                                        <TextBlock x:Name="LatestJudgementLine" Text="正在读取…" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </Expander.Header>
-                                <StackPanel Spacing="8">
-                                    <TextBlock x:Name="LatestEmpty" Style="{StaticResource Muted}"/>
-                                    <ContentControl x:Name="LatestDecision" ContentTemplate="{StaticResource DecisionRow}"
-                                                    HorizontalContentAlignment="Stretch"/>
                                 </StackPanel>
                             </Expander>
                         </StackPanel>

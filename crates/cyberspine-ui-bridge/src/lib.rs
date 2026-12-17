@@ -42,6 +42,7 @@ struct Snapshot {
     activity_preview: Option<ActivityPreview>,
     judgements: Option<Vec<Judgement>>,
     rules: Vec<Rule>,
+    rules_readable: bool,
     reviews: Option<Vec<PendingReviewItem>>,
     receipts: Option<Vec<Receipt>>,
     overview_cards: Option<OverviewCards>,
@@ -163,6 +164,7 @@ impl Snapshot {
             activity_preview: None,
             judgements: None,
             rules: Vec::new(),
+            rules_readable: false,
             reviews: None,
             receipts: None,
             overview_cards: None,
@@ -178,6 +180,7 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
     let client = client.with_frame_timeout(Duration::from_secs(1));
     if let Some(overview) = client.overview_activity() {
         snapshot.connected = true;
+        snapshot.rules_readable = true;
         snapshot.live = Some(Live::from_activity(
             &overview,
             version == overview_reads::SENSOR_SNAPSHOT_VERSION,

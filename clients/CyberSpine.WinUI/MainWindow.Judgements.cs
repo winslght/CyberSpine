@@ -14,7 +14,6 @@ internal sealed record JudgementDay(DateOnly Day, int Count, int Scale)
 public sealed partial class MainWindow
 {
     private static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
-    private DecisionRow[] decisionRows = [];
     private JudgementCard[] judgementCards = [];
     private Judgement[]? recentJudgements;
     private Rule[] judgementRules = [];
@@ -62,14 +61,6 @@ public sealed partial class MainWindow
             judgementConnectionRevision++;
         }
 
-        var rows = (judgements ?? []).Select(ToJudgementCard).Concat(rules.Select(ToRuleCard))
-            .OrderByDescending(card => card.Row.AtMs).Select(card => card.Row).ToArray();
-        if (!decisionRows.SequenceEqual(rows))
-        {
-            decisionRows = rows;
-            RenderLatestOverviewJudgement(rows.FirstOrDefault());
-        }
-        UpdateLatestOverviewJudgementNotice(rows.Length, judgements is not null);
         RenderJudgementPage();
     }
 

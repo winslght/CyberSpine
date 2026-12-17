@@ -11,9 +11,20 @@ internal sealed record OverviewBar(string Label, double Value, double Scale, boo
     public Visibility BarVisibility => HasValue ? Visibility.Visible : Visibility.Collapsed;
 }
 
+internal sealed record OverviewJudgementRow(long AtMs, string What, string? Result = null, string? Id = null)
+{
+    public bool IsAppJudgement => Result is not null;
+    public string Heading => $"{MainWindow.Time(AtMs, true)} · {(IsAppJudgement ? "应用切换" : "本机规则变化")}";
+    public Visibility ResultVisibility => IsAppJudgement ? Visibility.Visible : Visibility.Collapsed;
+    public string ActionName => IsAppJudgement
+        ? $"{Heading}。{What.TrimEnd('。')}。{Result}。在判断页查看"
+        : $"{Heading}。{What.TrimEnd('。')}。在判断页查看";
+}
+
 public sealed partial class MainWindow
 {
     private const string OverviewDisconnected = "没连上后台，暂时看不到记录。";
+    private const int OverviewJudgementLimit = 5;
     private static readonly Regex DailyJudgementCount = new(
         @"\A(?:今天|昨天|[2-6] 天前)判断([0-9]{1,2})(?:\+)?轮、",
         RegexOptions.CultureInvariant);
@@ -21,6 +32,7 @@ public sealed partial class MainWindow
     private ActivityPreview? overviewActivity;
     private Live? overviewSnapshotLive;
     private string? currentSituation;
+    private OverviewJudgementRow? pendingOverviewJudgement;
 
     private void RenderOverviewCards(Snapshot? snapshot, DateTime? snapshotDay = null)
     {
@@ -43,11 +55,7 @@ public sealed partial class MainWindow
         var unavailable = backendConnected ? "暂时读不到后台记录。" : OverviewDisconnected;
         currentSituation = cards?.Situation.Text;
         RenderCurrentJudgement();
-        var rule = snapshot?.Rules.MaxBy(item => item.AtMs);
-        SituationBasis.Text = rule is not null
-            ? $"最近一条本机判断 · {Time(rule.AtMs, true)}（北京时间）\n{PlainJudgement(rule.Assessment)}"
-            : snapshot is not null ? "暂时没有可查看的本机判断记录。" : unavailable;
-        SituationRecords.Visibility = Show(rule is not null);
+        RenderOverviewJudgements(snapshot);
 
         (DraftLine.Text, DraftBasis.Text) = cards?.Draft.Text switch
         {
@@ -73,8 +81,6 @@ public sealed partial class MainWindow
             : days.Length > 0 ? "按天统计（北京时间）。" : WeeklyLine.Text;
         if (bars.Any(bar => bar.HasValue && bar.Label.Contains("判断99+轮", StringComparison.Ordinal)))
             WeeklyNotice.Text += " 99+ 按 99 画。";
-        if (days.Length > 0)
-            WeeklyNotice.Text += " 这里只有次数，暂时看不到每天的判断记录。";
         SetOverviewRows(WeeklyDays, bars);
     }
 
@@ -133,9 +139,6 @@ public sealed partial class MainWindow
             control.ItemsSource = rows;
     }
 
-    private void SituationRecordsClicked(object sender, RoutedEventArgs args) =>
-        Navigation.SelectedItem = JudgementNavItem;
-
     private void RenderCurrentJudgement()
     {
         var message = PlainJudgement(currentSituation ??
@@ -175,22 +178,79 @@ public sealed partial class MainWindow
         _ => text,
     };
 
-    private void RenderLatestOverviewJudgement(DecisionRow? row)
+    internal static OverviewJudgementRow[] RecentOverviewJudgements(Snapshot? snapshot) =>
+        (snapshot?.Judgements ?? []).Select(item => new OverviewJudgementRow(item.AtMs,
+            string.IsNullOrWhiteSpace(item.Observed) ? "这次切换没有保存应用详情。" : item.Observed,
+            item.Result, item.Id))
+        .Concat((snapshot?.Rules ?? []).Select(item => new OverviewJudgementRow(item.AtMs,
+            string.IsNullOrWhiteSpace(item.Assessment) ? "这次变化没有保存判断结果。" : PlainJudgement(item.Assessment))))
+        .OrderByDescending(item => item.AtMs)
+        .Take(OverviewJudgementLimit)
+        .ToArray();
+
+    internal static string OverviewJudgementNotice(bool connected, Snapshot? snapshot, int rowCount)
     {
-        LatestDecision.Content = row is null ? null : row with { Assessment = PlainJudgement(row.Assessment) };
-        LatestJudgementLine.Text = row is null ? "" :
-            $"{Time(row.AtMs, true)}（北京时间） · {PlainJudgement(row.Assessment)}";
+        if (!connected)
+            return OverviewDisconnected;
+
+        var appsReadable = snapshot?.Judgements is not null;
+        // An older bridge can prove that rules were read by returning at least one.
+        var rulesReadable = snapshot is { RulesReadable: true } or { Rules.Length: > 0 };
+        var notice = (appsReadable, rulesReadable) switch
+        {
+            (true, true) when rowCount == 0 => "还没有可查看的判断或变化记录。",
+            (true, true) => "",
+            (true, false) => "暂时读不到本机规则变化。",
+            (false, true) => "暂时读不到应用切换判断。",
+            _ => "暂时读不到判断或变化记录。",
+        };
+        return rowCount == 0 ? notice : $"{notice} 北京时间 · 点一条去判断页查看。".TrimStart();
     }
 
-    private void UpdateLatestOverviewJudgementNotice(int count, bool appJudgementsReadable)
+    private void RenderOverviewJudgements(Snapshot? snapshot)
     {
-        LatestEmpty.Visibility = Show(count == 0);
-        LatestDecision.Visibility = Show(count > 0);
-        if (count > 0)
+        var rows = RecentOverviewJudgements(backendConnected ? snapshot : null);
+        SetOverviewRows(OverviewJudgements, rows);
+        OverviewJudgementsNotice.Text = OverviewJudgementNotice(backendConnected, snapshot, rows.Length);
+    }
+
+    private void OverviewJudgementClicked(object sender, RoutedEventArgs args)
+    {
+        if (sender is not Button { Tag: OverviewJudgementRow row })
             return;
 
-        var message = !backendConnected ? OverviewDisconnected
-            : appJudgementsReadable ? "还没有判断记录。" : "暂时读不到判断记录。";
-        LatestJudgementLine.Text = LatestEmpty.Text = message;
+        pendingOverviewJudgement = row with { };
+        selectedJudgementDay = null;
+        RenderJudgementPage();
+        Navigation.SelectedItem = JudgementNavItem;
+    }
+
+    private void BringOverviewJudgementIntoView(OverviewJudgementRow row)
+    {
+        var cards = Decisions.ItemsSource as JudgementCard[] ?? [];
+        var date = JudgementDate(row.AtMs);
+        var match = cards.FirstOrDefault(card => row.Id is { } id
+            ? card.Judgement?.Id == id
+            : card.Row.AtMs == row.AtMs && (card.Judgement is not null) == row.IsAppJudgement);
+        if (match is null && date is { } day)
+            match = cards.FirstOrDefault(card => JudgementDate(card.Row.AtMs) == day);
+
+        if (match is not null)
+        {
+            Decisions.UpdateLayout();
+            if (Decisions.ContainerFromItem(match) is UIElement container)
+            {
+                container.StartBringIntoView();
+                return;
+            }
+        }
+
+        if (date is { } target && JudgementDays.ItemsSource is JudgementDay[] days &&
+            days.Any(day => day.Day == target))
+        {
+            selectedJudgementDay = target;
+            RenderJudgementPage();
+            JudgementNotice.StartBringIntoView();
+        }
     }
 }
