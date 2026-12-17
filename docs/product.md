@@ -1,7 +1,7 @@
 # Product definition
 
 CyberSpine records what you do on your Windows PC, explains when it can help,
-and carries out a specific action after you approve it.
+and can ask Windows to open a registered folder after you approve that specific request. This describes the 412 candidate implementation. Windows acceptance is pending.
 
 ## First experience
 
@@ -11,6 +11,9 @@ and carries out a specific action after you approve it.
   and what it proposes to do.
 - Review the exact action before approving it. Check the result after it runs,
   including after restarting CyberSpine.
+- Choose installed Codex, bundled Codex or DeepSeek in dialogue. App-use answers
+  use the local record and can show the query coverage. Sharing a usage summary
+  with DeepSeek requires a separate user-initiated send and scope check.
 - Close the window when you are done. The Rust resident continues in the
   background, with the tray as the entry point for status and controls.
 
@@ -38,7 +41,9 @@ cloud path to validate model-assisted judgment and its disclosure boundary.
 The local runtime and ledger stay on the PC. A small on-device model is a later
 goal guided by measured accuracy and resource use.
 
-Stronger model planning, bounded specialist agents and a third-party plugin
-runtime come after the core experience. Phase one excludes unrestricted
+The WinUI plugin page manages compatible local perception packages, including
+installation, upgrades and collection controls. Broader third-party plugin
+distribution, an online community store, stronger model planning and live
+specialist-agent orchestration follow the core experience. Phase one excludes unrestricted
 desktop control, raw content collection, privileged services and cloud sync.
 The [architecture](architecture.md) specifies the data and permission limits.

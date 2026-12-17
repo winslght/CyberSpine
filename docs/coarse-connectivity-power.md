@@ -6,9 +6,10 @@ resident with only one cell enabled can call `poll_wifi_connected()` or
 and is independent of the existing sensor registry.
 
 `wifi_connected` is an optional boolean. An empty value means unknown. The
-Windows build lacks the `Win32_NetworkManagement_WiFi` feature needed for
-Native Wi-Fi interface enumeration, so WiFi currently reports unknown on every
-platform. The snapshot and its JSON representation carry no SSID, BSSID,
+Windows adapter enables `Win32_NetworkManagement_WiFi` and reads association
+state using Native Wi-Fi interface enumeration. It returns unknown on API
+failure, indeterminate state or an unsupported platform. See the
+[Windows sensing contract](windows-sensing.md#on-demand-wi-fi-snapshot). The snapshot and its JSON representation carry no SSID, BSSID,
 interface name, or IP address. [Microsoft WLAN API documentation](https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlanenuminterfaces)
 
 The Windows power poll shares the existing `GetSystemPowerStatus` adapter.
@@ -20,8 +21,9 @@ percentages and remaining time stay out of the coarse snapshot. [Microsoft syste
 
 The native Windows power call still requires device verification. On an
 unlocked Windows laptop, run this once while plugged in and once after
-unplugging. Compare the power source and bucket with Windows Settings. WiFi
-should remain `null` in both readings while the binding feature is absent.
+unplugging. Compare the power source and bucket with Windows Settings. With
+consent, also repeat while Wi-Fi is associated and disconnected. Confirm
+`true` and `false` respectively when Windows reports a definite state.
 
 ```powershell
 cargo test -p cyberspine-sensing-win --lib windows_connectivity_power_probe -- --ignored --nocapture

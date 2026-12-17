@@ -97,7 +97,7 @@ are duration limits per tick and burst. No model, timer or power API runs here.
 ## In-process controller
 
 `cyberspine-agent` adds a path dependency on `cyberspine-resident` for lifecycle
-and source decisions. It is an MIT workspace crate maintained and tested on
+and source decisions. It is a workspace crate maintained and tested on
 this branch, with only std dependencies. Putting the controller in resident
 would pull the agent's ledger and provider dependencies into portable policy
 and risk a reverse dependency. Duplicating policy would split enforcement.
@@ -170,16 +170,18 @@ agent with no bindings, grants, prior summary or queued work.
 
 ## Windows validation outstanding
 
-On a real Windows device, wire and verify tray pause/resume and exit, focus,
-DPI/theme, start-at-login, lock-screen privacy and lock-triggered sensing
-pause. Reuse IPC single-instance handling and test concurrent launches and
-crash recovery. Verify suspend/resume and battery power events,
+The packaged Windows app wires the tray and login registration, WinUI
+single-instance handoff, and authenticated resident connections separately
+from the portable controller above. Verify tray pause/resume and exit,
+focus, DPI/theme, login registration, lock-screen privacy, concurrent
+launches, and crash recovery on a real Windows device.
+See the [Windows PC checklist](windows-pc-acceptance.md). Verify suspend/resume and battery power events,
 collector shutdown, time-zone changes, persistence,
 drain failures and idle/burst power costs. Linux tests cover decisions only.
 
 ## Scheduled jobs
 
-The controller uses the existing MIT workspace crate cyberspine-scheduler
+The controller uses the existing workspace crate cyberspine-scheduler
 for cadence, missed ticks and overlap accounting. It is maintained in this
 repository with offline tests. Reimplementing its tick arithmetic in the
 controller would duplicate state. This internal edge adds no external package.

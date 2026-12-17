@@ -1,10 +1,10 @@
 # Confirmed workspace executor
 
-> This page covers the executor contracts and original adapter evaluation. The live desktop path is wired in the [resident workspace review](../crates/cyberspine-app/src/desktop_resident/workspace_review.rs). Use the [Windows acceptance kit](../tools/gate2-acceptance/README.md) for end-to-end checks.
+> This page covers the executor contracts and original adapter evaluation. The live desktop path is wired in the [resident workspace review](../crates/cyberspine-app/src/desktop_resident/workspace_review.rs). Use the [Windows PC checklist](windows-pc-acceptance.md#批准后执行一次并留下回执仍未真机验收) for end-to-end checks.
 
 ## Offline dependency review
 
-Both dependencies are MIT crates maintained in this workspace. The v1
+Both internal dependencies inherit the [workspace license](../Cargo.toml). The v1
 cyberspine-actions book owns authorization and replay protection. A separate
 token ledger would split that authority. cyberspine-policy provides the
 current Policy, action constant and existing SHA-256 helper. Reusing it avoids
@@ -76,24 +76,31 @@ detect same-path replacement, block races after checking or establish
 Windows reparse safety. Only use trusted local trees. The supplied time
 is a single sample at consumption. There is no launch-time deadline guard.
 
-V1 binds IDs only. When actions-v2 lands, adapt the registration and consume
+V1 binds IDs only. When actions-v2 lands, adapt the portable registration and consume
 boundary to compare the confirmed registry revision and workspace/opener
 identities against freshly verified objects. Invalidate stale mappings,
 keep verified handles through dispatch, recheck time and policy, and refuse
-if substitution cannot be excluded. Require durable result write-back and
-crash reconciliation before enabling any real opener.
+if substitution cannot be excluded. Keep durable result write-back and require crash reconciliation for the stronger identity-bound flow.
 
 ## Windows adapter
+
+The resident uses [`cyberspine_executor::WindowsOpener`](../crates/cyberspine-executor/src/windows.rs).
+It rechecks the directory and calls `ShellExecuteW` with the fixed
+`explore` verb. The resident verifies the review context and attempts to
+store the outcome as a receipt. Shell acceptance records the dispatch
+result. The actual Explorer window and persistence across restart require
+the PC acceptance run.
+
 
 `cyberspine_executor_win::WindowsOpener` rechecks the executor's canonical
 directory, then passes its full native wide path to `ShellExecuteW` with
 the fixed `open` verb. The adapter reports `DispatchFailed` when the shell
 rejects the request, and returns `IdentityUnverified` on non-Windows hosts.
-It is available for later resident integration. Shell acceptance and visible
-Explorer behavior require device verification, including UNC and long paths.
+This separate adapter is a standalone evaluation path. Shell acceptance and
+visible Explorer behavior require device verification, including UNC and long paths.
 The adapter rechecks the path without pinning the directory object.
 
-## Windows device gates before resident integration
+## Windows follow-up for stronger containment
 
 - [ ] On supported Windows builds, verify the expected system Explorer
   image via a trusted system directory, final handle path, volume/file ID,

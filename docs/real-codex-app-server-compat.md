@@ -6,7 +6,7 @@
 app-server 前淘汰了该候选。同一程序的独立探针完成了
 `initialize → initialized → thread/start`，确认还缺少隔离回显。
 没有发送 `turn/start`，没有模型回复、记录工具调用或额度消耗。
-Linux 结果只覆盖这台服务器和这个构建，Windows 桌面安装待验。
+Linux 结果只覆盖这台服务器和这个构建，Windows 桌面安装待验。412 的「已安装 Codex」与「集成 Codex」是独立选项。集成版由[本地打包脚本](../tools/Package-CyberSpine.ps1)固定为 Codex `0.180.0-alpha.2`，这是集成工具的版本。Windows 产品版本仍是 `0.0.1.0`。
 
 ## 手动执行
 

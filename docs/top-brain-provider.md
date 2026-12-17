@@ -157,9 +157,14 @@ credentials or URLs. There is no transport retry, queue or fallback.
 A later cognition tick after backoff requires a new review and grant.
 The host still owns audit persistence.
 
-## Windows credential design only
+## Credentials
 
-Follow the [local research](research-2026-12-12.md). Use per-user Windows
+The WinUI dialogue path uses Windows Credential Manager with a process
+environment fallback. The separate judgment trial uses explicit trial
+configuration. See the [credential contract](provider-secrets.md) and
+[cloud trial](../tools/gate2-acceptance/README.md#云端判断验收).
+
+For future provider integrations, follow the [local research](research-2026-12-12.md). Use per-user Windows
 Credential Manager entries scoped to provider, origin and account. If needed,
 evaluate a user-scoped DPAPI-protected blob under restricted local app data.
 Only the resident's authenticated transport should resolve an opaque reference

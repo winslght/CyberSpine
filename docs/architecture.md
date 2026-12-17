@@ -5,7 +5,10 @@
 Windows uses a Rust resident and an on-demand C# / WinUI 3 frontend.
 The resident owns sensing, recording, judgment, policy, execution and audit.
 It runs in the interactive Windows user session, with the Rust tray as a
-separate entry point. The WinUI process exits when its window closes.
+separate entry point. On close, WinUI releases its single-instance key before
+finishing its startup log. The resident keeps running. The 412 candidate
+implements these paths. The [Windows PC checklist](windows-pc-acceptance.md)
+covers packaged execution, foreground focus and receipt persistence.
 
 | Entry point | Purpose |
 | --- | --- |
@@ -91,7 +94,7 @@ network or provider is unavailable.
 | `cyberspine-resident` | [Portable lifecycle, work budgets and source admission](resident-lifecycle.md) |
 | `cyberspine-agent` | In-process registry, ledger, gated cognition and audited MCP provider |
 | `cyberspine-ui` | [Portable view models](ui-shell.md) and log reading shared with the WinUI bridge |
-| `cyberspine-ui-bridge` | Read-only bridge DLL for [C# / WinUI 3](winui3-client.md) |
+| `cyberspine-ui-bridge` | Native bridge for [C# / WinUI 3](winui3-client.md), including permitted UI requests and review decisions |
 | `cyberspine-tray` | Windows notification area and resident launching |
 | `cyberspine-executor` / `cyberspine-executor-win` | Portable execution contracts and Windows workspace opening |
 | `cyberspine-app` | Rust role dispatch, Windows resident and action receipt wiring |
@@ -110,8 +113,12 @@ WinUI 3 -> ui-bridge -> authenticated IPC -> Rust resident
   See [supported methods and transports](mcp-stdio.md).
 - **ACP Client v1** is the direction for driving specialist agents through a
   bounded adapter. The desktop workspace action has no agent dependency.
-- **Codex** gets a spike comparing `codex app-server` with `codex-acp`; only
-  one becomes the maintained main path.
+- **Dialogue** uses `codex app-server` for installed and bundled Codex, and a
+  distinct DeepSeek route. App-use lookups can run locally. Sending usage
+  statistics to DeepSeek has a separate consent path. See the [client guide](winui3-client.md#对话与插件商店).
+- **Plugins** can supply compatible local perception packages. They go through
+  the resident [plugin host](plugin-spec.md). Online distribution and live
+  specialist delegation remain later work.
 - Protocol permission prompts are not enforcement. CyberSpine policy checks
   run in the agent immediately before CyberSpine executes anything.
 
@@ -122,7 +129,7 @@ SQLite is the local ledger:
 - current state table for replaceable snapshots;
 - append-only event table for changes;
 - append-only audit table with a SHA-256 hash chain;
-- FTS5 for local search when the event vocabulary stabilizes;
+- FTS5 over allowlisted event metadata (source, kind and key class);
 - WAL mode, explicit migrations, retention by data class, export and delete.
 
 Raw events are immutable. Derived summaries must be recomputable and cite their
@@ -133,7 +140,8 @@ availability.
 
 Default never-collect: window titles, typed content, clipboard contents, mouse
 coordinates, screen pixels, notification bodies, credentials, and raw private
-communications.
+communications. The optional Windows foreground-title collector has a
+separate opt-in under usage recording. See [client data controls](winui3-client.md#数据与边界).
 
 Every sensor declares:
 
@@ -148,5 +156,6 @@ Every sensor declares:
 
 New desktop UI work uses Microsoft XAML controls in C# and WinUI 3.
 The first pages show today's overview, the recent activity timeline, and
-judgment reasons. Confirmation, receipts and useful tray status complete the
-initial desktop loop. Use the [Windows acceptance checklist](winui3-client.md#windows-验收) to verify the packaged client.
+judgment reasons. WinUI exposes a pending approval page and the resident's
+receipts. Explorer behavior and receipt persistence across restart remain
+Windows acceptance items. Use the [Windows acceptance checklist](winui3-client.md#windows-验收) to verify the packaged client.

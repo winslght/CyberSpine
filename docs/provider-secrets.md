@@ -91,6 +91,6 @@ unexpected error fails the test. Diagnostics use the operation name,
 Win32 code and numeric process session. They omit credential targets
 and bytes.
 
-Before connecting callers,
-verify same-user exposure, persistence across logons and failure behavior
-with synthetic data. See the [provider design](top-brain-provider.md#windows-credential-design-only).
+Verify same-user exposure, persistence across logons, and failure behavior
+with synthetic data. The dialogue credential path is already wired for those
+checks. See the [provider notes](top-brain-provider.md#credentials).

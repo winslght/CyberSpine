@@ -56,7 +56,7 @@ Conventional Commits：`feat:` 新功能、`fix:` 缺陷修复、`refactor:` 重
 
 ## 七、测试与发布
 
-- `dev`：基本构建、静态检查、相关单元测试。
+- `dev`：集成前在开发环境做基本构建、静态检查和相关单元测试。Windows 编译和成品打包在 Windows x64 PC 本地执行，见[本地打包指南](winui3-client.md#打包与双击启动)。GitHub 的 `.github/workflows/ci.yml` 和 `.github/workflows/windows-package.yml` 两条流水线已停，412 候选树已移除这两个文件。CodeQL 仍开启，推送 `dev` 仍会触发 GitHub 上的 CodeQL 构建。
 - `beta`：集成测试、Windows 真机测试、稳定性和资源占用验证。
 - `main`：发布验收，建立版本 Tag、Release 和更新日志。
 

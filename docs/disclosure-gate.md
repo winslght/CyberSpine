@@ -104,8 +104,11 @@ checks and audit. The bridge has no ledger. There is no separate fact tool.
 
 IPC UI output and limb prompts have no dedicated disclosure checks. MCP
 sensor IDs, fact IDs, source names and payload contents are outside this
-kind check. Production recipient policy and live provider transport remain
-separate work. No production keyed digest or key management is implemented.
+kind check. The desktop resident has distinct DeepSeek judgment and
+dialogue paths. Use the [judgment trial](top-brain-provider.md) and
+[dialogue consent guide](winui3-client.md#对话与插件商店) for their actual
+recipient and payload rules. Generalizing those rules to other recipients
+remains later work. No production keyed digest or key management is implemented.
 `check_with_audit` remains an optional interface for a reviewed local
 `KeyedHash`. The current ledger entries omit digests, lengths and input
 values. Never log the original bytes or the taint set.

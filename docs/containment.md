@@ -47,5 +47,7 @@ current number of reservations. No input payload or diagnostic text is accepted.
 In-process accounting cannot stop a malicious same-user process, interrupt
 hung work, or constrain CPU and memory outside this API. Real isolation needs
 an OS process boundary and separately validated controls such as a Windows
-Job Object and AppContainer. No such boundary, real extension loading, IPC,
-Windows behavior or production integration has been implemented or verified here.
+Job Object and AppContainer. The in-memory containment prototype has no production host integration.
+The desktop resident has a separate process path for compatible local
+perception packages. See the [plugin contract](plugin-spec.md#v2-进程目录包).
+Broader extension isolation and Windows behavior remain to be validated.

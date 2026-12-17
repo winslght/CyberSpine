@@ -27,16 +27,16 @@ or a Windows resident runtime.
 
 ## Single-shot coarse escalation check
 
-`CyberSpineResident --loop-once [--sense-power]` checks the in-memory sensor
-permissions before reading either cell. The current registry has no Wi-Fi
-declaration, so the command reports `wifi=Unavailable(denied)`. A permitted
-poll on Linux would return `Unknown(unsupported)`. When a reading is known,
-the coarse connectivity input represents Wi-Fi association only. Ethernet
-and internet reachability are outside this probe's scope.
+`CyberSpineResident --loop-once [--sense-power] [--sense-wifi] [--sense-idle]`
+checks explicit in-memory sensor grants before polling. Wi-Fi is association
+only. On Linux an enabled Wi-Fi poll is unsupported. Without an idle reading
+activity is unknown, and this probe always uses zero confidence and no trusted
+urgency.
 
-The check uses unknown activity, no trusted urgency and a zero confidence
-input because the probe has no candidate. `allow-escalation` means the coarse
-gate passed. The one-line summary includes the rules-only wake audit and an
-in-memory episode. It reports `top-brain:not-connected` and records the skipped
-limb as `NotRun`. The command exits after one pass without a resident, network
-request or model invocation. Native Windows runtime validation is pending.
+`allow-escalation` means the coarse gate passed. The one-line summary includes
+the rules-only wake audit and an in-memory episode with a skipped limb. When
+the gate allows and the optional provider route is configured, the probe can
+send a disclosure-checked coarse brief and report an advisory result. Follow
+the [cloud trial consent procedure](../tools/gate2-acceptance/README.md#云端判断验收)
+before testing an outbound provider. The command exits after one pass.
+Native Windows runtime validation is pending.

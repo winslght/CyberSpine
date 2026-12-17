@@ -134,5 +134,7 @@ rejects a view that expired in transit.
 
 `CyberSpineResident --agent` polls an empty registry once, reads both views, verifies
 the in-memory audit chain, prints counts and exits. It collects no OS data.
-The resident still needs a session
-lifecycle, tray controls for consent and shutdown, and scheduled retention.
+This in-memory smoke command is separate from the persistent Windows desktop
+resident, which has [tray and collection controls](winui3-client.md). The
+Windows desktop client uses named pipes. The MCP resident-socket command
+above is for Unix.

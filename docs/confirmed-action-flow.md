@@ -1,6 +1,6 @@
 # Confirmed workspace action (offline test)
 
-> This page documents the offline fixture. The WinUI client can exercise the resident’s [interactive approval and receipt path](winui3-client.md#手动试用工作区批准).
+> This page documents the offline fixture. The Windows resident has an interactive approval and receipt path. Use the [PC checklist](windows-pc-acceptance.md#批准后执行一次并留下回执仍未真机验收) to observe Explorer and read back the receipt on the candidate build.
 
 Run `cargo test --offline -p cyberspine-actions --test confirmed_flow`.
 The integration target includes the portable UI and executor sources by

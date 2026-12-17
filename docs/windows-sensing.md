@@ -1,5 +1,11 @@
 # Windows sensing spike
 
+This page covers the low-level sampler and the Wi-Fi adapter. The desktop
+resident also hosts opt-in foreground usage and window-title controls through
+the [perception plugin](plugin-spec.md). The built-in sampler below has no
+title field. See the [Windows PC checklist](windows-pc-acceptance.md) for
+recording and permission validation.
+
 ## Binding decision
 
 Use [Microsoft windows-rs](https://github.com/microsoft/windows-rs) via

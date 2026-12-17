@@ -11,9 +11,11 @@ Windows-native application. Earlier branches and `CyberSpine-hitstory` remain
 historical idea material. Their code, protocols, rules, and architecture are
 not carried forward as constraints.
 
-The product is a local fact/gating/context/permission/audit layer for top-level
-AI agents. It exposes MCP to top-level agents and uses ACP to drive external
-agents. It does not embed a general agent harness.
+The planned product was a local fact, gating, context, permission and audit
+layer for top-level AI agents. The 412 candidate has a [read-only MCP bridge](../mcp-stdio.md)
+and an [isolated ACP adapter](../acp-limb-session.md). Live specialist-agent
+delegation remains a [roadmap item](../roadmap.md#after-the-core-loop). The
+long-lived development branch was [renamed to `dev`](../git-workflow.md#二长期分支).
 
 The initial UI direction was GPUI Kit with an owned Fluent-style theme and windows-rs
 system integration, referencing Argus's design language without copying its

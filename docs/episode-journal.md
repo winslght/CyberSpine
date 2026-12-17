@@ -35,5 +35,6 @@ count as known dispositions. The row reports evidence only and grants no
 approval or execution authority.
 
 The timeline is lost when its journal is dropped. The dispatch journal's
-on-disk format remains independent. This task supplies the Rust projection and
-one-line formatter for future resident and UI integration.
+on-disk format remains independent. The [single-pass CLI probe](app-composition.md#single-shot-coarse-escalation-check)
+uses this projection and formatter in memory. WinUI's workspace receipts
+come from the resident's separate durable receipt store.

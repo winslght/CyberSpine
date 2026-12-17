@@ -22,7 +22,7 @@ packages below are already in Cargo.lock. No new protocol runtime.
   Both client ID queries are already in System/Pipes. Checked the locked
   bindings offline. A PID lookup alone would miss disagreement with the
   session reported by the pipe.
-- IPC now uses the existing workspace cyberspine-store (MIT, maintained in
+- IPC now uses the existing workspace cyberspine-store (maintained in
   this repository) for hash-chained transport events. The agent owns an
   exclusive application database and its read provider has no transport
   audit API. A separate store avoids a second writer and avoids inventing

@@ -6,7 +6,7 @@
 
 ## 选型
 
-考后真机接线优先试用 Tauri 团队维护的 `tray-icon` 和 `muda`。`tray-icon` 提供通知区图标、生命周期和菜单挂接，`muda` 提供原生菜单项和点击事件。尖峰锁定 `tray-icon` 0.28.0，由它重导出 `muda`，独立锁文件解析为 0.22.2。两个组件均可按 MIT 或 Apache-2.0 使用，与项目的 MIT 许可证相容。发布记录在 12 月 3 日和 12 月 5 日分别显示上述版本发布，上游还记录了 Windows 菜单出现在任务栏后方的修复。该记录提供了维护迹象。
+当时优先试用 Tauri 团队维护的 `tray-icon` 和 `muda`。`tray-icon` 提供通知区图标、生命周期和菜单挂接，`muda` 提供原生菜单项和点击事件。尖峰锁定 `tray-icon` 0.28.0，由它重导出 `muda`，独立锁文件解析为 0.22.2。两个组件均可按 MIT 或 Apache-2.0 使用，当时的托盘清单声明 MIT。412 候选的独立托盘清单仍声明 MIT，主工作区采用 AGPL-3.0-only 或商业许可。发布记录在 12 月 3 日和 12 月 5 日分别显示上述版本发布，上游还记录了 Windows 菜单出现在任务栏后方的修复。该记录提供了维护迹象。
 [tray-icon 0.28.0 清单](https://github.com/tauri-apps/tray-icon/blob/tray-icon-v0.28.0/Cargo.toml) · [tray-icon 发布记录](https://github.com/tauri-apps/tray-icon/releases) · [muda 0.22.2 清单](https://github.com/tauri-apps/muda/blob/muda-v0.22.2/Cargo.toml) · [muda 0.22.2 发布记录](https://github.com/tauri-apps/muda/releases/tag/muda-v0.22.2)
 
 ## Windows 行为
@@ -21,7 +21,7 @@
 尖峰把 `tray-icon` 限定在 Windows 并关闭默认特性。Windows 依赖使用 `windows-sys`，引入菜单、事件通道和快捷键等支持代码。Windows 依赖树未引入 GTK、WebView 或 Tauri 应用框架。直接用 `windows-rs` 调 `Shell_NotifyIconW` 可以省去托盘和菜单 crate，但项目随之需要维护消息处理、菜单焦点和命令分发、Explorer 重启恢复及资源清理。现阶段优先复用。
 [tray-icon 依赖清单](https://github.com/tauri-apps/tray-icon/blob/tray-icon-v0.28.0/Cargo.toml) · [muda 依赖清单](https://github.com/tauri-apps/muda/blob/muda-v0.22.2/Cargo.toml) · [windows-rs](https://github.com/microsoft/windows-rs) · [Shell_NotifyIconW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw) · [Win32 菜单文档](https://learn.microsoft.com/en-us/windows/win32/menurc/using-menus)
 
-本轮只有库和交叉检查，最终 Windows EXE 体积增量未测。发布页的归档大小衡量源码分发包。考后可用同一宿主、工具链和 Release 配置分别构建基线和启用托盘的版本，比较去符号后的 EXE 字节数。
+本轮只有库和交叉检查，最终 Windows EXE 体积增量未测。发布页的归档大小衡量源码分发包。可用同一宿主、工具链和 Release 配置分别构建基线和启用托盘的版本，比较去符号后的 EXE 字节数。
 
 ## 真机验证范围
 

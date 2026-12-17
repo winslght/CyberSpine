@@ -1,6 +1,6 @@
 # Workspace action approval
 
-> This is the portable approval ledger contract. The Windows resident also wires a workspace opener and durable execution receipts. Verify the desktop behavior with the [Windows acceptance kit](../tools/gate2-acceptance/README.md).
+> This is the portable approval ledger contract. The Windows resident also wires a workspace opener and durable execution receipts. Verify the desktop behavior with the [Windows PC checklist](windows-pc-acceptance.md#批准后执行一次并留下回执仍未真机验收).
 
 `cyberspine-actions` models one low-risk action, opening a registered workspace
 with a registered opener. Consumption ends this portable simulation. It makes
@@ -184,7 +184,7 @@ the Windows host. This portable crate ends at grant consumption.
 
 ## Dependency review (offline)
 
-No new third-party packages. The MIT workspace crates cyberspine-core and
+No new third-party packages. The workspace crates cyberspine-core and
 cyberspine-policy are maintained in this tree and supply the domain types,
 policy check and SHA-256 via hex_digest. This reuses the existing RustCrypto
 sha2 implementation instead of adding a direct hashing dependency or writing
@@ -193,6 +193,6 @@ per cached manifest, maintained upstream, current release status unchecked
 offline) constructs the core Proposal parameters required by policy. The
 alternative is a new typed policy interface. JSON is outside the hash format.
 
-The durable book reuses cyberspine-store (MIT, maintained in this workspace)
+The durable book reuses cyberspine-store (maintained in this workspace)
 for SQLite transactions and chained audit writes. A separate file journal
 would duplicate recovery, locking and integrity checks. No new external crate.
