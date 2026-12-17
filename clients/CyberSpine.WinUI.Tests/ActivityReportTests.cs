@@ -10,7 +10,7 @@ internal static class ActivityReportTests
         Run(nameof(TimelineClipsRecordsAndLocatesTransitions), TimelineClipsRecordsAndLocatesTransitions);
         Run(nameof(PercentUsesTheWholeSelectedWindow), PercentUsesTheWholeSelectedWindow);
         Run(nameof(OtherAppsCanOpenMembersAndCorrespondingRecords), OtherAppsCanOpenMembersAndCorrespondingRecords);
-        Run(nameof(EmptyAndUnassignedHaveDifferentEvidence), EmptyAndUnassignedHaveDifferentEvidence);
+        Run(nameof(GapsHaveSeparateRowsAndPlainLanguage), GapsHaveSeparateRowsAndPlainLanguage);
         Run(nameof(RecentWindowStaysInsideTheSelectedDay), RecentWindowStaysInsideTheSelectedDay);
     }
 
@@ -27,13 +27,14 @@ internal static class ActivityReportTests
         Check(report.Segments.SequenceEqual([
             new("Editor.exe", 1000, 500),
             new(null, 1500, 200, "paused"),
+            new(null, 1700, 200, "missing_evidence"),
             new("Browser.exe", 1900, 1100),
         ]), "Clip to the selected window and preserve the persisted reason.");
         Check(report.Window.Position(1500) == 0.25, "Position scales by elapsed wall-clock time.");
         Check(report.IndexAt(999) == -1 && report.IndexAt(1000) == 0, "Start boundary is inclusive.");
         Check(report.IndexAt(1499) == 0 && report.IndexAt(1500) == 1, "The next segment owns a transition.");
-        Check(report.IndexAt(1700) == -1 && report.IndexAt(1900) == 2, "Unobserved time stays blank.");
-        Check(report.IndexAt(2999) == 2 && report.IndexAt(3000) == -1, "End boundary is exclusive.");
+        Check(report.IndexAt(1700) == 2 && report.IndexAt(1900) == 3, "Unobserved time is locatable.");
+        Check(report.IndexAt(2999) == 3 && report.IndexAt(3000) == -1, "End boundary is exclusive.");
     }
 
     private static void PercentUsesTheWholeSelectedWindow()
@@ -50,8 +51,8 @@ internal static class ActivityReportTests
         var editor = Find(report, ActivityKind.App, "Editor.exe");
         Check(editor.DurationMs == 500 && report.Percent(editor.DurationMs) == 25, "Same app sums multiple spans.");
         Check(report.Percent(Find(report, ActivityKind.Foreground).DurationMs) == 30, "Sum all foreground spans.");
-        Check(report.Percent(Find(report, ActivityKind.Locked).DurationMs) == 5, "Locks have a separate share.");
-        Check(report.Percent(Find(report, ActivityKind.Unassigned).DurationMs) == 10, "Known gaps have a separate share.");
+        Check(report.Percent(FindGap(report, "locked").DurationMs) == 5, "Locks have a separate share.");
+        Check(report.Percent(FindGap(report, "write_failed").DurationMs) == 10, "Known gaps have a separate share.");
         Check(report.RecordsFor(editor.Filter).Select(item => item.StartMs).SequenceEqual([200L, 600L]),
             "App detail has the exact rows used to compute the share.");
     }
@@ -85,22 +86,37 @@ internal static class ActivityReportTests
         Check(memberSpans.Select(item => item.StartMs).SequenceEqual([830L, 1010L]), "Member detail drills down to its rows.");
     }
 
-    private static void EmptyAndUnassignedHaveDifferentEvidence()
+    private static void GapsHaveSeparateRowsAndPlainLanguage()
     {
         var empty = new ActivityReport(new(0, 2000), []);
-        Check(!empty.HasApps && empty.MainRows.Length == 0 && empty.Segments.Length == 0,
-            "Empty data yields no manufactured totals or segments.");
-        var paused = new HistorySegment(null, 50, 100, "paused");
-        var unknown = new HistorySegment(null, 150, 150, "missing_evidence");
-        var locked = new HistorySegment(null, 300, 100, "locked");
-        var report = new ActivityReport(new(0, 2000), [paused, unknown, locked]);
-        Check(!report.HasApps && report.OtherApps.Length == 0 &&
-            report.MainRows.Select(row => row.Filter.Kind).SequenceEqual([ActivityKind.Locked, ActivityKind.Unassigned]),
-            "Known gaps and locks remain readable even when there are no apps.");
-        var unassigned = Find(report, ActivityKind.Unassigned);
-        Check(unassigned.DurationMs == 250 && report.RecordsFor(unassigned.Filter).SequenceEqual([paused, unknown]),
-            "Unassigned preserves known and unknown reasons, excluding locks.");
+        Check(!empty.HasApps && empty.MainRows.Length == 1 &&
+            empty.Segments.SequenceEqual([new HistorySegment(null, 0, 2000, "missing_evidence")]),
+            "An elapsed window without evidence displays unknown.");
+        string[] reasons =
+        [
+            "locked", "idle", "paused", "foreground_disabled", "resident_stopped",
+            "short_app", "write_failed", "write_pending", "foreground_unavailable",
+            "session_unavailable", "poll_failed", "sampling_interrupted", "missing_evidence",
+        ];
+        var segments = reasons.Select((reason, index) => new HistorySegment(null, 10 * index, 10, reason)).ToArray();
+        var report = new ActivityReport(new(0, 10 * reasons.Length), segments);
+        Check(!report.HasApps && report.MainRows.Length == reasons.Length &&
+            report.MainRows.Select(row => row.Name).Distinct().Count() == reasons.Length,
+            "All evidence reasons have distinct user-facing rows.");
+        foreach (var segment in segments)
+        {
+            var row = FindGap(report, segment.GapReason!);
+            Check(row.DurationMs == 10 && report.RecordsFor(row.Filter).SequenceEqual([segment]),
+                "Opening a reason shows only its contributing spans.");
+            Check(row.Name == ActivityReport.GapText(segment.GapReason) && row.Color == report.ColorOf(segment),
+                "Summary, tooltip and period list share a label and color.");
+        }
+        Check(ActivityReport.GapText("future_reason") == ActivityReport.GapText(null) &&
+            ActivityReport.GapText(null).Contains("原因无法判断"), "Unknown data never implies a failure or shutdown.");
     }
+
+    private static ActivityUsage FindGap(ActivityReport report, string reason) =>
+        report.MainRows.Single(row => row.Filter == new ActivityFilter(ActivityKind.Gap, Reason: reason));
 
     private static void RecentWindowStaysInsideTheSelectedDay()
     {

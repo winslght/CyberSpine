@@ -453,20 +453,18 @@
                                         <TextBlock Style="{StaticResource Muted}"
                                                    Text="从左到右按时间排列，颜色见下方。极短时段画成细线。点图查对应记录，也可查看全部时段。"/>
                                         <TextBlock x:Name="ActivityCoverageNotice" Style="{StaticResource Muted}" Visibility="Collapsed"
-                                                   Text="图上这个位置没有可查记录。" AutomationProperties.LiveSetting="Polite"/>
+                                                   Text="这个位置没有记录，原因无法判断。" AutomationProperties.LiveSetting="Polite"/>
                                     </StackPanel>
                                 </Border>
                                 <Border Style="{StaticResource Card}">
                                     <StackPanel Spacing="6">
-                                        <TextBlock Text="应用占比" Style="{StaticResource Section}"
+                                        <TextBlock Text="应用用时与缺口" Style="{StaticResource Section}"
                                                    AutomationProperties.HeadingLevel="Level2"/>
                                         <TextBlock Style="{StaticResource Muted}"
                                                    Text="每一项的用时除以上面整个区段的时长。其他应用合计用时排在前五名之后的应用。"/>
                                         <TextBlock x:Name="ActivityNoApps" Style="{StaticResource Muted}"
                                                    Text="所选区段没有前台应用记录。"/>
                                         <ItemsControl x:Name="ActivityTotals" ItemTemplate="{StaticResource ActivityChartRow}"/>
-                                        <TextBlock x:Name="ActivityUnassignedBasis" Style="{StaticResource Muted}"
-                                                   Text="未归类时段没有可归属的应用。点击查看当时暂停、读取失败、原因不明等明细。"/>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

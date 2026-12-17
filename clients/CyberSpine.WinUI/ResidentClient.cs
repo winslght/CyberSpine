@@ -12,7 +12,7 @@ internal sealed record Snapshot(uint Version, bool Connected, Live? Live,
     Judgement[]? Judgements, Rule[] Rules, PendingReview[]? Reviews = null, WorkspaceReceipt[]? Receipts = null,
     OverviewCards? OverviewCards = null, bool RulesReadable = false);
 internal sealed record ActivityPreview(ulong? TotalMs = null, AppTotal[]? Apps = null,
-    bool MoreApps = false, Segment[]? Recent = null);
+    bool MoreApps = false, Segment[]? Recent = null, HistorySegment[]? RecentTimeline = null);
 internal sealed record OverviewCards(OverviewCardLine Situation, OverviewCardLine Draft,
     OverviewCardLine Weekly, string[] Days);
 internal sealed record OverviewCardLine(string Text, string? StaleText);

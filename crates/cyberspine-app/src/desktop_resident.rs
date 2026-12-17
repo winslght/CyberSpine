@@ -1086,8 +1086,8 @@ where
         .map(|root| root.join(crate::launcher::DAILY_COUNTS));
     #[cfg(not(windows))]
     let activity_root = daily_counts_dir.clone();
-    // Legacy diagnostic workflows still use explicit lock and gap evidence.
-    // The normal usage recorder only persists application spans.
+    // Legacy diagnostic workflows persist explicit lock and gap evidence.
+    // The normal usage recorder keeps gap explanations in memory only.
     let app_usage_only = !(record_foreground_judgement
         || resume_mapped
         || workspace_on_return.is_some()
@@ -1507,12 +1507,19 @@ where
                                 )
                             };
                             let poll = poll.inspect_err(|_| {
-                                if foreground_enabled && let Some(timeline) = &timeline {
+                                if let Some(timeline) = &timeline {
+                                    let reason = if foreground_enabled
+                                        && host.policy().may_collect(SourceId::ForegroundApp)
+                                    {
+                                        GapReason::PollFailed
+                                    } else {
+                                        GapReason::ForegroundDisabled
+                                    };
                                     timeline.observe(
                                         now,
                                         tick,
                                         revision,
-                                        Some(today::Reading::Unavailable(GapReason::PollFailed)),
+                                        Some(today::Reading::Unavailable(reason)),
                                     );
                                 }
                             })?;
@@ -1659,24 +1666,18 @@ where
                     }
                     if !activity_ticked && let (Some(timeline), Some(now)) = (&timeline, clock()) {
                         let (_host, gate) = control.lock()?;
-                        if PluginState::enabled(gate.plugins.foreground) {
-                            let reason = match gate.state() {
-                                cyberspine_ipc::ControlState::Running => {
-                                    GapReason::ForegroundDisabled
-                                }
-                                cyberspine_ipc::ControlState::Paused
-                                | cyberspine_ipc::ControlState::Pausing => GapReason::Paused,
-                                cyberspine_ipc::ControlState::Unavailable => GapReason::PollFailed,
-                            };
-                            timeline.observe(
-                                now,
-                                elapsed_ms(start),
-                                gate.sensing_revision,
-                                Some(today::Reading::Unavailable(reason)),
-                            );
-                        } else {
-                            timeline.maintain(now);
-                        }
+                        let reason = match gate.state() {
+                            cyberspine_ipc::ControlState::Running => GapReason::ForegroundDisabled,
+                            cyberspine_ipc::ControlState::Paused
+                            | cyberspine_ipc::ControlState::Pausing => GapReason::Paused,
+                            cyberspine_ipc::ControlState::Unavailable => GapReason::MissingEvidence,
+                        };
+                        timeline.observe(
+                            now,
+                            elapsed_ms(start),
+                            gate.sensing_revision,
+                            Some(today::Reading::Unavailable(reason)),
+                        );
                     }
                     if !activity_ticked && let Some(review) = &mut foreground_review {
                         review.cancel();
@@ -1729,9 +1730,7 @@ where
         (poll_result, listener.join())
     });
     if let Some(now) = clock() {
-        if let Some(timeline) = &timeline
-            && PluginState::enabled(control.lock()?.1.plugins.foreground)
-        {
+        if let Some(timeline) = &timeline {
             timeline.stop(now);
         }
         host.lock().map_err(|_| Error::Unavailable)?.stop(now);

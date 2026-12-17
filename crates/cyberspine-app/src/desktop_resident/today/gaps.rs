@@ -3,6 +3,8 @@ use cyberspine_ipc::today::history::{ActivityRange, GapReason, MAX_HISTORY_SEGME
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::VecDeque;
 
+const MAX_LIVE_GAPS: usize = 4_096;
+
 // The position is stored in SQLite. Append new reasons to keep existing codes valid.
 const REASONS: [GapReason; 12] = [
     GapReason::Locked,
@@ -28,7 +30,7 @@ pub(super) struct Gap {
 impl Gap {
     pub fn priority(self) -> u8 {
         match self.reason {
-            GapReason::ShortApp | GapReason::WriteFailed => 2,
+            GapReason::ShortApp | GapReason::WriteFailed | GapReason::WritePending => 2,
             GapReason::SamplingInterrupted | GapReason::MissingEvidence => 0,
             _ => 1,
         }
@@ -48,8 +50,8 @@ impl Gap {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Journal {
+    persistent: bool,
     previous: Option<(SampleTime, Option<GapReason>)>,
     open: Option<Gap>,
     saved_end: Option<i64>,
@@ -58,12 +60,23 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub fn new(persistent: bool, previous_stop: Option<Gap>) -> Self {
+        Self {
+            persistent,
+            previous: None,
+            open: None,
+            saved_end: None,
+            pending: previous_stop.into_iter().collect(),
+            reported_failure: false,
+        }
+    }
+
     pub fn prepare(
         tx: &Transaction<'_>,
         start_ms: i64,
         retained_from: i64,
-        record_stop_interval: bool,
-    ) -> rusqlite::Result<()> {
+        persistent: bool,
+    ) -> rusqlite::Result<Option<Gap>> {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS activity_gaps (
                 start_ms INTEGER NOT NULL,
@@ -82,21 +95,22 @@ impl Journal {
                 row.get(0)
             })
             .optional()?;
-        if record_stop_interval
-            && let Some(previous) = last_stop.map(|at_ms| at_ms.max(retained_from))
-            && previous < start_ms
-        {
-            Gap {
+        let stop = last_stop
+            .map(|at_ms| at_ms.max(retained_from))
+            .filter(|&at_ms| at_ms < start_ms)
+            .map(|at_ms| Gap {
                 range: ActivityRange {
-                    start_ms: previous,
+                    start_ms: at_ms,
                     end_ms: start_ms,
                 },
                 reason: GapReason::ResidentStopped,
-            }
-            .save(tx)?;
+            });
+        if persistent && let Some(stop) = stop {
+            stop.save(tx)?;
         }
         tx.execute("DELETE FROM activity_stop", [])?;
-        Self::prune(tx, retained_from)
+        Self::prune(tx, retained_from)?;
+        Ok(stop.filter(|_| !persistent))
     }
 
     pub fn prune(db: &Connection, retained_from: i64) -> rusqlite::Result<()> {
@@ -115,7 +129,7 @@ impl Journal {
         self.flush_pending(db);
         if let Some((previous, prior_reason)) = self.previous {
             let evidence = if sample.adjacent(previous) {
-                prior_reason.or(reason)
+                prior_reason
             } else if sample.at > previous.at {
                 Some(GapReason::SamplingInterrupted)
             } else {
@@ -147,7 +161,8 @@ impl Journal {
             });
         }
         let gap = self.open.expect("the observation opened a gap");
-        if end_ms.saturating_sub(self.saved_end.unwrap_or(gap.range.start_ms)) >= CHECKPOINT_MS
+        if self.persistent
+            && end_ms.saturating_sub(self.saved_end.unwrap_or(gap.range.start_ms)) >= CHECKPOINT_MS
             && self.pending.is_empty()
         {
             if gap.save(db).is_ok() {
@@ -175,6 +190,13 @@ impl Journal {
         else {
             return;
         };
+        if !self.persistent {
+            if self.pending.len() == MAX_LIVE_GAPS {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(gap);
+            return;
+        }
         if self.pending.is_empty() && gap.save(db).is_ok() {
             return;
         }
@@ -185,6 +207,9 @@ impl Journal {
     }
 
     fn flush_pending(&mut self, db: &Connection) {
+        if !self.persistent {
+            return;
+        }
         while let Some(gap) = self.pending.front() {
             if gap.save(db).is_err() {
                 return;
@@ -212,12 +237,13 @@ impl Journal {
 
     pub fn stop(&mut self, db: &Connection, at_ms: i64) {
         self.interrupt(db);
-        if db
-            .execute(
-                "INSERT OR REPLACE INTO activity_stop (id, at_ms) VALUES (1, ?1)",
-                [at_ms],
-            )
-            .is_err()
+        if self.persistent
+            && db
+                .execute(
+                    "INSERT OR REPLACE INTO activity_stop (id, at_ms) VALUES (1, ?1)",
+                    [at_ms],
+                )
+                .is_err()
         {
             self.report_failure();
         }

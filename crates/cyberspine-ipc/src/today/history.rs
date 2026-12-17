@@ -42,6 +42,7 @@ pub enum GapCategory {
     NotRunning,
     Discarded,
     CollectionError,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,6 +60,7 @@ pub enum GapReason {
     PollFailed,
     SamplingInterrupted,
     MissingEvidence,
+    WritePending,
 }
 
 impl GapReason {
@@ -73,8 +75,8 @@ impl GapReason {
             Self::ForegroundUnavailable
             | Self::SessionUnavailable
             | Self::PollFailed
-            | Self::SamplingInterrupted
-            | Self::MissingEvidence => GapCategory::CollectionError,
+            | Self::WritePending => GapCategory::CollectionError,
+            Self::SamplingInterrupted | Self::MissingEvidence => GapCategory::Unknown,
         }
     }
 }
@@ -93,6 +95,7 @@ impl GapTotals {
             GapCategory::NotRunning => &mut self.not_running_ms,
             GapCategory::Discarded => &mut self.discarded_ms,
             GapCategory::CollectionError => &mut self.collection_error_ms,
+            GapCategory::Unknown => return,
         };
         *total += duration_ms;
     }
@@ -140,6 +143,8 @@ pub enum HistoryQuery {
     Summary {
         day_start_ms: Option<i64>,
     },
+    /// Latest classified rows for the overview, in timeline order.
+    Recent,
     Page {
         day_start_ms: i64,
         app: Option<String>,
@@ -178,6 +183,7 @@ pub enum HistoryScope {
     NotRunning,
     Discarded,
     CollectionError,
+    Unknown,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +261,7 @@ impl HistoryQuery {
         };
         let range = match self {
             Self::Summary { day_start_ms } => return day_start_ms.is_none_or(aligned),
+            Self::Recent => return true,
             Self::Locate {
                 at_ms,
                 limit,
@@ -291,7 +298,7 @@ impl HistoryQuery {
 
     pub fn page(&self) -> Option<HistoryPage<'_>> {
         match self {
-            Self::Summary { .. } | Self::Locate { .. } => None,
+            Self::Summary { .. } | Self::Locate { .. } | Self::Recent => None,
             Self::Page {
                 app,
                 scope,
@@ -314,6 +321,7 @@ impl HistoryQuery {
     pub const fn reply_limit(&self) -> usize {
         match self {
             Self::Summary { .. } => MAX_SUMMARY_REPLY,
+            Self::Recent => super::MAX_ACTIVITY_REPLY,
             Self::Page { .. } | Self::Range { .. } | Self::Locate { .. } => MAX_PAGE_REPLY,
         }
     }
@@ -322,6 +330,23 @@ impl HistoryQuery {
         match (self, reply) {
             (Self::Summary { .. }, HistoryReply::Summary { apps, .. }) => {
                 apps.len() <= MAX_SUMMARY_APPS && apps.iter().all(|app| valid_app(&app.app))
+            }
+            (
+                Self::Recent,
+                HistoryReply::Page {
+                    segments,
+                    offset,
+                    total,
+                    has_more: false,
+                    ..
+                },
+            ) => {
+                *total <= MAX_HISTORY_SEGMENTS
+                    && segments.len() == (*total).min(super::MAX_RECENT_SEGMENTS)
+                    && *offset == *total - segments.len()
+                    && segments
+                        .iter()
+                        .all(|segment| segment.app.as_deref().is_none_or(valid_app))
             }
             (
                 Self::Page { limit, .. } | Self::Range { limit, .. } | Self::Locate { limit, .. },

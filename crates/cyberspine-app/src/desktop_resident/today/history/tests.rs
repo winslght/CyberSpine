@@ -28,14 +28,19 @@ fn empty_history_and_outside_retention_have_no_invented_counts() {
     let scratch = Scratch::new();
     let recorder = Recorder::open(&scratch.0.join(FILE_NAME), at(0)).unwrap();
     let day = day_start(at(0)).unwrap();
-    assert_eq!(
+    assert!(matches!(
         recorder.history(at(1000), &SUMMARY),
-        Some(HistoryReply::NoRecords {
-            bounds: HistoryBounds {
-                day_start_ms: day,
-                retained_from_day_start_ms: day - DAY_MS
-            },
-        })
+        Some(HistoryReply::Summary {
+            bounds, recorded_segments: 0, active_ms: 0, locked_ms: 0,
+            unassigned_ms: 1_000, gaps, ..
+        }) if bounds.day_start_ms == day && gaps.collection_error_ms == 0
+    ));
+    assert_eq!(
+        page(&recorder, 1_000, &range(0, 1_000, HistoryScope::Unknown)),
+        [HistorySegment::gap(
+            range_bounds(0, 1_000),
+            GapReason::MissingEvidence
+        )]
     );
     let prior = HistoryQuery::Summary {
         day_start_ms: Some(day - 2 * DAY_MS),
@@ -334,9 +339,10 @@ fn locate_returns_the_normal_page_and_keeps_gap_reasons_and_snapshot() {
         );
         assert_eq!(located, page);
     }
-    assert_eq!(
-        locate(&recorder, 0),
-        Some(HistoryReply::NoRecords { bounds })
+    assert!(
+        matches!(locate(&recorder, 0), Some(HistoryReply::Page { segments, .. })
+        if segments[0].gap_reason == Some(GapReason::MissingEvidence)
+            && segments[0].duration_ms == 1_000)
     );
     insert(&recorder, Some("Earlier.exe"), 0, 1_000);
     assert_eq!(
@@ -408,7 +414,8 @@ fn classifies_filtered_failed_and_inactive_intervals_after_reopening() {
         [
             (0, 7_000, None),
             (7_000, 1_000, Some(GapReason::ShortApp)),
-            (8_000, 5_000, Some(GapReason::ForegroundUnavailable)),
+            (8_000, 1_000, Some(GapReason::MissingEvidence)),
+            (9_000, 4_000, Some(GapReason::ForegroundUnavailable)),
             (13_000, 2_000, Some(GapReason::Idle)),
             (15_000, 2_000, Some(GapReason::Locked)),
             (17_000, 3_000, Some(GapReason::Paused)),
@@ -434,6 +441,7 @@ fn classifies_filtered_failed_and_inactive_intervals_after_reopening() {
         (HistoryScope::NotRunning, gaps.not_running_ms),
         (HistoryScope::Discarded, gaps.discarded_ms),
         (HistoryScope::CollectionError, gaps.collection_error_ms),
+        (HistoryScope::Unknown, 1_000),
     ] {
         let mut duration = 0;
         let mut previous_end = bounds.day_start_ms;
@@ -502,7 +510,11 @@ fn distinguishes_unreadable_session_failed_poll_and_interrupted_sampling() {
             12_000,
             &range(0, 12_000, HistoryScope::CollectionError)
         ),
-        expected
+        &expected[..2]
+    );
+    assert_eq!(
+        page(&recorder, 12_000, &range(0, 12_000, HistoryScope::Unknown)),
+        &expected[2..]
     );
     assert_eq!(
         page(
@@ -515,26 +527,29 @@ fn distinguishes_unreadable_session_failed_poll_and_interrupted_sampling() {
 }
 
 #[test]
-fn contiguous_app_and_lock_leave_no_unassigned_time_at_day_edges() {
+fn contiguous_app_and_lock_leave_only_unknown_time_at_day_edges() {
     let recorder = Recorder::open(std::path::Path::new(":memory:"), at(0)).unwrap();
     insert(&recorder, Some("Editor.exe"), 60_000, 120_000);
     insert(&recorder, None, 120_000, 180_000);
     assert!(matches!(
         recorder.history(at(240_000), &SUMMARY),
         Some(HistoryReply::Summary {
-            unassigned_ms: 0,
+            unassigned_ms: 120_000,
             active_ms: 60_000,
             locked_ms: 60_000,
             ..
         })
     ));
-    assert!(
+    assert_eq!(
         page(
             &recorder,
             240_000,
-            &range(0, 240_000, HistoryScope::Unassigned)
-        )
-        .is_empty()
+            &range(0, 240_000, HistoryScope::Unknown)
+        ),
+        [
+            HistorySegment::gap(range_bounds(0, 60_000), GapReason::MissingEvidence),
+            HistorySegment::gap(range_bounds(180_000, 240_000), GapReason::MissingEvidence),
+        ]
     );
 }
 
@@ -642,7 +657,7 @@ fn clipping_a_legacy_hole_keeps_missing_evidence_distinct_from_a_confirmed_stop(
     let spans = page(
         &recorder,
         after + 10_000,
-        &range(12_000, after - 1, HistoryScope::CollectionError),
+        &range(12_000, after - 1, HistoryScope::Unknown),
     );
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].gap_reason, Some(GapReason::MissingEvidence));
@@ -650,4 +665,145 @@ fn clipping_a_legacy_hole_keeps_missing_evidence_distinct_from_a_confirmed_stop(
         (spans[0].start_ms, spans[0].end_ms()),
         (at(12_000).unix_ms, at(after - 1).unix_ms)
     );
+}
+
+#[test]
+fn normal_usage_explains_live_gaps_without_persisting_extra_records() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(FILE_NAME);
+    let mut recorder = Recorder::open_with_scope(&path, at(0), true).unwrap();
+    let revision = ControlRevision::new_instance().unwrap();
+    for (ms, reading) in [
+        (1_000, Reading::App("Short.exe")),
+        (2_000, Reading::App("Short.exe")),
+        (3_000, Reading::Unavailable(GapReason::ForegroundDisabled)),
+        (4_000, Reading::Unavailable(GapReason::ForegroundDisabled)),
+        (5_000, Reading::Unavailable(GapReason::Paused)),
+        (6_000, Reading::Locked),
+        (7_000, Reading::Idle),
+        (
+            8_000,
+            Reading::Unavailable(GapReason::ForegroundUnavailable),
+        ),
+        (9_000, Reading::Unavailable(GapReason::SessionUnavailable)),
+        (10_000, Reading::Unavailable(GapReason::PollFailed)),
+        (20_000, Reading::App("Editor.exe")),
+    ] {
+        recorder.observe(at(ms), ms, revision, Some(reading));
+    }
+    for ms in (21_000..=26_000).step_by(1_000) {
+        recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+    }
+    let reasons = [
+        (0, 1_000, GapReason::MissingEvidence),
+        (1_000, 2_000, GapReason::ShortApp),
+        (2_000, 3_000, GapReason::MissingEvidence),
+        (3_000, 5_000, GapReason::ForegroundDisabled),
+        (5_000, 6_000, GapReason::Paused),
+        (6_000, 7_000, GapReason::Locked),
+        (7_000, 8_000, GapReason::Idle),
+        (8_000, 9_000, GapReason::ForegroundUnavailable),
+        (9_000, 10_000, GapReason::SessionUnavailable),
+        (10_000, 20_000, GapReason::SamplingInterrupted),
+    ];
+    let expected: Vec<_> = reasons
+        .into_iter()
+        .map(|(start, end, reason)| HistorySegment::gap(range_bounds(start, end), reason))
+        .collect();
+    assert_eq!(
+        page(&recorder, 26_000, &range(0, 20_000, HistoryScope::Timeline)),
+        expected
+    );
+    let recent = page(&recorder, 26_000, &HistoryQuery::Recent);
+    assert_eq!(&recent[..10], expected);
+    assert_eq!(recent[10].app.as_deref(), Some("Editor.exe"));
+    recorder.stop(at(27_000));
+    drop(recorder);
+    let recorder = Recorder::open_with_scope(&path, at(28_000), true).unwrap();
+    assert_eq!(
+        page(&recorder, 28_000, &range(0, 28_000, HistoryScope::Timeline)),
+        [
+            HistorySegment::gap(range_bounds(0, 20_000), GapReason::MissingEvidence),
+            HistorySegment {
+                app: Some("Editor.exe".into()),
+                start_ms: at(20_000).unix_ms,
+                duration_ms: 6_000,
+                gap_reason: None
+            },
+            HistorySegment::gap(range_bounds(26_000, 28_000), GapReason::MissingEvidence),
+        ]
+    );
+    assert_eq!(
+        recorder
+            .db
+            .query_row("SELECT COUNT(*) FROM activity_gaps", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        recorder
+            .db
+            .query_row("SELECT COUNT(*) FROM activity_stop", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn sqlite_contention_shows_pending_then_recovers_original_activity() {
+    use rusqlite::{Connection, TransactionBehavior};
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join(FILE_NAME);
+    let mut recorder = Recorder::open_with_scope(&path, at(0), true).unwrap();
+    recorder.db.busy_timeout(Duration::ZERO).unwrap();
+    let mut other = Connection::open(&path).unwrap();
+    let writer = other
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let revision = ControlRevision::new_instance().unwrap();
+    for ms in (0..=6_000).step_by(1_000) {
+        recorder.observe(at(ms), ms, revision, Some(Reading::App("Editor.exe")));
+    }
+    recorder.observe(at(7_000), 7_000, revision, Some(Reading::Idle));
+    assert_eq!(
+        page(&recorder, 7_000, &range(0, 6_000, HistoryScope::Timeline)),
+        [HistorySegment::gap(
+            range_bounds(0, 6_000),
+            GapReason::WritePending
+        )]
+    );
+    writer.rollback().unwrap();
+    recorder.observe(at(8_000), 8_000, revision, Some(Reading::Idle));
+    let saved = page(&recorder, 8_000, &range(0, 6_000, HistoryScope::Timeline));
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].app.as_deref(), Some("Editor.exe"));
+    assert_eq!(saved[0].duration_ms, 6_000);
+    assert!(saved[0].gap_reason.is_none());
+}
+
+#[test]
+fn normal_usage_can_read_an_existing_confirmed_stop_without_writing_a_new_gap() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(FILE_NAME);
+    let mut recorder = Recorder::open(&path, at(0)).unwrap();
+    recorder.stop(at(1_000));
+    drop(recorder);
+
+    let recorder = Recorder::open_with_scope(&path, at(5_000), true).unwrap();
+    assert_eq!(
+        page(&recorder, 5_000, &range(0, 5_000, HistoryScope::Timeline)),
+        [
+            HistorySegment::gap(range_bounds(0, 1_000), GapReason::MissingEvidence),
+            HistorySegment::gap(range_bounds(1_000, 5_000), GapReason::ResidentStopped),
+        ]
+    );
+    let count: i64 = recorder
+        .db
+        .query_row("SELECT COUNT(*) FROM activity_gaps", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }

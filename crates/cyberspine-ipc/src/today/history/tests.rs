@@ -259,3 +259,38 @@ fn ranges_validate_beijing_boundaries_and_half_open_clipping() {
         assert!(!query.valid());
     }
 }
+
+#[test]
+fn recent_overview_requires_the_bounded_tail() {
+    let query: HistoryQuery = serde_json::from_str(r#"{"view":"recent"}"#).unwrap();
+    assert!(query.valid());
+    let day = 57_600_000;
+    let reply = |offset, count, has_more| HistoryReply::Page {
+        bounds: HistoryBounds {
+            day_start_ms: day,
+            retained_from_day_start_ms: day,
+        },
+        snapshot: HistorySnapshot {
+            as_of_ms: day + 20_000,
+            revision: "a".repeat(16),
+        },
+        segments: (0..count)
+            .map(|i| {
+                HistorySegment::gap(
+                    ActivityRange {
+                        start_ms: day + 1_000 * i,
+                        end_ms: day + 1_000 * (i + 1),
+                    },
+                    GapReason::MissingEvidence,
+                )
+            })
+            .collect(),
+        offset,
+        total: 20,
+        has_more,
+    };
+    assert!(query.accepts(&reply(8, 12, false)));
+    assert!(!query.accepts(&reply(7, 12, false)));
+    assert!(!query.accepts(&reply(0, 20, false)));
+    assert!(!query.accepts(&reply(8, 12, true)));
+}

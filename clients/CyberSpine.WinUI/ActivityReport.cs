@@ -19,9 +19,9 @@ internal readonly record struct ActivityWindow(long StartMs, long EndMs)
     public double Position(long atMs) => (double)(atMs - StartMs) / DurationMs;
 }
 
-internal enum ActivityKind { All, Foreground, App, Other, Locked, Unassigned }
+internal enum ActivityKind { All, Foreground, App, Other, Gap }
 
-internal readonly record struct ActivityFilter(ActivityKind Kind, string? App = null);
+internal readonly record struct ActivityFilter(ActivityKind Kind, string? App = null, string? Reason = null);
 internal sealed record ActivityUsage(ActivityFilter Filter, string Name, ulong DurationMs, int? Color = null);
 
 internal sealed class ActivityReport
@@ -29,7 +29,37 @@ internal sealed class ActivityReport
     public const int TopAppCount = 5;
     public const int OtherColor = TopAppCount;
     public const int LockedColor = OtherColor + 1;
-    public const int UnassignedColor = LockedColor + 1;
+    private const int OffColor = LockedColor + 1;
+    private const int NotSavedColor = OffColor + 1;
+    private const int ErrorColor = NotSavedColor + 1;
+    private const int UnknownColor = ErrorColor + 1;
+
+    private static readonly (string Reason, string Text, int Color)[] Gaps =
+    [
+        ("locked", "电脑锁屏", LockedColor),
+        ("idle", "电脑有一段时间没收到操作", OffColor),
+        ("paused", "CyberSpine 暂停了记录", OffColor),
+        ("foreground_disabled", "前台应用记录关着", OffColor),
+        ("resident_stopped", "这段时间 CyberSpine 没在运行", OffColor),
+        ("short_app", "应用停留太短，这段没保存", NotSavedColor),
+        ("write_failed", "这段记录保存失败，数据已丢失", NotSavedColor),
+        ("write_pending", "这段记录暂时存不进去，正在等补存", ErrorColor),
+        ("foreground_unavailable", "没读到哪个应用在前台", ErrorColor),
+        ("session_unavailable", "没读到电脑是否锁屏", ErrorColor),
+        ("poll_failed", "后台读取活动时出了错", ErrorColor),
+        ("sampling_interrupted", "记录中断了，原因无法判断", UnknownColor),
+        ("missing_evidence", "这段没有记录，原因无法判断", UnknownColor),
+    ];
+
+    private static (string Reason, string Text, int Color) Gap(string? reason)
+    {
+        foreach (var gap in Gaps)
+            if (gap.Reason == reason)
+                return gap;
+        return Gaps[^1];
+    }
+
+    public static string GapText(string? reason) => Gap(reason).Text;
 
     private readonly Dictionary<string, int> topColors;
     public ActivityWindow Window { get; }
@@ -43,25 +73,40 @@ internal sealed class ActivityReport
         Window = window;
         var segments = new List<HistorySegment>();
         var totals = new Dictionary<string, ulong>(StringComparer.Ordinal);
-        ulong foreground = 0, locked = 0, unassigned = 0;
+        var gapTotals = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        ulong foreground = 0;
+        var previousEnd = window.StartMs;
+
+        void AddGap(long start, long end, string? reason)
+        {
+            var gap = Gap(reason).Reason;
+            var duration = (ulong)(end - start);
+            segments.Add(new(null, start, duration, gap));
+            gapTotals[gap] = gapTotals.GetValueOrDefault(gap) + duration;
+        }
+
         foreach (var record in records)
         {
             var start = Math.Max(record.StartMs, window.StartMs);
             var end = Math.Min(record.EndMs, window.EndMs);
             if (start >= end)
                 continue;
-            var duration = (ulong)(end - start);
-            segments.Add(record with { StartMs = start, DurationMs = duration });
+            // Older backends can return only saved spans, leaving holes between them.
+            if (previousEnd < start)
+                AddGap(previousEnd, start, null);
+            previousEnd = end;
             if (record.App is string app)
             {
+                var duration = (ulong)(end - start);
+                segments.Add(record with { StartMs = start, DurationMs = duration });
                 foreground += duration;
                 totals[app] = totals.GetValueOrDefault(app) + duration;
             }
-            else if (record.GapReason == "locked")
-                locked += duration;
             else
-                unassigned += duration;
+                AddGap(start, end, record.GapReason);
         }
+        if (previousEnd < window.EndMs)
+            AddGap(previousEnd, window.EndMs, null);
         Segments = segments.ToArray();
         HasApps = foreground > 0;
 
@@ -80,10 +125,9 @@ internal sealed class ActivityReport
             var duration = OtherApps.Aggregate(0UL, (sum, app) => sum + app.DurationMs);
             rows.Add(new(new(ActivityKind.Other), "其他应用", duration, OtherColor));
         }
-        if (locked > 0)
-            rows.Add(new(new(ActivityKind.Locked), "电脑锁屏", locked, LockedColor));
-        if (unassigned > 0)
-            rows.Add(new(new(ActivityKind.Unassigned), "未归类时段", unassigned, UnassignedColor));
+        foreach (var (reason, text, color) in Gaps)
+            if (gapTotals.TryGetValue(reason, out var duration))
+                rows.Add(new(new(ActivityKind.Gap, Reason: reason), text, duration, color));
         MainRows = rows.ToArray();
     }
 
@@ -91,7 +135,7 @@ internal sealed class ActivityReport
 
     public int ColorOf(HistorySegment segment) => segment.App is string app
         ? topColors.GetValueOrDefault(app, OtherColor)
-        : segment.GapReason == "locked" ? LockedColor : UnassignedColor;
+        : Gap(segment.GapReason).Color;
 
     public HistorySegment[] RecordsFor(ActivityFilter filter) => filter.Kind switch
     {
@@ -99,8 +143,7 @@ internal sealed class ActivityReport
         ActivityKind.Foreground => Segments.Where(item => item.App is not null).ToArray(),
         ActivityKind.App => Segments.Where(item => string.Equals(item.App, filter.App, StringComparison.Ordinal)).ToArray(),
         ActivityKind.Other => Segments.Where(item => item.App is string app && !topColors.ContainsKey(app)).ToArray(),
-        ActivityKind.Locked => Segments.Where(item => item.GapReason == "locked").ToArray(),
-        ActivityKind.Unassigned => Segments.Where(item => item.App is null && item.GapReason != "locked").ToArray(),
+        ActivityKind.Gap => Segments.Where(item => item.App is null && item.GapReason == filter.Reason).ToArray(),
         _ => throw new ArgumentOutOfRangeException(nameof(filter)),
     };
 

@@ -47,10 +47,16 @@ public sealed partial class MainWindow
         SetOverviewRows(OverviewAppBars, apps.Select(app =>
             UsageBasis(app.App, app.DurationMs, longest, "active", app.App)).ToArray());
 
-        var periods = overviewActivity?.Recent ?? [];
-        SetOverviewRows(OverviewPeriods, periods.Select(item => ToActivityPeriod(
-                new HistorySegment(item.App, item.StartMs, item.DurationMs), "recorded")).ToArray());
-        OverviewRecentActivity.Visibility = Show(periods.Length > 0);
+        var periods = overviewActivity?.RecentTimeline;
+        if (periods is null && overviewActivity?.Recent is { Length: > 0 } saved)
+        {
+            var recorded = saved.Reverse().Select(item => new HistorySegment(
+                item.App, item.StartMs, item.DurationMs, item.App is null ? "locked" : null));
+            var window = new ActivityWindow(saved[^1].StartMs, saved[0].StartMs + (long)saved[0].DurationMs);
+            periods = new ActivityReport(window, recorded).Segments.Reverse().Take(saved.Length).ToArray();
+        }
+        SetOverviewRows(OverviewPeriods, (periods ?? []).Select(ToActivityPeriod).ToArray());
+        OverviewRecentActivity.Visibility = Show(periods is { Length: > 0 });
 
         var cards = snapshot?.OverviewCards;
         var unavailable = backendConnected ? "暂时读不到后台记录。" : OverviewDisconnected;
@@ -111,7 +117,7 @@ public sealed partial class MainWindow
         {
             { Apps.Length: > 0, MoreApps: true } => "图里是用时最长的一部分应用，全部时段里可以查看其余应用。",
             { Apps.Length: > 0 } => "",
-            { Apps.Length: 0, Recent.Length: > 0 } => "今天还没有应用用时，下面是已记录的时段。",
+            { Apps.Length: 0, RecentTimeline.Length: > 0 } => "今天还没有应用用时。下方可以查看每段的情况。",
             { Apps.Length: 0 } => $"{noNewRecords}今天还没有应用用时。",
             _ => noNewRecords.Length > 0 && connected
                 ? $"{noNewRecords}暂时读不到今天的用时记录。" : OverviewActivityLine.Text,

@@ -172,13 +172,6 @@ impl Timeline {
         }
     }
 
-    pub(super) fn maintain(&self, now: Clock) {
-        if let Ok(mut recorder) = self.0.lock() {
-            recorder.retry_closed(now);
-            recorder.retain(now);
-        }
-    }
-
     pub(super) fn stop(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
             recorder.stop(now);
@@ -317,7 +310,8 @@ impl Recorder {
             )?;
         }
         let retained_from = retention_start(day);
-        gaps::Journal::prepare(&tx, now.unix_ms, retained_from, !app_usage_only)?;
+        let previous_stop =
+            gaps::Journal::prepare(&tx, now.unix_ms, retained_from, !app_usage_only)?;
         tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [retained_from])?;
         tx.commit()?;
         if foreground_review::prune(&db, day).is_err() {
@@ -329,7 +323,7 @@ impl Recorder {
         }
         Ok(Self {
             db,
-            gaps: gaps::Journal::default(),
+            gaps: gaps::Journal::new(!app_usage_only, previous_stop),
             day,
             active: None,
             closed: VecDeque::new(),
@@ -358,9 +352,7 @@ impl Recorder {
             Some(Reading::Unavailable(reason)) => Some(reason),
             None => Some(GapReason::SamplingInterrupted),
         };
-        if !self.app_usage_only {
-            self.gaps.observe(&self.db, sample, gap_reason);
-        }
+        self.gaps.observe(&self.db, sample, gap_reason);
         let before_idle = self
             .before_idle
             .take()
@@ -449,9 +441,7 @@ impl Recorder {
         }
         self.before_idle = None;
         self.idle_before_lock = None;
-        if !self.app_usage_only {
-            self.gaps.stop(&self.db, now.unix_ms);
-        }
+        self.gaps.stop(&self.db, now.unix_ms);
         self.retain(now);
     }
 
@@ -460,7 +450,7 @@ impl Recorder {
             return;
         };
         if !run.keep() {
-            if run.app.is_some() && !self.app_usage_only {
+            if run.app.is_some() {
                 self.gaps
                     .add(&self.db, run.start, run.last.at, GapReason::ShortApp);
             }
@@ -498,10 +488,8 @@ impl Recorder {
 
     fn note_write_loss(&mut self, run: &Run) {
         let start = run.saved.map_or(run.start, |(_, end)| end);
-        if !self.app_usage_only {
-            self.gaps
-                .add(&self.db, start, run.last.at, GapReason::WriteFailed);
-        }
+        self.gaps
+            .add(&self.db, start, run.last.at, GapReason::WriteFailed);
     }
 
     fn retry_closed(&mut self, now: Clock) {

@@ -32,7 +32,10 @@ public sealed partial class MainWindow
         new SolidColorBrush(Color.FromArgb(255, 206, 75, 126)),
         new SolidColorBrush(Color.FromArgb(255, 0, 148, 164)), // Other apps
         new SolidColorBrush(Color.FromArgb(255, 92, 104, 130)), // Locked
-        new SolidColorBrush(Color.FromArgb(255, 123, 114, 101)), // Unassigned
+        new SolidColorBrush(Color.FromArgb(255, 112, 116, 92)), // Recording off / inactive
+        new SolidColorBrush(Color.FromArgb(255, 153, 86, 52)), // Not saved
+        new SolidColorBrush(Color.FromArgb(255, 177, 72, 79)), // Read / write problems
+        new SolidColorBrush(Color.FromArgb(255, 119, 119, 119)), // Unknown
     ];
 
     private ActivityChartRow[] ChartRows(ActivityReport report, IEnumerable<ActivityUsage> rows) =>
@@ -46,7 +49,6 @@ public sealed partial class MainWindow
             $"{ActivityTime(window.EndMs, BeijingDay(window.EndMs) != BeijingDay(window.StartMs))} · 查看全部时段";
         ActivityTotals.ItemsSource = ChartRows(report, report.MainRows);
         ActivityNoApps.Visibility = Show(!report.HasApps);
-        ActivityUnassignedBasis.Visibility = Show(report.MainRows.Any(row => row.Filter.Kind == ActivityKind.Unassigned));
         ActivityCoverageNotice.Visibility = Visibility.Collapsed;
         HistoryCharts.Visibility = Visibility.Visible;
         DrawActivityTimeline();
@@ -88,7 +90,7 @@ public sealed partial class MainWindow
                 Tag = segment,
                 UseLayoutRounding = false,
             };
-            var row = ToActivityPeriod(segment, "timeline");
+            var row = ToActivityPeriod(segment);
             ToolTipService.SetToolTip(block, $"{row.Name} · {row.Range} · {row.Duration}");
             Canvas.SetLeft(block, start);
             ActivityTimeline.Children.Add(block);

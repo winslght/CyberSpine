@@ -131,8 +131,7 @@ public sealed partial class MainWindow
         PeriodNotice.Text = filter.Kind switch
         {
             ActivityKind.Other => "这里合计用时排在前五名之后的应用。可以点开单个应用，也可以继续查看下方所有对应时段。",
-            ActivityKind.Unassigned => "这些时段没有归到具体应用。每段会显示能核对的原因，原因不明时也会标明。",
-            ActivityKind.Locked => "这些时段有电脑锁屏记录。",
+            ActivityKind.Gap => "下方列出了出现这种情况的时段。",
             ActivityKind.All => "按时间列出选定区段的历史记录。点图上的色块可定位到对应时段。",
             _ => "逐段列出选定区段内的应用记录。用时按起止时间截在所选区段内。",
         };
@@ -155,7 +154,7 @@ public sealed partial class MainWindow
     {
         activityOffset = offset;
         Periods.ItemsSource = periodRecords.Skip(offset).Take(ActivityPageSize)
-            .Select(item => ToActivityPeriod(item, "timeline")).ToArray();
+            .Select(ToActivityPeriod).ToArray();
         UpdateActivityPaging();
     }
 
@@ -199,7 +198,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            ActivityLocateNotice.Text = $"{Time(atMs)} 那段时间没有记录。";
+            ActivityLocateNotice.Text = $"{Time(atMs)} 那段时间没有记录，原因无法判断。";
         }
         ActivityClock.Focus(FocusState.Programmatic);
     }
@@ -213,7 +212,7 @@ public sealed partial class MainWindow
             return false;
 
         ShowActivityDetails(AllActivity, "全部时段", index / ActivityPageSize * ActivityPageSize);
-        var record = ToActivityPeriod(report.Segments[index], "timeline");
+        var record = ToActivityPeriod(report.Segments[index]);
         PeriodNotice.Text = $"已定位到「{record.Name}」· {record.Range} · {record.Duration}";
         ActivityLocateNotice.Text = "";
         BringActivityPeriodsIntoView();
@@ -293,7 +292,7 @@ public sealed partial class MainWindow
 
     private static string ActivityMessage(string status) => status switch
     {
-        "no_records" => "所选区段没有可查的活动记录。",
+        "no_records" => "所选区段没有记录，原因无法判断。",
         "outside_retention" => "这一天的活动记录已超过保留期限。",
         "disconnected" => "没有连上后台。请确认后台正在运行，再点击刷新。",
         "older_bridge" => "当前客户端组件还不能读取逐段记录，请更新客户端。",
@@ -301,27 +300,10 @@ public sealed partial class MainWindow
         _ => "暂时读不到活动记录，请点击刷新。",
     };
 
-    private static PeriodRow ToActivityPeriod(HistorySegment item, string scope) =>
-        new(item.App ?? GapText(item.GapReason, scope),
+    private static PeriodRow ToActivityPeriod(HistorySegment item) =>
+        new(item.App ?? ActivityReport.GapText(item.GapReason),
             $"{ActivityTime(item.StartMs)} – {ActivityTime(item.EndMs, BeijingDay(item.EndMs) != BeijingDay(item.StartMs))}",
             ActivityDuration(item.DurationMs));
-
-    private static string GapText(string? reason, string scope) => reason switch
-    {
-        "locked" => "电脑锁屏",
-        "idle" => "没有记录 · 电脑一段时间没收到操作",
-        "paused" => "没有记录 · CyberSpine 暂停了记录",
-        "foreground_disabled" => "没有记录 · 前台应用记录未开启",
-        "resident_stopped" => "没有记录 · CyberSpine 当时没在运行",
-        "short_app" => "没有保存 · 应用停留太短",
-        "write_failed" => "没有保存 · 应用用时没写入成功",
-        "foreground_unavailable" => "读取失败 · 没读到正在用的应用",
-        "session_unavailable" => "读取失败 · 没读到电脑是否锁屏",
-        "poll_failed" => "读取失败 · CyberSpine 没读到这段活动",
-        "sampling_interrupted" => "读取中断 · 当时没有留下中断原因",
-        null when scope is "recorded" or "locked" => "电脑锁屏",
-        _ => "原因不明 · 当时没有留下可核对的记录",
-    };
 
     private static string ActivityTime(long milliseconds, bool includeDate = false) =>
         $"{Time(milliseconds, includeDate)}.{milliseconds % 1000:000}";

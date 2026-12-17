@@ -19,7 +19,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cyberspine_ipc::today::{ActivityChangeKind, ActivitySegment, AppTotal, TodayActivity};
+use cyberspine_ipc::today::{
+    ActivityChangeKind, ActivitySegment, AppTotal, TodayActivity,
+    history::{HistoryQuery, HistoryReply, HistorySegment},
+};
 use cyberspine_ipc::windows::{
     Client, read_ui_token, resident_image_verifier, ui_publication_in_use,
 };
@@ -54,6 +57,8 @@ struct ActivityPreview {
     apps: Vec<AppTotal>,
     more_apps: bool,
     recent: Vec<ActivitySegment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_timeline: Option<Vec<HistorySegment>>,
     locked_ms: Option<u64>,
     unassigned_ms: Option<u64>,
     recent_unassigned: Vec<ActivitySegment>,
@@ -66,6 +71,7 @@ impl From<TodayActivity> for ActivityPreview {
             apps: today.apps,
             more_apps: today.more_apps,
             recent: today.recent,
+            recent_timeline: None,
             locked_ms: None,
             unassigned_ms: None,
             recent_unassigned: Vec::new(),
@@ -207,6 +213,13 @@ fn read_snapshot(image: PathBuf, version: u32) -> Snapshot {
     } else {
         // An unavailable distribution is not an empty day.
         snapshot.activity_preview = client.today_activity().map(ActivityPreview::from);
+    }
+    if let Some(preview) = &mut snapshot.activity_preview
+        && let Some(HistoryReply::Page { mut segments, .. }) =
+            client.activity_history(HistoryQuery::Recent)
+    {
+        segments.reverse();
+        preview.recent_timeline = Some(segments);
     }
     snapshot.judgements = client.recent_judgements().map(|rounds| {
         rounds
