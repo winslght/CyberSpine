@@ -6,13 +6,11 @@ pub mod daily_focus;
 pub mod escalation_draft;
 pub mod fluent_tokens;
 mod focus_counts;
-pub mod overview;
 pub mod resident_status;
 pub mod runtime_log;
 pub mod settings_confirmation;
 pub mod shell;
 pub mod situation;
-pub mod status_poller;
 pub mod status_window;
 pub mod weekly_focus;
 

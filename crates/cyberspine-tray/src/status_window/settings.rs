@@ -1,93 +1,67 @@
-use std::{io, mem::size_of, ptr::null_mut};
+use std::io;
 
-use windows_sys::{
-    Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
-        System::Registry::{
-            HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
-        },
-    },
-    core::{PCWSTR, w},
-};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::update_window_settings;
 
-use super::reading::{settings_event, signal_settings_changed};
-
-const KEY: PCWSTR = w!(r"Software\CyberSpine\Tray");
-const OPEN: PCWSTR = w!("OpenStatusWindow");
-const CHOICE: PCWSTR = w!("StatusWindowChoice");
+const OPEN: &str = "OpenStatusWindow";
 
 #[derive(Clone, Copy)]
 pub struct WindowSettings {
     pub open: bool,
-    // 0 uses the environment setting. Both saved choices (1 and 2) open WinUI.
-    pub choice: u32,
 }
 
 impl WindowSettings {
-    pub fn read() -> io::Result<Self> {
-        let open = read_value(OPEN)?.unwrap_or(1);
-        let choice = read_value(CHOICE)?.unwrap_or(0);
-        if open > 1 || choice > 2 {
-            return Err(io::ErrorKind::InvalidData.into());
+    fn read_from(read_value: impl FnOnce(&str) -> io::Result<Option<u32>>) -> io::Result<Self> {
+        match read_value(OPEN)? {
+            None | Some(1) => Ok(Self { open: true }),
+            Some(0) => Ok(Self { open: false }),
+            Some(_) => Err(io::ErrorKind::InvalidData.into()),
         }
-        Ok(Self {
-            open: open == 1,
-            choice,
-        })
     }
 }
 
-pub fn update_window_settings(operation: u32) -> io::Result<()> {
-    let value = match operation {
-        1 => 1u32,
-        2 => 0,
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
-    };
-    let event = settings_event().ok_or(io::ErrorKind::NotConnected)?;
-    // SAFETY: the names are NUL-terminated and value is a DWORD of the stated size.
-    check(unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            KEY,
-            OPEN,
-            REG_DWORD,
-            (&raw const value).cast(),
-            size_of::<u32>() as u32,
-        )
-    })?;
-    signal_settings_changed(&event);
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
 
-fn read_value(name: PCWSTR) -> io::Result<Option<u32>> {
-    let mut value = 0u32;
-    let mut len = size_of::<u32>() as u32;
-    // SAFETY: the names are NUL-terminated and value has len writable bytes.
-    let result = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            KEY,
-            name,
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&raw mut value).cast(),
-            &mut len,
-        )
-    };
-    if result == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
-    }
-    check(result)?;
-    if len != size_of::<u32>() as u32 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(Some(value))
-}
+    use super::*;
+    use crate::status_window::{StatusWindowReading, WindowOpening};
 
-fn check(code: u32) -> io::Result<()> {
-    if code == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(code as i32))
+    #[test]
+    fn reads_opening_with_a_retired_saved_window_choice() {
+        // 2 selected the former frontend. A retired value of any type is ignored.
+        for old_choice in [Ok(2), Err(io::ErrorKind::InvalidData)] {
+            for (open, expected) in [
+                (None, StatusWindowReading::WinUiReady),
+                (Some(1), StatusWindowReading::WinUiReady),
+                (Some(0), StatusWindowReading::OpeningDisabled),
+            ] {
+                let mut saved = HashMap::from([
+                    ("StatusWindowChoice", old_choice),
+                    ("UnrelatedSetting", Ok(42)),
+                ]);
+                saved.extend(open.map(|value| ("OpenStatusWindow", Ok(value))));
+                let original = saved.clone();
+                let settings = WindowSettings::read_from(|name| {
+                    assert_eq!(name, "OpenStatusWindow");
+                    saved
+                        .get(name)
+                        .copied()
+                        .transpose()
+                        .map_err(io::Error::from)
+                });
+                let opening = WindowOpening::from_settings(settings);
+                assert_eq!(opening.reading(None), expected);
+                assert_eq!(saved, original);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_opening_setting_still_fails_closed() {
+        assert!(WindowSettings::read_from(|_| Ok(Some(2))).is_err());
+        assert!(WindowSettings::read_from(|_| Err(io::ErrorKind::InvalidData.into())).is_err());
     }
 }

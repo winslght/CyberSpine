@@ -91,7 +91,6 @@ impl From<UiResidentStatus> for OverviewCards {
                 weekly_counts: weekly_input(status.weekly_counts),
                 daily_counts: Default::default(),
             }),
-            ..StatusWindowInput::default()
         };
         let source = StatusWindowSource::received(input, now);
         // Project the expiry messages through the same view as a live status.

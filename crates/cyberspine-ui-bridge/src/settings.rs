@@ -26,9 +26,7 @@ struct TrayWindowReply {
     version: u32,
     reading: i32,
     configurable: bool,
-    gpui_available: bool, // v1 reply field for older clients.
     open: Option<bool>,
-    choice: Option<u32>,
     notice: Option<&'static str>,
 }
 
@@ -63,9 +61,7 @@ pub unsafe extern "C" fn cyberspine_tray_window_settings_v1(
                 version: 1,
                 reading: cyberspine_tray_status_window_v1(),
                 configurable: cyberspine_tray::settings_event().is_some(),
-                gpui_available: false,
                 open: settings.map(|settings| settings.open),
-                choice: settings.map(|settings| settings.choice.min(1)),
                 notice,
             })
         })

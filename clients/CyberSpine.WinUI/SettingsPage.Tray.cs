@@ -21,9 +21,8 @@ public sealed partial class SettingsPage
 
         SetText(TrayWindowStatus, reply?.Reading switch
         {
-            TrayWindowReading.DefaultWinUi or TrayWindowReading.ExplicitWinUi
-                or TrayWindowReading.InvalidSettingWinUi => "可以从托盘菜单或双击托盘图标打开窗口。",
-            TrayWindowReading.WinUiUnavailable or TrayWindowReading.ExplicitWinUiMissing
+            TrayWindowReading.WinUiReady => "可以从托盘菜单或双击托盘图标打开窗口。",
+            TrayWindowReading.WinUiUnavailable
                 => "窗口程序缺失或无法读取。请把 CyberSpine 的压缩包完整解压后再打开。",
             TrayWindowReading.WinUiFailed
                 => "上次打开失败或窗口意外关闭。请从托盘重试，查看具体提示。",
@@ -31,12 +30,6 @@ public sealed partial class SettingsPage
                 => "已关闭从托盘打开窗口。可以在这里重新开启。",
             TrayWindowReading.SettingsUnreadable
                 => "托盘读不到设置。请重启 CyberSpine 后再试。",
-            TrayWindowReading.DefaultGpui or TrayWindowReading.InvalidSettingGpui
-                or TrayWindowReading.DefaultGpuiMissing or TrayWindowReading.InvalidSettingGpuiMissing
-                or TrayWindowReading.ExplicitGpui or TrayWindowReading.ExplicitGpuiMissing
-                or TrayWindowReading.ExplicitGpuiFailed or TrayWindowReading.WinUiMissingUseGpui
-                or TrayWindowReading.WinUiFailedUseGpui
-                => "托盘还在运行旧版本。请退出托盘，再从当前文件夹打开 CyberSpine。",
             _ => "暂时读不到托盘状态。",
         });
         SetNotice(TraySettingsNotice, reply switch

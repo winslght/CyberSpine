@@ -19,7 +19,7 @@ Fact -> Hypothesis -> Proposal -> Approval -> ActionResult
 
 ## Architecture rules
 
-- `cyberspine-core` must not depend on Windows, GPUI, MCP, ACP, SQLite, or a
+- `cyberspine-core` must not depend on Windows, desktop UI frameworks, MCP, ACP, SQLite, or a
   model provider.
 - Protocol and platform types stay in adapter crates; they must not leak into
   core, policy, or store.

@@ -28,7 +28,7 @@
 | --- | --- |
 | 本机认知与模型选型 | [认知契约](cognition.md) · [历史信号回放](history-replay.md) · [本机认知离线回放](local-mind-replay.md) · [回放基线数据](local-mind-baselines.json) · [本机模型运行时评估](local-model-runtime-eval.md) |
 | 专用 Agent 和扩展隔离 | [ACP 客户端试验](acp-client.md) · [单轮会话](acp-limb-session.md) · [ACP 进程约束](limb-containment.md) · [扩展容量试验](containment.md) |
-| 原界面和托盘选型 | [GPUI 退役与入口对照](gpui-migration-status.md) · [GPUI 历史试验](gpui-spike.md) · [托盘历史评估](windows-tray-spike.md) |
+| 原界面和托盘选型 | [旧版界面退役记录](gpui-migration-status.md) · [旧版界面试验档案](gpui-spike.md) · [托盘历史评估](windows-tray-spike.md) |
 | 架构决策与研究 | [Rust 重启决策](adr/0001-clean-rust-reboot.md) · [本机认知、顶层模型和专用 Agent](adr/0002-local-mind-top-brain-limbs.md) · [2026-12-12 选型快照](research-2026-12-12.md) |
 
 本机常驻小模型、产品内实时委派专用 Agent、在线社区插件商店和签名更新均属后续目标。离线测试和早期试验的结果以各页标明的环境为准。

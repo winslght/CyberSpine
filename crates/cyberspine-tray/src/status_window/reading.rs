@@ -21,7 +21,7 @@ use windows_sys::Win32::{
 
 use super::StatusWindowReading;
 
-const SETTINGS_CHANGED: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.SettingsChanged");
+const SETTINGS_CHANGED: PCWSTR = w!(r"Local\CyberSpine.TrayWindow.v2.SettingsChanged");
 
 const RESIDENT_LAUNCH_FAILED: PCWSTR = w!(r"Local\CyberSpine.ResidentLaunch.v1.Failed");
 
@@ -29,76 +29,25 @@ pub fn resident_launch_failed() -> bool {
     is_published(RESIDENT_LAUNCH_FAILED).unwrap_or(false)
 }
 
-const EVENTS: [(StatusWindowReading, PCWSTR); 17] = {
+const EVENTS: [(StatusWindowReading, PCWSTR); 5] = {
     use StatusWindowReading::*;
     [
-        (
-            DefaultGpui,
-            w!(r"Local\CyberSpine.TrayWindow.v1.DefaultGpui"),
-        ),
-        (
-            ExplicitWinUi,
-            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitWinUi"),
-        ),
-        (
-            InvalidSettingGpui,
-            w!(r"Local\CyberSpine.TrayWindow.v1.InvalidSettingGpui"),
-        ),
-        (
-            DefaultGpuiMissing,
-            w!(r"Local\CyberSpine.TrayWindow.v1.DefaultGpuiMissing"),
-        ),
-        (
-            ExplicitWinUiMissing,
-            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitWinUiMissing"),
-        ),
-        (
-            InvalidSettingGpuiMissing,
-            w!(r"Local\CyberSpine.TrayWindow.v1.InvalidSettingGpuiMissing"),
-        ),
-        (
-            DefaultWinUi,
-            w!(r"Local\CyberSpine.TrayWindow.v1.DefaultWinUi"),
-        ),
-        (
-            InvalidSettingWinUi,
-            w!(r"Local\CyberSpine.TrayWindow.v1.InvalidSettingWinUi"),
-        ),
-        (
-            ExplicitGpui,
-            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpui"),
-        ),
-        (
-            ExplicitGpuiMissing,
-            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpuiMissing"),
-        ),
-        (
-            WinUiMissingUseGpui,
-            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiMissingUseGpui"),
-        ),
-        (
-            WinUiFailedUseGpui,
-            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiFailedUseGpui"),
-        ),
+        (WinUiReady, w!(r"Local\CyberSpine.TrayWindow.v2.WinUiReady")),
         (
             WinUiUnavailable,
-            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiMissingNoGpui"),
+            w!(r"Local\CyberSpine.TrayWindow.v2.WinUiUnavailable"),
         ),
         (
             WinUiFailed,
-            w!(r"Local\CyberSpine.TrayWindow.v1.WinUiFailedNoGpui"),
-        ),
-        (
-            ExplicitGpuiFailed,
-            w!(r"Local\CyberSpine.TrayWindow.v1.ExplicitGpuiFailed"),
+            w!(r"Local\CyberSpine.TrayWindow.v2.WinUiFailed"),
         ),
         (
             OpeningDisabled,
-            w!(r"Local\CyberSpine.TrayWindow.v1.OpeningDisabled"),
+            w!(r"Local\CyberSpine.TrayWindow.v2.OpeningDisabled"),
         ),
         (
             SettingsUnreadable,
-            w!(r"Local\CyberSpine.TrayWindow.v1.SettingsUnreadable"),
+            w!(r"Local\CyberSpine.TrayWindow.v2.SettingsUnreadable"),
         ),
     ]
 };
@@ -126,7 +75,7 @@ pub(crate) fn create_settings_event() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// Read the single tray's published choice in this Windows session.
+/// Read the single tray's published window status in this Windows session.
 pub fn read_status_window() -> Option<StatusWindowReading> {
     let mut reading = None;
     for (state, name) in EVENTS {

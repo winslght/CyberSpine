@@ -3,8 +3,7 @@
 > This document describes the portable fixture model. See the [WinUI acceptance steps](winui3-client.md#windows-验收) for interactive Windows approval and receipts.
 
 `cyberspine_ui::confirmation::ConfirmationModel` describes one presentation of
-one pending action. The historical GPUI fixture preview used it through the shell
-and review projection. An `Approved` outcome records local UI intent only.
+one pending action. An `Approved` outcome records local UI intent only.
 The resident agent retains responsibility for session authentication, exact
 proposal and parameter binding, policy, expiry, execution and audit.
 

@@ -23,8 +23,7 @@ The Rust workspace checks include Windows named pipes, native sensing, the
 workspace executor and the ACP adapter. The tray has a separate manifest and
 lockfile. Compile C# and native XAML with the [WinUI development build](winui3-client.md#开发构建),
 or run the [local package script](../tools/Package-CyberSpine.ps1) for the
-self-contained single ZIP. The former GPUI host has been retired.
-See the [migration record](gpui-migration-status.md).
+self-contained single ZIP.
 
 The 412 handoff records Linux checks, Windows GNU cross-Clippy for the tray
 and C# checks on extracted components. Windows MSVC linking, native WinUI/XAML,

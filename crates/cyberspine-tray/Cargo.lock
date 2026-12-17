@@ -253,7 +253,6 @@ dependencies = [
  "cyberspine-core",
  "cyberspine-journal",
  "cyberspine-policy",
- "cyberspine-sensing",
 ]
 
 [[package]]

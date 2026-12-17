@@ -36,9 +36,7 @@ use crate::{
     host::{HostIcon, LaunchAvailability, ResidentLaunch, StatusEvidence, StatusRead, heartbeat},
     resident_launch,
     status::{DraftBucket, ResidentBucket},
-    status_window::{
-        PublishedStatus, STATUS_WINDOW_SETTING, WindowPreference, create_settings_event,
-    },
+    status_window::{PublishedStatus, create_settings_event},
 };
 
 use super::{
@@ -62,9 +60,7 @@ pub(super) fn run(
     let job = ProcessJob::new()
         .map_err(|error| format!("Cannot create resident process job ({})", error.kind()))?;
     let image = resident_launch::sibling_launcher(tray_image);
-    let setting = std::env::var_os(STATUS_WINDOW_SETTING);
-    let preference = WindowPreference::from_setting(setting.as_deref());
-    let mut window = WindowLauncher::new(preference, tray_image);
+    let mut window = WindowLauncher::new(tray_image);
     // SAFETY: the name is NUL-terminated. A zero-size query copies no key data.
     let key_configured =
         unsafe { GetEnvironmentVariableW(windows_sys::w!("DEEPSEEK_API_KEY"), null_mut(), 0) > 1 };

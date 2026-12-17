@@ -1,6 +1,6 @@
 # Windows UI spike
 
-> Historical GPUI spike. Its commands refer to the former source tree. Use the [WinUI 3 guide](winui3-client.md) for current approvals and receipts.
+> Historical GPUI spike. The preview host and remaining frontend compatibility code have been removed. Commands and paths below document the old tree and require an archived checkout. Use the [WinUI 3 guide](winui3-client.md) for current approvals and receipts.
 
 ## Dependency decision
 

@@ -7,24 +7,16 @@
 
 当前试用请按 [WinUI 手动试用工作区批准](../../docs/winui3-client.md#手动试用工作区批准)。
 
-以下是旧版 GPUI 的历史流程，用当时的试用包复核。不需要配置云端模型。在打包目录打开 PowerShell，运行以下命令，把最后一个参数换成你授权打开的现有文件夹。若托盘已运行，先从托盘菜单退出。
-
-```powershell
-.\cyberspine-tray.exe --workspace "试用工作区" "C:\Gate 2 Workspace"
-```
-
-打开 CyberSpine 窗口 →「关于」→「【试用】试用确认卡」。确认路径后点「批准打开」，应打开文件夹，并在「待确认」看到操作结果。也可以点「忽略」或等 60 秒，两种情况都不会打开文件夹。退出后用同一命令重启，已写入的结果仍可查看。
-
 试用确认卡也可以用下文的日志命令核对。批准前记下 `receipt_count`，实际打开文件夹后用这个数运行 `-BaselineCount` 检查。看到 `delta=1` 后，重启常驻并在窗口中核对同一条回执。
 
 ## 云端判断验收
 
-用当前试用包，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
+用当前 WinUI 包，在同一个已解锁的 Windows 会话里验收。沿用私有验收安装和获准的感知设置。全程使用同一审批数据库和同一个追加写入的 `resident.log`。
 
 先正常退出已有托盘及常驻。使用已配置 `DEEPSEEK_API_KEY` 的命令提示符，进入安装目录后运行下列命令，将示例目录换成已存在的本地绝对目录。`--workspace` 为本次常驻登记一个测试工作区。保持 Wi-Fi 已连接，在每次启动常驻后的 5 分钟内切换前台应用。
 
 ```bat
-cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement observed --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace"
+runtime\cyberspine-tray.exe --sense-wifi --sense-power --approve-deepseek-judgement observed --workspace "Gate 2 Workspace" "C:\Gate 2 Workspace"
 ```
 
 显式授权的这一轮在本地默认静默时段（22:00–07:00）内也可运行。未经显式授权的判断轮次和简报路径仍遵守静默时段。

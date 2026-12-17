@@ -1,6 +1,5 @@
 #[cfg(any(feature = "native-tray", test))]
 use std::{
-    ffi::OsStr,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -11,97 +10,55 @@ mod reading;
 pub(crate) use reading::{PublishedStatus, create_settings_event};
 #[cfg(windows)]
 pub use reading::{read_status_window, resident_launch_failed, settings_event};
-#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 pub use settings::{WindowSettings, update_window_settings};
-
-#[cfg(all(windows, feature = "native-tray"))]
-pub(crate) const STATUS_WINDOW_SETTING: &str = "CYBERSPINE_TRAY_STATUS_WINDOW";
 
 /// Values returned by the WinUI settings bridge. Zero means no tray reading.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusWindowReading {
-    // Legacy values are still read from older Windows trays.
-    #[cfg(windows)]
-    DefaultGpui = 1,
-    ExplicitWinUi = 2,
-    #[cfg(windows)]
-    InvalidSettingGpui = 3,
-    #[cfg(windows)]
-    DefaultGpuiMissing = 4,
-    #[cfg(windows)]
-    ExplicitWinUiMissing = 5,
-    #[cfg(windows)]
-    InvalidSettingGpuiMissing = 6,
-    DefaultWinUi = 7,
-    InvalidSettingWinUi = 8,
-    #[cfg(windows)]
-    ExplicitGpui = 9,
-    #[cfg(windows)]
-    ExplicitGpuiMissing = 10,
-    #[cfg(windows)]
-    WinUiMissingUseGpui = 11,
-    #[cfg(windows)]
-    WinUiFailedUseGpui = 12,
+    WinUiReady = 7,
     WinUiUnavailable = 13,
     WinUiFailed = 14,
-    #[cfg(windows)]
-    ExplicitGpuiFailed = 15,
-    #[cfg(any(windows, test))]
     OpeningDisabled = 16,
-    #[cfg(any(windows, test))]
     SettingsUnreadable = 17,
 }
 
 #[cfg(any(feature = "native-tray", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WindowPreference {
-    Default,
-    WinUi,
-    Invalid,
+pub(crate) enum WindowOpening {
+    Enabled,
     Disabled,
     Unreadable,
 }
 
 #[cfg(any(feature = "native-tray", test))]
-impl WindowPreference {
-    pub(crate) fn from_setting(setting: Option<&OsStr>) -> Self {
-        match setting {
-            None => Self::Default,
-            Some(value) if value == "winui" || value == "gpui" => Self::WinUi,
-            Some(_) => Self::Invalid,
-        }
-    }
-
-    pub(crate) fn with_settings(self, settings: Option<(bool, u32)>) -> Self {
+impl WindowOpening {
+    pub(crate) fn from_settings(settings: std::io::Result<settings::WindowSettings>) -> Self {
         match settings {
-            Some((false, _)) => Self::Disabled,
-            Some((true, 0)) => self,
-            Some((true, 1 | 2)) => Self::WinUi,
-            _ => Self::Unreadable,
+            Ok(settings) if settings.open => Self::Enabled,
+            Ok(_) => Self::Disabled,
+            Err(_) => Self::Unreadable,
         }
     }
 
     pub(crate) fn allows_opening(self) -> bool {
-        !matches!(self, Self::Disabled | Self::Unreadable)
+        self == Self::Enabled
     }
 
     pub(crate) fn reading(self, failure: Option<WindowFailure>) -> StatusWindowReading {
         use StatusWindowReading::*;
 
-        let ready = match self {
-            Self::Default => DefaultWinUi,
-            Self::WinUi => ExplicitWinUi,
-            Self::Invalid => InvalidSettingWinUi,
+        match self {
             Self::Disabled => return OpeningDisabled,
             Self::Unreadable => return SettingsUnreadable,
-        };
+            Self::Enabled => {}
+        }
         match failure {
             Some(WindowFailure::Missing | WindowFailure::Unreadable) => WinUiUnavailable,
             Some(WindowFailure::Start | WindowFailure::Exited) => WinUiFailed,
-            None => ready,
+            None => WinUiReady,
         }
     }
 }
@@ -169,38 +126,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_saved_choice_and_environment_open_winui() {
-        use StatusWindowReading::*;
-
-        for (setting, choice, expected) in [
-            (None, 0, DefaultWinUi),
-            (Some("winui"), 1, ExplicitWinUi),
-            (Some("gpui"), 0, ExplicitWinUi),
-            (None, 2, ExplicitWinUi),
-            (Some("invalid"), 2, ExplicitWinUi),
-            (Some("invalid"), 0, InvalidSettingWinUi),
-        ] {
-            let preference = WindowPreference::from_setting(setting.map(OsStr::new))
-                .with_settings(Some((true, choice)));
-            assert!(preference.allows_opening());
-            assert_eq!(preference.reading(None), expected, "{setting:?}, {choice}");
-        }
-    }
-
-    #[test]
     fn disabled_or_unreadable_settings_block_opening() {
-        let inherited = WindowPreference::from_setting(Some(OsStr::new("gpui")));
+        use std::io::ErrorKind;
+
         for (settings, expected) in [
-            (Some((false, 0)), StatusWindowReading::OpeningDisabled),
-            (Some((false, 1)), StatusWindowReading::OpeningDisabled),
-            (Some((false, 2)), StatusWindowReading::OpeningDisabled),
-            (Some((true, 3)), StatusWindowReading::SettingsUnreadable),
-            (None, StatusWindowReading::SettingsUnreadable),
+            (
+                Ok(settings::WindowSettings { open: false }),
+                StatusWindowReading::OpeningDisabled,
+            ),
+            (
+                Err(ErrorKind::InvalidData.into()),
+                StatusWindowReading::SettingsUnreadable,
+            ),
         ] {
-            let preference = inherited.with_settings(settings);
-            assert!(!preference.allows_opening());
-            assert_eq!(preference.reading(None), expected);
-            assert_eq!(preference.reading(Some(WindowFailure::Start)), expected);
+            let opening = WindowOpening::from_settings(settings);
+            assert!(!opening.allows_opening());
+            assert_eq!(opening.reading(None), expected);
+            assert_eq!(opening.reading(Some(WindowFailure::Start)), expected);
         }
     }
 
@@ -208,7 +150,7 @@ mod tests {
     fn failures_tell_the_user_what_happened_and_how_to_retry() {
         use StatusWindowReading::*;
 
-        let preference = WindowPreference::from_setting(Some(OsStr::new("gpui")));
+        let opening = WindowOpening::Enabled;
         for (failure, reading, menu, message) in [
             (
                 WindowFailure::Missing,
@@ -235,12 +177,12 @@ mod tests {
                 "请从托盘重新打开",
             ),
         ] {
-            assert_eq!(preference.reading(Some(failure)), reading);
+            assert_eq!(opening.reading(Some(failure)), reading);
             assert!(failure.menu_label().contains(menu));
             assert!(failure.message().contains(message));
         }
-        assert!(preference.allows_opening());
-        assert_eq!(preference.reading(None), ExplicitWinUi);
+        assert!(opening.allows_opening());
+        assert_eq!(opening.reading(None), WinUiReady);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 Date: 2026-12-12
 Status: accepted. The UI direction was superseded on 2026-12-15 by the
 [WinUI 3 decision](../../AGENTS.md#architecture-decision-user-2026-12-15).
+The GPUI preview and its remaining frontend selection support were removed in 394 and 421, respectively.
 
 ## Decision
 

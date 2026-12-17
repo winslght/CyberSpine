@@ -1,6 +1,4 @@
-//! Read-only confirmation cards, including cards from the coarse review feed.
-#[path = "card/feed.rs"]
-pub mod feed;
+//! Read-only confirmation cards.
 
 use super::ActionKind;
 use super::review::{ReviewState, ReviewView};

@@ -1,6 +1,6 @@
 # Portable UI shell
 
-> Portable Rust view-model and GPUI design notes. See the [WinUI client guide](winui3-client.md) for current Windows activity, judgment and workspace approvals. The [historical Gate 2 trial](../tools/gate2-acceptance/README.md#试用确认卡) records the retired GPUI trial.
+> Portable Rust fixture and view-model contract. See the [WinUI client guide](winui3-client.md) for current Windows activity, judgment and workspace approvals.
 
 `cyberspine_ui::shell::Shell` is an in-memory reducer for one resident
 session. It has no transport, storage, background tasks or clock source.
@@ -57,8 +57,6 @@ The existing shell snapshot accepts `LatestEpisode` through
 the previous episode. Before the first snapshot, the preview shows “No
 data (not connected)”. Use “Loop not run yet” only when the source can
 affirm that the loop has yet to run.
-
-The retired standalone GPUI preview started disconnected.
 
 ## Keyboard and review controls
 

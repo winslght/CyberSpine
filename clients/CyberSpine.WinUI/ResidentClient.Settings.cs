@@ -37,22 +37,9 @@ internal enum TrayWindowOperation : uint
 internal enum TrayWindowReading
 {
     Unknown = 0,
-    // Older trays can still publish their original v1 values.
-    DefaultGpui = 1,
-    ExplicitWinUi = 2,
-    InvalidSettingGpui = 3,
-    DefaultGpuiMissing = 4,
-    ExplicitWinUiMissing = 5,
-    InvalidSettingGpuiMissing = 6,
-    DefaultWinUi = 7,
-    InvalidSettingWinUi = 8,
-    ExplicitGpui = 9,
-    ExplicitGpuiMissing = 10,
-    WinUiMissingUseGpui = 11,
-    WinUiFailedUseGpui = 12,
+    WinUiReady = 7,
     WinUiUnavailable = 13,
     WinUiFailed = 14,
-    ExplicitGpuiFailed = 15,
     OpeningDisabled = 16,
     SettingsUnreadable = 17,
 }

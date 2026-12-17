@@ -16,8 +16,8 @@ Record the candidate SHA and actual results using the
 | Local plugins | WinUI can install, upgrade, enable, disable and uninstall compatible local perception packages. | Check installation and collection controls, child shutdown, and preserved activity history. |
 
 Use the [WinUI guide](winui3-client.md) for entrances and development builds.
-The [Gate 2 kit](../tools/gate2-acceptance/README.md) records the retired GPUI
-trial and the optional, separately authorized DeepSeek judgment trial.
+The [Gate 2 kit](../tools/gate2-acceptance/README.md) provides receipt verification and the optional, separately authorized
+DeepSeek judgment trial.
 
 ## After the core loop
 

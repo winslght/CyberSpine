@@ -8,7 +8,7 @@ use std::{
 use crate::{
     MenuEntry, open_status_window_entry,
     status_window::{
-        StatusWindowReading, WINDOW_EXECUTABLE, WindowFailure, WindowPreference, WindowSettings,
+        StatusWindowReading, WINDOW_EXECUTABLE, WindowFailure, WindowOpening, WindowSettings,
         launch_command, window_image,
     },
 };
@@ -16,33 +16,26 @@ use crate::{
 use super::diagnostics;
 
 pub(super) struct WindowLauncher {
-    inherited_preference: WindowPreference,
-    preference: WindowPreference,
+    opening: WindowOpening,
     winui: PathBuf,
     children: Vec<Child>,
     failure: Option<WindowFailure>,
 }
 
 impl WindowLauncher {
-    pub(super) fn new(preference: WindowPreference, tray: &Path) -> Self {
-        let mut launcher = Self {
-            inherited_preference: preference,
-            preference,
+    pub(super) fn new(tray: &Path) -> Self {
+        Self {
+            opening: WindowOpening::from_settings(WindowSettings::read()),
             winui: window_image(tray),
             children: Vec::new(),
             failure: None,
-        };
-        launcher.refresh_settings();
-        launcher
+        }
     }
 
     pub(super) fn refresh_settings(&mut self) {
-        let settings = WindowSettings::read()
-            .ok()
-            .map(|settings| (settings.open, settings.choice));
-        let preference = self.inherited_preference.with_settings(settings);
-        if self.preference != preference {
-            self.preference = preference;
+        let opening = WindowOpening::from_settings(WindowSettings::read());
+        if self.opening != opening {
+            self.opening = opening;
             self.failure = None;
         }
     }
@@ -50,7 +43,7 @@ impl WindowLauncher {
     pub(super) fn status(&self) -> (StatusWindowReading, MenuEntry, Option<WindowFailure>) {
         use StatusWindowReading::*;
 
-        let allowed = self.preference.allows_opening();
+        let allowed = self.opening.allows_opening();
         let failure = if allowed {
             self.failure.or_else(|| {
                 check_window_image(&self.winui)
@@ -60,7 +53,7 @@ impl WindowLauncher {
         } else {
             None
         };
-        let reading = self.preference.reading(failure);
+        let reading = self.opening.reading(failure);
         let mut entry = open_status_window_entry(allowed);
         entry.label = match reading {
             OpeningDisabled => "已关闭从托盘打开窗口",
@@ -75,7 +68,7 @@ impl WindowLauncher {
     }
 
     pub(super) fn open_requested(&mut self, log: &File) -> bool {
-        if !self.preference.allows_opening() {
+        if !self.opening.allows_opening() {
             return false;
         }
         // A live PID can already have closed its window. Let the frontend
@@ -120,7 +113,7 @@ impl WindowLauncher {
             log,
             format_args!("Status window stopped: {WINDOW_EXECUTABLE} ({code:?})"),
         );
-        if self.preference.allows_opening() {
+        if self.opening.allows_opening() {
             self.failure = Some(WindowFailure::Exited);
         }
         true

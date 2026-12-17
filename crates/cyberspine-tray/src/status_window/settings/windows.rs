@@ -1,0 +1,79 @@
+use std::{io, mem::size_of, ptr::null_mut};
+
+use super::{OPEN, WindowSettings};
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::{
+            HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use super::super::reading::{settings_event, signal_settings_changed};
+
+const KEY: PCWSTR = w!(r"Software\CyberSpine\Tray");
+
+impl WindowSettings {
+    pub fn read() -> io::Result<Self> {
+        Self::read_from(read_value)
+    }
+}
+
+pub fn update_window_settings(operation: u32) -> io::Result<()> {
+    let value = match operation {
+        1 => 1u32,
+        2 => 0,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let event = settings_event().ok_or(io::ErrorKind::NotConnected)?;
+    let name: Vec<u16> = OPEN.encode_utf16().chain([0]).collect();
+    // SAFETY: the names are NUL-terminated and value is a DWORD of the stated size.
+    check(unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            KEY,
+            name.as_ptr(),
+            REG_DWORD,
+            (&raw const value).cast(),
+            size_of::<u32>() as u32,
+        )
+    })?;
+    signal_settings_changed(&event);
+    Ok(())
+}
+
+fn read_value(name: &str) -> io::Result<Option<u32>> {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut value = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    // SAFETY: the names are NUL-terminated and value has len writable bytes.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            KEY,
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut len,
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    check(result)?;
+    if len != size_of::<u32>() as u32 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(value))
+}
+
+fn check(code: u32) -> io::Result<()> {
+    if code == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
