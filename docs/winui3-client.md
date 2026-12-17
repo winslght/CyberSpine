@@ -150,6 +150,8 @@ Rust 桥接 DLL 复用现有的 UI 令牌发现、管道角色、认证和用户
 7. 在「插件商店」核对「应用及窗口感知」的版本和启停状态。用兼容的本地试验包走一遍安装、升级、卸载和重新开启，核对两项采集联动、子进程停止及历史记录保留。
 8. 从概览点开最近判断和本机规则变化，核对跳转到对应记录及卡片来源。在「活动记录」选今天或昨天，定位一个有记录和一个无记录的北京时间，核对区段时序、应用占比及「其他应用」的明细。用锁屏、空闲、暂停、关闭记录和短应用停留产生可对照的时段，核对概览与活动页中的原因、起止、汇总和定位。核对普通模式重启后缺少证据的区段，以及诊断模式已有停机证据的区段。在「日志」切换五种筛选，核对显示的原日志行。在「插件商店」组合使用搜索与状态筛选，再清除筛选核对卡片恢复。
 
+拿到 PC 本地打好的 ZIP 后，按 [Windows 单层包真机验收](windows-pc-acceptance.md)逐项判断通过或失败。
+
 - [WinUI 3 官方文档](https://learn.microsoft.com/en-us/windows/apps/winui/winui3/)
 - [Windows App SDK 项目属性和自动初始化](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/project-properties)
 - [Windows App SDK 发行通道](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/release-channels)
