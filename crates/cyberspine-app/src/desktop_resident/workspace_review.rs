@@ -4,14 +4,18 @@ use cyberspine_actions::{
 };
 use cyberspine_agent::{
     Error,
-    resident::workspace::{IdentityError, WorkspaceIdentity},
+    resident::{
+        proactivity_settings::Level,
+        workspace::{IdentityError, WorkspaceIdentity},
+    },
 };
 use cyberspine_core::review::{Outcome, Status, WorkspaceReview};
 use cyberspine_executor::{ActionKindCode, Executor, OpenError, Opener, Refusal, WindowsOpener};
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, DismissalFailure, ExecutionFailure,
     JUDGEMENT_HISTORY_LIMIT, JudgementRound, MAX_JUDGEMENT_ROUNDS, MAX_PENDING_REVIEW_ITEMS,
-    MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason, TrialReply, TrialTarget, valid_trial_path,
+    MAX_REVIEW_LABEL_BYTES, ReviewDetails, ReviewReason, SuggestionPresentation, TrialReply,
+    TrialTarget, valid_trial_path,
 };
 use cyberspine_policy::Policy;
 use cyberspine_topbrain::Cancellation;
@@ -25,6 +29,10 @@ use std::{
 #[path = "workspace_review/receipt_audit.rs"]
 mod receipt_audit;
 use receipt_audit::ReceiptAudit;
+
+#[path = "workspace_review/proactivity.rs"]
+mod proactivity;
+use proactivity::Hint;
 
 const REVIEW_MS: i64 = 60_000;
 const EXPLORER_OPENER_IDENTITY: [u8; 32] = *b"windows-explorer/shell-execute/1";
@@ -80,6 +88,7 @@ struct Pending {
     expires: i64,
     reason: ReviewReason,
     automatic_suggestion: bool,
+    presentation: Option<SuggestionPresentation>,
     challenge: Challenge,
     blocked: Option<WorkspaceBlocked>,
     trial: Option<TrialTarget>,
@@ -121,6 +130,7 @@ struct WorkspaceDismissal {
 
 pub enum Offer {
     Pending,
+    Suggested,
     Skipped,
     WorkspaceUnavailable,
 }
@@ -132,6 +142,8 @@ struct Target {
     executor: Option<Executor<Box<dyn Opener + Send>>>,
     last_expired_proposal_id: Option<u128>,
     dismissal: Option<WorkspaceDismissal>,
+    hint: Option<Hint>,
+    label: Option<String>,
 }
 
 /// Owned by the desktop resident. The challenge and resolved path stay local.
@@ -142,6 +154,8 @@ pub struct WorkspaceReviews {
     receipt_audit: ReceiptAudit,
     pending: Vec<Pending>,
     dispatch_cancel: Option<Cancellation>,
+    proactivity_root: Option<PathBuf>,
+    proactivity_level: Level,
 }
 
 impl WorkspaceReviews {
@@ -264,6 +278,10 @@ impl WorkspaceReviews {
                 executor,
                 last_expired_proposal_id: None,
                 dismissal: None,
+                hint: None,
+                label: registration
+                    .ok()
+                    .map(|entry| entry.display_name.trim().to_owned()),
             });
         }
         Ok(Self {
@@ -273,10 +291,20 @@ impl WorkspaceReviews {
             receipt_audit: ReceiptAudit::open(path)?,
             pending: Vec::new(),
             dispatch_cancel: None,
+            proactivity_root: None,
+            proactivity_level: Level::Delegate,
         })
     }
 
     pub fn observe(&mut self, now: i64, tick: i64, edge: bool) -> Result<(), Error> {
+        if self.proactivity_root.is_some() {
+            if edge {
+                return self
+                    .offer_suggestion(now, tick, 0, ReviewReason::ForegroundActivity)
+                    .map(|_| ());
+            }
+            let _ = self.expire_hints(now);
+        }
         self.offer(
             now,
             tick,
@@ -324,7 +352,7 @@ impl WorkspaceReviews {
         }
         match self.offer(now, 0, Some(ReviewReason::Trial), None, 0, Some(path)) {
             Ok(Offer::Pending) => TrialReply::Started,
-            Ok(Offer::Skipped) => TrialReply::Busy,
+            Ok(Offer::Skipped | Offer::Suggested) => TrialReply::Busy,
             Ok(Offer::WorkspaceUnavailable) => TrialReply::WorkspaceUnavailable,
             Err(_) => TrialReply::Unavailable,
         }
@@ -352,7 +380,7 @@ impl WorkspaceReviews {
         let until = Instant::now() + Duration::from_millis(REVIEW_MS as u64);
         match self.offer_resume(now, tick, 0, ReviewReason::DialogueRequest)? {
             Offer::Pending => {}
-            Offer::Skipped => return Ok(DialogueOffer::Busy),
+            Offer::Skipped | Offer::Suggested => return Ok(DialogueOffer::Busy),
             Offer::WorkspaceUnavailable => return Ok(DialogueOffer::WorkspaceUnavailable),
         }
         let pending = self.pending.last_mut().expect("new dialogue review");
@@ -497,24 +525,14 @@ impl WorkspaceReviews {
         self.offer(now, tick, Some(reason), None, target, None)
     }
 
-    pub fn offer_suggestion(
-        &mut self,
-        now: i64,
-        tick: i64,
-        target: usize,
-        reason: ReviewReason,
-    ) -> Result<Offer, Error> {
-        let result = self.offer_resume(now, tick, target, reason)?;
-        if matches!(result, Offer::Pending) {
-            self.pending
-                .last_mut()
-                .expect("new suggestion")
-                .automatic_suggestion = true;
+    pub fn withdraw_automatic_suggestion(&mut self, now: i64) {
+        for target in &mut self.targets {
+            target.hint = None;
         }
-        Ok(result)
+        self.withdraw_automatic_reviews(now);
     }
 
-    pub fn withdraw_automatic_suggestion(&mut self, now: i64) {
+    fn withdraw_automatic_reviews(&mut self, now: i64) {
         for index in (0..self.pending.len()).rev() {
             let pending = &self.pending[index];
             if !pending.automatic_suggestion
@@ -587,6 +605,7 @@ impl WorkspaceReviews {
                     expires,
                     reason,
                     automatic_suggestion: false,
+                    presentation: None,
                     challenge,
                     blocked,
                     dialogue: None,
@@ -595,6 +614,7 @@ impl WorkspaceReviews {
                         expires_at_ms: expires,
                     }),
                 });
+                self.targets[target].hint = None;
                 Ok(Offer::Pending)
             }
             Err(ActionError::ScopeBusy | ActionError::CoolingDown | ActionError::RateLimited) => {
@@ -631,6 +651,8 @@ impl WorkspaceReviews {
 
     pub fn confirmations(&mut self, now: i64) -> Result<Vec<WorkspaceReviewView<'_>>, Error> {
         self.expire_special_reviews(now)?;
+        // A retryable feedback write must not hide unrelated approval cards.
+        let _ = self.expire_hints(now);
         self.pending
             .iter_mut()
             .map(|pending| {
@@ -674,6 +696,7 @@ impl WorkspaceReviews {
             trial: pending.trial.as_ref(),
             details: ReviewDetails {
                 reason: pending.reason,
+                proactivity: pending.presentation,
                 expires_at_ms: pending.expires,
             },
         })
@@ -682,6 +705,18 @@ impl WorkspaceReviews {
     /// Accept the explicit confirmation of the exact resident-held proposal.
     pub fn approve(&mut self, id: u128, now: i64) -> Result<ActionReceipt, ApprovalFailure> {
         self.approve_checked(id, now, || Ok(()))
+    }
+
+    /// The legacy feed omits reasons. Proactive actions require the WinUI approval path.
+    pub fn approve_legacy(&mut self, id: u128, now: i64) -> Result<ActionReceipt, ApprovalFailure> {
+        if self
+            .pending
+            .iter()
+            .any(|pending| pending.proposal_id == id && pending.presentation.is_some())
+        {
+            return Err(ApprovalFailure::Blocked);
+        }
+        self.approve(id, now)
     }
 
     /// Require fresh context before recording approval and before dispatch.
@@ -694,6 +729,7 @@ impl WorkspaceReviews {
         use ApprovalFailure::{Blocked, ClosedProposal, ExpiredProposal, Unavailable};
 
         let start = Instant::now();
+        self.refresh_proactivity(now);
         self.expire_special_reviews(now).map_err(|_| Unavailable)?;
         let Some(index) = self
             .pending
@@ -863,8 +899,12 @@ impl WorkspaceReviews {
     ) -> Result<bool, DismissalFailure> {
         use DismissalFailure::{Denied, ExpiredProposal, Unavailable, UnknownProposal};
 
+        self.refresh_proactivity(now);
         self.expire_special_reviews(now).map_err(|_| Unavailable)?;
 
+        if let Some(result) = self.decline_hint(proposal_id, now, rejection) {
+            return result;
+        }
         if let Some(record) = self
             .targets
             .iter()
@@ -911,6 +951,11 @@ impl WorkspaceReviews {
                 return Err(Denied);
             }
             self.receipt_audit.prepare().map_err(|_| Unavailable)?;
+        }
+        if pending.automatic_suggestion && self.proactivity_root.is_some() {
+            self.receipt_audit
+                .defer_suggestions(&self.targets[pending.target].action, now, rejection)
+                .map_err(|_| Unavailable)?;
         }
         let decision = if rejection {
             self.book.reject(&pending.challenge, now)

@@ -119,6 +119,7 @@ fn propose(
         return Ok(NoMatchingActivity);
     };
 
+    reviews.refresh_proactivity(now);
     if reviews
         .current_review_for_target(now, target)
         .map_err(|_| DismissalFailure::Unavailable)?
@@ -134,7 +135,7 @@ fn propose(
     };
     match offer.map_err(|_| DismissalFailure::Unavailable)? {
         Offer::Pending => {}
-        Offer::Skipped => return Ok(NoReview),
+        Offer::Skipped | Offer::Suggested => return Ok(NoReview),
         Offer::WorkspaceUnavailable => return Ok(WorkspaceUnavailable),
     }
     let Some(view) = reviews

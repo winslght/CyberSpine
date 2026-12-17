@@ -178,6 +178,7 @@ fn review_details_are_ui_only_and_older_feeds_keep_their_wire_shape() {
     };
     let detailed = PendingReviewItem {
         details: Some(crate::ReviewDetails {
+            proactivity: None,
             reason: crate::ReviewReason::Unlock,
             expires_at_ms: 65_000,
         }),
@@ -205,6 +206,55 @@ fn review_details_are_ui_only_and_older_feeds_keep_their_wire_shape() {
                 ),
                 None => assert!(reply.is_none()),
             }
+        });
+    }
+}
+
+#[test]
+fn proactive_workspace_items_only_reach_the_detailed_ui_feed() {
+    let agent = Agent::new(Store::open_in_memory().unwrap(), Duration::ZERO).unwrap();
+    let provider = agent.provider();
+    let hint = |proposal_id, proactivity| PendingReviewItem {
+        proposal_id,
+        approve_enabled: false,
+        target_label: Some("Workspace".into()),
+        details: Some(ReviewDetails {
+            reason: ReviewReason::AppReturn,
+            expires_at_ms: 65_000,
+            proactivity: Some(proactivity),
+        }),
+        ..ITEM
+    };
+    let items = vec![
+        hint(1, SuggestionPresentation::Quiet),
+        hint(2, SuggestionPresentation::Active),
+        PendingReviewItem {
+            approve_enabled: true,
+            ..hint(3, SuggestionPresentation::Delegate)
+        },
+        PendingReviewItem {
+            approve_enabled: true,
+            ..hint(4, SuggestionPresentation::Prepared)
+        },
+    ];
+    for method in [
+        DETAILED_REVIEW_FEED_METHOD,
+        NAMED_REVIEW_FEED_METHOD,
+        REVIEW_FEED_METHOD,
+    ] {
+        let (server, client) = pair(Role::Ui).unwrap();
+        let server = server.with_review_feed_provider(Arc::new(Feed(Some(items.clone()))));
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.serve_one(&provider).unwrap());
+            let expected = if method == DETAILED_REVIEW_FEED_METHOD {
+                items.as_slice()
+            } else {
+                &[]
+            };
+            assert!(
+                matches!(client.request(method), Some(View::PendingReviews(items)) if items == expected),
+                "{method}"
+            );
         });
     }
 }

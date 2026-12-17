@@ -94,11 +94,14 @@ impl ControlHandler for Control {
     fn workspace_suggestions(&self, command: SuggestionCommand) -> Option<SuggestionStatus> {
         let (mut host, mut gate) = self.lock().ok()?;
         let revision = gate.revision;
-        Some(
-            gate.suggestions
-                .as_mut()?
-                .command(&mut host, revision, command, clock()?, session),
-        )
+        Some(gate.suggestions.as_mut()?.command(
+            &mut host,
+            revision,
+            command,
+            clock()?,
+            session,
+            elapsed_ms(self.start),
+        ))
     }
 
     fn set_target(&self, request: ControlRequest) -> ControlReply {

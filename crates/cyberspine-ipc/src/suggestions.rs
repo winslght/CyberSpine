@@ -10,6 +10,7 @@ pub enum SuggestionCommand {
     Review,
     Enable(ControlRevision),
     Disable(ControlRevision),
+    Prepare(#[serde(with = "super::review_feed::proposal_id")] u128),
 }
 
 #[derive(Debug, Deserialize, Serialize)]

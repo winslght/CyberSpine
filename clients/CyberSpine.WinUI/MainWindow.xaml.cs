@@ -54,6 +54,7 @@ public sealed partial class MainWindow : Window
         dialogueTimer.Interval = TimeSpan.FromMilliseconds(350);
         dialogueTimer.Tick += PollDialogue;
         Settings.DeepSeekKeyChanged += RefreshAfterDeepSeekKeyChangeAsync;
+        Settings.ProactivitySaved += OnProactivitySaved;
         Closed += (_, _) =>
         {
             timer.Stop();
@@ -111,6 +112,7 @@ public sealed partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: ReviewRow row } ||
             !row.CanDecide ||
             (decision == ReviewDecision.Approve && !row.CanApprove) ||
+            (decision == ReviewDecision.Prepare && !row.IsHint) ||
             (decision == ReviewDecision.Reject && row.Review.Trial is not null))
             return Task.CompletedTask;
         var review = row.Review;
@@ -132,7 +134,7 @@ public sealed partial class MainWindow : Window
         timer.Stop();
         refreshing = true;
         RefreshButton.IsEnabled = StartTrialButton.IsEnabled = false;
-        ReviewCards.IsEnabled = false;
+        ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePromptActions.IsEnabled = false;
         try
         {
             if (startTrial)
@@ -146,6 +148,8 @@ public sealed partial class MainWindow : Window
             }
             else if (review is not null)
             {
+                if (decision == ReviewDecision.Prepare)
+                    Navigation.SelectedItem = ReviewNavItem;
                 ShowReviewFeedback("正在提交决定…");
                 var window = decision == ReviewDecision.Approve
                     ? unchecked((ulong)WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64())
@@ -157,6 +161,7 @@ public sealed partial class MainWindow : Window
             }
             var recordingRead = RefreshUsageRecordingAsync();
             var snapshotDay = BeijingDay();
+            var proactivityRevision = suggestionRevision;
             var snapshotTask = Task.Run(ResidentClient.Read);
             var revision = dialogueRevision;
             var sequence = ++dialogueReadSequence;
@@ -169,7 +174,7 @@ public sealed partial class MainWindow : Window
                 startupError = null;
                 Settings.SetStartupError(null);
             }
-            Render(startupError is null ? result : result with { Error = startupError }, snapshotDay);
+            Render(startupError is null ? result : result with { Error = startupError }, snapshotDay, proactivityRevision);
             ApplyDialogueRead(await dialogueTask, revision, sequence);
             await recordingRead;
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
@@ -180,7 +185,7 @@ public sealed partial class MainWindow : Window
             if (!closing.IsCancellationRequested)
             {
                 RefreshButton.IsEnabled = StartTrialButton.IsEnabled = true;
-                ReviewCards.IsEnabled = true;
+                ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePromptActions.IsEnabled = true;
                 timer.Interval = TimeSpan.FromSeconds(failures switch { 0 => 5, 1 => 8, 2 => 16, _ => 30 });
                 timer.Start();
             }
@@ -207,7 +212,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Render(ReadResult result, DateTime snapshotDay)
+    private void Render(ReadResult result, DateTime snapshotDay, int proactivityRevision)
     {
         var connected = liveConnected ?? (result.Data is { Connected: true });
         var data = connected ? result.Data : null;
@@ -225,7 +230,7 @@ public sealed partial class MainWindow : Window
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
         _ = RefreshJudgementHistoryAsync();
-        RenderReviews(data?.Reviews, data?.Receipts);
+        RenderReviews(FilterStaleSuggestions(data?.Reviews, proactivityRevision), data?.Receipts);
         UpdateDialogueControls();
     }
 
@@ -793,7 +798,9 @@ public sealed partial class MainWindow : Window
 
     private void RenderReviews(PendingReview[]? reviews, WorkspaceReceipt[]? receipts)
     {
-        var cards = reviews?.Select(ReviewRow.Create).ToArray() ?? [];
+        var rowsForReview = reviews?.Select(ReviewRow.Create).ToArray() ?? [];
+        RenderWorkspaceSuggestions(rowsForReview);
+        var cards = rowsForReview.Where(row => !row.IsHint).ToArray();
         if (ReviewCards.ItemsSource is not ReviewRow[] previousCards || !previousCards.SequenceEqual(cards))
             ReviewCards.ItemsSource = cards;
         ReviewNotice.Visibility = Show(cards.Length == 0);
@@ -911,7 +918,10 @@ public sealed partial class MainWindow : Window
 internal sealed record ReviewRow(PendingReview Review, string Title, string Reason, string Deadline, string Blocked)
 {
     public bool CanDecide => Review.ActionKind == "open_workspace";
-    public bool CanApprove => CanDecide && Blocked.Length == 0;
+    public bool IsHint => Review.Details?.Proactivity is "quiet" or "active";
+    public string SuggestionTitle => Review.TargetLabel is { Length: > 0 } label
+        ? $"可以接着用「{label}」" : "可以接着用已登记的工作区";
+    public bool CanApprove => CanDecide && !IsHint && Blocked.Length == 0;
     public Visibility ActionsVisibility => CanDecide ? Visibility.Visible : Visibility.Collapsed;
     public Visibility RejectVisibility => Review.Trial is null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility BlockedVisibility => Blocked.Length == 0 ? Visibility.Collapsed : Visibility.Visible;

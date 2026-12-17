@@ -603,7 +603,7 @@ where
     F: Fn() -> Option<(Clock, Session)> + Send + Sync,
 {
     fn approve(&self, proposal_id: u128) -> Result<ActionReceipt, ApprovalFailure> {
-        self.with_live_reviews(|reviews, now| Ok(reviews.approve(proposal_id, now)))
+        self.with_live_reviews(|reviews, now| Ok(reviews.approve_legacy(proposal_id, now)))
             .map_err(|failure| match failure {
                 DismissalFailure::Denied => ApprovalFailure::Blocked,
                 _ => ApprovalFailure::Unavailable,
@@ -650,10 +650,11 @@ where
 
     fn pending_reviews(&self) -> Option<Vec<PendingReviewItem>> {
         self.with_live_reviews(|reviews, now| {
+            reviews.refresh_proactivity(now);
             let cards = reviews
                 .confirmations(now)
                 .map_err(|_| DismissalFailure::Unavailable)?;
-            Ok(cards
+            let mut items = cards
                 .into_iter()
                 .filter_map(|card| {
                     let review = card.confirmation.review;
@@ -679,7 +680,14 @@ where
                         },
                     })
                 })
-                .collect())
+                .collect::<Vec<_>>();
+            items.extend(
+                reviews
+                    .suggestion_hints(now)
+                    .into_iter()
+                    .take(cyberspine_ipc::MAX_PENDING_REVIEW_ITEMS.saturating_sub(items.len())),
+            );
+            Ok(items)
         })
         .ok()
     }
@@ -1039,6 +1047,10 @@ where
         resume_workspaces.push(WorkspaceBinding { app, registration });
     }
     let resume_mapped = !resume_workspaces.is_empty();
+    #[cfg(windows)]
+    let proactivity_root = data_root.as_deref().or(settings_root);
+    #[cfg(not(windows))]
+    let proactivity_root = settings_root;
     let approvals = approvals.as_deref();
     // Prepare the review ledger before a later UI opt-in. Reviews still
     // require admitted foreground samples at the point of use.
@@ -1053,7 +1065,14 @@ where
             .inspect_err(|_| eprintln!("Cannot open workspace review ledger"))
             .ok()
         })
-        .map(|reviews| Arc::new(Mutex::new(reviews)));
+        .map(|reviews| {
+            let reviews = if let Some(root) = proactivity_root {
+                reviews.with_proactivity_root(root.to_path_buf())
+            } else {
+                reviews
+            };
+            Arc::new(Mutex::new(reviews))
+        });
     let approvals = approvals.and_then(|path| {
         PendingReviews::open(path)
             .inspect_err(|_| eprintln!("Cannot open pending review ledger"))
@@ -1978,6 +1997,10 @@ fn poll_at(
     }
     Ok(admitted)
 }
+
+#[cfg(test)]
+#[path = "desktop_resident/proactivity_tests.rs"]
+mod proactivity_tests;
 
 #[cfg(test)]
 mod tests {

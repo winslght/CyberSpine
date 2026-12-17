@@ -74,8 +74,8 @@ pub use escalation_draft::{
 mod review_feed;
 pub use review_feed::{
     MAX_PENDING_REVIEW_ITEMS, MAX_REVIEW_LABEL_BYTES, PendingReviewItem, ReviewDetails,
-    ReviewExpiryBucket, ReviewFeedProvider, ReviewReason, TrialReply, TrialTarget,
-    valid_trial_path,
+    ReviewExpiryBucket, ReviewFeedProvider, ReviewReason, SuggestionPresentation, TrialReply,
+    TrialTarget, valid_trial_path,
 };
 use review_feed::{MAX_REVIEW_FEED_RESPONSE, REVIEW_FEED_METHOD};
 #[cfg(any(unix, windows))]
@@ -1048,6 +1048,13 @@ impl<L: Listener> ReadServer<L> {
                 .and_then(|provider| provider.pending_reviews())
                 .filter(|items| items.len() <= MAX_PENDING_REVIEW_ITEMS)
                 .and_then(|mut items| {
+                    if !detailed {
+                        items.retain(|item| {
+                            item.details
+                                .as_ref()
+                                .is_none_or(|details| details.proactivity.is_none())
+                        });
+                    }
                     if named {
                         if !review_feed::named_feed_bounded(&items) {
                             return None;

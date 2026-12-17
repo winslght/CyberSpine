@@ -2,7 +2,7 @@
 use crate::{resident_image, ui_client, write_json};
 use cyberspine_ipc::{
     ApprovalFailure, ControlState, DismissalActionKind, DismissalReply, DismissalRequest,
-    TrialReply,
+    SuggestionCommand, TrialReply,
 };
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,7 @@ enum Decision {
     Approve,
     Ignore,
     Reject,
+    Prepare,
 }
 
 fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
@@ -117,6 +118,16 @@ fn decide(image: PathBuf, id: u128, decision: Decision, window: u64) -> Decision
         };
     }
 
+    if matches!(decision, Decision::Prepare) {
+        return match client.workspace_suggestions(SuggestionCommand::Prepare(id)) {
+            Some(status) if status.notice.is_none() => {
+                "已备好，请在待确认里核对并批准打开。".into()
+            }
+            Some(_) => "这条建议暂时无法准备，请刷新后查看。".into(),
+            None => NO_REPLY.into(),
+        };
+    }
+
     let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return "系统时间不可用，未提交决定。".into();
     };
@@ -128,7 +139,7 @@ fn decide(image: PathBuf, id: u128, decision: Decision, window: u64) -> Decision
     let (reply, confirmed) = match decision {
         Decision::Ignore => (client.dismiss(request), "已忽略，未打开文件夹。"),
         Decision::Reject => (client.reject_review(request), "已拒绝，未打开文件夹。"),
-        Decision::Approve => unreachable!(),
+        Decision::Approve | Decision::Prepare => unreachable!(),
     };
     match reply {
         Some(DismissalReply::Ack) => confirmed,
@@ -154,6 +165,7 @@ pub unsafe extern "C" fn cyberspine_decide_v2(
         1 => Decision::Approve,
         2 => Decision::Ignore,
         3 => Decision::Reject,
+        4 => Decision::Prepare,
         _ => return -1,
     };
     let id = (u128::from(id_high) << 64) | u128::from(id_low);

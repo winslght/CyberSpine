@@ -75,11 +75,13 @@ impl Watch {
             reviews.observe(now, poll.tick, false)?;
             "当前状态不适合询问，未提出打开建议。"
         };
-        eprintln!(
-            "本地判断：已登记的应用持续在前台，短暂切走后又回到前台至少 {} 秒。{}",
-            MIN_RETURN_MS / 1_000,
-            result,
-        );
+        if !result.is_empty() {
+            eprintln!(
+                "本地判断：已登记的应用持续在前台，短暂切走后又回到前台至少 {} 秒。{}",
+                MIN_RETURN_MS / 1_000,
+                result,
+            );
+        }
         Ok(())
     }
 
@@ -150,6 +152,7 @@ fn offer(
     tick: i64,
     target: usize,
 ) -> Result<&'static str, Error> {
+    reviews.refresh_proactivity(now);
     if reviews
         .current_review_for_target(now, target)?
         .is_some_and(|review| matches!(review.status, Status::Pending { .. }))
@@ -174,6 +177,7 @@ fn offer(
                 "无法核对已登记的工作目录，暂时无法打开。"
             }
             Offer::Skipped => "暂时无法提出打开建议。",
+            Offer::Suggested => "",
         },
     )
 }

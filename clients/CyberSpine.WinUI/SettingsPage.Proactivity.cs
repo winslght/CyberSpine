@@ -4,6 +4,8 @@ namespace CyberSpine.WinUI;
 
 public sealed partial class SettingsPage
 {
+    internal event Action? ProactivitySaved;
+
     private bool readingProactivity;
     private bool renderingProactivity;
 
@@ -20,7 +22,12 @@ public sealed partial class SettingsPage
 
         // Finish the bounded local write before the UI can process a window close.
         if (level is { } choice)
-            RenderProactivity(ResidentClient.Proactivity(choice));
+        {
+            var result = ResidentClient.Proactivity(choice);
+            RenderProactivity(result);
+            if (result.Error is null && result.Data?.Level == choice)
+                ProactivitySaved?.Invoke();
+        }
     }
 
     private async Task ReadProactivityAsync()

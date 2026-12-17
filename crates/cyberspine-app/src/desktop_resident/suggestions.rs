@@ -96,13 +96,26 @@ impl Suggestions {
         command: SuggestionCommand,
         now: Clock,
         unlocked: impl Fn() -> Session,
+        tick: i64,
     ) -> SuggestionStatus {
-        use SuggestionCommand::{Disable, Enable, Read, Review};
+        use SuggestionCommand::{Disable, Enable, Prepare, Read, Review};
 
         let writable = self.root.is_some() && self.load_error.is_none();
         let mut confirmation = None;
         let notice = match command {
             Read => None,
+            Prepare(id) => {
+                let prepared = host
+                    .permits_recorded_workspace_review(unlocked())
+                    .unwrap_or(false)
+                    && self.reviews.as_ref().is_some_and(|reviews| {
+                        reviews.lock().ok().is_some_and(|mut reviews| {
+                            reviews.prepare_hint(id, now.unix_ms, tick).unwrap_or(false)
+                        })
+                    });
+                (!prepared).then_some("这条建议暂时无法准备，请刷新后查看。")
+            }
+
             Review
                 if writable
                     && self.ready
@@ -180,20 +193,24 @@ impl Suggestions {
             can_disable: writable && (enabled || self.unsaved_disable),
             revision: self.revision,
             confirmation,
-            notice: notice
-                .or(self.load_error)
-                .or_else(|| {
-                    if self.unsaved_disable {
-                        Some("本次后台已停用建议，关闭设置尚未保存。")
-                    } else if !self.ready {
-                        Some("需要先登记工作区，并启用前台应用和空闲检测。登记后请重启后台。")
-                    } else if self.root.is_none() {
-                        Some("找不到后台的本地设置目录。")
-                    } else {
-                        None
-                    }
-                })
-                .map(str::to_owned),
+            notice: if matches!(command, Prepare(_)) {
+                notice.map(str::to_owned)
+            } else {
+                notice
+                    .or(self.load_error)
+                    .or_else(|| {
+                        if self.unsaved_disable {
+                            Some("本次后台已停用建议，关闭设置尚未保存。")
+                        } else if !self.ready {
+                            Some("需要先登记工作区，并启用前台应用和空闲检测。登记后请重启后台。")
+                        } else if self.root.is_none() {
+                            Some("找不到后台的本地设置目录。")
+                        } else {
+                            None
+                        }
+                    })
+                    .map(str::to_owned)
+            },
         }
     }
 
@@ -245,27 +262,33 @@ mod tests {
         .unwrap();
         let control = ControlRevision::new_instance().unwrap();
         let session = || Session::Unlocked;
-        let read = settings.command(&mut live, control, Read, at(1000), session);
+        let read = settings.command(&mut live, control, Read, at(1000), session, 1000);
         assert!(!read.enabled && read.can_enable);
         assert_eq!(settings.mode(&live).triggers(true, true), (false, false));
 
         let get_review = |settings: &mut Suggestions, live: &mut Host, ms| {
             settings
-                .command(live, control, Review, at(ms), session)
+                .command(live, control, Review, at(ms), session, ms)
                 .confirmation
                 .unwrap()
         };
         let expired = get_review(&mut settings, &mut live, 1000);
         for (token, time) in [(expired, 61_000), (expired, 61_001)] {
-            let result = settings.command(&mut live, control, Enable(token), at(time), session);
+            let result =
+                settings.command(&mut live, control, Enable(token), at(time), session, time);
             assert!(!result.enabled && result.notice.is_some());
         }
         let locked = get_review(&mut settings, &mut live, 61_010);
         assert!(
             !settings
-                .command(&mut live, control, Enable(locked), at(61_011), || {
-                    Session::Locked
-                },)
+                .command(
+                    &mut live,
+                    control,
+                    Enable(locked),
+                    at(61_011),
+                    || { Session::Locked },
+                    61_011
+                )
                 .enabled
         );
         let stale = get_review(&mut settings, &mut live, 61_020);
@@ -277,11 +300,19 @@ mod tests {
                     Enable(stale),
                     at(61_021),
                     session,
+                    61_021,
                 )
                 .enabled
         );
         let approved = get_review(&mut settings, &mut live, 61_030);
-        let enabled = settings.command(&mut live, control, Enable(approved), at(61_031), session);
+        let enabled = settings.command(
+            &mut live,
+            control,
+            Enable(approved),
+            at(61_031),
+            session,
+            61_031,
+        );
         assert!(enabled.enabled && enabled.can_disable && enabled.notice.is_none());
         assert_eq!(settings.mode(&live).triggers(false, false), (true, true));
         assert!(
@@ -310,6 +341,7 @@ mod tests {
             Disable(enabled.revision),
             at(61_041),
             session,
+            61_041,
         );
         assert!(!disabled.enabled && disabled.can_enable && disabled.notice.is_none());
         assert_eq!(settings.mode(&live).triggers(true, true), (false, false));
@@ -328,6 +360,7 @@ mod tests {
             Disable(disabled.revision),
             at(70_001),
             session,
+            70_001,
         );
         assert!(
             review_store
@@ -359,9 +392,14 @@ mod tests {
         fs::create_dir(&stage).unwrap();
 
         let control = ControlRevision::new_instance().unwrap();
-        let off = settings.command(&mut live, control, Disable(settings.revision), now, || {
-            Session::Unlocked
-        });
+        let off = settings.command(
+            &mut live,
+            control,
+            Disable(settings.revision),
+            now,
+            || Session::Unlocked,
+            now.unix_ms,
+        );
         assert!(!off.enabled && !off.can_enable && off.can_disable && off.notice.is_some());
         assert_eq!(settings.mode(&live).triggers(true, true), (false, false));
         assert!(
@@ -372,9 +410,14 @@ mod tests {
         );
 
         fs::remove_dir(&stage).unwrap();
-        let retry = settings.command(&mut live, control, Disable(off.revision), now, || {
-            Session::Unlocked
-        });
+        let retry = settings.command(
+            &mut live,
+            control,
+            Disable(off.revision),
+            now,
+            || Session::Unlocked,
+            now.unix_ms,
+        );
         assert!(!retry.enabled && retry.can_enable && !retry.can_disable && retry.notice.is_none());
         assert!(
             !policy_file::load(&scratch.0)

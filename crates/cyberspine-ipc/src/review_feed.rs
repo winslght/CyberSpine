@@ -41,6 +41,17 @@ pub enum ReviewExpiryBucket {
 pub struct ReviewDetails {
     pub reason: ReviewReason,
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactivity: Option<SuggestionPresentation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionPresentation {
+    Quiet,
+    Active,
+    Delegate,
+    Prepared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

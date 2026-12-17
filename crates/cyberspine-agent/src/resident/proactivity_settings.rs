@@ -1,4 +1,4 @@
-//! Desktop preference only. The resident does not use it to make decisions yet.
+//! Local preference shared by the desktop settings and resident.
 
 use super::workspace_registrations::{is_reparse_point, lock, open_existing, replace};
 use std::{fs, io, io::Read, path::Path};

@@ -16,13 +16,13 @@ internal sealed record ActivityPreview(ulong? TotalMs = null, AppTotal[]? Apps =
 internal sealed record OverviewCards(OverviewCardLine Situation, OverviewCardLine Draft,
     OverviewCardLine Weekly, string[] Days);
 internal sealed record OverviewCardLine(string Text, string? StaleText);
-internal sealed record ReviewDetails(string Reason, long ExpiresAtMs);
+internal sealed record ReviewDetails(string Reason, long ExpiresAtMs, string? Proactivity = null);
 internal sealed record TrialTarget(string Path);
 internal sealed record PendingReview(string ProposalId, string ActionKind, bool ApproveEnabled = false,
     string? TargetLabel = null, TrialTarget? Trial = null, ReviewDetails? Details = null);
 internal sealed record WorkspaceReceipt(long AtMs, string Text);
 internal sealed record ReviewDecisionReply(string Message, string? Basis = null);
-internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3 }
+internal enum ReviewDecision : uint { Approve = 1, Ignore = 2, Reject = 3, Prepare = 4 }
 internal sealed record PerceptionPlugin(string Id, string Name, string Description, string Icon,
     string Version, string Category, string State);
 internal sealed record SensorSwitchReading(bool? Idle = null, bool? Wifi = null, bool? Power = null);

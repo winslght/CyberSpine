@@ -1,4 +1,5 @@
 //! Execution results in the existing approval database's audit chain.
+use cyberspine_actions::OpenWorkspace;
 use cyberspine_agent::Error;
 use cyberspine_ipc::{
     ActionReceipt, ApprovalFailure, DismissalActionKind, ExecutionFailure, JUDGEMENT_HISTORY_LIMIT,
@@ -44,6 +45,10 @@ impl ReceiptAudit {
                      seq INTEGER PRIMARY KEY,
                      round_id TEXT NOT NULL UNIQUE,
                      round_json TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS workspace_suggestion_feedback (
+                     scope TEXT PRIMARY KEY,
+                     until_ms INTEGER NOT NULL
                  );",
             )
             .map_err(|_| Error::Unavailable)?;
@@ -88,6 +93,46 @@ impl ReceiptAudit {
             serde_json::from_str(&row.map_err(unavailable)?).map_err(|_| Error::Unavailable)
         })
         .collect()
+    }
+
+    pub(super) fn suggestions_deferred(
+        &self,
+        action: &OpenWorkspace,
+        now: i64,
+    ) -> Result<bool, Error> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_suggestion_feedback WHERE scope = ?1 AND until_ms > ?2)",
+                params![action.workspace_id.as_str(), now],
+                |row| row.get(0),
+            )
+            .map_err(|_| Error::Unavailable)
+    }
+
+    pub(super) fn defer_suggestions(
+        &mut self,
+        action: &OpenWorkspace,
+        now: i64,
+        rejection: bool,
+    ) -> Result<(), Error> {
+        let duration = if rejection { 30 * 60_000 } else { 5 * 60_000 };
+        let until = now.checked_add(duration).ok_or(Error::Unavailable)?;
+        let unavailable = |_| Error::Unavailable;
+        let transaction = self.connection.transaction().map_err(unavailable)?;
+        transaction
+            .execute(
+                "DELETE FROM workspace_suggestion_feedback WHERE until_ms <= ?1",
+                [now],
+            )
+            .map_err(unavailable)?;
+        transaction
+            .execute(
+                "INSERT INTO workspace_suggestion_feedback (scope, until_ms) VALUES (?1, ?2)
+             ON CONFLICT(scope) DO UPDATE SET until_ms = MAX(until_ms, excluded.until_ms)",
+                params![action.workspace_id.as_str(), until],
+            )
+            .map_err(unavailable)?;
+        transaction.commit().map_err(unavailable)
     }
 
     pub(super) fn legacy_scope_busy(&self, now: i64) -> bool {
