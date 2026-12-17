@@ -26,14 +26,14 @@ public sealed partial class MainWindow
 {
     private const int ActivityPageSize = 25;
     private const string ActivityDayChanged = "北京时间已换日。请刷新后查看今天的记录。";
-    private static readonly ActivityBasis AllActivity = new("全部时段", "timeline");
+    private static readonly ActivityFilter AllActivity = new(ActivityKind.All);
 
-    private ActivityHistoryReply? todaySummary;
-    private ActivityBasis currentBasis = AllActivity;
+    private ActivityReport? activityReport;
+    private long activityDayStartMs;
     private DateTime overviewActivityDay;
     private (ActivityBasis Basis, DateTime Day)? pendingActivityDrill;
+    private HistorySegment[] periodRecords = [];
     private int activityOffset;
-    private bool activityHasMore;
     private bool activityReading;
 
     private void OpenTodayClicked(object sender, RoutedEventArgs args) =>
@@ -54,24 +54,20 @@ public sealed partial class MainWindow
                 HistoryDay.SelectedIndex = 0;
 
             var yesterday = HistoryDay.SelectedIndex == 1;
-            long? dayStartMs = yesterday
-                ? new DateTimeOffset(BeijingDay().AddDays(-1), TimeSpan.FromHours(8)).ToUnixTimeMilliseconds()
-                : null;
+            var recent = HistoryDay.SelectedIndex == 2;
+            var selectedDay = BeijingDay().AddDays(yesterday ? -1 : 0);
+            var dayStartMs = new DateTimeOffset(selectedDay, TimeSpan.FromHours(8)).ToUnixTimeMilliseconds();
             var reply = await Task.Run(() => ResidentClient.ReadActivitySummary(dayStartMs));
             if (closing.IsCancellationRequested)
                 return;
-            if (drill is { } target &&
-                (target.Day != BeijingDay() ||
-                 (reply.Bounds is { } returnedBounds && BeijingDay(returnedBounds.DayStartMs) != target.Day)))
+            if (selectedDay != BeijingDay().AddDays(yesterday ? -1 : 0) ||
+                (drill is { } target && target.Day != selectedDay))
             {
                 ClearToday(ActivityDayChanged);
                 return;
             }
-            if (reply is not
-                {
-                    Status: "summary", Bounds: { } bounds, Snapshot: { } revision,
-                    ActiveMs: ulong active, LockedMs: ulong locked, UnassignedMs: ulong unassigned, Apps: { } apps
-                })
+            if (reply is not { Status: "summary", Bounds: { } bounds, Snapshot: { } revision, ActiveMs: ulong active } ||
+                bounds.DayStartMs != dayStartMs)
             {
                 ClearToday(ActivityMessage(reply.Status));
                 historyTodayEmpty = !yesterday && reply.Status == "no_records";
@@ -79,181 +75,149 @@ public sealed partial class MainWindow
                 return;
             }
 
-            todaySummary = reply;
+            var (status, report) = await Task.Run(() =>
+                ResidentClient.ReadActivityReport(bounds, revision, reply.Gaps is not null, recent, closing));
+            if (closing.IsCancellationRequested)
+                return;
+            if (selectedDay != BeijingDay().AddDays(yesterday ? -1 : 0))
+            {
+                ClearToday(ActivityDayChanged);
+                return;
+            }
+            if (report is null)
+            {
+                ClearToday(ActivityMessage(status));
+                historyTodayEmpty = !yesterday && status == "no_records" && active == 0;
+                RenderUsageRecording();
+                return;
+            }
+
+            activityReport = report;
+            activityDayStartMs = dayStartMs;
             historyTodayEmpty = !yesterday && active == 0;
             RenderUsageRecording();
-            var day = DateTimeOffset.FromUnixTimeMilliseconds(bounds.DayStartMs).ToOffset(TimeSpan.FromHours(8));
-            var date = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            HistoryNotice.Text = revision.AsOfMs == day.AddDays(1).ToUnixTimeMilliseconds()
-                ? $"{date}（北京时间）"
-                : $"{date}，截至 {Time(revision.AsOfMs)}（北京时间）";
-            var dayLabel = yesterday ? "昨天" : "今天";
-            var all = AllActivity with { Scope = reply.Gaps is null ? "recorded" : "timeline", DayLabel = dayLabel };
-            ActivityTotals.ItemsSource = ActivityTotalsForDay(all, active, locked, unassigned, apps);
-            ActivityMoreApps.Visibility = Show(reply.MoreApps);
-            ActivityLocator.Visibility = Visibility.Visible;
-            HistorySummary.Visibility = Visibility.Visible;
-            HistoryPeriods.Visibility = Visibility.Visible;
-            await ReadActivityPageAsync(drill?.Basis ?? all, 0);
+            HistoryNotice.Text = $"{selectedDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}（北京时间）· 历史记录";
+            RenderActivityChart(report);
+            ActivityLocator.Visibility = HistoryPeriods.Visibility = Visibility.Visible;
+
+            if (drill?.Basis is { Scope: "active", App: string app })
+                ShowActivityDetails(new(ActivityKind.App, app), app);
+            else
+                ShowActivityDetails(AllActivity, "全部时段");
             if (drill.HasValue)
                 BringActivityPeriodsIntoView();
         }
         finally
         {
-            await FinishActivityReadAsync();
+            SetActivityReading(false);
+            if (pendingActivityDrill is not null && HistoryPage.Visibility == Visibility.Visible)
+                await ReadTodayAsync();
         }
     }
 
     private static ActivityBasis UsageBasis(string label, ulong duration, ulong scale, string scope, string? app = null) =>
         new(label, scope, app, duration, scale);
 
-    private static List<ActivityBasis> ActivityTotalsForDay(ActivityBasis all, ulong active, ulong locked,
-        ulong unassigned, AppTotal[] apps)
-    {
-        var longest = Math.Max(1UL, Math.Max(active, Math.Max(locked, unassigned)));
-        longest = Math.Max(longest, apps.Select(app => app.DurationMs).DefaultIfEmpty().Max());
-        ActivityBasis Basis(string label, ulong duration, string scope, string? app = null) =>
-            UsageBasis(label, duration, longest, scope, app) with { DayLabel = all.DayLabel };
-
-        var totals = new List<ActivityBasis> { all, Basis("前台应用", active, "active") };
-        if (locked > 0)
-            totals.Add(Basis("锁屏", locked, "locked"));
-        if (unassigned > 0)
-            totals.Add(Basis("未归类", unassigned, "unassigned"));
-        totals.AddRange(apps.Select(app => Basis(app.App, app.DurationMs, "active", app.App)));
-        return totals;
-    }
-
     private static DateTime BeijingDay(long? milliseconds = null) =>
         (milliseconds is long value ? DateTimeOffset.FromUnixTimeMilliseconds(value) : DateTimeOffset.UtcNow)
             .ToOffset(TimeSpan.FromHours(8)).Date;
 
-    private async Task ReadActivityPageAsync(ActivityBasis basis, int offset)
+    private void ShowActivityDetails(ActivityFilter filter, string heading, int offset = 0)
     {
-        if (todaySummary is not { Bounds: { } bounds, Snapshot: { } revision })
+        if (activityReport is not { } report)
             return;
+        periodRecords = report.RecordsFor(filter);
+        PeriodHeading.Text = heading;
+        PeriodNotice.Text = filter.Kind switch
+        {
+            ActivityKind.Other => "这里合计用时排在前五名之后的应用。可以点开单个应用，也可以继续查看下方所有对应时段。",
+            ActivityKind.Unassigned => "这些时段没有归到具体应用。每段会显示能核对的原因，原因不明时也会标明。",
+            ActivityKind.Locked => "这些时段有电脑锁屏记录。",
+            ActivityKind.All => "按时间列出选定区段的历史记录。点图上的色块可定位到对应时段。",
+            _ => "逐段列出选定区段内的应用记录。用时按起止时间截在所选区段内。",
+        };
+        if (periodRecords.Length == 0)
+            PeriodNotice.Text = "所选区段没有这类记录。";
+        else if (filter.Kind != ActivityKind.All)
+            PeriodNotice.Text += $" 占比按所选区段的 {ActivityDuration(report.Window.DurationMs)} 计算。";
 
-        if (currentBasis != basis || Periods.ItemsSource is null)
-        {
-            SetPeriodBasis(basis);
-            activityOffset = 0;
-            activityHasMore = false;
-            Periods.ItemsSource = null;
-        }
-        PeriodNotice.Text = "正在读取时段…";
-        var reply = await Task.Run(() =>
-            ResidentClient.ReadActivityPage(bounds, revision, basis.Scope, basis.App, offset, ActivityPageSize));
-        if (closing.IsCancellationRequested)
-            return;
-
-        if (reply is { Status: "page", Offset: int actualOffset, Segments: { } segments } &&
-            actualOffset == offset && reply.Bounds == bounds && reply.Snapshot == revision)
-        {
-            ApplyActivityPage(basis, actualOffset, reply.HasMore, segments);
-            PeriodNotice.Text = segments.Length == 0
-                ? $"截至这次读取，{basis.DayLabel}没有「{basis.Heading}」的时段。"
-                : "";
-        }
-        else if (reply.Status is "changed" or "outside_retention" or "no_records" ||
-                 reply.Status == "page")
-        {
-            ClearToday(ActivityMessage(reply.Status == "page" ? "changed" : reply.Status));
-        }
-        else
-        {
-            PeriodNotice.Text = ActivityMessage(reply.Status);
-        }
+        var members = filter.Kind == ActivityKind.Other
+            ? report.OtherApps
+            : report.OtherApps.Any(app => app.Filter == filter)
+                ? report.MainRows.Where(row => row.Filter.Kind == ActivityKind.Other).Concat(report.OtherApps).ToArray()
+                : [];
+        ActivityOtherApps.ItemsSource = ChartRows(report, members);
+        ActivityOtherApps.Visibility = Show(members.Length > 0);
+        ShowActivityPage(offset);
     }
 
-    private void SetPeriodBasis(ActivityBasis basis)
+    private void ShowActivityPage(int offset)
     {
-        currentBasis = basis;
-        PeriodHeading.Text = basis.Scope == "unassigned" ? basis.Label : basis.Heading;
-    }
-
-    private void ApplyActivityPage(ActivityBasis basis, int offset, bool hasMore, HistorySegment[] segments)
-    {
-        SetPeriodBasis(basis);
         activityOffset = offset;
-        activityHasMore = hasMore;
-        Periods.ItemsSource = segments.Select(item => ToActivityPeriod(item, basis.Scope)).ToArray();
+        Periods.ItemsSource = periodRecords.Skip(offset).Take(ActivityPageSize)
+            .Select(item => ToActivityPeriod(item, "timeline")).ToArray();
+        UpdateActivityPaging();
     }
 
-    private async void ActivityLocateClicked(object sender, RoutedEventArgs args) => await LocateActivityAsync();
+    private void UpdateActivityPaging()
+    {
+        ActivityPrevious.IsEnabled = !activityReading && activityOffset > 0;
+        ActivityNext.IsEnabled = !activityReading && periodRecords.Length - activityOffset > ActivityPageSize;
+    }
 
-    private async void ActivityClockKeyDown(object sender, KeyRoutedEventArgs args)
+    private void ActivityLocateClicked(object sender, RoutedEventArgs args) => LocateActivity();
+
+    private void ActivityClockKeyDown(object sender, KeyRoutedEventArgs args)
     {
         if (args.Key == VirtualKey.Enter)
         {
             args.Handled = true;
-            await LocateActivityAsync();
+            LocateActivity();
         }
     }
 
-    private async Task LocateActivityAsync()
+    private void LocateActivity()
     {
-        if (activityReading || closing.IsCancellationRequested ||
-            todaySummary is not { Bounds: { } bounds, Snapshot: { } snapshot })
+        if (activityReading || activityReport is not { } report)
             return;
-
-        if (!TryActivityInstant(ActivityClock.Text, bounds.DayStartMs, out var atMs))
-        {
-            ActivityLocateNotice.Text = "请输入 24 小时制时间，例如 14:30 或 14:30:15。";
-            ActivityClock.Focus(FocusState.Programmatic);
-            return;
-        }
-        if (BeijingDay(bounds.DayStartMs) != BeijingDay().AddDays(HistoryDay.SelectedIndex == 1 ? -1 : 0))
+        if (BeijingDay(activityDayStartMs) != BeijingDay().AddDays(HistoryDay.SelectedIndex == 1 ? -1 : 0))
         {
             ClearToday(ActivityDayChanged);
             return;
         }
-        if (atMs >= snapshot.AsOfMs)
+        if (!TryActivityInstant(ActivityClock.Text, activityDayStartMs, out var atMs))
         {
-            ActivityLocateNotice.Text = atMs > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                ? "这个时刻还没到。"
-                : $"这个时刻的数据还没读到。这次只查到 {ActivityTime(snapshot.AsOfMs)} 之前，请刷新后再定位。";
+            ActivityLocateNotice.Text = "请输入 24 小时制时间，例如 14:30 或 14:30:15。";
+        }
+        else if (atMs < report.Window.StartMs || atMs >= report.Window.EndMs)
+        {
+            ActivityLocateNotice.Text = "这个时刻超出图上的区段。可以换区段，或刷新后再试。";
+        }
+        else if (ShowActivityAt(atMs))
+        {
             return;
         }
-
-        var found = false;
-        ActivityLocateNotice.Text = "正在定位时段…";
-        SetActivityReading(true);
-        try
+        else
         {
-            var reply = await Task.Run(() => ResidentClient.LocateActivity(atMs, snapshot, ActivityPageSize));
-            if (closing.IsCancellationRequested)
-                return;
+            ActivityLocateNotice.Text = $"{Time(atMs)} 那段时间没有记录。";
+        }
+        ActivityClock.Focus(FocusState.Programmatic);
+    }
 
-            if (reply is { Status: "page", Offset: int offset, Segments: { } segments } &&
-                reply.Bounds == bounds && reply.Snapshot == snapshot && offset >= 0 && offset % ActivityPageSize == 0 &&
-                segments.FirstOrDefault(item => ContainsActivityInstant(item, atMs)) is { } hit)
-            {
-                var basis = AllActivity with { DayLabel = HistoryDay.SelectedIndex == 1 ? "昨天" : "今天" };
-                ApplyActivityPage(basis, offset, reply.HasMore, segments);
-                PeriodNotice.Text = LocatedActivityNotice(hit, atMs);
-                ActivityLocateNotice.Text = "";
-                found = true;
-            }
-            else if (reply.Status is "changed" or "outside_retention" or "page")
-            {
-                ClearToday(ActivityMessage(reply.Status == "page" ? "changed" : reply.Status));
-            }
-            else
-            {
-                ActivityLocateNotice.Text = reply is { Status: "no_records" } && reply.Bounds == bounds
-                    ? $"{Time(atMs)} 那段时间没有记录。"
-                    : ActivityMessage(reply.Status == "no_records" ? "changed" : reply.Status);
-            }
-        }
-        finally
-        {
-            await FinishActivityReadAsync();
-        }
-        if (found)
-            BringActivityPeriodsIntoView();
-        else if (!closing.IsCancellationRequested && HistoryPage.Visibility == Visibility.Visible &&
-                 ActivityLocator.Visibility == Visibility.Visible)
-            ActivityClock.Focus(FocusState.Programmatic);
+    private bool ShowActivityAt(long atMs)
+    {
+        if (activityReport is not { } report)
+            return false;
+        var index = report.IndexAt(atMs);
+        if (index < 0)
+            return false;
+
+        ShowActivityDetails(AllActivity, "全部时段", index / ActivityPageSize * ActivityPageSize);
+        var record = ToActivityPeriod(report.Segments[index], "timeline");
+        PeriodNotice.Text = $"已定位到「{record.Name}」· {record.Range} · {record.Duration}";
+        ActivityLocateNotice.Text = "";
+        BringActivityPeriodsIntoView();
+        return true;
     }
 
     private static bool TryActivityInstant(string text, long dayStartMs, out long atMs)
@@ -266,64 +230,19 @@ public sealed partial class MainWindow
         return true;
     }
 
-    private static bool ContainsActivityInstant(HistorySegment item, long atMs) =>
-        atMs >= item.StartMs && (ulong)(atMs - item.StartMs) < item.DurationMs;
-
-    private static string LocatedActivityNotice(HistorySegment item, long atMs)
+    private void ActivityBasisClicked(object sender, RoutedEventArgs args)
     {
-        var name = item.App ?? (item.GapReason switch
-        {
-            "paused" => "CyberSpine 当时暂停了记录",
-            "missing_evidence" => "数据不可用 · 当时没有留下能说明原因的记录",
-            "write_failed" => "数据不可用 · 当时的应用用时没保存成功",
-            "foreground_unavailable" => "数据不可用 · 当时没读到正在用的应用",
-            "session_unavailable" => "数据不可用 · 当时没读到电脑是否锁屏",
-            "poll_failed" => "数据不可用 · 后台没读到这段活动",
-            "sampling_interrupted" => "数据不可用 · 记录中断，当时没有留下中断原因",
-            _ => GapText(item.GapReason, "timeline"),
-        });
-        var end = item.StartMs + (long)item.DurationMs;
-        var endText = ActivityTime(end, includeDate: BeijingDay(end) != BeijingDay(item.StartMs));
-        return $"{Time(atMs)} · {name}（{ActivityTime(item.StartMs)} – {endText}）";
-    }
-
-    private async Task ShowActivityPageAsync(ActivityBasis basis, int offset)
-    {
-        if (activityReading || closing.IsCancellationRequested)
+        if (sender is not Button { DataContext: ActivityBasis { CanOpen: true } basis } ||
+            HomePage.Visibility != Visibility.Visible)
             return;
-
-        SetActivityReading(true);
-        try
+        if (overviewActivityDay != BeijingDay())
         {
-            await ReadActivityPageAsync(basis, offset);
-        }
-        finally
-        {
-            await FinishActivityReadAsync();
-        }
-    }
-
-    private async void ActivityBasisClicked(object sender, RoutedEventArgs args)
-    {
-        if (sender is not Button { DataContext: ActivityBasis { CanOpen: true } basis })
+            OverviewActivityNotice.Text = ActivityDayChanged;
+            OverviewActivityNotice.Visibility = Visibility.Visible;
             return;
-
-        if (HomePage.Visibility == Visibility.Visible)
-        {
-            if (overviewActivityDay != BeijingDay())
-            {
-                OverviewActivityNotice.Text = ActivityDayChanged;
-                OverviewActivityNotice.Visibility = Visibility.Visible;
-                return;
-            }
-            pendingActivityDrill = (basis, overviewActivityDay);
-            Navigation.SelectedItem = HistoryNavItem;
         }
-        else if (!activityReading && HistoryPage.Visibility == Visibility.Visible)
-        {
-            await ShowActivityPageAsync(basis, 0);
-            BringActivityPeriodsIntoView();
-        }
+        pendingActivityDrill = (basis, overviewActivityDay);
+        Navigation.SelectedItem = HistoryNavItem;
     }
 
     private void BringActivityPeriodsIntoView()
@@ -342,18 +261,11 @@ public sealed partial class MainWindow
             await ReadTodayAsync();
     }
 
-    private async Task FinishActivityReadAsync()
-    {
-        SetActivityReading(false);
-        if (pendingActivityDrill is not null && HistoryPage.Visibility == Visibility.Visible)
-            await ReadTodayAsync();
-    }
+    private void ActivityPreviousClicked(object sender, RoutedEventArgs args) =>
+        ShowActivityPage(activityOffset - ActivityPageSize);
 
-    private async void ActivityPreviousClicked(object sender, RoutedEventArgs args) =>
-        await ShowActivityPageAsync(currentBasis, activityOffset - ActivityPageSize);
-
-    private async void ActivityNextClicked(object sender, RoutedEventArgs args) =>
-        await ShowActivityPageAsync(currentBasis, activityOffset + ActivityPageSize);
+    private void ActivityNextClicked(object sender, RoutedEventArgs args) =>
+        ShowActivityPage(activityOffset + ActivityPageSize);
 
     private void SetActivityReading(bool reading)
     {
@@ -361,29 +273,27 @@ public sealed partial class MainWindow
         if (closing.IsCancellationRequested)
             return;
         HistoryDay.IsEnabled = !reading;
-        ActivityTotals.IsEnabled = !reading;
         ActivityClock.IsEnabled = ActivityLocate.IsEnabled = !reading;
-        ActivityPrevious.IsEnabled = !reading && activityOffset > 0;
-        ActivityNext.IsEnabled = !reading && activityHasMore;
+        UpdateActivityPaging();
     }
 
     private void ClearToday(string message)
     {
-        todaySummary = null;
+        activityReport = null;
         historyTodayEmpty = false;
         RenderUsageRecording();
+        periodRecords = [];
         activityOffset = 0;
-        activityHasMore = false;
         HistoryNotice.Text = message;
         ActivityLocateNotice.Text = "";
-        ActivityLocator.Visibility = Visibility.Collapsed;
-        HistorySummary.Visibility = HistoryPeriods.Visibility = Visibility.Collapsed;
-        ActivityTotals.ItemsSource = Periods.ItemsSource = null;
+        ActivityLocator.Visibility = HistoryCharts.Visibility = HistoryPeriods.Visibility = Visibility.Collapsed;
+        ActivityTotals.ItemsSource = ActivityOtherApps.ItemsSource = Periods.ItemsSource = null;
+        ActivityTimeline.Children.Clear();
     }
 
     private static string ActivityMessage(string status) => status switch
     {
-        "no_records" => "这一天没有可查的活动记录。",
+        "no_records" => "所选区段没有可查的活动记录。",
         "outside_retention" => "这一天的活动记录已超过保留期限。",
         "disconnected" => "没有连上后台。请确认后台正在运行，再点击刷新。",
         "older_bridge" => "当前客户端组件还不能读取逐段记录，请更新客户端。",
@@ -393,7 +303,7 @@ public sealed partial class MainWindow
 
     private static PeriodRow ToActivityPeriod(HistorySegment item, string scope) =>
         new(item.App ?? GapText(item.GapReason, scope),
-            $"{ActivityTime(item.StartMs)} – {ActivityTime(item.StartMs + (long)item.DurationMs)}",
+            $"{ActivityTime(item.StartMs)} – {ActivityTime(item.EndMs, BeijingDay(item.EndMs) != BeijingDay(item.StartMs))}",
             ActivityDuration(item.DurationMs));
 
     private static string GapText(string? reason, string scope) => reason switch

@@ -7,11 +7,9 @@ namespace CyberSpine.WinUI;
 internal sealed record ActivityBounds(long DayStartMs, long RetainedFromDayStartMs);
 internal sealed record ActivityRevision(long AsOfMs, string Revision);
 internal sealed record ActivityGapTotals(ulong NotRunningMs, ulong DiscardedMs, ulong CollectionErrorMs);
-internal sealed record HistorySegment(string? App, long StartMs, ulong DurationMs, string? GapReason = null);
 internal sealed record ActivityHistoryReply(string Status, ActivityBounds? Bounds = null,
-    ActivityRevision? Snapshot = null, ulong? ActiveMs = null, ulong? LockedMs = null,
-    ulong? UnassignedMs = null, AppTotal[]? Apps = null, bool MoreApps = false,
-    HistorySegment[]? Segments = null, int? Offset = null, bool HasMore = false, ActivityGapTotals? Gaps = null);
+    ActivityRevision? Snapshot = null, ulong? ActiveMs = null, HistorySegment[]? Segments = null,
+    int? Offset = null, bool HasMore = false, ActivityGapTotals? Gaps = null, int? Total = null);
 
 internal static partial class ResidentClient
 {
@@ -23,12 +21,67 @@ internal static partial class ResidentClient
     internal static ActivityHistoryReply ReadActivitySummary(long? dayStartMs) =>
         ReadActivity(new { view = "summary", dayStartMs });
 
-    internal static ActivityHistoryReply ReadActivityPage(ActivityBounds bounds, ActivityRevision snapshot,
-        string scope, string? app, int offset, int limit) =>
-        ReadActivity(new { view = "page", bounds.DayStartMs, snapshot, scope, app, offset, limit });
+    private static ActivityHistoryReply ReadActivityPage(ActivityBounds bounds, ActivityRevision snapshot,
+        string scope, int offset, int limit) =>
+        ReadActivity(new { view = "page", bounds.DayStartMs, snapshot, scope, offset, limit });
 
-    internal static ActivityHistoryReply LocateActivity(long atMs, ActivityRevision snapshot, int limit) =>
-        ReadActivity(new { view = "locate", atMs, snapshot, limit });
+    private static ActivityHistoryReply ReadActivityRange(ActivityWindow range, ActivityRevision? snapshot,
+        string scope, int offset, int limit) =>
+        ReadActivity(new
+        {
+            view = "range", range = new { range.StartMs, range.EndMs }, snapshot, scope, offset, limit,
+        });
+
+    internal static (string Status, ActivityReport? Report) ReadActivityReport(
+        ActivityBounds bounds, ActivityRevision dayRevision, bool classified, bool recent,
+        CancellationToken cancellation)
+    {
+        const int pageSize = 200;
+        const int maxSegments = 192_000; // HistoryQuery's MAX_HISTORY_SEGMENTS.
+        var window = ActivityWindow.ForDay(bounds.DayStartMs, dayRevision.AsOfMs, recent);
+        if (window.StartMs >= window.EndMs)
+            return ("no_records", null);
+
+        var scope = classified ? "timeline" : "recorded";
+        var records = new List<HistorySegment>();
+        var previousEnd = window.StartMs;
+        ActivityRevision? revision = recent ? null : dayRevision;
+        int? total = null;
+        while (!cancellation.IsCancellationRequested)
+        {
+            var offset = records.Count;
+            var page = recent
+                ? ReadActivityRange(window, revision, scope, offset, pageSize)
+                : ReadActivityPage(bounds, dayRevision, scope, offset, pageSize);
+            if (page.Status != "page")
+                return (page.Status == "no_records" && offset > 0 ? "changed" : page.Status, null);
+            if (page is not { Snapshot: { } actualRevision, Segments: { } segments, Total: int actualTotal } ||
+                page.Bounds != bounds || actualRevision.AsOfMs != window.EndMs ||
+                (revision is not null && actualRevision != revision) || page.Offset != offset ||
+                actualTotal < offset || actualTotal > maxSegments ||
+                (total is not null && total != actualTotal) ||
+                segments.Length != Math.Min(pageSize, actualTotal - offset) ||
+                page.HasMore != (offset + segments.Length < actualTotal))
+                return ("changed", null);
+
+            revision = actualRevision;
+            total = actualTotal;
+            foreach (var segment in segments)
+            {
+                if (segment.StartMs < previousEnd || segment.StartMs >= window.EndMs || segment.DurationMs == 0 ||
+                    segment.DurationMs > (ulong)(window.EndMs - segment.StartMs))
+                    return ("unavailable", null);
+
+                previousEnd = segment.EndMs;
+                // Older history returns lock rows without a reason in the recorded scope.
+                records.Add(!classified && segment is { App: null, GapReason: null }
+                    ? segment with { GapReason = "locked" } : segment);
+            }
+            if (!page.HasMore)
+                return records.Count == 0 ? ("no_records", null) : ("report", new ActivityReport(window, records));
+        }
+        return ("unavailable", null);
+    }
 
     private static unsafe ActivityHistoryReply ReadActivity<T>(T query)
     {
