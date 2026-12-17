@@ -59,7 +59,7 @@ Windows 成品在 PC 本地编译和打包。GitHub 的 `.github/workflows/ci.ym
    ./tools/Package-CyberSpine.ps1 -PreviousPackageCommit $previous
    ```
 
-4. **核对成品和保留数量。** 脚本在发布成品前检查 ZIP 结构、四行说明和包内 SHA-256 清单，并在临时目录核验集成 Codex 握手。成品在仓库同级的 `Builds/CyberSpinePackages`，构建缓存放在 `Builds/Cache`。ZIP 名称为 `CyberSpine-yyyyMMdd-HHmm.zip`，用北京时间精确到分钟。同一分钟成功重建会替换同名包。写入成品后，脚本将本次成品与旧包一同按文件名倒序排列，只保留前三个符合该命名格式的 ZIP。可用脚本输出的实际路径再次核验 ZIP。
+4. **核对成品和保留数量。** 脚本在发布成品前检查 ZIP 结构、四行说明和包内 SHA-256 清单，并在临时目录核验集成 Codex 握手。成品在仓库同级的 `Builds/CyberSpinePackages`，构建缓存放在 `Builds/Cache`。ZIP 名称为 `CyberSpine-yyyyMMdd-HHmm.zip`，用北京时间精确到分钟。同一分钟成功重建会替换同名包。写入成品后，脚本保留本次 ZIP，再从符合命名格式的旧包中按文件名倒序保留前两个，清理顺利时总共最多三个。旧包删不掉时，脚本会报错，列出文件和原因，并给出已保存的新包路径。可用该路径再次核验 ZIP。
 
    ```powershell
    ./tools/Package-CyberSpine.ps1 -VerifyZip 'C:\Builds\CyberSpinePackages\CyberSpine-yyyyMMdd-HHmm.zip'

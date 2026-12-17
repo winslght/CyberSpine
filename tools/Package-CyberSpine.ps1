@@ -303,6 +303,41 @@ function Assert-PackageCodexHandshake([string] $Directory, [string] $ScratchRoot
     }
 }
 
+function Publish-PackageZip([string] $TemporaryZip, [string] $Path) {
+    [IO.File]::Move($TemporaryZip, $Path, $true)
+    $directory = Split-Path -Parent $Path
+    $newName = [IO.Path]::GetFileName($Path)
+    try {
+        # Reserve one of the three slots for this build, regardless of the clock.
+        $expiredPackages = Get-ChildItem -LiteralPath $directory -File -Force |
+            Where-Object {
+                $_.Name -ine $newName -and $_.Name -cmatch '^CyberSpine-[0-9]{8}-[0-9]{4}\.zip$'
+            } |
+            Sort-Object Name -Descending |
+            Select-Object -Skip 2
+    } catch {
+        throw "新包已保存到 '$Path'。清理旧包时无法读取目录 '$directory'。系统原因：$($_.Exception.Message)"
+    }
+
+    $failures = foreach ($oldPackage in $expiredPackages) {
+        try {
+            Remove-Item -LiteralPath $oldPackage.FullName -Force -ErrorAction Stop
+        } catch {
+            $reason = $_.Exception.GetBaseException()
+            $description = switch ($reason.HResult) {
+                0x80070020 { '文件正被其他程序占用。' }
+                0x80070021 { '文件正被其他程序锁定。' }
+                default { "系统原因：$($reason.Message)" }
+            }
+            "旧包 '$($oldPackage.FullName)' 没删掉。$description"
+        }
+    }
+    if ($failures) {
+        throw "新包已保存到 '$Path'，但旧包清理未完成。`n$($failures -join "`n")"
+    }
+    Write-Output $Path
+}
+
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $builds = Join-Path (Split-Path -Parent $repo) 'Builds'
 $dist = Join-Path $builds 'CyberSpinePackages'
@@ -342,13 +377,7 @@ try {
     Write-PackageZip $stage $temporaryZip $now
     Assert-PackageZip $temporaryZip
     Assert-PackageCodexHandshake $stage $cache
-    [IO.File]::Move($temporaryZip, $zip, $true)
-    Get-ChildItem -LiteralPath $dist -File -Force |
-        Where-Object { $_.Name -cmatch '^CyberSpine-[0-9]{8}-[0-9]{4}\.zip$' } |
-        Sort-Object Name -Descending |
-        Select-Object -Skip 3 |
-        Remove-Item -Force
-    Write-Output $zip
+    Publish-PackageZip $temporaryZip $zip
 } finally {
     try {
         foreach ($item in @($stage, $temporaryZip)) {
