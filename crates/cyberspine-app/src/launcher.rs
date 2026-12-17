@@ -128,9 +128,6 @@ fn resident_args(
             }
         }
     }
-    if explicit.foreground.is_none() {
-        argv.push("--sense-foreground".into());
-    }
     if explicit.idle.is_none() {
         argv.push("--sense-idle".into());
     }
@@ -466,7 +463,7 @@ mod tests {
         .map(str::to_owned);
         let forwarded = resident_args(SID, &args, |_| Ok(root.clone())).unwrap();
         let options = Options::parse(&forwarded[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
-        assert_eq!(options.foreground, Some(true));
+        assert_eq!(options.foreground, None);
         assert_eq!(options.idle, Some(true));
         let mut disabled = forwarded.clone();
         disabled.push("--no-sense-idle".into());
@@ -509,7 +506,6 @@ mod tests {
                 root.join("approvals.db").to_str().unwrap(),
                 "--daily-counts-dir",
                 root.join("daily-counts").to_str().unwrap(),
-                "--sense-foreground",
                 "--sense-idle",
                 "--sense-wifi",
                 "--sense-power",
@@ -518,7 +514,7 @@ mod tests {
         let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
         assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
-        assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
+        assert_eq!((parsed.foreground, parsed.idle), (None, Some(true)));
         assert!(!parsed.sense_screen);
         assert_eq!(
             (parsed.sense_wifi, parsed.sense_power),
@@ -558,7 +554,7 @@ mod tests {
         let parsed = Options::parse(&argv[2..], WINDOWS_ENDPOINT_FLAG).unwrap();
         assert_eq!(parsed.approvals, Some(root.join("approvals.db")));
         assert_eq!(parsed.daily_counts_dir, Some(root.join("daily-counts")));
-        assert_eq!((parsed.foreground, parsed.idle), (Some(true), Some(true)));
+        assert_eq!((parsed.foreground, parsed.idle), (None, Some(true)));
 
         let without_workspace = &argv[2..9];
         assert!(Options::parse(without_workspace, WINDOWS_ENDPOINT_FLAG).is_none());

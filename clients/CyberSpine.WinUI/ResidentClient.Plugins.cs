@@ -34,6 +34,8 @@ internal sealed record PluginPermissions(bool ForegroundApp, bool WindowTitle, b
 
 internal sealed record PluginCommand(string Id, string Operation);
 internal sealed record PluginChangeResult(string? Error = null, bool ConfirmingSwitches = false);
+internal sealed record UsageRecording(bool Enabled, bool Recording, bool WindowTitles, bool ShowInvitation);
+internal sealed record UsageRecordingResult(UsageRecording? State, string? Error = null);
 
 internal static partial class ResidentClient
 {
@@ -42,7 +44,8 @@ internal static partial class ResidentClient
 
     private sealed record PluginReply(uint Version, bool Connected, PerceptionPlugin[]? Plugins = null,
         string[]? Enabled = null, string? Error = null, string? Notice = null,
-        Dictionary<string, PluginDetails>? Details = null, bool OperationApplied = false);
+        Dictionary<string, PluginDetails>? Details = null, bool OperationApplied = false,
+        UsageRecording? UsageRecording = null);
 
     [LibraryImport(Bridge, EntryPoint = "cyberspine_plugin_list_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -108,6 +111,26 @@ internal static partial class ResidentClient
         catch (JsonException)
         {
             return new("没收到后台对这次操作的确认。请刷新查看插件状态。");
+        }
+    }
+
+    internal static UsageRecordingResult ReadUsageRecording() =>
+        ChangeUsageRecording("inspect_recording");
+
+    internal static UsageRecordingResult ChangeUsageRecording(string operation, bool titles = false)
+    {
+        try
+        {
+            var reply = CallPlugins(new(titles ? "usage-window-titles" : "usage-recording", operation));
+            if (!reply.Connected)
+                return new(null, "没有连上后台。");
+            if (reply.UsageRecording is null)
+                return new(null, "后台暂时无法提供使用记录设置。");
+            return new(reply.UsageRecording, reply.Error is null ? null : PluginFailure(reply));
+        }
+        catch (Exception error) when (IsPluginBridgeLoadError(error) || error is EntryPointNotFoundException or JsonException)
+        {
+            return new(null, "暂时读不到使用记录设置。请用配套启动程序重新打开。");
         }
     }
 

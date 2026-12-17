@@ -62,6 +62,7 @@ impl Journal {
         tx: &Transaction<'_>,
         start_ms: i64,
         retained_from: i64,
+        record_stop_interval: bool,
     ) -> rusqlite::Result<()> {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS activity_gaps (
@@ -81,7 +82,8 @@ impl Journal {
                 row.get(0)
             })
             .optional()?;
-        if let Some(previous) = last_stop.map(|at_ms| at_ms.max(retained_from))
+        if record_stop_interval
+            && let Some(previous) = last_stop.map(|at_ms| at_ms.max(retained_from))
             && previous < start_ms
         {
             Gap {
@@ -202,9 +204,14 @@ impl Journal {
         }
     }
 
-    pub fn stop(&mut self, db: &Connection, at_ms: i64) {
+    pub fn interrupt(&mut self, db: &Connection) {
         self.finish_open(db);
         self.flush_pending(db);
+        self.previous = None;
+    }
+
+    pub fn stop(&mut self, db: &Connection, at_ms: i64) {
+        self.interrupt(db);
         if db
             .execute(
                 "INSERT OR REPLACE INTO activity_stop (id, at_ms) VALUES (1, ?1)",

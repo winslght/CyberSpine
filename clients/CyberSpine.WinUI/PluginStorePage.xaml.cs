@@ -336,12 +336,9 @@ public sealed partial class PluginStorePage : UserControl
                 return ("插件文件不全，请安装", null, current.Enabled?.Length > 0);
             if (current.Enabled is not { } enabled)
                 return ("状态未知", null, false);
-            return (enabled.Contains(PluginCard.Foreground), enabled.Contains(PluginCard.Window)) switch
-            {
-                (true, true) => ("已开启", true, false),
-                (false, false) => ("已关闭", false, false),
-                _ => ("部分已开启", null, true),
-            };
+            return enabled.Contains(PluginCard.Foreground)
+                ? ("已开启", true, false)
+                : ("已关闭", false, false);
         }
 
         return plugin.State switch
@@ -421,17 +418,17 @@ public sealed partial class PluginStorePage : UserControl
                 商店还不能下载插件。
                 """));
             body.Children.Add(DetailSection("记录什么",
-                "记录你正在用哪个应用、开始和结束的时间。窗口摘要可能包含窗口标题、按钮等控件的类型和少量可见文字。"));
+                "记录前台应用名称、使用的起止时间和时长。窗口标题默认关闭，可以在对话页单独开启。"));
             body.Children.Add(DetailSection("数据存在哪",
                 """
                 存在这台电脑的个人资料目录。
                 应用使用记录
                 %LOCALAPPDATA%\CyberSpine\daily-counts\activity.db
-                窗口摘要
+                窗口标题
                 %LOCALAPPDATA%\CyberSpine\screen-uia.db
                 """));
             body.Children.Add(DetailSection("关掉会停什么",
-                "停止识别正在使用的应用和读取窗口摘要，也会停止这个插件启动的应用采集程序。已有记录按原来的规则保留。"));
+                "停止识别正在使用的应用和读取窗口标题，也会停止这个插件启动的应用采集程序。已有记录按原来的规则保留。"));
         }
         else if (!string.IsNullOrWhiteSpace(plugin.Description))
         {
@@ -536,7 +533,7 @@ public sealed partial class PluginStorePage : UserControl
         string.IsNullOrWhiteSpace(plugin.Name) ? plugin.Id : plugin.Name;
 
     private static string DescriptionOf(PluginCard plugin) => plugin.Id == PluginCard.AppWindow
-        ? "记录你用了哪些应用、用了多久，并读取当前窗口的简要内容。"
+        ? "记录你用了哪些应用、用了多久。窗口标题默认关闭，可以单独开启。"
         : plugin.Description;
 
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;

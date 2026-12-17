@@ -1040,8 +1040,10 @@ where
     }
     let resume_mapped = !resume_workspaces.is_empty();
     let approvals = approvals.as_deref();
+    // Prepare the review ledger before a later UI opt-in. Reviews still
+    // require admitted foreground samples at the point of use.
     let reviews = approvals
-        .filter(|_| (foreground.unwrap_or_default() || selected.foreground) && selected.idle)
+        .filter(|_| selected.idle && (foreground != Some(false) || selected.foreground))
         .and_then(|path| {
             if resume_mapped {
                 WorkspaceReviews::open_for_resume(path, &resume_workspaces, legacy_resume)
@@ -1065,10 +1067,16 @@ where
         .map(|root| root.join(crate::launcher::DAILY_COUNTS));
     #[cfg(not(windows))]
     let activity_root = daily_counts_dir.clone();
+    // Legacy diagnostic workflows still use explicit lock and gap evidence.
+    // The normal usage recorder only persists application spans.
+    let app_usage_only = !(record_foreground_judgement
+        || resume_mapped
+        || workspace_on_return.is_some()
+        || suggest_workspace_on_unlock);
     let timeline = activity_root
         .as_deref()
         .filter(|root| cfg!(windows) || today::Timeline::exists(root))
-        .and_then(|root| today::Timeline::open(root, initial_clock).ok())
+        .and_then(|root| today::Timeline::open_with_scope(root, initial_clock, app_usage_only).ok())
         .map(Arc::new);
     if selected.foreground && timeline.is_none() {
         eprintln!("Cannot open desktop activity history");
@@ -1248,7 +1256,9 @@ where
                         let worker = provider_work.take().expect("finished provider worker");
                         runtime.complete_provider(worker, &control, start)?;
                     }
-                    use cyberspine_ipc::plugins::{Failure, Reply};
+                    use cyberspine_ipc::plugins::{
+                        Failure, Operation, Reply, USAGE_RECORDING, USAGE_WINDOW_TITLES,
+                    };
                     let request = plugin_requests
                         .try_recv()
                         .ok()
@@ -1257,24 +1267,42 @@ where
                         (request.command, Some(request.reply))
                     });
                     let now = clock().ok_or(Error::Unavailable)?;
-                    let changing_plugin = command.is_some();
+                    let usage_request = command.as_ref().is_some_and(|command| {
+                        matches!(command.id.as_str(), USAGE_RECORDING | USAGE_WINDOW_TITLES)
+                    });
+                    let changing_plugin = command
+                        .as_ref()
+                        .is_some_and(|command| command.operation != Operation::InspectRecording);
                     let request_error = command.and_then(|command| match plugin_host.as_mut() {
                         Some(host) => host.change(command).err(),
                         None => Some(Failure::Unavailable),
                     });
+                    let change_saved = request_error.is_none();
+                    #[cfg(windows)]
+                    let mut request_error = request_error;
                     let plugin_state = plugin_host
                         .as_ref()
                         .map(|host| plugins::Selection::for_collection(host, now.unix_ms))
                         .unwrap_or_default();
-                    let applied = {
+                    let (applied, recording_running) = {
                         let (mut host, mut gate) = control.lock()?;
                         let mut applied = plugin_state;
                         #[cfg(windows)]
                         {
-                            if !screen.set_enabled(PluginState::enabled(plugin_state.window)) {
+                            let window_enabled =
+                                timeline.is_some() && PluginState::enabled(plugin_state.window);
+                            let quiescent = screen.set_enabled(window_enabled);
+                            if !quiescent || !screen.switch_ready() {
                                 applied.window = None;
+                                if changing_plugin {
+                                    request_error.get_or_insert(if quiescent {
+                                        Failure::Unavailable
+                                    } else {
+                                        Failure::Busy
+                                    });
+                                }
                             }
-                            if !screen.switch_ready() {
+                            if timeline.is_none() {
                                 applied = applied.without_collection();
                             }
                         }
@@ -1310,13 +1338,29 @@ where
                                 .as_ref()
                                 .map(|host| host.inventory(|id| applied.state(id), false).plugins);
                         }
+                        if PluginState::enabled(gate.plugins.foreground)
+                            && !PluginState::enabled(applied.foreground)
+                            && let Some(timeline) = &timeline
+                        {
+                            timeline.interrupt(now);
+                        }
                         gate.update_plugins(applied);
-                        applied
+                        let recording_running =
+                            gate.running() && host.policy().may_collect(SourceId::ForegroundApp);
+                        (applied, recording_running)
                     };
                     if let Some(reply_to) = reply_to {
                         let mut reply = plugin_host.as_ref().map_or_else(
                             || Reply::failed(Failure::Unavailable),
                             |host| {
+                                if usage_request {
+                                    return Reply {
+                                        usage_recording: Some(
+                                            host.usage_recording(applied, recording_running),
+                                        ),
+                                        ..Reply::default()
+                                    };
+                                }
                                 host.store_inventory(|id| {
                                     #[cfg(windows)]
                                     if id == plugins::WINDOW && !screen.switch_ready() {
@@ -1326,7 +1370,7 @@ where
                                 })
                             },
                         );
-                        reply.operation_applied = changing_plugin && request_error.is_none();
+                        reply.operation_applied = changing_plugin && change_saved;
                         reply.error = request_error.or(reply.error);
                         let _ = reply_to.send(reply);
                     }
@@ -1366,7 +1410,6 @@ where
                                     now.unix_ms,
                                     session == Session::Unlocked
                                         && foreground_enabled
-                                        && window_enabled
                                         && host.policy().may_collect(SourceId::ForegroundApp),
                                     Some((gate.sensing_revision, session_generation)),
                                 );
@@ -1400,12 +1443,6 @@ where
                                     screen.suspend();
                                 }
                             }
-                            #[cfg(windows)]
-                            let input = if screen.switch_ready() {
-                                input
-                            } else {
-                                plugins::ForegroundInput::process(None)
-                            };
                             *foreground_input.lock().map_err(|_| Error::Unavailable)? = input;
                             let signals = CoarseSignals::poll(&permissions);
                             let situation_signals = signals.situation_signals();
@@ -1603,18 +1640,24 @@ where
                     }
                     if !activity_ticked && let (Some(timeline), Some(now)) = (&timeline, clock()) {
                         let (_host, gate) = control.lock()?;
-                        let reason = match gate.state() {
-                            cyberspine_ipc::ControlState::Running => GapReason::ForegroundDisabled,
-                            cyberspine_ipc::ControlState::Paused
-                            | cyberspine_ipc::ControlState::Pausing => GapReason::Paused,
-                            cyberspine_ipc::ControlState::Unavailable => GapReason::PollFailed,
-                        };
-                        timeline.observe(
-                            now,
-                            elapsed_ms(start),
-                            gate.sensing_revision,
-                            Some(today::Reading::Unavailable(reason)),
-                        );
+                        if PluginState::enabled(gate.plugins.foreground) {
+                            let reason = match gate.state() {
+                                cyberspine_ipc::ControlState::Running => {
+                                    GapReason::ForegroundDisabled
+                                }
+                                cyberspine_ipc::ControlState::Paused
+                                | cyberspine_ipc::ControlState::Pausing => GapReason::Paused,
+                                cyberspine_ipc::ControlState::Unavailable => GapReason::PollFailed,
+                            };
+                            timeline.observe(
+                                now,
+                                elapsed_ms(start),
+                                gate.sensing_revision,
+                                Some(today::Reading::Unavailable(reason)),
+                            );
+                        } else {
+                            timeline.maintain(now);
+                        }
                     }
                     if !activity_ticked && let Some(review) = &mut foreground_review {
                         review.cancel();
@@ -1667,7 +1710,9 @@ where
         (poll_result, listener.join())
     });
     if let Some(now) = clock() {
-        if let Some(timeline) = &timeline {
+        if let Some(timeline) = &timeline
+            && PluginState::enabled(control.lock()?.1.plugins.foreground)
+        {
             timeline.stop(now);
         }
         host.lock().map_err(|_| Error::Unavailable)?.stop(now);

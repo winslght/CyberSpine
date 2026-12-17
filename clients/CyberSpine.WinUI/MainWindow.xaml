@@ -135,6 +135,13 @@
                                 <TextBlock Text="新对话"/>
                             </StackPanel>
                         </Button>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock x:Name="UsageRecordingLine" Text="使用记录 · 正在读取…"
+                                       Style="{StaticResource Muted}" VerticalAlignment="Center"
+                                       AutomationProperties.LiveSetting="Polite"/>
+                            <HyperlinkButton x:Name="UsageRecordingEntry" Content="开启使用记录"
+                                             Click="ManageUsageRecordingClicked" Visibility="Collapsed"/>
+                        </StackPanel>
                         <TextBlock x:Name="DialogueCodexQuotaText" Style="{StaticResource Muted}"
                                    TextWrapping="Wrap" Visibility="Collapsed"/>
                         <Button x:Name="RecheckCodexButton" Content="重新检查 Codex"
@@ -164,6 +171,20 @@
 
                     <ScrollViewer x:Name="DialogueScroll" Grid.Row="1" HorizontalScrollMode="Disabled">
                         <StackPanel Spacing="12" Padding="0,4,0,8">
+                            <Border x:Name="UsageRecordingInvitation" Style="{StaticResource Card}"
+                                    Visibility="Collapsed">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="开启使用记录？" Style="{StaticResource Section}"
+                                               AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="UsageRecordingDisclosure" TextWrapping="Wrap"/>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="AcceptUsageRecording" Content="开启使用记录"
+                                                Click="AcceptUsageRecordingClicked" Style="{StaticResource AccentButtonStyle}"/>
+                                        <Button x:Name="DismissUsageRecording" Content="暂时不用"
+                                                Click="DismissUsageRecordingClicked"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
                             <Border x:Name="DialogueEmptyState" Style="{StaticResource Card}">
                                 <StackPanel Spacing="12">
                                     <TextBlock Text="可以直接问我你今天用了哪些应用、各用了多久，或者最近一次判断是怎么来的。"
@@ -278,6 +299,8 @@
                                     <HyperlinkButton Content="查看今天的全部时段" Click="OpenTodayClicked"/>
                                 </StackPanel>
                             </Expander>
+                            <HyperlinkButton x:Name="OverviewUsageRecordingEntry" Content="开启使用记录"
+                                             Click="ManageUsageRecordingClicked" Visibility="Collapsed"/>
                             <Border Style="{StaticResource Card}">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="当前情况" Style="{StaticResource Section}"/>
@@ -337,6 +360,8 @@
                                 <ComboBoxItem Content="昨天"/>
                             </ComboBox>
                             <TextBlock x:Name="HistoryNotice" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+                            <HyperlinkButton x:Name="HistoryUsageRecordingEntry" Content="开启使用记录"
+                                             Click="ManageUsageRecordingClicked" Visibility="Collapsed"/>
                             <StackPanel x:Name="ActivityLocator" Spacing="4" Visibility="Collapsed">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <TextBox x:Name="ActivityClock" Width="192" MaxLength="8" Header="按时刻定位（北京时间）"

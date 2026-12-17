@@ -89,9 +89,22 @@ impl Timeline {
         root.join(FILE_NAME).is_file()
     }
 
+    #[cfg(test)]
     pub(super) fn open(root: &Path, now: Clock) -> rusqlite::Result<Self> {
+        Self::open_with_scope(root, now, false)
+    }
+
+    pub(super) fn open_with_scope(
+        root: &Path,
+        now: Clock,
+        app_usage_only: bool,
+    ) -> rusqlite::Result<Self> {
         Ok(Self(
-            Mutex::new(Recorder::open(&root.join(FILE_NAME), now)?),
+            Mutex::new(Recorder::open_with_scope(
+                &root.join(FILE_NAME),
+                now,
+                app_usage_only,
+            )?),
             AtomicBool::new(false),
         ))
     }
@@ -153,13 +166,15 @@ impl Timeline {
         lock.filter(|_| !recorder.failed)
     }
 
-    #[cfg(test)]
     pub(super) fn interrupt(&self, now: Clock) {
         if let Ok(mut recorder) = self.0.lock() {
+            recorder.interrupt(now);
+        }
+    }
+
+    pub(super) fn maintain(&self, now: Clock) {
+        if let Ok(mut recorder) = self.0.lock() {
             recorder.retry_closed(now);
-            recorder.close(None);
-            recorder.before_idle = None;
-            recorder.idle_before_lock = None;
             recorder.retain(now);
         }
     }
@@ -219,6 +234,7 @@ pub(super) struct RecordedLock {
 }
 
 struct Recorder {
+    app_usage_only: bool,
     db: Connection,
     gaps: gaps::Journal,
     day: i64,
@@ -271,7 +287,12 @@ struct Run {
 }
 
 impl Recorder {
+    #[cfg(test)]
     fn open(path: &Path, now: Clock) -> rusqlite::Result<Self> {
+        Self::open_with_scope(path, now, false)
+    }
+
+    fn open_with_scope(path: &Path, now: Clock, app_usage_only: bool) -> rusqlite::Result<Self> {
         let day = day_start(now).ok_or(rusqlite::Error::InvalidQuery)?;
         let mut db = Connection::open_with_flags(
             path,
@@ -296,7 +317,7 @@ impl Recorder {
             )?;
         }
         let retained_from = retention_start(day);
-        gaps::Journal::prepare(&tx, now.unix_ms, retained_from)?;
+        gaps::Journal::prepare(&tx, now.unix_ms, retained_from, !app_usage_only)?;
         tx.execute("DELETE FROM segments WHERE end_ms <= ?1", [retained_from])?;
         tx.commit()?;
         if foreground_review::prune(&db, day).is_err() {
@@ -312,6 +333,7 @@ impl Recorder {
             day,
             active: None,
             closed: VecDeque::new(),
+            app_usage_only,
             last_overflow_log: None,
             before_idle: None,
             idle_before_lock: None,
@@ -336,7 +358,9 @@ impl Recorder {
             Some(Reading::Unavailable(reason)) => Some(reason),
             None => Some(GapReason::SamplingInterrupted),
         };
-        self.gaps.observe(&self.db, sample, gap_reason);
+        if !self.app_usage_only {
+            self.gaps.observe(&self.db, sample, gap_reason);
+        }
         let before_idle = self
             .before_idle
             .take()
@@ -361,7 +385,8 @@ impl Recorder {
                 return;
             }
             Some(Reading::App(app)) => Some(Some(app)),
-            Some(Reading::Locked) => Some(None),
+            Some(Reading::Locked) if !self.app_usage_only => Some(None),
+            Some(Reading::Locked) => None,
             None | Some(Reading::Unavailable(_)) => None,
         };
 
@@ -407,13 +432,26 @@ impl Recorder {
         });
     }
 
+    fn interrupt(&mut self, now: Clock) {
+        self.retry_closed(now);
+        self.close(None);
+        self.before_idle = None;
+        self.idle_before_lock = None;
+        self.gaps.interrupt(&self.db);
+        self.retain(now);
+    }
+
     fn stop(&mut self, now: Clock) {
         self.retry_closed(now);
         self.close(None);
         for (run, _) in std::mem::take(&mut self.closed) {
             self.note_write_loss(&run);
         }
-        self.gaps.stop(&self.db, now.unix_ms);
+        self.before_idle = None;
+        self.idle_before_lock = None;
+        if !self.app_usage_only {
+            self.gaps.stop(&self.db, now.unix_ms);
+        }
         self.retain(now);
     }
 
@@ -422,7 +460,7 @@ impl Recorder {
             return;
         };
         if !run.keep() {
-            if run.app.is_some() {
+            if run.app.is_some() && !self.app_usage_only {
                 self.gaps
                     .add(&self.db, run.start, run.last.at, GapReason::ShortApp);
             }
@@ -460,8 +498,10 @@ impl Recorder {
 
     fn note_write_loss(&mut self, run: &Run) {
         let start = run.saved.map_or(run.start, |(_, end)| end);
-        self.gaps
-            .add(&self.db, start, run.last.at, GapReason::WriteFailed);
+        if !self.app_usage_only {
+            self.gaps
+                .add(&self.db, start, run.last.at, GapReason::WriteFailed);
+        }
     }
 
     fn retry_closed(&mut self, now: Clock) {
@@ -798,6 +838,61 @@ mod tests {
         assert_eq!(
             recorder.today(at(end)).unwrap().focus.unwrap().total_ms,
             end as u64
+        );
+    }
+
+    #[test]
+    fn default_usage_fields_are_only_application_and_span() {
+        let mut recorder = Recorder::open_with_scope(Path::new(":memory:"), at(0), true).unwrap();
+        let revision = ControlRevision::new_instance().unwrap();
+        for tick in (0..=7_000).step_by(1_000) {
+            recorder.observe(at(tick), tick, revision, Some(Reading::App("Editor.exe")));
+        }
+        for (tick, reading) in [
+            (8_000, Reading::Idle),
+            (9_000, Reading::Locked),
+            (10_000, Reading::Locked),
+            (11_000, Reading::Unavailable(GapReason::Paused)),
+        ] {
+            recorder.observe(at(tick), tick, revision, Some(reading));
+        }
+        recorder.stop(at(11_000));
+
+        let counts = recorder
+            .db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM segments),
+                    (SELECT COUNT(*) FROM activity_gaps),
+                    (SELECT COUNT(*) FROM activity_stop)",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 0, 0));
+        let record = recorder
+            .db
+            .query_row(
+                "SELECT app, start_ms, end_ms, end_reason FROM segments",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            record,
+            ("Editor.exe".into(), at(0).unix_ms, at(7_000).unix_ms, None)
         );
     }
 

@@ -337,7 +337,7 @@ fn process_protocol_revocation_kills_tree_and_drops_queued_event() {
     let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
     change(&mut host, APP_WINDOW, Operation::Install);
     let manifest = installed.join("plugin.json");
-    for id in [Some(FOREGROUND), Some(WINDOW), Some(APP_WINDOW), None] {
+    for id in [Some(FOREGROUND), Some(APP_WINDOW), None] {
         change(&mut host, APP_WINDOW, Operation::Enable);
         let pids = until(4, || {
             assert_eq!(host.tick_process(1000, false, None), None);
@@ -426,17 +426,7 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
             .enabled
             .is_empty()
     );
-    change(&mut host, FOREGROUND, Enable);
-    // A legacy one-member enable cannot start the process or window polling.
-    assert_eq!(host.tick_process(1000, true, None), None);
     assert!(!host.process.ready());
-    let selected = Selection::for_collection(&host, 1000);
-    assert!(!cyberspine_ipc::today::PluginState::enabled(
-        selected.foreground
-    ));
-    assert!(!cyberspine_ipc::today::PluginState::enabled(
-        selected.window
-    ));
     // The catalog can change independently from the installed copy.
     fs::write(source.join("fake.py"), "raise SystemExit(1)\n").unwrap();
     let launch = |host: &mut PluginHost, version| {
@@ -451,7 +441,7 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
         let selected = Selection::for_host(host, 1000);
         assert_eq!(
             host.store_inventory(|id| selected.state(id)).enabled,
-            [FOREGROUND, WINDOW]
+            [FOREGROUND]
         );
         let pids = fs::read_to_string(path).unwrap();
         assert!(pids.split_whitespace().all(alive));
@@ -464,6 +454,10 @@ fn process_protocol_manage_stops_on_disable_upgrade_and_uninstall() {
     };
 
     let pids = launch(&mut host, "0.0.1.20");
+    change(&mut host, WINDOW, Enable);
+    change(&mut host, WINDOW, Disable);
+    assert!(host.process.ready());
+    assert!(pids.split_whitespace().all(alive));
     change(&mut host, APP_WINDOW, Disable);
     let selected = Selection::for_host(&host, 1000);
     assert!(

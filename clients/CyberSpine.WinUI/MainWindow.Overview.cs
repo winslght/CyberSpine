@@ -40,6 +40,7 @@ public sealed partial class MainWindow
         overviewActivityDay = snapshotDay.GetValueOrDefault();
         overviewActivity = snapshotDay == BeijingDay() ? snapshot?.ActivityPreview : null;
         UpdateOverviewActivityNotice();
+        RenderUsageRecording();
 
         var apps = overviewActivity?.Apps ?? [];
         var longest = Math.Max(1UL, apps.Select(app => app.DurationMs).DefaultIfEmpty().Max());

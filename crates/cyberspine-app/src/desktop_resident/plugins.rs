@@ -58,8 +58,8 @@ impl Selection {
             },
             AdapterRegistration {
                 id: WINDOW,
-                name: "窗口摘要",
-                description: "读取当前窗口的摘要",
+                name: "窗口标题",
+                description: "在使用记录开启时，单独选择记录前台窗口标题。",
                 icon: "window",
                 initial: self.window,
             },
@@ -76,10 +76,7 @@ impl Selection {
 
     pub(super) fn for_collection(host: &super::plugin_host::PluginHost, unix_ms: i64) -> Self {
         let requested = Self::for_host(host, unix_ms);
-        if PluginState::enabled(requested.foreground)
-            && PluginState::enabled(requested.window)
-            && host.foreground_ready()
-        {
+        if host.foreground_ready() {
             requested
         } else {
             requested.without_collection()
@@ -134,9 +131,13 @@ impl Adapter {
     }
 
     pub(super) fn controls(&self) -> Selection {
-        Selection {
-            window: self.read(WINDOW, self.defaults.window),
-            foreground: self.read(FOREGROUND, self.defaults.foreground),
+        let window = self.read(WINDOW, self.defaults.window);
+        let foreground = self.read(FOREGROUND, self.defaults.foreground);
+        let legacy = Selection { window, foreground };
+        if PluginState::enabled(window) || PluginState::enabled(self.defaults.foreground) {
+            legacy
+        } else {
+            legacy.without_collection()
         }
     }
 
@@ -332,7 +333,7 @@ mod tests {
         let window_signals = Cell::new(0);
         let tick = |tick| {
             let (mut host, mut gate) = control.lock().unwrap();
-            let mut selection = Selection::for_host(&plugins.borrow(), 50_000);
+            let mut selection = Selection::for_collection(&plugins.borrow(), 50_000);
             selection.foreground =
                 apply_foreground(&mut host, &gate, at(tick), selection.foreground).unwrap();
             gate.update_plugins(selection);
@@ -340,41 +341,42 @@ mod tests {
                 window_reads.set(window_reads.get() + 1);
                 window_signals.set(window_signals.get() + 1);
             });
-            let inserted = host
-                .poll_with_session(at(tick), tick, Session::Unlocked)
+            host.poll_with_session(at(tick), tick, Session::Unlocked)
                 .unwrap();
-            (inserted, host.foreground_at(tick).is_some())
+            host.foreground_at(tick).is_some()
         };
-        assert_eq!(tick(0), (0, true));
+        assert!(tick(0));
+        assert_eq!(window_reads.get(), 0);
+        change(&mut plugins.borrow_mut(), WINDOW, Operation::Enable);
+        assert!(tick(1_000));
 
         change(&mut plugins.borrow_mut(), WINDOW, Operation::Disable);
-        assert_eq!(tick(1_000), (1, true));
+        assert!(tick(2_000));
         assert_eq!(window_reads.get(), 1);
         assert_eq!(window_signals.get(), 1);
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
 
-        change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Uninstall);
         change(&mut plugins.borrow_mut(), WINDOW, Operation::Enable);
-        assert_eq!(tick(2_000), (0, false));
-        assert_eq!(tick(3_000), (0, false));
-        assert_eq!(window_reads.get(), 3);
-        assert_eq!(window_signals.get(), 3);
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        change(&mut plugins.borrow_mut(), APP_WINDOW, Operation::Disable);
+        assert!(!tick(3_000));
+        assert!(!tick(4_000));
+        assert_eq!(window_reads.get(), 1);
+        assert_eq!(window_signals.get(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
 
-        change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Install);
-        change(&mut plugins.borrow_mut(), FOREGROUND, Operation::Enable);
-        assert_eq!(tick(4_000), (0, true));
-        assert_eq!(tick(5_000), (1, true));
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
-        assert_eq!(window_reads.get(), 5);
-        assert_eq!(window_signals.get(), 5);
+        change(&mut plugins.borrow_mut(), APP_WINDOW, Operation::Enable);
+        assert!(tick(5_000));
+        assert!(tick(6_000));
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(window_reads.get(), 1);
+        assert_eq!(window_signals.get(), 1);
 
         change(&mut plugins.borrow_mut(), APP_WINDOW, Operation::Disable);
-        assert_eq!(tick(6_000), (0, false));
-        assert_eq!(tick(7_000), (0, false));
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
-        assert_eq!(window_reads.get(), 5);
-        assert_eq!(window_signals.get(), 5);
+        assert!(!tick(7_000));
+        assert!(!tick(8_000));
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(window_reads.get(), 1);
+        assert_eq!(window_signals.get(), 1);
         assert_eq!(
             plugins
                 .borrow()

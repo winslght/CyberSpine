@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 pub const MAX_REPLY: usize = 16 * 1024;
 pub const LIST: &str = "plugin_list";
+pub const USAGE_RECORDING: &str = "usage-recording";
+pub const USAGE_WINDOW_TITLES: &str = "usage-window-titles";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +16,8 @@ pub enum Operation {
     Enable,
     Disable,
     Upgrade,
+    InspectRecording,
+    DismissInvitation,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -89,6 +93,15 @@ pub struct Details {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct UsageRecording {
+    pub enabled: bool,
+    pub recording: bool,
+    pub window_titles: bool,
+    pub show_invitation: bool,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reply {
     pub plugins: Vec<PerceptionPlugin>,
     /// Effective switches, including when a card's state is UpgradeAvailable.
@@ -98,6 +111,8 @@ pub struct Reply {
     pub operation_applied: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, Details>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_recording: Option<UsageRecording>,
 }
 
 impl Reply {
@@ -108,6 +123,7 @@ impl Reply {
             error: Some(error),
             operation_applied: false,
             details: BTreeMap::new(),
+            usage_recording: None,
         }
     }
 }

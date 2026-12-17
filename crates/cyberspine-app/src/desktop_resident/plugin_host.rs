@@ -6,6 +6,7 @@ use cyberspine_core::plugin::{Body, PROTOCOL, Priority, Signal, valid_id};
 use cyberspine_ipc::{
     plugins::{
         Command, Details, Failure, Handler, Operation, PluginPermissions, PluginProcess, Reply,
+        USAGE_RECORDING, USAGE_WINDOW_TITLES, UsageRecording,
     },
     today::{PerceptionPlugin, PluginState},
 };
@@ -159,6 +160,7 @@ pub(super) struct PluginHost {
     process_revision: Option<(cyberspine_ipc::ControlRevision, u64)>,
     db: Connection,
     slots: BTreeMap<&'static str, Slot>,
+    invitation_resolved: bool,
 }
 
 impl PluginHost {
@@ -181,7 +183,10 @@ impl PluginHost {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Failure::Storage)?;
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS plugin_v1 (id TEXT PRIMARY KEY, installed TEXT)",
+            "CREATE TABLE IF NOT EXISTS plugin_v1 (id TEXT PRIMARY KEY, installed TEXT);
+             CREATE TABLE IF NOT EXISTS usage_invitation (
+                 id INTEGER PRIMARY KEY CHECK (id = 1)
+             )",
         )
         .map_err(|_| Failure::Storage)?;
         let schema: u32 = tx
@@ -258,10 +263,50 @@ impl PluginHost {
                 },
             );
         }
-        if schema == 0 {
-            tx.pragma_update(None, "user_version", 1)
+        if schema < 2 {
+            let foreground = slots
+                .get(FOREGROUND)
+                .and_then(|slot| Self::installed_item(&packages, FOREGROUND, slot));
+            let window = slots
+                .get(WINDOW)
+                .and_then(|slot| Self::installed_item(&packages, WINDOW, slot));
+            let was_recording = foreground.is_some_and(|foreground| {
+                foreground.enabled
+                    && window.is_some_and(|window| {
+                        window.enabled
+                            && (window.window_with_process || foreground.manifest.entry.is_none())
+                    })
+            });
+            // The old combined switch did not grant title-only consent. A
+            // legacy foreground switch alone never admitted collection.
+            for (id, enabled) in [(FOREGROUND, was_recording), (WINDOW, false)] {
+                if let Some(item) = slots.get_mut(id).and_then(|slot| slot.installed.as_mut()) {
+                    if schema == 0 && id == FOREGROUND && item.enabled {
+                        // A fresh DB can be seeded by an explicit CLI opt-in.
+                        continue;
+                    }
+                    item.enabled = enabled;
+                    item.window_with_process = false;
+                    Self::save(&tx, id, Some(item))?;
+                }
+            }
+            if slots
+                .get(FOREGROUND)
+                .and_then(|slot| slot.installed.as_ref())
+                .is_some_and(|item| item.enabled)
+            {
+                Self::resolve_invitation(&tx)?;
+            }
+            tx.pragma_update(None, "user_version", 2)
                 .map_err(|_| Failure::Storage)?;
         }
+        let invitation_resolved = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_invitation WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| Failure::Storage)?;
         tx.commit().map_err(|_| Failure::Storage)?;
         Ok(Self {
             catalog: root.join("plugin-catalog"),
@@ -270,6 +315,7 @@ impl PluginHost {
             process_revision: None,
             db,
             slots,
+            invitation_resolved,
         })
     }
 
@@ -286,23 +332,57 @@ impl PluginHost {
     }
 
     fn installed(&self, id: &str) -> Option<&Installed> {
-        let item = self.slots.get(id)?.installed.as_ref()?;
-        let path = package_path(&self.packages, &item.manifest);
-        check_directory(&self.packages).ok()?;
+        Self::installed_item(&self.packages, id, self.slots.get(id)?)
+    }
+
+    fn installed_item<'a>(packages: &Path, id: &str, slot: &'a Slot) -> Option<&'a Installed> {
+        let item = slot.installed.as_ref()?;
+        let path = package_path(packages, &item.manifest);
+        check_directory(packages).ok()?;
         check_directory(&path).ok()?;
         (read_manifest(&path, id).ok()? == item.manifest).then_some(item)
     }
 
     pub(super) fn change(&mut self, command: Command) -> Result<(), Failure> {
-        if command.id == APP_WINDOW {
-            return self.change_app_window(command.operation);
+        match (command.id.as_str(), command.operation) {
+            (USAGE_RECORDING, Operation::InspectRecording) => return Ok(()),
+            (USAGE_RECORDING, Operation::DismissInvitation) => {
+                return self.commit_changes(Vec::new(), true);
+            }
+            (APP_WINDOW, operation)
+            | (USAGE_RECORDING, operation @ (Operation::Enable | Operation::Disable)) => {
+                return self.change_app_window(operation);
+            }
+            (USAGE_WINDOW_TITLES, Operation::Enable | Operation::Disable) => {
+                return self.change(Command {
+                    id: WINDOW.into(),
+                    ..command
+                });
+            }
+            _ => {}
         }
         let (&id, _) = self
             .slots
             .get_key_value(command.id.as_str())
             .ok_or(Failure::UnknownPlugin)?;
-        let change = self.plan(id, command.operation)?;
-        self.commit_changes(change.into_iter().collect())
+        if id == FOREGROUND && command.operation == Operation::Disable {
+            return self.change_app_window(Operation::Disable);
+        }
+        if id == WINDOW
+            && command.operation == Operation::Enable
+            && self.state(FOREGROUND) != PluginState::InstalledEnabled
+        {
+            return Err(Failure::Unavailable);
+        }
+        let mut changes: Vec<_> = self.plan(id, command.operation)?.into_iter().collect();
+        if id == FOREGROUND
+            && matches!(command.operation, Operation::Uninstall | Operation::Upgrade)
+            && self.slots[WINDOW].installed.is_some()
+        {
+            changes.extend(self.plan(WINDOW, Operation::Disable)?);
+        }
+        let resolves_invitation = id == FOREGROUND && command.operation == Operation::Enable;
+        self.commit_changes(changes, resolves_invitation)
     }
 
     fn plan(&self, id: &'static str, operation: Operation) -> Result<Option<Change>, Failure> {
@@ -310,6 +390,9 @@ impl PluginHost {
         let installed = self.installed(id);
         let mut copy_local = false;
         let next = match operation {
+            Operation::InspectRecording | Operation::DismissInvitation => {
+                return Err(Failure::UnknownPlugin);
+            }
             Operation::Install if installed.is_some() => return Err(Failure::AlreadyInstalled),
             Operation::Install => {
                 let local = self.local_package(id)?;
@@ -388,7 +471,10 @@ impl PluginHost {
 
     fn change_app_window(&mut self, operation: Operation) -> Result<(), Failure> {
         let changes = self.plan_app_window(operation)?;
-        self.commit_changes(changes)
+        self.commit_changes(
+            changes,
+            matches!(operation, Operation::Enable | Operation::Disable),
+        )
     }
 
     fn plan_app_window(&self, operation: Operation) -> Result<Vec<Change>, Failure> {
@@ -398,6 +484,7 @@ impl PluginHost {
             let slot = &self.slots[id];
             let installed = self.installed(id);
             let change = match (operation, installed) {
+                (Operation::Enable, None) if id == WINDOW && slot.installed.is_some() => None,
                 (Operation::Enable, installed) => {
                     if installed.is_none() && slot.installed.is_some() {
                         return Err(Failure::NotInstalled);
@@ -409,12 +496,11 @@ impl PluginHost {
                         window_with_process: false,
                         stopped: None,
                     });
-                    let window_with_process = id == WINDOW && self.uses_process();
-                    if next.enabled && next.window_with_process == window_with_process {
+                    if installed.is_some() && (id == WINDOW || next.enabled) {
                         continue;
                     }
-                    next.enabled = true;
-                    next.window_with_process = window_with_process;
+                    next.enabled = id == FOREGROUND;
+                    next.window_with_process = false;
                     next.stopped = None;
                     Some(self.next_change(id, Some(next), installed.is_none(), false)?)
                 }
@@ -445,16 +531,24 @@ impl PluginHost {
         }
     }
 
-    fn commit_changes(&mut self, changes: Vec<Change>) -> Result<(), Failure> {
-        if changes.is_empty() {
+    fn resolve_invitation(db: &Connection) -> Result<(), Failure> {
+        db.execute("INSERT OR IGNORE INTO usage_invitation (id) VALUES (1)", [])
+            .map(|_| ())
+            .map_err(|_| Failure::Storage)
+    }
+
+    fn commit_changes(
+        &mut self,
+        changes: Vec<Change>,
+        resolve_invitation: bool,
+    ) -> Result<(), Failure> {
+        let resolve_invitation = resolve_invitation && !self.invitation_resolved;
+        if changes.is_empty() && !resolve_invitation {
             return Ok(());
         }
-        if changes
-            .iter()
-            .any(|change| matches!(change.id, FOREGROUND | WINDOW))
-        {
-            // Both switches gate the same process. Drop its queued events and
-            // release open package files before moving directories or replying.
+        if changes.iter().any(|change| change.id == FOREGROUND) {
+            // Drop queued application events and release the process package
+            // before moving directories or replying.
             self.stop_process(crate::mcp_stdio::clock().map_or(0, |now| now.unix_ms));
         }
         let mut staged = Vec::new();
@@ -475,6 +569,9 @@ impl PluginHost {
                 }
                 Self::save(&transaction, change.id, change.next.as_ref())?;
             }
+            if resolve_invitation {
+                Self::resolve_invitation(&transaction)?;
+            }
             transaction.commit().map_err(|_| Failure::Storage)
         })();
         if let Err(error) = persist {
@@ -488,6 +585,7 @@ impl PluginHost {
             return Err(if recovered { error } else { Failure::Storage });
         }
 
+        self.invitation_resolved |= resolve_invitation;
         for change in changes {
             let slot = self.slots.get_mut(change.id).expect("existing plugin");
             slot.installed = change.next;
@@ -571,9 +669,7 @@ impl PluginHost {
         collect: bool,
         revision: Option<(cyberspine_ipc::ControlRevision, u64)>,
     ) -> Option<String> {
-        if self.state(FOREGROUND) != PluginState::InstalledEnabled
-            || self.state(WINDOW) != PluginState::InstalledEnabled
-        {
+        if self.state(FOREGROUND) != PluginState::InstalledEnabled {
             self.stop_process(wall);
             return None;
         }
@@ -615,12 +711,7 @@ impl PluginHost {
 
     fn state(&self, id: &str) -> PluginState {
         match self.installed(id) {
-            Some(installed)
-                if installed.enabled
-                    && (id != WINDOW || installed.window_with_process || !self.uses_process()) =>
-            {
-                PluginState::InstalledEnabled
-            }
+            Some(installed) if installed.enabled => PluginState::InstalledEnabled,
             Some(_) => PluginState::InstalledDisabled,
             None => PluginState::NotInstalled,
         }
@@ -670,6 +761,7 @@ impl PluginHost {
             error: None,
             operation_applied: false,
             details: BTreeMap::new(),
+            usage_recording: None,
         };
         for (&id, slot) in &self.slots {
             let Some(mut state) = applied(id) else {
@@ -725,11 +817,23 @@ impl PluginHost {
         reply
     }
 
+    pub(super) fn usage_recording(
+        &self,
+        applied: super::plugins::Selection,
+        running: bool,
+    ) -> UsageRecording {
+        let enabled = self.state(FOREGROUND) == PluginState::InstalledEnabled;
+        UsageRecording {
+            enabled,
+            recording: running && PluginState::enabled(applied.foreground),
+            window_titles: enabled && self.state(WINDOW) == PluginState::InstalledEnabled,
+            show_invitation: !enabled && !self.invitation_resolved,
+        }
+    }
+
     pub(super) fn store_inventory(&self, applied: impl Fn(&str) -> Option<PluginState>) -> Reply {
-        let starting = [FOREGROUND, WINDOW]
-            .iter()
-            .all(|id| self.state(id) == PluginState::InstalledEnabled)
-            && !self.foreground_ready();
+        let starting =
+            self.state(FOREGROUND) == PluginState::InstalledEnabled && !self.foreground_ready();
         let foreground_state = applied(FOREGROUND).filter(|_| !starting);
         let window_state = applied(WINDOW);
         let mut reply = self.inventory(
@@ -762,29 +866,14 @@ impl PluginHost {
             .any(|item| item.state == PluginState::UpgradeAvailable)
         {
             PluginState::UpgradeAvailable
-        } else if [FOREGROUND, WINDOW]
-            .iter()
-            .all(|id| reply.enabled.iter().any(|enabled| enabled == id))
-        {
+        } else if reply.enabled.iter().any(|enabled| enabled == FOREGROUND) {
             PluginState::InstalledEnabled
         } else {
             PluginState::InstalledDisabled
         };
-        let description = "记录正在使用的应用，读取当前窗口的摘要。";
+        let description = "记录前台应用及用时。可在对话页单独选择记录窗口标题。";
         if let Some(details) = reply.details.remove(FOREGROUND) {
             reply.details.insert(APP_WINDOW.into(), details);
-        }
-        if (self.state(FOREGROUND) == PluginState::InstalledEnabled)
-            != (self.state(WINDOW) == PluginState::InstalledEnabled)
-        {
-            reply
-                .details
-                .entry(APP_WINDOW.into())
-                .or_default()
-                .notice
-                .get_or_insert_with(|| {
-                    "之前只开了一项，后台已停止采集。打开卡片开关后，两项会一起开启。".into()
-                });
         }
         let missing_member = [foreground, window]
             .iter()
@@ -1472,7 +1561,7 @@ mod tests {
         };
         let mut host = open();
         assert_eq!(host.state(FOREGROUND), PluginState::InstalledDisabled);
-        assert_eq!(host.state(WINDOW), PluginState::InstalledEnabled);
+        assert_eq!(host.state(WINDOW), PluginState::InstalledDisabled);
         host.change(Command {
             id: FOREGROUND.into(),
             operation: Operation::Uninstall,
@@ -1484,9 +1573,9 @@ mod tests {
     }
 
     #[test]
-    fn app_window_switch_recovers_partial_state_and_rolls_back_both_on_save_error() {
+    fn app_window_switch_rolls_back_both_on_save_error() {
         let scratch = Scratch::new();
-        let adapters = Selection::for_platform(true, false, true).registered();
+        let adapters = Selection::for_platform(true, false, false).registered();
         let mut host = PluginHost::open(&scratch.0, &adapters).unwrap();
         let change = |host: &mut PluginHost, operation| {
             host.change(Command {
@@ -1506,11 +1595,17 @@ mod tests {
         let pending = host.store_inventory(|id| (id == FOREGROUND).then(|| host.state(id)));
         assert_eq!(pending.error, Some(Failure::Busy));
         assert_eq!(pending.plugins.len(), 1);
-        assert_eq!(pending.enabled, [FOREGROUND]);
+        assert!(pending.enabled.is_empty());
 
         change(&mut host, Operation::Disable).unwrap();
         assert!(read(&host).enabled.is_empty());
         change(&mut host, Operation::Enable).unwrap();
+        assert_eq!(read(&host).enabled, [FOREGROUND]);
+        host.change(Command {
+            id: WINDOW.into(),
+            operation: Operation::Enable,
+        })
+        .unwrap();
         assert_eq!(read(&host).enabled, [FOREGROUND, WINDOW]);
         host.db
             .execute_batch(
@@ -1533,6 +1628,92 @@ mod tests {
                 .enabled
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn usage_invitation_and_title_choices_survive_restart() {
+        let scratch = Scratch::new();
+        let adapters = Selection::for_platform(true, false, false).registered();
+        let open = || PluginHost::open(&scratch.0, &adapters).unwrap();
+        let status = |host: &PluginHost| {
+            let applied = Selection::for_collection(host, 1000);
+            host.usage_recording(applied, true)
+        };
+        let mut host = open();
+        assert!(status(&host).show_invitation);
+        assert!(!status(&host).enabled);
+        assert!(!status(&host).window_titles);
+        assert_eq!(
+            change(&mut host, USAGE_WINDOW_TITLES, Operation::Enable),
+            Err(Failure::Unavailable)
+        );
+
+        host.db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_dismiss BEFORE INSERT ON usage_invitation
+             BEGIN SELECT RAISE(ABORT, 'test storage error'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            change(&mut host, USAGE_RECORDING, Operation::Enable),
+            Err(Failure::Storage)
+        );
+        assert!(!status(&host).enabled);
+        assert!(status(&host).show_invitation);
+        host.db
+            .execute_batch("DROP TRIGGER reject_dismiss")
+            .unwrap();
+
+        change(&mut host, USAGE_RECORDING, Operation::DismissInvitation).unwrap();
+        drop(host);
+        let mut host = open();
+        assert!(!status(&host).show_invitation);
+        assert!(!status(&host).recording);
+        change(&mut host, USAGE_RECORDING, Operation::Enable).unwrap();
+        assert!(status(&host).recording);
+        assert!(!status(&host).window_titles);
+
+        change(&mut host, USAGE_WINDOW_TITLES, Operation::Enable).unwrap();
+        drop(host);
+        let mut host = open();
+        assert!(status(&host).recording);
+        assert!(status(&host).window_titles);
+
+        change(&mut host, USAGE_RECORDING, Operation::Disable).unwrap();
+        drop(host);
+        let mut host = open();
+        assert!(!status(&host).recording);
+        assert!(!status(&host).window_titles);
+        assert!(!status(&host).show_invitation);
+        change(&mut host, USAGE_RECORDING, Operation::Enable).unwrap();
+        assert!(status(&host).recording);
+        assert!(!status(&host).window_titles);
+    }
+
+    #[test]
+    fn legacy_pair_keeps_only_previously_active_application_recording() {
+        for had_window in [false, true] {
+            let scratch = Scratch::new();
+            let adapters = Selection::for_platform(true, false, false).registered();
+            let open = || PluginHost::open(&scratch.0, &adapters).unwrap();
+            let mut host = open();
+            change(&mut host, APP_WINDOW, Operation::Enable).unwrap();
+            if had_window {
+                change(&mut host, WINDOW, Operation::Enable).unwrap();
+            }
+            host.db.pragma_update(None, "user_version", 1).unwrap();
+            host.db
+                .execute_batch("DROP TABLE usage_invitation")
+                .unwrap();
+            drop(host);
+
+            let host = open();
+            let applied = Selection::for_collection(&host, 1000);
+            let state = host.usage_recording(applied, true);
+            assert_eq!(state.recording, had_window);
+            assert_eq!(state.show_invitation, !had_window);
+            assert!(!state.window_titles);
+        }
     }
 
     #[test]
@@ -1613,6 +1794,19 @@ mod tests {
             });
         };
         exercise(&|client| {
+            let usage = |operation| {
+                let reply = client
+                    .plugins(Some(Command {
+                        id: USAGE_RECORDING.into(),
+                        operation,
+                    }))
+                    .unwrap();
+                assert_eq!(reply.error, None);
+                reply.usage_recording.unwrap()
+            };
+            assert!(usage(Operation::InspectRecording).show_invitation);
+            assert!(!usage(Operation::DismissInvitation).show_invitation);
+            assert!(!usage(Operation::InspectRecording).enabled);
             let list = client.plugins(None).unwrap();
             assert_eq!(list.plugins.len(), 1);
             assert_eq!(list.plugins[0].id, APP_WINDOW);
@@ -1636,7 +1830,7 @@ mod tests {
             assert!(installed.enabled.is_empty());
             assert_eq!(
                 update(Operation::Enable, PluginState::InstalledEnabled).enabled,
-                [FOREGROUND, WINDOW]
+                [FOREGROUND]
             );
             assert!(
                 update(Operation::Disable, PluginState::InstalledDisabled)

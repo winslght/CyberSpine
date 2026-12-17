@@ -1,10 +1,9 @@
-//! Event-driven UI Automation capture. The resident thread pumps metadata-only
-//! WinEvents. A windowless COM MTA reads the tree without blocking resident IPC.
+//! Event-driven capture of the foreground window caption.
 
 use crate::screen_exclusion::is_own_screen_app;
 use cyberspine_sensing::{
     desktop::{ForegroundWindow, SessionLock, poll_session_lock},
-    screen::{ControlKind, MAX_NODES, ScreenReason, ScreenSummary, ScreenThrottle},
+    screen::{ScreenReason, ScreenSummary, ScreenThrottle},
 };
 use std::{
     cell::Cell,
@@ -15,34 +14,21 @@ use std::{
         mpsc::{self, TryRecvError},
     },
     thread,
-    time::{Duration, Instant},
-};
-use windows::{
-    Win32::{
-        Foundation::HWND as UiaHwnd,
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            CoUninitialize,
-        },
-        UI::Accessibility::*,
-    },
-    core::{Interface, Result as WinResult},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         WindowsAndMessaging::{
-            DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER,
-            EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetWindowTextW, MSG, PM_REMOVE,
-            PeekMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            DispatchMessageW, EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, GetWindowTextW,
+            MSG, OBJID_WINDOW, PM_REMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT,
+            WINEVENT_SKIPOWNPROCESS,
         },
     },
 };
 
 type Reading = Result<Option<ScreenSummary>, ScreenReason>;
-const SCAN_BUDGET: Duration = Duration::from_millis(850);
-const TRANSACTION_TIMEOUT_MS: u32 = 250;
 
 #[derive(Default)]
 pub struct ScreenSensor {
@@ -130,7 +116,6 @@ impl Hooks {
         let mut hooks = Self(Vec::new());
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
         ] {
             // SAFETY: the static callback runs on this thread. No in-process hook
@@ -183,8 +168,8 @@ unsafe extern "system" fn win_event(
     _: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
-    _: i32,
-    _: i32,
+    object_id: i32,
+    child_id: i32,
     _: u32,
     _: u32,
 ) {
@@ -193,16 +178,15 @@ unsafe extern "system" fn win_event(
             foreground: true,
             ..EVENTS.get()
         });
-    } else if !EVENTS.get().content && !hwnd.is_null() {
-        // SAFETY: Win32 validates the borrowed HWND. Only foreground-window
-        // events are hints. No names, values or other event payload are read.
-        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-        if ForegroundWindow::current().is_some_and(|window| window.handle() == root) {
-            EVENTS.set(Events {
-                content: true,
-                ..EVENTS.get()
-            });
-        }
+    } else if object_id == OBJID_WINDOW
+        && child_id == 0
+        && !EVENTS.get().content
+        && ForegroundWindow::current().is_some_and(|window| window.handle() == hwnd)
+    {
+        EVENTS.set(Events {
+            content: true,
+            ..EVENTS.get()
+        });
     }
 }
 
@@ -217,17 +201,11 @@ impl Worker {
         let (requests, incoming) = mpsc::channel::<Arc<AtomicBool>>();
         let (replies, readings) = mpsc::channel();
         thread::Builder::new()
-            .name("screen-uia".into())
+            .name("window-caption".into())
             .spawn(move || {
-                let apartment = Apartment::init();
-                let uia = apartment.as_ref().and_then(|_| Uia::new().ok());
                 while let Ok(cancelled) = incoming.recv() {
                     let started = Instant::now();
-                    let result = match uia.as_ref() {
-                        Some(uia) if !cancelled.load(Relaxed) => uia.read(&cancelled),
-                        Some(_) => Ok(None),
-                        None => Err(ScreenReason::UiaUnavailable),
-                    };
+                    let result = read_caption(&cancelled);
                     if replies.send((started, result)).is_err() {
                         break;
                     }
@@ -279,165 +257,34 @@ impl Worker {
     }
 }
 
-struct Apartment;
-
-impl Apartment {
-    fn init() -> Option<Self> {
-        // SAFETY: dedicated thread with no windows or prior COM initialization.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()? };
-        Some(Self)
+fn read_caption(cancelled: &AtomicBool) -> Reading {
+    if cancelled.load(Relaxed) {
+        return Ok(None);
     }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: only constructed after successful initialization on this thread.
-        unsafe { CoUninitialize() };
-    }
-}
-
-struct Uia {
-    client: IUIAutomation,
-    walker: IUIAutomationTreeWalker,
-    cache: IUIAutomationCacheRequest,
-}
-
-impl Uia {
-    fn new() -> WinResult<Self> {
-        // SAFETY: all interfaces are created, used and released on the COM MTA.
-        unsafe {
-            let client: IUIAutomation =
-                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-            let timeouts = client.cast::<IUIAutomation2>()?;
-            timeouts.SetConnectionTimeout(TRANSACTION_TIMEOUT_MS)?;
-            timeouts.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS)?;
-            let walker = client.ControlViewWalker()?;
-            let cache = client.CreateCacheRequest()?;
-            cache.SetTreeScope(TreeScope_Element)?;
-            for property in [
-                UIA_ControlTypePropertyId,
-                UIA_IsOffscreenPropertyId,
-                UIA_IsPasswordPropertyId,
-            ] {
-                cache.AddProperty(property)?;
-            }
-            Ok(Self {
-                client,
-                walker,
-                cache,
-            })
-        }
+    check_session()?;
+    let window = ForegroundWindow::current().ok_or(ScreenReason::NoForeground)?;
+    let app = window.process_basename();
+    if window.process_id() == std::process::id()
+        || app.as_deref().is_some_and(is_own_screen_app)
+        || cancelled.load(Relaxed)
+        || !window.is_current()
+    {
+        return Ok(None);
     }
 
-    fn read(&self, cancelled: &AtomicBool) -> Reading {
-        check_session()?;
-        let window = ForegroundWindow::current().ok_or(ScreenReason::NoForeground)?;
-        let app = window.process_basename();
-        // The viewing surface keeps the preceding observation when opened.
-        if app.as_deref().is_some_and(is_own_screen_app) || cancelled.load(Relaxed) {
-            return Ok(None);
-        }
-        let deadline = Instant::now() + SCAN_BUDGET;
-        let mut title = [0; 256];
-        // SAFETY: top-level caption read into a sized buffer. No control values.
-        let title_len =
-            unsafe { GetWindowTextW(window.handle(), title.as_mut_ptr(), title.len() as i32) };
-        let mut summary =
-            ScreenSummary::start(app.as_deref(), chars(&title[..title_len.max(0) as usize]));
-        // SAFETY: COM runs on the calling MTA. The handle is borrowed and
-        // checked again before releasing an observation.
-        if cancelled.load(Relaxed) {
-            return Ok(None);
-        }
-        let root = unsafe { self.client.ElementFromHandle(UiaHwnd(window.handle())) }
-            .map_err(|_| ScreenReason::WindowUnreadable)?;
-        let mut parents = vec![root];
-        let mut visited = 0;
-        let mut child_of_parent = true;
-        loop {
-            if cancelled.load(Relaxed) || !window.is_current() {
-                return Ok(None);
-            }
-            if visited == MAX_NODES || Instant::now() >= deadline {
-                summary.partial = true;
-                break;
-            }
-            let Some(parent) = parents.last() else { break };
-            // SAFETY: interfaces belong to the calling MTA. Cache scope is one node.
-            let next = unsafe {
-                if child_of_parent {
-                    self.walker
-                        .GetFirstChildElementBuildCache(parent, &self.cache)
-                } else {
-                    self.walker
-                        .GetNextSiblingElementBuildCache(parent, &self.cache)
-                }
-            };
-            match next {
-                Ok(node) => {
-                    if cancelled.load(Relaxed) {
-                        return Ok(None);
-                    }
-                    if !child_of_parent {
-                        parents.pop();
-                    }
-                    visited += 1;
-                    Self::fold_node(&node, &mut summary, deadline);
-                    parents.push(node);
-                    child_of_parent = true;
-                }
-                // The bindings turn COM's successful null result into an
-                // empty error with S_OK, distinct from a provider failure.
-                Err(error) if error.code().is_ok() => {
-                    if !child_of_parent {
-                        parents.pop();
-                    }
-                    // Reaching the root again completes the traversal. Its siblings
-                    // belong to the desktop, outside the selected foreground window.
-                    if parents.len() <= 1 {
-                        break;
-                    }
-                    child_of_parent = false;
-                }
-                Err(_) if visited == 0 => return Err(ScreenReason::WindowUnreadable),
-                Err(_) => {
-                    summary.partial = true;
-                    break;
-                }
-            }
-        }
-        if cancelled.load(Relaxed) {
-            return Ok(None);
-        }
-        check_session()?;
-        Ok((!cancelled.load(Relaxed) && window.is_current()).then_some(summary))
+    let mut title = [0; 256];
+    // SAFETY: the borrowed foreground HWND receives a bounded top-level caption
+    // read. This worker never walks the accessibility tree or reads control text.
+    let title_len =
+        unsafe { GetWindowTextW(window.handle(), title.as_mut_ptr(), title.len() as i32) };
+    if cancelled.load(Relaxed) || !window.is_current() {
+        return Ok(None);
     }
-
-    fn fold_node(node: &IUIAutomationElement, summary: &mut ScreenSummary, deadline: Instant) {
-        // SAFETY: cached fields belong to the element from this MTA. Names are
-        // fetched only for visible, non-password controls with label-like roles.
-        unsafe {
-            let (Ok(offscreen), Ok(kind)) = (node.CachedIsOffscreen(), node.CachedControlType())
-            else {
-                summary.partial = true;
-                return;
-            };
-            if offscreen.as_bool() {
-                return;
-            }
-            let kind = control_kind(kind);
-            summary.add_control(kind);
-            if summary.wants_fragment(kind)
-                && Instant::now() < deadline
-                && node
-                    .CachedIsPassword()
-                    .is_ok_and(|password| !password.as_bool())
-                && let Ok(name) = node.CurrentName()
-            {
-                summary.add_fragment(kind, chars(&name));
-            }
-        }
-    }
+    check_session()?;
+    Ok(Some(ScreenSummary::start(
+        app.as_deref(),
+        chars(&title[..title_len.max(0) as usize]),
+    )))
 }
 
 fn check_session() -> Result<(), ScreenReason> {
@@ -451,25 +298,4 @@ fn check_session() -> Result<(), ScreenReason> {
 fn chars(utf16: &[u16]) -> impl Iterator<Item = char> {
     char::decode_utf16(utf16.iter().copied())
         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-}
-
-#[allow(non_upper_case_globals)] // Keep the Windows SDK spellings in patterns.
-fn control_kind(id: UIA_CONTROLTYPE_ID) -> ControlKind {
-    // UIA IDs, rather than provider-localized control type names.
-    match id {
-        UIA_TextControlTypeId => ControlKind::Text,
-        UIA_ButtonControlTypeId => ControlKind::Button,
-        UIA_HyperlinkControlTypeId => ControlKind::Link,
-        UIA_EditControlTypeId => ControlKind::Edit,
-        UIA_ListControlTypeId => ControlKind::List,
-        UIA_ListItemControlTypeId => ControlKind::ListItem,
-        UIA_TreeControlTypeId => ControlKind::Tree,
-        UIA_TreeItemControlTypeId => ControlKind::TreeItem,
-        UIA_MenuItemControlTypeId => ControlKind::MenuItem,
-        UIA_TabItemControlTypeId => ControlKind::Tab,
-        UIA_CheckBoxControlTypeId => ControlKind::CheckBox,
-        UIA_RadioButtonControlTypeId => ControlKind::RadioButton,
-        UIA_ImageControlTypeId => ControlKind::Image,
-        _ => ControlKind::Other,
-    }
 }

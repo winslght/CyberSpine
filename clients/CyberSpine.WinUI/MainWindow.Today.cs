@@ -74,10 +74,14 @@ public sealed partial class MainWindow
                 })
             {
                 ClearToday(ActivityMessage(reply.Status));
+                historyTodayEmpty = !yesterday && reply.Status == "no_records";
+                RenderUsageRecording();
                 return;
             }
 
             todaySummary = reply;
+            historyTodayEmpty = !yesterday && active == 0;
+            RenderUsageRecording();
             var day = DateTimeOffset.FromUnixTimeMilliseconds(bounds.DayStartMs).ToOffset(TimeSpan.FromHours(8));
             var date = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             HistoryNotice.Text = revision.AsOfMs == day.AddDays(1).ToUnixTimeMilliseconds()
@@ -366,6 +370,8 @@ public sealed partial class MainWindow
     private void ClearToday(string message)
     {
         todaySummary = null;
+        historyTodayEmpty = false;
+        RenderUsageRecording();
         activityOffset = 0;
         activityHasMore = false;
         HistoryNotice.Text = message;

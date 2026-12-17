@@ -154,6 +154,7 @@ public sealed partial class MainWindow : Window
                     return;
                 ShowReviewFeedback(reply.Message, reply.Basis);
             }
+            var recordingRead = RefreshUsageRecordingAsync();
             var snapshotDay = BeijingDay();
             var snapshotTask = Task.Run(ResidentClient.Read);
             var revision = dialogueRevision;
@@ -169,6 +170,7 @@ public sealed partial class MainWindow : Window
             }
             Render(startupError is null ? result : result with { Error = startupError }, snapshotDay);
             ApplyDialogueRead(await dialogueTask, revision, sequence);
+            await recordingRead;
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
         }
         finally
@@ -726,6 +728,8 @@ public sealed partial class MainWindow : Window
         if (!isDialogue)
             Scroll.ChangeView(null, 0, null, true);
         await Settings.SetActiveAsync(showSettings);
+        if (isDialogue || item.Tag is "home" or "history")
+            await RefreshUsageRecordingAsync();
         if (isDialogue)
             await RefreshDialogueAsync();
         if (item.Tag is "history" && HistoryPage.Visibility == Visibility.Visible)
