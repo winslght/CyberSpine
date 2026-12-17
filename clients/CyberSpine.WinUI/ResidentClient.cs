@@ -72,7 +72,7 @@ internal sealed record DialogueState(string Preference, string? ActiveBackend, b
     string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null,
     string? CodexStatus = null, CodexQuota? CodexQuota = null, bool CodexBundledNeedsLogin = false,
     string? CodexInstalledNotice = null, string? CodexBundledNotice = null, bool CodexChecking = false,
-    string? InitialSelectionNotice = null)
+    string? InitialSelectionNotice = null, string? CodexInstalledProbe = null, string? CodexBundledProbe = null)
 {
     internal const string UnknownCodexSource = "Codex 来源未知";
 
@@ -84,9 +84,38 @@ internal sealed record DialogueState(string Preference, string? ActiveBackend, b
         "bundled" => "集成 Codex",
         "checking" => "正在检查 Codex…",
         "unavailable" => "Codex 暂时用不了",
-        "none" => "未检测到 Codex",
+        "none" => "没找到 Codex 程序",
         _ => UnknownCodexSource,
     };
+
+    internal string? SelectedCodexProbeText
+    {
+        get
+        {
+            var (source, probe) = Preference switch
+            {
+                "installed_codex" => ("已安装 Codex", CodexInstalledProbe),
+                "bundled_codex" => ("集成 Codex", CodexBundledProbe),
+                _ => ("", null),
+            };
+            var status = probe switch
+            {
+                "program_not_found" => "没找到程序",
+                "startup_failed" => "启动失败",
+                "timed_out" => "检查超时",
+                "version_too_old" => "版本太旧",
+                "version_unknown" => "读不到版本",
+                "incompatible" => "缺少所需功能",
+                "authentication_required" => "未登录或登录验证失败",
+                "configuration_blocked" => "当前配置无法使用",
+                _ => null,
+            };
+            if (status is null)
+                return null;
+            var version = string.IsNullOrWhiteSpace(CodexVersion) ? "" : $"（{CodexVersion}）";
+            return $"{source} · {status}{version}";
+        }
+    }
 }
 internal sealed record DialogueDetails(string? Backend, string Delivery, string? Activity,
     int FilteredLines, bool Limited, int HistoryMessages, int OmittedHistoryMessages, string? SourceNotice = null,

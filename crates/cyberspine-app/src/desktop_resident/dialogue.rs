@@ -6,9 +6,9 @@ use cyberspine_ipc::{
     ActionReceipt, ControlState, DialogueBackendKind, DialogueBackendPreference, DialogueHandler,
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
     dialogue::{
-        CodexQuota, CodexQuotaWindow, CodexSource, CodexThreadStatus, DeepSeekKeyStatus,
-        DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES,
-        MAX_DIALOGUE_TEXT_BYTES,
+        CodexProbeStatus, CodexQuota, CodexQuotaWindow, CodexSource, CodexThreadStatus,
+        DeepSeekKeyStatus, DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES,
+        MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
     },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider,
@@ -71,8 +71,6 @@ const SYSTEM_PROMPT: &str = "\
 4. 使用日常大白话，不要使用内部技术词汇。";
 
 const CHAT_ONLY_PROMPT: &str = "你是 CyberSpine。用自然、简洁的中文对话。你无法查询这台电脑的本地记录。用户询问电脑使用情况或时长时，请说明这次没查本机记录，不要猜测。时间用北京时间。";
-const DEEPSEEK_FALLBACK_NOTICE: &str =
-    "已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。";
 const DEEPSEEK_NO_LOOKUP: &str = "这次没查本机记录。";
 const DEEPSEEK_SUMMARY_NOTICE: &str = "这轮附带了当日应用信息。应用用时由本机单独查询。";
 const DEEPSEEK_ACTIVITY_NOTICE: &str =
@@ -175,9 +173,57 @@ impl Default for CodexState {
 }
 
 impl CodexState {
-    fn deepseek_fallback_notice(&self) -> String {
-        let reason = self.notice.as_deref().unwrap_or("没有可用的 Codex。");
-        format!("{reason}{DEEPSEEK_FALLBACK_NOTICE}")
+    fn from_probe(
+        source: codex::Source,
+        configuration: Result<(), ChatError>,
+        version: Option<String>,
+    ) -> Self {
+        Self {
+            configuration,
+            source: match configuration {
+                Ok(()) if source == codex::Source::Installed => CodexSource::Installed,
+                Ok(()) => CodexSource::Bundled,
+                Err(ChatError::NotConfigured | ChatError::CodexExecutableMissing) => {
+                    CodexSource::None
+                }
+                Err(_) => CodexSource::Unavailable,
+            },
+            version,
+            notice: configuration
+                .err()
+                .map(|error| codex_option_notice(source, error).to_owned()),
+            bundled_needs_login: source == codex::Source::Bundled
+                && configuration == Err(ChatError::InvalidCredential),
+        }
+    }
+
+    fn probe_status(&self) -> CodexProbeStatus {
+        use CodexProbeStatus::*;
+        if self.source == CodexSource::Checking {
+            return Checking;
+        }
+        match self.configuration {
+            Ok(()) => Ready,
+            Err(ChatError::NotConfigured | ChatError::CodexExecutableMissing) => ProgramNotFound,
+            Err(ChatError::Timeout) => TimedOut,
+            Err(ChatError::CodexVersionTooOld) => VersionTooOld,
+            Err(ChatError::CodexVersionUnknown) => VersionUnknown,
+            Err(ChatError::IncompatibleHarness) => Incompatible,
+            Err(ChatError::InvalidCredential) => AuthenticationRequired,
+            Err(ChatError::UnsafeHarnessConfig | ChatError::InvalidConfiguration) => {
+                ConfigurationBlocked
+            }
+            Err(_) => StartupFailed,
+        }
+    }
+
+    fn option_notice(&self) -> Option<String> {
+        match (self.source, &self.version) {
+            (CodexSource::Installed | CodexSource::Bundled, Some(version)) => {
+                Some(format!("Codex {version} 可以用。选择此项即可开始对话。"))
+            }
+            _ => self.notice.clone(),
+        }
     }
 }
 
@@ -255,35 +301,16 @@ impl RealTurnExecutor {
                 rejected: Vec::new(),
             },
         };
+        let (configuration, version) = match &found.session {
+            Ok(session) => (Ok(()), Some(session.version().to_owned())),
+            Err(error) => candidate_failure(&found.rejected, *error),
+        };
         if !cancel.is_cancelled()
             && let Ok(mut options) = self.codex.lock()
         {
-            let configuration = found
-                .session
-                .as_ref()
-                .map(|_| ())
-                .map_err(|error| candidate_error(&found, *error));
-            *options.get_mut(source) = CodexState {
-                configuration,
-                source: match configuration {
-                    Ok(()) if source == codex::Source::Installed => CodexSource::Installed,
-                    Ok(()) => CodexSource::Bundled,
-                    Err(ChatError::NotConfigured) => CodexSource::None,
-                    Err(_) => CodexSource::Unavailable,
-                },
-                version: found
-                    .session
-                    .as_ref()
-                    .ok()
-                    .map(|session| session.version().to_owned()),
-                notice: configuration
-                    .err()
-                    .map(|error| codex_option_notice(source, error).to_owned()),
-                bundled_needs_login: source == codex::Source::Bundled
-                    && configuration == Err(ChatError::InvalidCredential),
-            };
+            *options.get_mut(source) = CodexState::from_probe(source, configuration, version);
         }
-        found.session
+        configuration.and(found.session)
     }
 }
 
@@ -395,15 +422,11 @@ impl TurnExecutor for RealTurnExecutor {
                     && !cancel.is_cancelled()
                     && let Ok(mut options) = self.codex.lock()
                 {
-                    *options.get_mut(source) = CodexState {
-                        configuration: Err(ChatError::InvalidCredential),
-                        source: CodexSource::Unavailable,
-                        version: None,
-                        notice: Some(
-                            codex_option_notice(source, ChatError::InvalidCredential).into(),
-                        ),
-                        bundled_needs_login: source == codex::Source::Bundled,
-                    };
+                    *options.get_mut(source) = CodexState::from_probe(
+                        source,
+                        Err(ChatError::InvalidCredential),
+                        Some(session.version().to_owned()),
+                    );
                 }
                 reply
             }
@@ -446,7 +469,6 @@ struct DialogueInner {
     messages: VecDeque<DialogueMessage>,
     details: BTreeMap<u64, DialogueDetails>,
     history: VecDeque<ChatTurn>,
-    auto_history: VecDeque<ChatTurn>,
     active_cancel: Option<Cancellation>,
     usage_share: usage_share::State,
 }
@@ -475,7 +497,6 @@ impl DialogueInner {
         self.usage_share.pending = None;
         self.usage_share.sending = false;
         self.history.clear();
-        self.auto_history.clear();
         if let Some(cancel) = self.active_cancel.take() {
             cancel.cancel();
         }
@@ -568,20 +589,8 @@ impl DialogueInner {
         }
     }
 
-    fn history(&self, preference: DialogueBackendPreference) -> &VecDeque<ChatTurn> {
-        if preference == DialogueBackendPreference::Auto {
-            &self.auto_history
-        } else {
-            &self.history
-        }
-    }
-
-    fn push_history(&mut self, chat_only: bool, user_query: String, assistant_reply: String) {
-        let history = if chat_only {
-            &mut self.auto_history
-        } else {
-            &mut self.history
-        };
+    fn push_history(&mut self, user_query: String, assistant_reply: String) {
+        let history = &mut self.history;
         while history.len() >= MAX_HISTORY_TURNS * 2 {
             history.pop_front();
         }
@@ -609,7 +618,6 @@ struct TurnJob {
     backend: DialogueBackendKind,
     codex_source: Option<codex::Source>,
     history: Vec<ChatTurn>,
-    fallback_notice: Option<String>,
     user_query: String,
     grounded_prompt: String,
     usage: Option<app_usage::Intent>,
@@ -849,13 +857,6 @@ impl Service {
     ) -> Result<DialogueBackendKind, ChatError> {
         match preference {
             DialogueBackendPreference::DeepSeek => deepseek.map(|()| DialogueBackendKind::DeepSeek),
-            DialogueBackendPreference::Auto
-                if codex.source != CodexSource::Checking
-                    && codex.configuration.is_err()
-                    && deepseek.is_ok() =>
-            {
-                Ok(DialogueBackendKind::DeepSeek)
-            }
             _ => codex.configuration.map(|()| DialogueBackendKind::Codex),
         }
     }
@@ -925,7 +926,7 @@ impl Service {
         let current_version = match current_source {
             CodexSource::Installed => options.installed.version.clone(),
             CodexSource::Bundled => options.bundled.version.clone(),
-            _ => None,
+            _ => codex.version.clone(),
         };
         let current_thread = current_backend == Some(DialogueBackendKind::Codex)
             && matches!(
@@ -941,15 +942,6 @@ impl Service {
             && codex.source == CodexSource::Checking
         {
             Some("正在检查这台电脑上的 Codex。".into())
-        } else if inner.preference == DialogueBackendPreference::Auto
-            && backend == Ok(DialogueBackendKind::DeepSeek)
-            && current_backend == Some(DialogueBackendKind::DeepSeek)
-        {
-            let fallback = codex.deepseek_fallback_notice();
-            Some(match &inner.status_notice {
-                Some(notice) => format!("{fallback} {notice}"),
-                None => fallback,
-            })
         } else if let Err(error) = backend {
             codex
                 .notice
@@ -971,8 +963,10 @@ impl Service {
             codex_bundled_needs_login: options.bundled.bundled_needs_login,
             codex_checking: checking,
             initial_selection_notice: inner.initial_selection_notice.map(str::to_owned),
-            codex_installed_notice: options.installed.notice,
-            codex_bundled_notice: options.bundled.notice,
+            codex_installed_probe: Some(options.installed.probe_status()),
+            codex_bundled_probe: Some(options.bundled.probe_status()),
+            codex_installed_notice: options.installed.option_notice(),
+            codex_bundled_notice: options.bundled.option_notice(),
             busy: inner.busy(),
             codex_status: current_thread.then_some(inner.codex_status),
             codex_quota: current_thread.then_some(inner.codex_quota).flatten(),
@@ -1043,7 +1037,7 @@ impl DialogueHandler for Service {
             }
             (
                 inner.preference,
-                inner.history(inner.preference).len(),
+                inner.history.len(),
                 message_id.and_then(|id| inner.details.get(&id).cloned()),
             )
         };
@@ -1173,13 +1167,9 @@ impl DialogueHandler for Service {
             return DialogueSendReply::Denied;
         }
 
-        let fallback_notice = (preference == DialogueBackendPreference::Auto
-            && backend == DialogueBackendKind::DeepSeek)
-            .then(|| codex.deepseek_fallback_notice());
         let usage = app_usage::intent(trimmed, now);
-        let chat_only = fallback_notice.is_some();
         let (activity, grounded_prompt) =
-            if usage.is_some() || backend == DialogueBackendKind::Codex || chat_only {
+            if usage.is_some() || backend == DialogueBackendKind::Codex {
                 (GroundedActivity::default(), trimmed.to_owned())
             } else {
                 let activity = self.gather_context(now, |text| ticket.allows_text(text));
@@ -1241,14 +1231,13 @@ impl DialogueHandler for Service {
             );
             let cancel = Cancellation::default();
             inner.active_cancel = Some(cancel.clone());
-            let history = inner.history(preference).iter().cloned().collect();
+            let history = inner.history.iter().cloned().collect();
             let job = TurnJob {
                 message_id,
                 generation,
                 backend,
                 codex_source,
                 history,
-                fallback_notice,
                 user_query: trimmed.to_owned(),
                 grounded_prompt,
                 usage,
@@ -1310,6 +1299,14 @@ impl DialogueHandler for Service {
     }
 
     fn set_backend(&self, backend: DialogueBackendPreference) -> Option<DialogueState> {
+        use DialogueBackendPreference::{Auto, BundledCodex, Codex, InstalledCodex};
+        let backend = match backend {
+            Auto | Codex => match self.executor.codex_options().automatic().source {
+                CodexSource::Bundled => BundledCodex,
+                _ => InstalledCodex,
+            },
+            explicit => explicit,
+        };
         let (mut state, generation, changed) = {
             let mut inner = self.inner.lock().ok()?;
             let changed = inner.preference != backend;
@@ -1690,11 +1687,9 @@ fn run_worker_turn(
             DialogueDelivery::Answered | DialogueDelivery::Unconfirmed
         ))
     .then(|| {
-        let notice = activity.deepseek_source_notice(sanitized.is_ok());
-        match &job.fallback_notice {
-            Some(fallback) => format!("{notice}{fallback}"),
-            None => notice.to_owned(),
-        }
+        activity
+            .deepseek_source_notice(sanitized.is_ok())
+            .to_owned()
     });
     if local_only
         && finish_ok
@@ -1830,7 +1825,7 @@ fn run_worker_turn(
                 context_used: usage.is_some() || activity.context_used,
             });
             if usage.is_none() && job.backend == DialogueBackendKind::DeepSeek {
-                state.push_history(job.fallback_notice.is_some(), job.user_query, text);
+                state.push_history(job.user_query, text);
             }
         }
         Err(err) => {
@@ -1843,10 +1838,8 @@ fn run_worker_turn(
             } else if dropped_codex && err == ChatError::Unavailable {
                 Some("这次没有收到 Codex 的完整回复。再发一条消息会重新连接。")
             } else if let Some(source) = job.codex_source
-                && matches!(
-                    err,
-                    ChatError::InvalidCredential | ChatError::UnsafeHarnessConfig
-                )
+                && !local_only
+                && (!dropped_codex || err == ChatError::InvalidCredential)
             {
                 Some(codex_option_notice(source, err))
             } else {
@@ -1874,51 +1867,63 @@ const DEEPSEEK_KEY_REQUIRED: &str = "还没填 DeepSeek 密钥。去「设置」
 
 const UNSAFE_CONFIG_NOTICE: &str =
     "这台电脑上的 Codex 配置无法安全用于查记录。可以改用 DeepSeek 聊天。";
-const CODEX_INSTALL_NOTICE: &str = "这台电脑上没找到已安装的 Codex。请安装 Codex 或带 Codex 的 ChatGPT 桌面版，也可以选择集成 Codex。";
+const CODEX_INSTALL_NOTICE: &str = "在常用位置没找到已安装的 Codex 程序。若已安装，请确认程序目录在 PATH 中，重启 CyberSpine 后再检查。也可手动选择集成 Codex。";
 const CODEX_UPDATE_NOTICE: &str =
-    "这个版本的 Codex 无法通过查记录前的安全检查。请更新 Codex 或 ChatGPT 后重试。";
+    "这个版本的 Codex 不支持 CyberSpine 安全查记录所需的功能。请更新 Codex 或 ChatGPT 后重试。";
 const CODEX_OLD_NOTICE: &str = "Codex 版本太旧，需要 0.178.0 或更新版本。请更新后重试。";
 const CODEX_VERSION_NOTICE: &str = "暂时读不到 Codex 的版本。请更新 Codex 或 ChatGPT 后重试。";
-const CODEX_FILES_NOTICE: &str = "找到了 Codex 的安装，但缺少运行文件。请修复或重新安装 Codex。";
+const CODEX_FILES_NOTICE: &str =
+    "发现了 Codex 的安装痕迹，但没找到运行程序。请检查安装位置或修复安装，再重新检查。";
 const CODEX_LOGIN_NOTICE: &str =
     "已装的 Codex 没有可用的登录。请打开 Codex 或 ChatGPT 登录后重新检查。";
 const BUNDLED_CODEX_CONFIG_NOTICE: &str =
     "CyberSpine 自带的 Codex 配置无法安全查记录。请重新解压最新版。";
 
-fn candidate_error(found: &codex::Discovery, fallback: ChatError) -> ChatError {
-    found
-        .rejected
+fn candidate_failure(
+    rejected: &[codex::RejectedCandidate],
+    fallback: ChatError,
+) -> (Result<(), ChatError>, Option<String>) {
+    if fallback == ChatError::Cancelled {
+        return (Err(fallback), None);
+    }
+    rejected
         .iter()
-        .filter(|item| item.reason != ChatError::NotConfigured)
         .min_by_key(|item| match item.reason {
             ChatError::InvalidCredential => 0,
-            ChatError::CodexExecutableMissing => 2,
+            ChatError::IncompatibleHarness | ChatError::UnsafeHarnessConfig => 1,
+            ChatError::CodexVersionTooOld => 2,
             ChatError::Timeout => 3,
-            _ => 1,
+            ChatError::CodexVersionUnknown => 4,
+            ChatError::CodexExecutableMissing | ChatError::NotConfigured => 6,
+            _ => 5,
         })
-        .map_or(fallback, |item| item.reason)
+        .map_or((Err(fallback), None), |item| {
+            (Err(item.reason), item.version.clone())
+        })
 }
 
 fn codex_option_notice(source: codex::Source, error: ChatError) -> &'static str {
-    if let Some(notice) = error_notice(DialogueBackendKind::Codex, error)
-        && error == ChatError::InvalidConfiguration
-    {
-        return notice;
+    if error == ChatError::InvalidConfiguration {
+        return "查记录模式的模型名称设置有误，请检查后再试。";
     }
     if source == codex::Source::Installed {
         return unconfigured_notice(DialogueBackendPreference::InstalledCodex, error);
     }
     match error {
-        ChatError::InvalidCredential => "集成 Codex 还没登录。请打开下方的登录说明。",
+        ChatError::InvalidCredential => {
+            "集成 Codex 还没登录，或登录验证失败。请打开下方的登录说明。"
+        }
         ChatError::UnsafeHarnessConfig => BUNDLED_CODEX_CONFIG_NOTICE,
         ChatError::IncompatibleHarness => {
-            "集成 Codex 没能通过查记录前的安全检查。请重新解压最新版。"
+            "这份集成 Codex 不支持 CyberSpine 查记录所需的功能。请完整解压最新版。"
         }
         ChatError::CodexVersionTooOld => "集成 Codex 版本太旧。请下载 CyberSpine 最新版。",
+        ChatError::CodexVersionUnknown => "读不到集成 Codex 的版本。请完整解压最新版后重试。",
         ChatError::NotConfigured | ChatError::CodexExecutableMissing => {
             "缺少集成 Codex 文件。请完整解压 CyberSpine 最新版。"
         }
-        _ => "集成 Codex 暂时启动不了。请重新检查，或完整解压最新版。",
+        ChatError::Timeout => "集成 Codex 的启动检查超时了。请点「重新检查 Codex」再试一次。",
+        _ => "找到集成 Codex，但现在启动不了。请完整解压最新版，再重新检查。",
     }
 }
 
@@ -1938,7 +1943,7 @@ fn unconfigured_notice(preference: DialogueBackendPreference, error: ChatError) 
             ChatError::CodexVersionUnknown => CODEX_VERSION_NOTICE,
             ChatError::CodexExecutableMissing => CODEX_FILES_NOTICE,
             ChatError::InvalidCredential => CODEX_LOGIN_NOTICE,
-            ChatError::Timeout => "检查 Codex 超时了，请重新检查。",
+            ChatError::Timeout => "Codex 的启动检查超时了。请点「重新检查 Codex」再试一次。",
             ChatError::NotConfigured => CODEX_INSTALL_NOTICE,
             _ => "找到 Codex，但现在启动不了。请打开 Codex 确认能启动，再回来重试。",
         },
@@ -3156,6 +3161,12 @@ for line in sys.stdin:
                             .unwrap();
                         assert_eq!(installed.active_backend, None);
                         assert_eq!(
+                            installed.codex_installed_probe,
+                            Some(CodexProbeStatus::VersionTooOld)
+                        );
+                        assert_eq!(installed.codex_bundled_probe, Some(CodexProbeStatus::Ready));
+                        assert!(installed.codex_version.is_some());
+                        assert_eq!(
                             installed.codex_installed_notice.as_deref(),
                             Some(CODEX_OLD_NOTICE)
                         );
@@ -3171,16 +3182,14 @@ for line in sys.stdin:
                     }
                     "auto-deepseek" => {
                         assert_eq!(state.codex_source, CodexSource::Unavailable);
-                        assert_eq!(state.active_backend, Some(DialogueBackendKind::DeepSeek));
+                        assert_eq!(state.active_backend, None);
                         assert!(state.codex_bundled_needs_login);
-                        let notice = state.status_notice.unwrap();
-                        assert!(notice.contains("集成 Codex 还没登录"));
-                        assert!(notice.contains(
-                            "已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。"
-                        ));
-                        let preview = service.details(None).unwrap();
-                        assert_eq!(preview.backend, Some(DialogueBackendKind::DeepSeek));
-                        assert!(preview.activity.is_none());
+                        assert!(state.status_notice.unwrap().contains("集成 Codex 还没登录"));
+                        assert_eq!(service.details(None).unwrap().backend, None);
+                        assert_eq!(
+                            service.send("hello".into()),
+                            DialogueSendReply::NotConfigured
+                        );
                         let explicit = service
                             .set_backend(DialogueBackendPreference::Codex)
                             .unwrap();
@@ -3328,7 +3337,7 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[test]
-    fn auto_prefers_installed_then_bundled_then_environment_deepseek() {
+    fn codex_discovery_reports_both_sources_and_requires_explicit_deepseek() {
         run_record_dialogue_fixture(&["auto-installed", "auto-bundled", "auto-deepseek"]);
     }
 
@@ -4455,33 +4464,144 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn unavailable_provider_notices_distinguish_install_login_key_and_startup() {
-        for (source, error, wording) in [
-            (
-                codex::Source::Installed,
-                ChatError::NotConfigured,
-                "没找到已安装",
-            ),
-            (
-                codex::Source::Installed,
-                ChatError::InvalidCredential,
-                "没有可用的登录",
-            ),
-            (codex::Source::Installed, ChatError::Unavailable, "启动不了"),
-            (
-                codex::Source::Bundled,
-                ChatError::CodexExecutableMissing,
-                "缺少集成 Codex 文件",
-            ),
-            (
-                codex::Source::Bundled,
-                ChatError::InvalidCredential,
-                "还没登录",
-            ),
-            (codex::Source::Bundled, ChatError::Unavailable, "启动不了"),
-        ] {
-            assert!(codex_option_notice(source, error).contains(wording));
+    fn fake_codex_probe_results_drive_status_and_next_steps() {
+        use CodexProbeStatus::*;
+        const VERSION: &str = "0.180.0";
+        assert_eq!(CodexState::default().probe_status(), Checking);
+        for source in [codex::Source::Installed, codex::Source::Bundled] {
+            let success = CodexState::from_probe(source, Ok(()), Some(VERSION.into()));
+            assert_eq!(success.probe_status(), Ready);
+            assert_eq!(
+                success.source,
+                match source {
+                    codex::Source::Installed => CodexSource::Installed,
+                    codex::Source::Bundled => CodexSource::Bundled,
+                }
+            );
+            let notice = success.option_notice().unwrap();
+            assert!(notice.contains(VERSION) && notice.contains("选择此项"));
+
+            for (error, status, wording, installed_step, bundled_step) in [
+                (
+                    ChatError::NotConfigured,
+                    ProgramNotFound,
+                    "Codex",
+                    "PATH",
+                    "完整解压",
+                ),
+                (
+                    ChatError::CodexExecutableMissing,
+                    ProgramNotFound,
+                    "Codex",
+                    "检查安装位置",
+                    "完整解压",
+                ),
+                (
+                    ChatError::Unavailable,
+                    StartupFailed,
+                    "启动不了",
+                    "确认能启动",
+                    "完整解压",
+                ),
+                (ChatError::Timeout, TimedOut, "超时", "重新检查", "重新检查"),
+                (
+                    ChatError::CodexVersionTooOld,
+                    VersionTooOld,
+                    "版本太旧",
+                    "更新",
+                    "下载",
+                ),
+                (
+                    ChatError::CodexVersionUnknown,
+                    VersionUnknown,
+                    "版本",
+                    "更新",
+                    "完整解压",
+                ),
+                (
+                    ChatError::IncompatibleHarness,
+                    Incompatible,
+                    "所需的功能",
+                    "更新",
+                    "完整解压",
+                ),
+                (
+                    ChatError::InvalidCredential,
+                    AuthenticationRequired,
+                    "登录",
+                    "打开 Codex 或 ChatGPT",
+                    "登录说明",
+                ),
+                (
+                    ChatError::UnsafeHarnessConfig,
+                    ConfigurationBlocked,
+                    "配置",
+                    "改用 DeepSeek",
+                    "重新解压",
+                ),
+                (
+                    ChatError::InvalidConfiguration,
+                    ConfigurationBlocked,
+                    "模型名称",
+                    "检查",
+                    "检查",
+                ),
+            ] {
+                let version = matches!(
+                    status,
+                    VersionTooOld | Incompatible | AuthenticationRequired
+                )
+                .then(|| VERSION.into());
+                let probe = CodexState::from_probe(source, Err(error), version.clone());
+                assert_eq!(probe.probe_status(), status);
+                assert_eq!(probe.version, version);
+                assert_eq!(
+                    probe.bundled_needs_login,
+                    source == codex::Source::Bundled && status == AuthenticationRequired
+                );
+                let notice = probe.option_notice().unwrap();
+                let next_step = match source {
+                    codex::Source::Installed => installed_step,
+                    codex::Source::Bundled => bundled_step,
+                };
+                assert!(
+                    notice.contains(wording) && notice.contains(next_step),
+                    "{source:?} {error:?}: {notice}"
+                );
+                assert_eq!(
+                    notice.contains("没找到") || notice.contains("缺少集成 Codex 文件"),
+                    status == ProgramNotFound
+                );
+                let preference = match source {
+                    codex::Source::Installed => DialogueBackendPreference::InstalledCodex,
+                    codex::Source::Bundled => DialogueBackendPreference::BundledCodex,
+                };
+                assert_eq!(
+                    Service::choose_backend(preference, &probe, Ok(())),
+                    Err(error)
+                );
+            }
         }
+    }
+
+    #[test]
+    fn missing_candidate_does_not_erase_timeout_or_the_rejected_version() {
+        let rejection = |reason, version: Option<&str>| codex::RejectedCandidate {
+            source: codex::Source::Installed,
+            bin: PathBuf::from("fixture"),
+            reason,
+            version: version.map(str::to_owned),
+        };
+        let missing = rejection(ChatError::CodexExecutableMissing, None);
+        let timeout = rejection(ChatError::Timeout, Some("0.180.0"));
+        assert_eq!(
+            candidate_failure(&[missing, timeout], ChatError::CodexExecutableMissing),
+            (Err(ChatError::Timeout), Some("0.180.0".into()))
+        );
+    }
+
+    #[test]
+    fn unavailable_deepseek_notices_distinguish_key_errors() {
         for (error, wording) in [
             (ChatError::NotConfigured, "还没填 DeepSeek 密钥"),
             (ChatError::InvalidCredential, "密钥格式有误"),
@@ -4511,80 +4631,19 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn automatic_deepseek_sends_chat_without_local_records_or_manual_history() {
-        let now = test_clock();
-        let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
-        host.start(now);
-        let exec = Arc::new(CapturingExecutor {
-            deepseek_ready: true,
-            codex_ready: false,
-            environment_key_present: false,
-            calls: Mutex::new(Vec::new()),
-            gate: Mutex::new(None),
-            release: Mutex::new(None),
-        });
-        let service = Service::with_executor(
-            Arc::new(Mutex::new(host)),
-            Arc::new(StaticToday(Mutex::new(None))),
-            None,
-            Arc::new(move || Some((now, Session::Unlocked))),
-            Arc::new(move || Some(now)),
-            Arc::new(move || Some((now, Session::Unlocked, 0))),
-            DialogueBackendPreference::Auto,
-            exec.clone(),
-            Instant::now(),
+    fn automatic_route_requires_an_explicit_switch_after_codex_fails() {
+        let codex = CodexState::from_probe(
+            codex::Source::Installed,
+            Err(ChatError::Timeout),
+            Some("0.180.0".into()),
         );
-        service
-            .inner
-            .lock()
-            .unwrap()
-            .push_history(false, "手动聊天".into(), "本地记录摘要".into());
-
-        for question in ["你好", "你能记住我上一句话吗？"] {
-            let DialogueSendReply::Accepted { message_id } = service.send(question.into()) else {
-                panic!("automatic DeepSeek should accept chat");
-            };
-            let state = (0..100)
-                .find_map(|_| {
-                    let state = service.state().unwrap();
-                    if !state.busy {
-                        return Some(state);
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                    None
-                })
-                .expect("expected a DeepSeek reply");
-            assert_eq!(
-                state.status_notice.as_deref(),
-                Some(
-                    "没有可用的 Codex。已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。"
-                )
-            );
-            let reply = state.messages.last().unwrap();
-            assert_eq!(reply.backend, Some(DialogueBackendKind::DeepSeek));
-            assert_eq!(
-                reply.text,
-                "这次没查本机记录。没有可用的 Codex。已改用 DeepSeek 聊天，只发送对话内容。DeepSeek 查不了本机记录。\n\n收到（DeepSeek）"
-            );
-            let details = service.details(Some(message_id)).unwrap();
-            assert_eq!(details.delivery, DialogueDelivery::Answered);
-            assert!(details.activity.is_none());
-            assert_eq!(
-                details.source_notice.as_deref(),
-                reply.text.split("\n\n").next()
-            );
-        }
-
         assert_eq!(
-            *exec.calls.lock().unwrap(),
-            [
-                (DialogueBackendKind::DeepSeek, 0, "你好".to_owned()),
-                (
-                    DialogueBackendKind::DeepSeek,
-                    2,
-                    "你能记住我上一句话吗？".to_owned()
-                ),
-            ]
+            Service::choose_backend(DialogueBackendPreference::Auto, &codex, Ok(())),
+            Err(ChatError::Timeout),
+        );
+        assert_eq!(
+            Service::choose_backend(DialogueBackendPreference::DeepSeek, &codex, Ok(())),
+            Ok(DialogueBackendKind::DeepSeek),
         );
     }
 

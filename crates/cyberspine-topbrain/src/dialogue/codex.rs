@@ -120,24 +120,23 @@ fn staged_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
 }
 
 fn staged_harness(dir: &Path) -> Result<PathBuf, ChatError> {
-    let missing = ChatError::NotConfigured;
+    let unsafe_config = ChatError::UnsafeHarnessConfig;
     if !dir.is_absolute() || !staged_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Err(missing);
+        return Err(unsafe_config);
     }
     let bin = dir.join(HARNESS_FILE);
-    let meta = staged_metadata(&bin).map_err(|_| missing)?;
+    let meta = staged_metadata(&bin).map_err(|_| unsafe_config)?;
     if !meta.is_file() {
-        return Err(missing);
+        return Err(unsafe_config);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o111 == 0 {
-            return Err(missing);
+            return Err(ChatError::Unavailable);
         }
     }
 
-    let unsafe_config = ChatError::UnsafeHarnessConfig;
     let home = dir.join("home");
     let config = home.join("config.toml");
     if !staged_metadata(&home).is_ok_and(|m| m.is_dir())
@@ -597,11 +596,7 @@ impl CodexSession {
             &scratch,
             deadline.min(Instant::now() + Duration::from_secs(2)),
             cancel,
-        )
-        .map_err(|error| match error {
-            ChatError::Timeout | ChatError::IncompatibleHarness => ChatError::CodexVersionUnknown,
-            other => other,
-        })?;
+        )?;
         *detected_version = Some(version.text.clone());
         if version.numbers < discovery::MINIMUM_VERSION {
             return Err(ChatError::CodexVersionTooOld);
@@ -644,12 +639,7 @@ impl CodexSession {
                 home: &home,
                 cwd: &cwd,
             }),
-        )
-        .map_err(|error| match error {
-            ChatError::Cancelled | ChatError::InvalidCredential | ChatError::Unavailable => error,
-            ChatError::NotConfigured => ChatError::CodexExecutableMissing,
-            _ => ChatError::IncompatibleHarness,
-        })?;
+        )?;
         session.check_account(
             deadline.min(Instant::now() + Duration::from_secs(3)),
             cancel,
@@ -679,7 +669,7 @@ impl CodexSession {
             {
                 Ok(())
             }
-            _ => Err(ChatError::InvalidReply),
+            _ => Err(ChatError::IncompatibleHarness),
         }
     }
 
@@ -712,13 +702,13 @@ impl CodexSession {
         if cancel.is_cancelled() {
             return Err(ChatError::Cancelled);
         }
-        if system_prompt.trim().is_empty() || deadline <= Instant::now() {
+        if system_prompt.trim().is_empty() {
             return Err(ChatError::InvalidInput);
         }
-        let mut child = command.spawn().map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => ChatError::NotConfigured,
-            _ => ChatError::Unavailable,
-        })?;
+        if deadline <= Instant::now() {
+            return Err(ChatError::Timeout);
+        }
+        let mut child = command.spawn().map_err(|_| ChatError::Unavailable)?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -1275,15 +1265,15 @@ impl CodexSession {
         cancel: &Cancellation,
     ) -> Result<Value, ChatError> {
         loop {
-            let msg = self.read_message(deadline, cancel)?;
+            let mut msg = self.read_message(deadline, cancel)?;
             if msg.get("id").and_then(Value::as_u64) == Some(expected_id)
                 && msg.get("method").is_none()
             {
                 if msg.get("error").is_some() {
                     self.healthy = false;
-                    return Err(map_rpc_error(&msg["error"]));
+                    return Err(map_startup_rpc_error(&msg["error"]));
                 }
-                return Ok(msg["result"].clone());
+                return Ok(msg["result"].take());
             }
             if msg.get("id").is_some() && msg.get("method").is_some() {
                 let _ = self.decline_server_request(&msg);
@@ -1426,9 +1416,21 @@ fn tool_response(id: &Value, success: bool, text: &str) -> Value {
     })
 }
 
+fn map_startup_rpc_error(error: &Value) -> ChatError {
+    if error["code"].as_i64() == Some(-32601) {
+        ChatError::IncompatibleHarness
+    } else {
+        map_rpc_error(error)
+    }
+}
+
 fn map_rpc_error(error: &Value) -> ChatError {
-    let message = error["message"].as_str().unwrap_or("");
-    if message.contains("auth") || message.contains("Unauthorized") || message.contains("401") {
+    if error["code"].as_i64() == Some(401)
+        || matches!(
+            error["data"]["codexErrorInfo"].as_str(),
+            Some("unauthorized" | "Unauthorized")
+        )
+    {
         ChatError::InvalidCredential
     } else {
         ChatError::Unavailable
@@ -1560,6 +1562,84 @@ for line in sys.stdin:
             CodexSession::select(vec![], "fixture", None, Duration::from_secs(5), &cancel).session,
             Err(ChatError::NotConfigured)
         ));
+    }
+
+    #[test]
+    fn probe_preserves_process_failures_timeouts_and_explicit_rpc_errors() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = SessionTemp::create(&env::temp_dir()).unwrap();
+        let cases = [
+            ("spawn-failed", ChatError::Unavailable, None),
+            ("version-failed", ChatError::Unavailable, None),
+            ("version-timeout", ChatError::Timeout, None),
+            ("version-unknown", ChatError::CodexVersionUnknown, None),
+            ("server-exit", ChatError::Unavailable, Some("0.180.0")),
+            ("server-timeout", ChatError::Timeout, Some("0.180.0")),
+            (
+                "method-missing",
+                ChatError::IncompatibleHarness,
+                Some("0.180.0"),
+            ),
+            (
+                "unauthorized",
+                ChatError::InvalidCredential,
+                Some("0.180.0"),
+            ),
+            ("unrelated-error", ChatError::Unavailable, Some("0.180.0")),
+        ];
+        for (mode, reason, version) in cases {
+            let dir = root.0.join(mode);
+            fs::create_dir_all(dir.join("home")).unwrap();
+            fs::write(dir.join("home/config.toml"), STAGED_CONFIG).unwrap();
+            let bin = dir.join(HARNESS_FILE);
+            let script = if mode == "spawn-failed" {
+                "#!/missing-test-interpreter\n".to_owned()
+            } else {
+                format!(
+                    r#"#!/usr/bin/python3
+import json, sys, time
+mode = "{mode}"
+if sys.argv[1:] == ["--version"]:
+    if mode == "version-failed":
+        sys.exit(2)
+    if mode == "version-timeout":
+        time.sleep(10)
+    print("unknown version" if mode == "version-unknown" else "codex-cli 0.180.0")
+    sys.exit(0)
+if mode == "server-exit":
+    sys.exit(2)
+request = json.loads(sys.stdin.readline())
+if mode == "server-timeout":
+    time.sleep(10)
+error = {{
+    "method-missing": {{"code": -32601}},
+    "unauthorized": {{"code": 401}},
+    "unrelated-error": {{"code": -32000, "message": "author field invalid for item 4017"}}
+}}[mode]
+print(json.dumps({{"id": request["id"], "error": error}}), flush=True)
+"#
+                )
+            };
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            let found = CodexSession::select(
+                vec![Candidate {
+                    bin,
+                    source: Source::Bundled,
+                }],
+                "fixture",
+                None,
+                Duration::from_millis(750),
+                &Cancellation::default(),
+            );
+            assert!(
+                matches!(found.session, Err(error) if error == reason),
+                "{mode}"
+            );
+            assert_eq!(found.rejected[0].reason, reason, "{mode}");
+            assert_eq!(found.rejected[0].version.as_deref(), version, "{mode}");
+        }
     }
 
     #[test]

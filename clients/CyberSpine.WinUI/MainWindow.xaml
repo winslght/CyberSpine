@@ -293,7 +293,7 @@
                                 <TextBlock Text="DeepSeek" TextWrapping="Wrap"/>
                             </RadioButton>
                         </Grid>
-                        <TextBlock x:Name="DialogueBackendInfo" Style="{StaticResource Muted}"
+                        <TextBlock x:Name="DialogueBackendInfo" Style="{StaticResource Muted}" TextWrapping="Wrap"
                                    AutomationProperties.LiveSetting="Polite"/>
                         <TextBlock x:Name="DialogueInitialSelection" Style="{StaticResource Muted}"
                                    Visibility="Collapsed"/>

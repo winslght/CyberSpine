@@ -206,6 +206,12 @@ pub(super) fn version(
     deadline: Instant,
     cancel: &Cancellation,
 ) -> Result<ProbedVersion, ChatError> {
+    if cancel.is_cancelled() {
+        return Err(ChatError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(ChatError::Timeout);
+    }
     let mut child = child_command(bin)
         .arg("--version")
         .current_dir(&scratch.0)
@@ -231,11 +237,11 @@ pub(super) fn version(
                 return Err(ChatError::Timeout);
             }
             if let Ok(bytes) = rx.try_recv() {
-                output = Some(bytes.map_err(|_| ChatError::IncompatibleHarness)?);
+                output = Some(bytes.map_err(|_| ChatError::Unavailable)?);
             }
             if let Some(status) = child.try_wait().map_err(|_| ChatError::Unavailable)? {
                 if !status.success() {
-                    return Err(ChatError::IncompatibleHarness);
+                    return Err(ChatError::Unavailable);
                 }
                 if let Some(bytes) = output {
                     return parse_version_output(&bytes);

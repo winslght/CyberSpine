@@ -320,6 +320,7 @@ public sealed partial class MainWindow : Window
             (null, _) when state.CodexChecking && state.Preference is "auto" or "codex" =>
                 "首次打开，正在检查本机有哪些可用的对话服务…",
             (null, _) when state.CodexSource == "checking" && state.Preference != "deep_seek" => "正在检查 Codex…",
+            (null, _) when state.SelectedCodexProbeText is string probe => probe,
             _ => Destination(state.ActiveBackend),
         };
         if (state.ActiveBackend == "deep_seek")

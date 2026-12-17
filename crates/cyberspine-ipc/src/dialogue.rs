@@ -74,6 +74,22 @@ pub enum CodexSource {
     None,
 }
 
+/// Outcome of the local readiness probe for one Codex option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexProbeStatus {
+    Checking,
+    Ready,
+    ProgramNotFound,
+    StartupFailed,
+    TimedOut,
+    VersionTooOld,
+    VersionUnknown,
+    Incompatible,
+    AuthenticationRequired,
+    ConfigurationBlocked,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexThreadStatus {
@@ -120,6 +136,10 @@ pub struct DialogueState {
     pub codex_bundled_needs_login: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codex_checking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_installed_probe: Option<CodexProbeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_bundled_probe: Option<CodexProbeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_installed_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -660,6 +680,8 @@ mod tests {
         let mut state = serde_json::to_value(DialogueState::default()).unwrap();
         assert_eq!(state["codex_source"], "none");
         assert!(state["codex_version"].is_null());
+        assert!(state.get("codex_installed_probe").is_none());
+        assert!(state.get("codex_bundled_probe").is_none());
         let fields = state.as_object_mut().unwrap();
         fields.remove("codex_source");
         fields.remove("codex_version");
@@ -687,6 +709,22 @@ mod tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn codex_probe_statuses_round_trip_independently() {
+        let state = DialogueState {
+            codex_installed_probe: Some(CodexProbeStatus::TimedOut),
+            codex_bundled_probe: Some(CodexProbeStatus::AuthenticationRequired),
+            ..DialogueState::default()
+        };
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["codex_installed_probe"], "timed_out");
+        assert_eq!(json["codex_bundled_probe"], "authentication_required");
+        assert_eq!(
+            serde_json::from_value::<DialogueState>(json).unwrap(),
+            state
+        );
     }
 
     #[test]
