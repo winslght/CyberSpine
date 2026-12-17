@@ -63,7 +63,7 @@ We want developers to be able to contribute one capability at a time. A plugin c
 
 Our long-term goal is an **online community plugin store** where developers publish and maintain plugins and users choose what their agents can sense and do. Each plugin should declare what it reads, what it sends to the gateway, and what actions it can perform. The central framework manages permissions, and users can disable any sensor at any time.
 
-WinUI 3 already has a local **Plugin Store**. Search cards by name or description and filter by installation or enabled status. The **App and Window Perception** card (`应用及窗口感知`) manages foreground-app and window-summary collection together. The store shows installed versions and can install, upgrade, or uninstall compatible local packages. Enable the card again after installing or upgrading. The store works with local packages. Online discovery and downloads through the community store are planned. See the [local plugin specification](docs/plugin-spec.md).
+WinUI 3 already has a local **Plugin Store**. Search cards by name or description and filter by installation or enabled status. The **App and Window Perception** card (`应用及窗口感知`) manages app usage recording. It records foreground app names and usage spans when enabled. Window titles require a separate opt-in. The store shows installed versions and can install, upgrade, or uninstall compatible local packages. Enable the card again after installing or upgrading. The store works with local packages. Online discovery and downloads through the community store are planned. See the [local plugin specification](docs/plugin-spec.md).
 
 ## Development status
 
