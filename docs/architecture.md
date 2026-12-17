@@ -11,7 +11,7 @@ separate entry point. The WinUI process exits when its window closes.
 | --- | --- |
 | `CyberSpineResident.exe --launch` | Launches the Windows resident (`--agent --serve`) with local persistence and IPC. |
 | `cyberspine-tray.exe` | Tray launcher and lifecycle controls. Opens WinUI when the tray window control is enabled. |
-| `CyberSpine.exe` | WinUI client for viewing activity and handling approvals and receipts through the Rust bridge and authenticated local pipe. See the [WinUI build](winui3-client.md). |
+| `CyberSpine.exe` | Opens WinUI from the package root. The client is used for viewing activity and handling approvals and receipts through the Rust bridge and authenticated local pipe. See the [WinUI build](winui3-client.md). |
 | `cyberspine-ui-preview.exe` | Retained GPUI comparison client with approval and receipt views. |
 | `CyberSpineResident --diagnose` | Redacted local diagnostics. |
 

@@ -202,11 +202,12 @@ The Windows launcher starts the interactive resident with the user's SID and
 two fresh 32-byte role tokens provisioned over its inherited stdin pipe.
 The UI discovers its current token locally. The resident owns per-user
 discovery and the transport ledger. Use `CyberSpineResident.exe --launch` or the
-current tray to start it. See the [Windows handoff](../HANDOFF.md).
+current tray to start it. See the [WinUI build and launch instructions](winui3-client.md#开发构建).
 
-The [WinUI bridge](winui3-client.md) uses the UI role for read-only activity and
-judgment data. GPUI also uses the resident's IPC for the current workspace review
-workflow. The `--status --ipc DIR` and MCP socket commands are Unix modes.
+The [WinUI bridge](winui3-client.md#数据与边界) uses the UI role to read activity,
+judgments and receipts, and to submit workspace review decisions. The GPUI
+comparison client also uses the resident's IPC. The `--status --ipc DIR` and MCP
+socket commands are Unix modes.
 The checks below exercise Windows session isolation and failure handling.
 
 Use `windows::Server::bind_pipe(sid, mcp, ui, audit)` and

@@ -18,7 +18,7 @@ the historical GPUI trial and log checks. A successful build or synthetic check
 is engineering evidence. Product acceptance records the observed activity,
 decision, action and receipt from the interactive Windows session.
 
-## WinUI 3 transition
+## Windows clients
 
 The Rust resident stays in the user session. C# and WinUI 3 provide the
 on-demand client. New UI features target WinUI 3, which the current package and

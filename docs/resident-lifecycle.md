@@ -1,6 +1,6 @@
 # Resident lifecycle
 
-> This page documents portable lifecycle and resident scheduling. See the [Windows handoff](../HANDOFF.md) for the interactive activity, judgment and workspace review paths.
+> This page documents portable lifecycle and resident scheduling. See the [WinUI client guide](winui3-client.md) for the interactive activity, judgment and workspace review paths.
 
 `cyberspine-resident` is a std-only state machine for the agent host.
 A separate crate lets Linux tests cover lifecycle decisions without importing

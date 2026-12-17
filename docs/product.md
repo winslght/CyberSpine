@@ -28,7 +28,7 @@ recorded activity should stay quiet.
 
 WinUI 3 shows activity and judgments and has a page for approvals and receipts.
 Use the [WinUI 3 trial steps](winui3-client.md#手动试用工作区批准) to
-exercise the resident's approval flow. The retained GPUI client serves the
+exercise the resident's approval flow and the [Windows acceptance checklist](winui3-client.md#windows-验收) to verify it. The retained GPUI client serves the
 [historical Gate 2 trial](../tools/gate2-acceptance/README.md) with the same resident.
 
 ## Current scope and later work

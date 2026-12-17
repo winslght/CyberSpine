@@ -1,6 +1,6 @@
 # Windows compile checklist
 
-> Historical Rust and GPUI build inventory. The current [WinUI build](winui3-client.md) and [Windows handoff](../HANDOFF.md) document the active desktop entry points.
+> Historical Rust and GPUI build inventory. The [WinUI client guide](winui3-client.md) documents current Windows packaging, development builds and desktop entry points.
 
 Inventory against dev b3602c5. Paths below are relative to `crates/`.
 There were 17 Rust sites mentioning Windows, including test, negative and
