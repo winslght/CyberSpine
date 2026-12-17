@@ -392,10 +392,16 @@ pub(super) fn run(
                 handles.push(child.as_raw_handle());
                 WAIT_OBJECT_0 + handles.len() as u32 - 1
             });
-            let ui_index = window.child().map(|child| {
-                handles.push(child.as_raw_handle());
-                WAIT_OBJECT_0 + handles.len() as u32 - 1
-            });
+            let first_ui_handle = handles.len();
+            // MsgWaitForMultipleObjectsEx reserves one of its 64 slots for messages.
+            // Any excess launch processes are watched as earlier children exit.
+            handles.extend(
+                window
+                    .children()
+                    .iter()
+                    .take(63 - first_ui_handle)
+                    .map(AsRawHandle::as_raw_handle),
+            );
             let handle_count = handles.len() as u32;
             // SAFETY: the event handles stay open throughout the wait. All
             // window messages are processed on the thread that created the tray.
@@ -433,13 +439,16 @@ pub(super) fn run(
                 diagnostics::record(&log, format_args!("Resident stopped: {reason} ({code:?})"));
                 launch.launcher_exited(reason);
             }
-            let ui_exited = ui_index == Some(wake);
+            let ui_handle = ((WAIT_OBJECT_0 + first_ui_handle as u32)
+                ..(WAIT_OBJECT_0 + handle_count))
+                .contains(&wake)
+                .then(|| (wake - WAIT_OBJECT_0) as usize - first_ui_handle);
             let update_window =
-                status_refreshed || opening || ui_exited || settings_index == Some(wake);
+                status_refreshed || opening || ui_handle.is_some() || settings_index == Some(wake);
             if update_window {
                 window.refresh_settings();
             }
-            let window_failed = ui_exited && window.child_exited(&log);
+            let window_failed = ui_handle.is_some_and(|index| window.child_exited(index, &log));
             let next_autostart = if status_refreshed {
                 AutostartMenu::read(&registration, Some(autostart))
             } else if wake == WAIT_OBJECT_0 + 4
