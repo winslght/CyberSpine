@@ -58,6 +58,24 @@
         </Border>
         <Border Style="{StaticResource SettingsCard}">
             <StackPanel Spacing="8">
+                <TextBlock Text="主动程度" FontSize="17" FontWeight="SemiBold"
+                           AutomationProperties.HeadingLevel="Level2" />
+                <ComboBox x:Name="ProactivityPicker" AutomationProperties.Name="主动程度"
+                          MinWidth="120" PlaceholderText="选择档位" IsEnabled="False"
+                          SelectionChanged="ProactivityChanged">
+                    <ComboBoxItem x:Name="QuietProactivity" Content="安静" />
+                    <ComboBoxItem x:Name="ActiveProactivity" Content="主动" />
+                    <ComboBoxItem x:Name="DelegateProactivity" Content="代办" />
+                </ComboBox>
+                <TextBlock Style="{StaticResource SettingsStatus}"
+                           Text="安静（默认）：只提供静默建议。主动：观察到你卡住时才开口帮忙。代办：你说需求，它操作电脑（尚未接入）。" />
+                <TextBlock Style="{StaticResource SettingsStatus}"
+                           Text="三档目前只保存偏好，判断逻辑尚未接入此设置，仍按现有方式运行。" />
+                <TextBlock x:Name="ProactivityNotice" Style="{StaticResource SettingsStatus}" Text="正在读取本机设置…" />
+            </StackPanel>
+        </Border>
+        <Border Style="{StaticResource SettingsCard}">
+            <StackPanel Spacing="8">
                 <TextBlock Text="工作区建议" FontSize="17" FontWeight="SemiBold"
                            AutomationProperties.HeadingLevel="Level2" />
                 <TextBlock Style="{StaticResource SettingsStatus}"

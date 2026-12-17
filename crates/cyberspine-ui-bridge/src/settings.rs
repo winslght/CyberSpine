@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use cyberspine_agent::resident::proactivity_settings::{self, Level, Reading};
 use cyberspine_ipc::today::{PerceptionPlugin, PluginState};
 use cyberspine_ipc::{
     ControlRejectReason, ControlReply, ControlRequest, ControlRevision, ControlStatus,
@@ -68,6 +69,76 @@ pub unsafe extern "C" fn cyberspine_tray_window_settings_v1(
                 notice,
             })
         })
+    }
+}
+
+#[derive(Serialize)]
+struct ProactivityReply {
+    version: u32,
+    level: Option<u32>,
+    notice: Option<&'static str>,
+}
+
+/// Read (0) or save a preference (1 = quiet, 2 = active, 3 = delegate).
+///
+/// # Safety
+/// The caller must provide an exclusive writable buffer of capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cyberspine_proactivity_settings_v1(
+    operation: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    let selection = match operation {
+        0 => None,
+        1 => Some(Level::Quiet),
+        2 => Some(Level::Active),
+        3 => Some(Level::Delegate),
+        _ => return -1,
+    };
+
+    // SAFETY: the caller provides the output buffer described above.
+    unsafe {
+        settings_output(output, capacity, || {
+            let Ok(root) = cyberspine_ipc::windows::desktop_data_path() else {
+                return Ok(ProactivityReply {
+                    version: 1,
+                    level: None,
+                    notice: Some("找不到本机设置目录。"),
+                });
+            };
+            let (reading, notice) = match selection {
+                Some(level) => match proactivity_settings::save(&root, level) {
+                    Ok(reading) => (Ok(reading), Some("已保存到本机。")),
+                    Err(_) => (
+                        proactivity_settings::load(&root),
+                        Some("无法确认保存成功，请查看当前档位后重试。"),
+                    ),
+                },
+                None => (proactivity_settings::load(&root), None),
+            };
+            Ok(ProactivityReply::from_reading(reading, notice))
+        })
+    }
+}
+
+impl ProactivityReply {
+    fn from_reading(reading: std::io::Result<Reading>, notice: Option<&'static str>) -> Self {
+        let level = reading.as_ref().ok().map(|reading| match reading.level() {
+            Level::Quiet => 1,
+            Level::Active => 2,
+            Level::Delegate => 3,
+        });
+        let notice = match reading {
+            Ok(Reading::Invalid) => Some("本机保存的档位无效，已回退到默认档「安静」。"),
+            Err(_) => Some("无法读取本机档位，请重新打开设置页后重试。"),
+            _ => notice,
+        };
+        Self {
+            version: 1,
+            level,
+            notice,
+        }
     }
 }
 

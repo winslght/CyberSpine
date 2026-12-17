@@ -9,6 +9,7 @@ pub use generation::SourceCallback;
 mod jobs;
 mod mind;
 pub mod policy_file;
+pub mod proactivity_settings;
 mod projection;
 mod settings;
 pub use mind::Metered;

@@ -57,8 +57,25 @@ internal enum TrayWindowReading
     SettingsUnreadable = 17,
 }
 
+internal enum ProactivityLevel : uint
+{
+    Quiet = 1,
+    Active = 2,
+    Delegate = 3,
+}
+
+internal sealed record ProactivityReply(uint Version, ProactivityLevel? Level, string? Notice);
+
 internal static partial class ResidentClient
 {
+    [LibraryImport(Bridge, EntryPoint = "cyberspine_proactivity_settings_v1")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe partial int ProactivityNative(uint operation, byte* output, uint capacity);
+
+    internal static unsafe SettingsResult<ProactivityReply> Proactivity(ProactivityLevel? level) =>
+        ReadSettings<ProactivityReply>((output, capacity) =>
+            ProactivityNative((uint?)level ?? 0, output, capacity), reply => reply.Version);
+
     [LibraryImport(Bridge, EntryPoint = "cyberspine_tray_window_settings_v1")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe partial int TrayWindowNative(uint operation, byte* output, uint capacity);

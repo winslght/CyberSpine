@@ -61,7 +61,7 @@ public sealed partial class SettingsPage : UserControl
         RenderTrayWindow(null);
         SetText(TrayWindowStatus, "正在读取");
         timer.Start();
-        await Task.WhenAll(RefreshAsync(), RefreshWorkspacesAsync());
+        await Task.WhenAll(RefreshAsync(), RefreshWorkspacesAsync(), ReadProactivityAsync());
     }
 
     internal void SetStartupError(string? error)
