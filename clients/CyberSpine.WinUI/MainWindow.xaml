@@ -563,14 +563,18 @@
                                     <DataTemplate x:DataType="local:ReviewRow">
                                         <Border Style="{StaticResource Card}" Margin="0,0,0,8">
                                             <StackPanel Spacing="8">
-                                                <TextBlock Text="{x:Bind Title}" Style="{StaticResource Section}" TextWrapping="Wrap"
-                                                           AutomationProperties.HeadingLevel="Level2"/>
+                                                <TextBlock Text="{x:Bind Observed}" TextWrapping="Wrap"/>
                                                 <TextBlock Text="{x:Bind Reason}" TextWrapping="Wrap"/>
-                                                <TextBlock Text="{x:Bind Deadline}" Style="{StaticResource Muted}"/>
-                                                <TextBlock Text="{x:Bind Blocked}" Style="{StaticResource Muted}"
+                                                <TextBlock Text="{x:Bind Action}" Style="{StaticResource Section}" TextWrapping="Wrap"
+                                                           AutomationProperties.HeadingLevel="Level2"/>
+                                                <TextBlock Text="{x:Bind Target}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{x:Bind Deadline}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{x:Bind Blocked}" Style="{StaticResource Muted}" TextWrapping="Wrap"
                                                            Visibility="{x:Bind BlockedVisibility}"/>
+                                                <TextBlock Text="只有你批准才会尝试打开。批准只用一次，只打开上面写的文件夹。处理结果会留在打开回执里。"
+                                                           TextWrapping="Wrap" Visibility="{x:Bind ActionsVisibility}"/>
                                                 <StackPanel Orientation="Horizontal" Spacing="8" Visibility="{x:Bind ActionsVisibility}">
-                                                    <Button Content="批准打开" Style="{StaticResource AccentButtonStyle}"
+                                                    <Button Content="批准这一次" Style="{StaticResource AccentButtonStyle}"
                                                             IsEnabled="{x:Bind CanApprove}" Click="ApproveClicked"/>
                                                     <Button Content="忽略" Click="IgnoreClicked"/>
                                                     <Button Content="拒绝" Visibility="{x:Bind RejectVisibility}" Click="RejectClicked"/>
@@ -582,8 +586,8 @@
                             </ItemsControl>
                             <Border x:Name="ReviewReceipts" Style="{StaticResource Card}">
                                 <StackPanel Spacing="8">
-                                    <TextBlock Text="最近打开记录" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
-                                    <TextBlock x:Name="ReceiptNotice" Text="正在读取打开记录" Style="{StaticResource Muted}"/>
+                                    <TextBlock Text="最近打开回执" Style="{StaticResource Section}" AutomationProperties.HeadingLevel="Level2"/>
+                                    <TextBlock x:Name="ReceiptNotice" Text="正在读取打开回执" Style="{StaticResource Muted}"/>
                                     <ItemsControl x:Name="Receipts">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>

@@ -11,7 +11,7 @@ pub(crate) struct Receipt {
 impl From<ActionReceipt> for Receipt {
     fn from(receipt: ActionReceipt) -> Self {
         let text = match receipt.result {
-            Ok(()) => "资源管理器已接受打开请求。",
+            Ok(()) => "已批准这一次。资源管理器已接受打开请求。",
             Err(ExecutionFailure::DirectoryMissing) => {
                 "打开失败，文件夹已不存在。请确认文件夹是否已移动，并更新登记。"
             }
@@ -25,7 +25,7 @@ impl From<ActionReceipt> for Receipt {
                 "打开前的检查没通过。你可以手动打开文件夹，或回到待确认页等新的建议。"
             }
             Err(ExecutionFailure::ApprovalExpired) => {
-                "批准在打开前已过期。你可以手动打开文件夹，或等新的建议。"
+                "打开前确认时间已到，这次批准已失效。你可以手动打开文件夹，或等新的建议。"
             }
             Err(ExecutionFailure::OpenFailed) => {
                 "打开失败，资源管理器返回了错误。请在资源管理器里手动打开该文件夹。"

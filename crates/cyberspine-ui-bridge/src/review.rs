@@ -53,10 +53,7 @@ enum Decision {
 fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
     use ApprovalFailure::*;
     let (message, basis) = match reason {
-        ExpiredProposal => (
-            "这条建议已失效，未打开文件夹。",
-            "后台按自己记录的截止时间检查了这条建议。",
-        ),
+        ExpiredProposal => return "确认时间已到，这条建议已失效，未打开文件夹。".into(),
         ClosedProposal | UnknownProposal => {
             ("这条建议已不再等待确认。", "后台找不到仍可批准的这条建议。")
         }
@@ -68,7 +65,9 @@ fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
             "后台暂时无法处理批准，请稍后刷新。",
             "后台无法完成批准前的检查，因此停止处理。",
         ),
-        ReceiptUnavailable => return "后台未能确认结果已保存，请查看打开记录和资源管理器。".into(),
+        ReceiptUnavailable => {
+            return "暂时无法确认结果有没有保存，请查看打开回执和资源管理器。".into();
+        }
         WinUiNotEnabled => (
             "后台无法确定配套 WinUI 客户端的位置，未打开文件夹。",
             "后台默认使用同目录的 CyberSpine.exe。开发环境另指定位置时，需要使用完整路径。",
@@ -105,7 +104,7 @@ fn approval_refusal(reason: ApprovalFailure) -> DecisionReply {
 }
 
 fn decide(image: PathBuf, id: u128, decision: Decision, window: u64) -> DecisionReply {
-    const NO_REPLY: &str = "没有收到后台回复，请查看最新建议和打开记录。";
+    const NO_REPLY: &str = "没有收到后台回复，请查看最新建议和打开回执。";
     let Some(client) = ui_client(image) else {
         return "暂时连不上后台，请稍后刷新。".into();
     };
@@ -138,7 +137,10 @@ fn decide(image: PathBuf, id: u128, decision: Decision, window: u64) -> Decision
     };
     let (reply, confirmed) = match decision {
         Decision::Ignore => (client.dismiss(request), "已忽略，未打开文件夹。"),
-        Decision::Reject => (client.reject_review(request), "已拒绝，未打开文件夹。"),
+        Decision::Reject => (
+            client.reject_review(request),
+            "已拒绝，未打开文件夹。同一工作区的自动打开建议将至少暂停一分钟。",
+        ),
         Decision::Approve | Decision::Prepare => unreachable!(),
     };
     match reply {

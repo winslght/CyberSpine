@@ -40,7 +40,8 @@ public sealed partial class MainWindow
         }
 
         WorkspacePromptActions.DataContext = prompt;
-        WorkspacePrompt.Title = prompt.IsHint ? prompt.SuggestionTitle : prompt.Title;
+        WorkspacePrompt.Title = prompt.IsHint ? prompt.SuggestionTitle
+            : prompt.Review.TargetLabel is { Length: > 0 } label ? $"已准备打开「{label}」" : "已准备打开工作区";
         WorkspacePrompt.Message = prompt.Reason;
         PreparePromptButton.Visibility = Show(prompt.IsHint);
         ReviewPromptButton.Visibility = Show(!prompt.IsHint);

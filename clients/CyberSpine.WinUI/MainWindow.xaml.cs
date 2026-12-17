@@ -116,9 +116,9 @@ public sealed partial class MainWindow : Window
             (decision == ReviewDecision.Reject && row.Review.Trial is not null))
             return Task.CompletedTask;
         var review = row.Review;
-        if (review.Details is { } details && details.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+        if (ReviewRow.HasExpired(review, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
         {
-            ShowReviewFeedback("这条建议已失效。");
+            ShowReviewFeedback(ReviewRow.ExpiredMessage);
             return RefreshAsync();
         }
         return RefreshAsync(review, decision);
@@ -174,7 +174,8 @@ public sealed partial class MainWindow : Window
                 startupError = null;
                 Settings.SetStartupError(null);
             }
-            Render(startupError is null ? result : result with { Error = startupError }, snapshotDay, proactivityRevision);
+            Render(startupError is null ? result : result with { Error = startupError }, snapshotDay,
+                proactivityRevision, review?.ProposalId);
             ApplyDialogueRead(await dialogueTask, revision, sequence);
             await recordingRead;
             failures = result.Data is { Connected: true } ? 0 : Math.Min(failures + 1, 3);
@@ -212,7 +213,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Render(ReadResult result, DateTime snapshotDay, int proactivityRevision)
+    private void Render(ReadResult result, DateTime snapshotDay, int proactivityRevision, string? submittedReviewId)
     {
         var connected = liveConnected ?? (result.Data is { Connected: true });
         var data = connected ? result.Data : null;
@@ -230,7 +231,7 @@ public sealed partial class MainWindow : Window
 
         RenderJudgements(data?.Judgements, data?.Rules ?? []);
         _ = RefreshJudgementHistoryAsync();
-        RenderReviews(FilterStaleSuggestions(data?.Reviews, proactivityRevision), data?.Receipts);
+        RenderReviews(FilterStaleSuggestions(data?.Reviews, proactivityRevision), data?.Receipts, submittedReviewId);
         UpdateDialogueControls();
     }
 
@@ -796,12 +797,23 @@ public sealed partial class MainWindow : Window
         await RefreshAsync();
     }
 
-    private void RenderReviews(PendingReview[]? reviews, WorkspaceReceipt[]? receipts)
+    private void RenderReviews(PendingReview[]? reviews, WorkspaceReceipt[]? receipts, string? submittedReviewId = null)
     {
-        var rowsForReview = reviews?.Select(ReviewRow.Create).ToArray() ?? [];
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var rowsForReview = reviews?.Select(review => ReviewRow.Create(review, nowMs)).ToArray() ?? [];
         RenderWorkspaceSuggestions(rowsForReview);
         var cards = rowsForReview.Where(row => !row.IsHint).ToArray();
-        if (ReviewCards.ItemsSource is not ReviewRow[] previousCards || !previousCards.SequenceEqual(cards))
+        var previousCards = ReviewCards.ItemsSource as ReviewRow[];
+        if (reviews is not null && ReviewPage.Visibility == Visibility.Visible && previousCards is not null)
+        {
+            // The feed drops expired items. Leave the explanation visible for one refresh.
+            var expired = previousCards.Where(card => !card.Expired
+                && card.Review.ProposalId != submittedReviewId
+                && ReviewRow.HasExpired(card.Review, nowMs)
+                && !reviews.Any(review => review.ProposalId == card.Review.ProposalId));
+            cards = [.. cards, .. expired.Select(card => ReviewRow.Create(card.Review, nowMs))];
+        }
+        if (previousCards is null || !previousCards.SequenceEqual(cards))
             ReviewCards.ItemsSource = cards;
         ReviewNotice.Visibility = Show(cards.Length == 0);
         ReviewNotice.Text = reviews is null ? "暂时无法读取待确认建议" : "没有待确认的建议";
@@ -810,7 +822,7 @@ public sealed partial class MainWindow : Window
         if (Receipts.ItemsSource is not string[] previous || !previous.SequenceEqual(rows))
             Receipts.ItemsSource = rows;
         ReceiptNotice.Visibility = Show(rows.Length == 0);
-        ReceiptNotice.Text = receipts is null ? "暂时无法读取打开记录" : "还没有打开记录";
+        ReceiptNotice.Text = receipts is null ? "暂时无法读取打开回执" : "还没有打开回执";
     }
 
     private void ShowReviewFeedback(string message, string? basis = null)
@@ -915,9 +927,12 @@ public sealed partial class MainWindow : Window
     private static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 }
 
-internal sealed record ReviewRow(PendingReview Review, string Title, string Reason, string Deadline, string Blocked)
+internal sealed record ReviewRow(PendingReview Review, string Observed, string Reason, string Action,
+    string Target, string Deadline, string Blocked, bool Expired)
 {
-    public bool CanDecide => Review.ActionKind == "open_workspace";
+    internal const string ExpiredMessage = "这条建议已失效，因为确认时间已到。";
+
+    public bool CanDecide => Review.ActionKind == "open_workspace" && !Expired;
     public bool IsHint => Review.Details?.Proactivity is "quiet" or "active";
     public string SuggestionTitle => Review.TargetLabel is { Length: > 0 } label
         ? $"可以接着用「{label}」" : "可以接着用已登记的工作区";
@@ -926,35 +941,38 @@ internal sealed record ReviewRow(PendingReview Review, string Title, string Reas
     public Visibility RejectVisibility => Review.Trial is null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility BlockedVisibility => Blocked.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
 
-    internal static ReviewRow Create(PendingReview review)
+    internal static bool HasExpired(PendingReview review, long nowMs) =>
+        review.Details is { } details && details.ExpiresAtMs <= nowMs;
+
+    internal static ReviewRow Create(PendingReview review, long nowMs)
     {
         var target = review.Trial?.Path ?? review.TargetLabel;
-        var title = review.ActionKind switch
+        var isOpen = review.ActionKind == "open_workspace";
+        var action = isOpen ? "准备用资源管理器打开文件夹" : "暂时无法说明这条建议会做什么";
+        var targetText = string.IsNullOrEmpty(target) ? "暂时无法核对目标文件夹。" : $"目标是「{target}」。";
+        var (observed, reason) = review.Details?.Reason switch
         {
-            "open_workspace" => string.IsNullOrEmpty(target) ? "打开工作区" : $"打开工作区「{target}」",
-            { Length: > 0 } kind => $"建议做这件事：{kind}",
-            _ => "后台没有说明建议做什么。",
-        };
-        var reason = review.Details?.Reason switch
-        {
-            "unlock" => "锁屏前，你在这个工作区关联的应用里连续停留了至少一分钟。",
-            "app_return" => "你刚切回之前用过一段时间的应用，可以接着用这个工作区。",
-            "foreground_activity" => "你刚切换了应用，后台建议打开已登记的工作区。",
-            "model_advice" => "AI 根据刚才的应用切换，建议打开已登记的工作区。",
-            "trial" => "你发起了试用，可以确认资源管理器能否打开这个文件夹。",
-            "dialogue_request" => "你在对话里请求打开这个已登记的工作区。",
-            { Length: > 0 } original => $"建议原因：{original}",
-            _ => "后台没有说明建议原因。",
+            "unlock" => ("你刚解锁电脑。锁屏前，你在这个工作区关联的应用里连续停留了至少一分钟。",
+                "帮你打开之前的工作区，方便接着做。"),
+            "app_return" => ("你刚切回之前用过一段时间的应用。", "帮你打开对应的工作区，方便接着做。"),
+            "foreground_activity" => ("你刚切换了应用。", "帮你打开已登记的工作区，方便找到文件。"),
+            "model_advice" => ("你刚切换了应用。", "AI 建议帮你打开已登记的工作区，方便找到文件。"),
+            "trial" => ("你点了「试一次打开文件夹」。", "这次是为了看看资源管理器能否打开这个文件夹。"),
+            "dialogue_request" => ("你在对话里请我打开工作区。", "按你的请求打开已登记的工作区。"),
+            _ => ("暂时无法说明是什么触发了这条建议。", "暂时无法读取建议理由。"),
         };
         var deadline = review.Details is { } details
-            ? $"{MainWindow.Time(details.ExpiresAtMs, true)} 到期（北京时间）" : "暂时无法读取到期时间";
+            ? $"确认时间截至 {MainWindow.Time(details.ExpiresAtMs, true)}（北京时间）。"
+            : "暂时无法读取确认截止时间。";
+        var expired = HasExpired(review, nowMs);
         var blocked = review.ActionKind switch
         {
-            "open_workspace" when string.IsNullOrEmpty(target) => "无法核对要打开的文件夹。",
-            "open_workspace" when !review.ApproveEnabled || review.Details is null => "后台暂时不允许打开这个工作区。",
+            _ when expired => ExpiredMessage,
+            "open_workspace" when string.IsNullOrEmpty(target) => "核对目标文件夹后才能批准。",
+            "open_workspace" when !review.ApproveEnabled || review.Details is null => "这条建议暂时不能批准。",
             "open_workspace" => string.Empty,
             _ => "这个版本暂时处理不了这条建议。",
         };
-        return new(review, title, reason, deadline, blocked);
+        return new(review, observed, reason, action, targetText, deadline, blocked, expired);
     }
 }
