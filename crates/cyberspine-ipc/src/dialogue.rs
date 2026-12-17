@@ -1,6 +1,6 @@
 //! Authenticated UI-role dialogue transport for CyberSpine's resident session.
 
-use super::{Connector, ReadClient, Role, Token, VERSION, View, next_request_id};
+use super::{ClientFailure, Connector, ReadClient, Role, Token, VERSION, View, next_request_id};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_DIALOGUE_QUERY_BYTES: usize = 1024;
@@ -153,7 +153,16 @@ pub struct DialogueState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_quota: Option<CodexQuota>,
     pub status_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_outcome: Option<DialogueTurnOutcome>,
     pub messages: Vec<DialogueMessage>,
+}
+
+/// Completion of the most recent ordinary send, correlated with its acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogueTurnOutcome {
+    pub message_id: u64,
+    pub failure: Option<String>,
 }
 
 impl DialogueState {
@@ -174,6 +183,12 @@ impl DialogueState {
                 .messages
                 .iter()
                 .all(|msg| msg.text.len() <= MAX_DIALOGUE_TEXT_BYTES)
+            && self.turn_outcome.as_ref().is_none_or(|outcome| {
+                outcome
+                    .failure
+                    .as_ref()
+                    .is_none_or(|notice| notice.len() <= MAX_DIALOGUE_NOTICE_BYTES)
+            })
             && [
                 &self.status_notice,
                 &self.codex_installed_notice,
@@ -195,6 +210,18 @@ pub enum DialogueSendReply {
     InputTooLong,
     Denied,
     NotConfigured,
+    Unavailable,
+    ServiceChanged,
+    DesktopUnavailable,
+    SessionBlocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogueSendFailure {
+    CannotConnect,
+    Disconnected,
+    TimedOut,
+    InvalidReply,
     Unavailable,
 }
 
@@ -303,6 +330,17 @@ pub trait DialogueHandler: Send + Sync {
     fn state(&self) -> Option<DialogueState>;
     fn details(&self, message_id: Option<u64>) -> Option<DialogueDetails>;
     fn send(&self, query: String) -> DialogueSendReply;
+    fn send_for(
+        &self,
+        query: String,
+        expected: Option<DialogueBackendPreference>,
+    ) -> DialogueSendReply {
+        if expected.is_some() {
+            DialogueSendReply::ServiceChanged
+        } else {
+            self.send(query)
+        }
+    }
     fn share_usage(&self, _request: UsageShareRequest) -> Option<UsageShareReply> {
         None
     }
@@ -346,10 +384,18 @@ pub(super) struct DialogueFrame {
 
 pub(super) enum DialogueCommand {
     State,
-    Details { message_id: Option<u64> },
-    Send { query: String, request_id: u64 },
+    Details {
+        message_id: Option<u64>,
+    },
+    Send {
+        query: String,
+        request_id: u64,
+        expected: Option<DialogueBackendPreference>,
+    },
     Reset,
-    SetBackend { backend: DialogueBackendPreference },
+    SetBackend {
+        backend: DialogueBackendPreference,
+    },
     ShareUsage(UsageShareRequest),
 }
 
@@ -383,9 +429,11 @@ impl DialogueFrame {
             DialogueMethod::Send => {
                 let query = self.query?;
                 let request_id = self.request_id?;
-                self.backend
-                    .is_none()
-                    .then_some(DialogueCommand::Send { query, request_id })
+                Some(DialogueCommand::Send {
+                    query,
+                    request_id,
+                    expected: self.backend,
+                })
             }
             DialogueMethod::Reset => {
                 (self.query.is_none() && self.request_id.is_none() && self.backend.is_none())
@@ -448,11 +496,21 @@ impl<C: Connector> ReadClient<C> {
     }
 
     pub fn dialogue_send(&self, query: &str) -> Option<DialogueSendReply> {
+        self.dialogue_send_for(query, None).ok()
+    }
+
+    pub fn dialogue_send_for(
+        &self,
+        query: &str,
+        expected: Option<DialogueBackendPreference>,
+    ) -> Result<DialogueSendReply, DialogueSendFailure> {
+        use DialogueSendFailure as Failure;
+
         if self.role != Role::Ui {
-            return None;
+            return Err(Failure::Unavailable);
         }
         if let Some(reply) = DialogueSendReply::invalid_query(query) {
-            return Some(reply);
+            return Ok(reply);
         }
         let frame = DialogueFrame {
             version: VERSION,
@@ -460,16 +518,17 @@ impl<C: Connector> ReadClient<C> {
             method: DialogueMethod::Send,
             query: Some(query.to_owned()),
             request_id: Some(next_request_id()),
-            backend: None,
+            backend: expected,
             message_id: None,
             usage_share: None,
         };
-        match self
-            .exchange(frame, self.timeout, MAX_DIALOGUE_REPLY)
-            .ok()?
-        {
-            View::DialogueSendReply(reply) => Some(reply),
-            _ => None,
+        match self.exchange(frame, self.timeout, MAX_DIALOGUE_REPLY) {
+            Ok(View::DialogueSendReply(reply)) => Ok(reply),
+            Ok(View::Unavailable) => Err(Failure::Unavailable),
+            Ok(_) | Err(ClientFailure::Malformed) => Err(Failure::InvalidReply),
+            Err(ClientFailure::CannotConnect) => Err(Failure::CannotConnect),
+            Err(ClientFailure::TimedOut) => Err(Failure::TimedOut),
+            Err(ClientFailure::Unavailable) => Err(Failure::Disconnected),
         }
     }
 
@@ -619,6 +678,45 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_send_classifies_connection_and_acknowledgement_failures() {
+        use crate::Listener;
+
+        let send = |client: ReadClient<_>| {
+            client
+                .with_frame_timeout(Duration::from_millis(250))
+                .dialogue_send_for("你好", None)
+        };
+
+        let (_server, client) = pair(Role::Ui).unwrap();
+        drop(client.endpoint.connect().unwrap());
+        assert_eq!(send(client), Err(DialogueSendFailure::CannotConnect));
+
+        let (server, client) = pair(Role::Ui).unwrap();
+        let (_, mut pipe) = server.listener.accept().unwrap();
+        crate::write_frame(&mut pipe, &serde_json::json!({}), 128).unwrap();
+        assert_eq!(send(client), Err(DialogueSendFailure::InvalidReply));
+
+        let (server, client) = pair(Role::Ui).unwrap();
+        assert_eq!(send(client), Err(DialogueSendFailure::TimedOut));
+        drop(server);
+
+        let (server, client) = pair(Role::Ui).unwrap();
+        let (_, mut pipe) = server.listener.accept().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                crate::read_frame(
+                    &mut pipe,
+                    4096,
+                    Duration::from_secs(1),
+                    std::time::Instant::now,
+                )
+                .unwrap();
+            });
+            assert_eq!(send(client), Err(DialogueSendFailure::Disconnected));
+        });
+    }
+
+    #[test]
     fn dialogue_message_kind_is_optional_and_accepts_unknown_values() {
         let mut wire = serde_json::json!({
             "id": 1, "at_ms": 1000, "role": "system_notice", "text": "状态",
@@ -739,12 +837,12 @@ mod tests {
         })));
 
         macro_rules! exchange {
-            ($call:ident $(, $arg:expr)?) => {{
+            ($call:ident $(, $arg:expr)*) => {{
                 let (server, client) = pair(Role::Ui).unwrap();
                 let server = server.with_dialogue_handler(handler.clone());
                 thread::scope(|scope| {
                     scope.spawn(|| server.serve_one(&provider).unwrap());
-                    client.$call($($arg)?)
+                    client.$call($($arg),*)
                 })
             }};
         }
@@ -762,6 +860,14 @@ mod tests {
         assert_eq!(
             sent.source_notice.as_deref(),
             Some("这轮附带了当日活动小结。")
+        );
+        assert_eq!(
+            exchange!(
+                dialogue_send_for,
+                "守住选定服务",
+                Some(DialogueBackendPreference::BundledCodex)
+            ),
+            Ok(DialogueSendReply::ServiceChanged)
         );
         let st = exchange!(dialogue_state).unwrap();
         assert_eq!(st.deepseek_key_status, Some(DeepSeekKeyStatus::Environment));

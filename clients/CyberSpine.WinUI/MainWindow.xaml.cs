@@ -31,8 +31,9 @@ public sealed partial class MainWindow : Window
     private string? dialoguePreference;
     private bool dialogueBusy;
     private bool dialogueCommandInFlight;
+    private bool dialogueSending;
     private bool dialogueConnected;
-    private bool dialogueReady;
+    private readonly DialogueSendFeedback dialogueSend = new();
     private bool dialogueCheckingCodex;
     private int dialogueRevision;
     private long dialogueReadSequence;
@@ -380,9 +381,10 @@ public sealed partial class MainWindow : Window
         dialogueConnected = state is not null;
         if (state is not null)
             dialoguePreference = state.Preference;
-        dialogueReady = state?.ActiveBackend is not null &&
-            dialoguePreference is "installed_codex" or "bundled_codex" or "deep_seek";
         dialogueCheckingCodex = state?.CodexChecking == true;
+        if (dialogueSend.Observe(state?.Preference, state?.Busy == true,
+            state?.TurnOutcome?.MessageId, state?.TurnOutcome?.Failure))
+            DialogueInput.Text = "";
         InstalledCodexChoice.IsChecked = dialoguePreference == "installed_codex";
         BundledCodexChoice.IsChecked = dialoguePreference == "bundled_codex";
         DeepSeekChoice.IsChecked = dialoguePreference == "deep_seek";
@@ -402,7 +404,7 @@ public sealed partial class MainWindow : Window
         DialogueInitialSelection.Text = state?.InitialSelectionNotice ?? "";
         DialogueInitialSelection.Visibility = Show(state?.InitialSelectionNotice is not null);
         if (reply?.SendReply is not null || reply?.Notice is not null)
-            localDialogueError = reply?.Notice;
+            localDialogueError = dialogueSend.Failure is null ? reply?.Notice : null;
         if (state is null)
         {
             dialogueBusy = false;
@@ -414,7 +416,9 @@ public sealed partial class MainWindow : Window
             var unavailable = connection.Connected
                 ? "暂时无法读取对话状态。请刷新后重试。"
                 : connection.Message();
-            ShowDialogueNotice(connection.StartupError ?? result.Error ?? reply?.Notice ?? unavailable);
+            ShowDialogueNotice(dialogueSend.Failure is null
+                ? connection.StartupError ?? result.Error ?? reply?.Notice ?? unavailable
+                : connection.StartupError);
             RenderCodexStatus(null);
             UpdateDialogueControls();
             return;
@@ -463,7 +467,7 @@ public sealed partial class MainWindow : Window
 
         var notice = localDialogueError ?? reply?.Notice ?? state.StatusNotice;
         RenderCodexStatus(state);
-        ShowDialogueNotice(notice);
+        ShowDialogueNotice(notice == dialogueSend.Failure ? null : notice);
 
         UpdateDialogueControls();
     }
@@ -789,10 +793,16 @@ public sealed partial class MainWindow : Window
 
     private void UpdateDialogueControls()
     {
-        var hasText = !string.IsNullOrWhiteSpace(DialogueInput.Text);
+        var input = DialogueInput.Text;
+        var blocked = usageShareToken is not null || dialogueCommandInFlight || dialogueBusy;
+        DialogueInput.IsReadOnly = dialogueSending || dialogueSend.WaitingForReply;
+        SendDialogueButton.IsEnabled = dialogueSend.CanSend(input, blocked);
+        QuickAskActions.Visibility = Show(string.IsNullOrWhiteSpace(input));
+        RetryDialogueButton.IsEnabled = dialogueSend.CanRetry(input, blocked);
+        DialogueSendFailureNotice.Message = dialogueSend.Failure ?? "";
+        DialogueSendFailureNotice.IsOpen = dialogueSend.Failure is not null;
         ConfirmUsageShareButton.IsEnabled = usageShareToken is not null && dialogueConnected && !dialogueCommandInFlight && !dialogueBusy;
         RevokeUsageGrantButton.IsEnabled = !dialogueCommandInFlight;
-        SendDialogueButton.IsEnabled = usageShareToken is null && dialogueReady && !dialogueCommandInFlight && !dialogueBusy && hasText;
         NewDialogueButton.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         InstalledCodexChoice.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
         BundledCodexChoice.IsEnabled = dialogueConnected && !dialogueCommandInFlight;
@@ -819,34 +829,52 @@ public sealed partial class MainWindow : Window
     }
 
     private async void SendDialogueClicked(object sender, RoutedEventArgs args) =>
-        await SendQueryAsync(DialogueInput.Text, clearInput: true);
+        await SendQueryAsync(retry: false);
+
+    private async void RetryDialogueClicked(object sender, RoutedEventArgs args) =>
+        await SendQueryAsync(retry: true);
 
     private async void QuickAskClicked(object sender, RoutedEventArgs args)
     {
-        if (sender is Button { Tag: string query })
-            await SendQueryAsync(query, clearInput: false);
+        if (sender is Button { Tag: string query } && string.IsNullOrWhiteSpace(DialogueInput.Text) &&
+            !DialogueInput.IsReadOnly)
+        {
+            DialogueInput.Text = query;
+            await SendQueryAsync(retry: false);
+        }
     }
 
-    private async Task SendQueryAsync(string rawQuery, bool clearInput)
+    private async Task SendQueryAsync(bool retry)
     {
-        var query = rawQuery.Trim();
-        if (string.IsNullOrEmpty(query) || usageShareToken is not null || dialogueBusy || dialogueCommandInFlight ||
-            !dialogueReady || closing.IsCancellationRequested)
+        var draft = DialogueInput.Text;
+        var blocked = closing.IsCancellationRequested || usageShareToken is not null ||
+            dialogueCommandInFlight || dialogueBusy;
+        if (!(retry ? dialogueSend.CanRetry(draft, blocked) : dialogueSend.CanSend(draft, blocked)))
             return;
 
-        BeginDialogueCommand();
-        ShowDialogueNotice(null, "正在发送…");
-        if (clearInput)
-            DialogueInput.Text = "";
+        var expectedBackend = retry && dialogueSend.Backend is { } original ? original : dialoguePreference;
+        if (expectedBackend is not ("installed_codex" or "bundled_codex" or "deep_seek"))
+        {
+            dialogueSend.Begin(null);
+            dialogueSend.Reject(dialogueConnected
+                ? "对话服务还没准备好。请查看服务检测结果，再点「重试发送」。"
+                : "CyberSpine 后台还没连上，消息还没交给它。连上后可以重试。");
+            UpdateDialogueControls();
+            return;
+        }
 
-        var result = await Task.Run(() => ResidentClient.SendDialogue(query));
+        dialogueSend.Begin(expectedBackend);
+        dialogueSending = true;
+        BeginDialogueCommand();
+        ShowDialogueNotice(null, "正在把消息交给后台…");
+
+        var result = await Task.Run(() => ResidentClient.SendDialogue(draft.Trim(), expectedBackend));
         if (closing.IsCancellationRequested)
             return;
 
-        var accepted = result.Data?.SendReply is { ValueKind: System.Text.Json.JsonValueKind.Object } sendReply
-            && sendReply.TryGetProperty("accepted", out _);
-        if (!accepted && clearInput && string.IsNullOrEmpty(DialogueInput.Text))
-            DialogueInput.Text = query;
+        dialogueSending = false;
+        dialogueSend.Accept(result.Data?.SendReply,
+            result.Error ?? result.Data?.Notice ?? result.Data?.State?.StatusNotice);
         EndDialogueCommand(result);
     }
 
@@ -912,7 +940,7 @@ public sealed partial class MainWindow : Window
             return;
 
         args.Handled = true;
-        await SendQueryAsync(DialogueInput.Text, clearInput: true);
+        await SendQueryAsync(retry: false);
     }
 
     private void DialogueInputTextChanged(object sender, TextChangedEventArgs args) =>

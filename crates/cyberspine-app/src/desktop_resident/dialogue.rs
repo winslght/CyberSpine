@@ -7,8 +7,8 @@ use cyberspine_ipc::{
     DialogueMessage, DialogueRole, DialogueSendReply, DialogueState, JudgementRound, SituationView,
     dialogue::{
         CodexProbeStatus, CodexQuota, CodexQuotaWindow, CodexSource, CodexThreadStatus,
-        DeepSeekKeyStatus, DialogueDelivery, DialogueDetails, MAX_DIALOGUE_CONTEXT_BYTES,
-        MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
+        DeepSeekKeyStatus, DialogueDelivery, DialogueDetails, DialogueTurnOutcome,
+        MAX_DIALOGUE_CONTEXT_BYTES, MAX_DIALOGUE_MESSAGES, MAX_DIALOGUE_TEXT_BYTES,
     },
     today::{
         ActivityChangeKind, OverviewActivity, TodayActivityProvider,
@@ -466,6 +466,7 @@ struct DialogueInner {
     generation: u64,
     next_id: u64,
     status_notice: Option<String>,
+    turn_outcome: Option<DialogueTurnOutcome>,
     messages: VecDeque<DialogueMessage>,
     details: BTreeMap<u64, DialogueDetails>,
     history: VecDeque<ChatTurn>,
@@ -488,6 +489,7 @@ impl DialogueInner {
         self.request_pending = false;
         self.route = None;
         self.status_notice = None;
+        self.turn_outcome = None;
         self.codex_status = CodexThreadStatus::Unknown;
         self.codex_session_source = None;
         self.codex_quota = None;
@@ -978,6 +980,7 @@ impl Service {
             codex_status: current_thread.then_some(inner.codex_status),
             codex_quota: current_thread.then_some(inner.codex_quota).flatten(),
             status_notice,
+            turn_outcome: inner.turn_outcome.clone(),
             messages: inner.messages.iter().cloned().collect(),
         }
     }
@@ -1102,6 +1105,14 @@ impl DialogueHandler for Service {
     }
 
     fn send(&self, query: String) -> DialogueSendReply {
+        self.send_for(query, None)
+    }
+
+    fn send_for(
+        &self,
+        query: String,
+        expected: Option<DialogueBackendPreference>,
+    ) -> DialogueSendReply {
         if let Some(reply) = DialogueSendReply::invalid_query(&query) {
             return reply;
         }
@@ -1116,6 +1127,9 @@ impl DialogueHandler for Service {
             };
             if inner.initial_selection_pending {
                 return DialogueSendReply::NotConfigured;
+            }
+            if expected.is_some_and(|backend| backend != inner.preference) {
+                return DialogueSendReply::ServiceChanged;
             }
             (inner.preference, inner.busy(), inner.generation)
         };
@@ -1149,7 +1163,7 @@ impl DialogueHandler for Service {
             if let Ok(mut inner) = self.inner.lock() {
                 inner.status_notice = Some("当前无法确认桌面状态，暂时不能对话。".into());
             }
-            return DialogueSendReply::Unavailable;
+            return DialogueSendReply::DesktopUnavailable;
         };
 
         let ticket = {
@@ -1159,12 +1173,7 @@ impl DialogueHandler for Service {
             match host.begin_ask(now, session_ctx) {
                 Ok(ticket) => ticket,
                 Err(_) => {
-                    drop(host);
-                    if let Ok(mut inner) = self.inner.lock() {
-                        inner.status_notice =
-                            Some("记录已暂停或桌面未解锁，请恢复记录并在桌面解锁后再试。".into());
-                    }
-                    return DialogueSendReply::Unavailable;
+                    return DialogueSendReply::SessionBlocked;
                 }
             }
         };
@@ -1257,18 +1266,17 @@ impl DialogueHandler for Service {
             (message_id, job)
         };
 
-        let sent = self
-            .worker_tx
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .as_ref()
-                    .map(|tx| tx.send(WorkerCmd::Turn(Box::new(job))))
-            })
-            .is_some_and(|res| res.is_ok());
+        let sender = self.worker_tx.lock().ok().and_then(|guard| guard.clone());
+        let command = WorkerCmd::Turn(Box::new(job));
+        let queued = match sender {
+            Some(tx) => tx.send(command),
+            None => Err(mpsc::SendError(command)),
+        };
 
-        if !sent {
+        if let Err(mpsc::SendError(WorkerCmd::Turn(job))) = queued {
+            if let Ok(mut host) = self.host.lock() {
+                let _ = host.finish_ask(now, session_ctx, job.ticket, "unavailable");
+            }
             if let Ok(mut inner) = self.inner.lock()
                 && inner.generation == generation
             {
@@ -1276,9 +1284,8 @@ impl DialogueHandler for Service {
                 inner.route = None;
                 inner.active_cancel = None;
                 inner.status_notice = Some("对话后台工作线程不可用。".into());
-                if let Some(details) = inner.details.get_mut(&message_id) {
-                    details.delivery = DialogueDelivery::NotSent;
-                }
+                inner.messages.retain(|message| message.id != message_id);
+                inner.details.remove(&message_id);
             }
             return DialogueSendReply::Unavailable;
         }
@@ -1622,7 +1629,7 @@ fn run_worker_turn(
             "not_called",
         ));
     }
-    let reply_failed = reply.is_err();
+    let provider_error = reply.as_ref().err().copied();
     let provider_replied = matches!(reply, Ok(_) | Err(ChatError::ProviderRefusal(_)));
     let sanitized = if let Some(result) = &usage {
         Ok(result.answer.clone())
@@ -1668,7 +1675,7 @@ fn run_worker_turn(
 
     let dropped_codex = !local_only
         && job.backend == DialogueBackendKind::Codex
-        && (reply_failed
+        && (provider_error.is_some()
             || sanitized.is_err()
             || !finish_ok
             || tainted
@@ -1764,12 +1771,48 @@ fn run_worker_turn(
         );
     }
 
+    let withheld = if tainted {
+        "隐私检查拦下了回复。请调整问题后再试。"
+    } else {
+        "桌面、记录或隐私状态已变化，刚才的回复未显示。"
+    };
+    let failure = if job.cancel.is_cancelled() {
+        Some("这轮对话已停止。".to_owned())
+    } else if !finish_ok || tainted {
+        Some(withheld.to_owned())
+    } else {
+        // A verified local answer can still be displayed if the model failed.
+        let error = sanitized.as_ref().err().copied().or_else(|| {
+            (!local_only && !usage.as_ref().is_some_and(|result| result.succeeded))
+                .then_some(provider_error)
+                .flatten()
+        });
+        error.map(|err| {
+            if job.backend == DialogueBackendKind::Codex && codex_terminal_error == Some(err) {
+                codex_event_error(err, false)
+            } else {
+                turn_error_notice(
+                    job.backend,
+                    job.codex_source,
+                    dropped_codex,
+                    included_history.is_some(),
+                    err,
+                )
+                .to_owned()
+            }
+        })
+    };
+    state.turn_outcome = Some(DialogueTurnOutcome {
+        message_id: job.message_id,
+        failure: failure.clone(),
+    });
+
     if job.cancel.is_cancelled() {
         return;
     }
 
     if !finish_ok || tainted {
-        let notice = "电脑已锁屏或记录状态已变化，刚才的回复未显示。";
+        let notice = withheld;
         state.status_notice = Some(notice.to_owned());
         let id = state.alloc_id();
         state.push_message(DialogueMessage {
@@ -1849,28 +1892,15 @@ fn run_worker_turn(
             if job.backend == DialogueBackendKind::Codex && codex_terminal_error == Some(err) {
                 return;
             }
-            let notice = if job.backend == DialogueBackendKind::Codex && err == ChatError::Cancelled
-            {
-                Some("Codex 停止了这次回复。")
-            } else if dropped_codex && err == ChatError::Unavailable {
-                Some("这次没有收到 Codex 的完整回复。再发一条消息会重新连接。")
-            } else if let Some(source) = job.codex_source
-                && !local_only
-                && (!dropped_codex || err == ChatError::InvalidCredential)
-            {
-                Some(codex_option_notice(source, err))
-            } else {
-                error_notice(job.backend, err)
-            };
-            if let Some(notice) = notice {
-                state.status_notice = Some(notice.to_owned());
+            if let Some(notice) = failure {
+                state.status_notice = Some(notice.clone());
                 let id = state.alloc_id();
                 state.push_message(DialogueMessage {
                     id,
                     at_ms: finish_clock.unix_ms,
                     role: DialogueRole::SystemNotice,
                     kind: None,
-                    text: notice.to_owned(),
+                    text: notice,
                     backend: Some(job.backend),
                     codex_source: None,
                     context_used: false,
@@ -1981,6 +2011,38 @@ fn codex_event_error(error: ChatError, will_retry: bool) -> String {
     }
 }
 
+fn turn_error_notice(
+    backend: DialogueBackendKind,
+    source: Option<codex::Source>,
+    dropped_codex: bool,
+    attempted: bool,
+    error: ChatError,
+) -> &'static str {
+    match (backend, source, error) {
+        (DialogueBackendKind::Codex, _, ChatError::Unavailable) if dropped_codex => {
+            "没收到 Codex 的完整回复，连接已断开。"
+        }
+        (DialogueBackendKind::Codex, _, ChatError::Unavailable) if !attempted => {
+            "这次没能启动 Codex 或把消息交给它。请重新检查 Codex 后再试。"
+        }
+        (DialogueBackendKind::Codex, _, ChatError::Timeout) if !attempted => {
+            "等 Codex 启动或接收消息超时了，请再试一次。"
+        }
+        (DialogueBackendKind::Codex, _, ChatError::Cancelled) => "Codex 停止了这次回复。",
+        (
+            DialogueBackendKind::Codex,
+            Some(source),
+            ChatError::InvalidCredential
+            | ChatError::UnsafeHarnessConfig
+            | ChatError::CodexExecutableMissing
+            | ChatError::IncompatibleHarness
+            | ChatError::CodexVersionTooOld
+            | ChatError::CodexVersionUnknown,
+        ) => codex_option_notice(source, error),
+        _ => error_notice(backend, error).unwrap_or("这轮对话已停止。"),
+    }
+}
+
 fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static str> {
     Some(match err {
         ChatError::Cancelled => return None,
@@ -2007,7 +2069,7 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
         },
         ChatError::RateLimited => "Codex 暂时限制了请求速度，等一会儿再试。",
         ChatError::UsageLimitExceeded => "Codex 额度暂时用完了，等额度恢复后再试。",
-        ChatError::Offline => "当前网络似乎连不上，暂时无法获取回复。",
+        ChatError::Offline => "连接对话服务失败或中途断开，没收到完整回复。",
         ChatError::ProviderRefusal(RefusalReason::ModelDeclined) => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 拒绝了这次回答请求。",
             DialogueBackendKind::Codex => "查记录模式的模型拒绝回答这次提问。",
@@ -2017,10 +2079,15 @@ fn error_notice(backend: DialogueBackendKind, err: ChatError) -> Option<&'static
         }
         ChatError::ForbiddenAction => "模型尝试执行未批准的动作，已被系统拦截。",
         ChatError::TooLarge => "回复内容或当前对话过长，建议点“新对话”重新开始。",
-        ChatError::InvalidInput
-        | ChatError::HttpStatus
-        | ChatError::Unavailable
-        | ChatError::InvalidReply => match backend {
+        ChatError::HttpStatus => match backend {
+            DialogueBackendKind::DeepSeek => "DeepSeek 请求收到了错误响应，请稍后再试。",
+            DialogueBackendKind::Codex => "Codex 服务返回了错误，请稍后再试。",
+        },
+        ChatError::InvalidReply => match backend {
+            DialogueBackendKind::DeepSeek => "DeepSeek 返回的回复无法读取，请再试一次。",
+            DialogueBackendKind::Codex => "Codex 返回的回复无法读取，请再试一次。",
+        },
+        ChatError::InvalidInput | ChatError::Unavailable => match backend {
             DialogueBackendKind::DeepSeek => "DeepSeek 服务暂时不可用，请稍后再试。",
             DialogueBackendKind::Codex => "Codex 服务暂时不可用，请稍后再试。",
         },
@@ -3674,6 +3741,9 @@ for line in sys.stdin:
         let dropped = wait(&|state| !state.busy);
         assert_eq!(dropped.codex_status, Some(CodexThreadStatus::Disconnected));
         assert_eq!(dropped.codex_quota, None);
+        let outcome = dropped.turn_outcome.unwrap();
+        assert_eq!(outcome.message_id, interrupted);
+        assert!(outcome.failure.unwrap().contains("连接已断开"));
         assert!(
             dropped
                 .messages
@@ -3693,6 +3763,13 @@ for line in sys.stdin:
                 .any(|m| m.role == DialogueRole::Assistant)
         });
         assert_eq!(answered.codex_status, Some(CodexThreadStatus::Active));
+        assert_eq!(
+            answered.turn_outcome,
+            Some(DialogueTurnOutcome {
+                message_id: fresh,
+                failure: None,
+            })
+        );
         assert!(
             answered.busy,
             "the turn outcome cannot replace the thread's runtime status"
@@ -3739,10 +3816,116 @@ for line in sys.stdin:
             Some("codex_error")
         );
         assert!(error.messages.last().unwrap().text.contains("额度暂时用完"));
+        let outcome = error.turn_outcome.unwrap();
+        assert_eq!(outcome.message_id, failed);
+        assert!(outcome.failure.unwrap().contains("额度暂时用完"));
         assert_eq!(
             service.details(Some(failed)).unwrap().delivery,
             DialogueDelivery::Unconfirmed
         );
+    }
+
+    #[test]
+    fn dialogue_send_failure_marks_the_accepted_turn_and_pins_retry() {
+        struct Replies(Mutex<VecDeque<Result<String, ChatError>>>);
+
+        impl TurnExecutor for Replies {
+            fn configuration(&self, _: DialogueBackendKind) -> Result<(), ChatError> {
+                Ok(())
+            }
+
+            fn execute(
+                &self,
+                backend: DialogueBackendKind,
+                _: &[ChatTurn],
+                _: &str,
+                _: Duration,
+                _: &Cancellation,
+                _: &mut Option<CodexSession>,
+                access: TurnAccess<'_>,
+            ) -> Result<String, ChatError> {
+                assert_eq!(backend, DialogueBackendKind::DeepSeek);
+                (access.on_attempt)(0);
+                self.0.lock().unwrap().pop_front().unwrap()
+            }
+        }
+
+        let now = test_clock();
+        let mut host = Host::new(now, None, Duration::ZERO, vec![]).unwrap();
+        host.start(now);
+        let exec = Arc::new(Replies(Mutex::new(VecDeque::from([
+            Err(ChatError::Timeout),
+            Err(ChatError::Offline),
+            Err(ChatError::HttpStatus),
+            Err(ChatError::InvalidReply),
+            Ok("收到。".into()),
+        ]))));
+        let service = Service::with_executor(
+            Arc::new(Mutex::new(host)),
+            Arc::new(StaticToday(Mutex::new(None))),
+            None,
+            Arc::new(move || Some((now, Session::Unlocked))),
+            Arc::new(move || Some(now)),
+            Arc::new(move || Some((now, Session::Unlocked, 0))),
+            DialogueBackendPreference::DeepSeek,
+            exec.clone(),
+            Instant::now(),
+        );
+        let sender = service.worker_tx.lock().unwrap().take();
+        assert_eq!(
+            service.send_for("你好".into(), Some(DialogueBackendPreference::DeepSeek)),
+            DialogueSendReply::Unavailable,
+        );
+        let rejected = service.state().unwrap();
+        assert!(rejected.messages.is_empty() && !rejected.busy);
+        // Restoring the worker lets the next attempt acquire the ask ticket immediately.
+        *service.worker_tx.lock().unwrap() = sender;
+
+        for (count, expected) in [
+            Some("响应超时"),
+            Some("连接对话服务失败或中途断开"),
+            Some("收到了错误响应"),
+            Some("回复无法读取"),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                service.send_for("你好".into(), Some(DialogueBackendPreference::BundledCodex)),
+                DialogueSendReply::ServiceChanged
+            );
+            let DialogueSendReply::Accepted { message_id } =
+                service.send_for("你好".into(), Some(DialogueBackendPreference::DeepSeek))
+            else {
+                panic!("expected the selected service to accept the retry");
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let state = loop {
+                let state = service.state().unwrap();
+                if !state.busy {
+                    break state;
+                }
+                assert!(Instant::now() < deadline, "fixture turn did not complete");
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(state.preference, DialogueBackendPreference::DeepSeek);
+            let outcome = state.turn_outcome.unwrap();
+            assert_eq!(outcome.message_id, message_id);
+            match expected {
+                Some(text) => assert!(outcome.failure.unwrap().contains(text)),
+                None => assert!(outcome.failure.is_none()),
+            }
+            assert_eq!(
+                state
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == DialogueRole::Assistant)
+                    .count(),
+                usize::from(expected.is_none())
+            );
+            assert_eq!(exec.0.lock().unwrap().len(), 4 - count);
+        }
     }
 
     #[test]

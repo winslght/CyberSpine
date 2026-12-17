@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use cyberspine_ipc::{
     DialogueBackendPreference, DialogueSendReply, DialogueState,
-    dialogue::{DialogueDetails, MAX_DIALOGUE_QUERY_BYTES, UsageShareReply, UsageShareRequest},
+    dialogue::{
+        DialogueDetails, DialogueSendFailure, MAX_DIALOGUE_QUERY_BYTES, UsageShareReply,
+        UsageShareRequest,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,11 +17,20 @@ const MAX_REQUEST: u32 = (MAX_DIALOGUE_QUERY_BYTES as u32) * 6 + 256;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum DialogueAction {
-    Send { query: String },
-    Details { message_id: Option<u64> },
-    ShareUsage { request: UsageShareRequest },
+    Send {
+        query: String,
+        backend: Option<DialogueBackendPreference>,
+    },
+    Details {
+        message_id: Option<u64>,
+    },
+    ShareUsage {
+        request: UsageShareRequest,
+    },
     Reset,
-    SetBackend { backend: DialogueBackendPreference },
+    SetBackend {
+        backend: DialogueBackendPreference,
+    },
 }
 
 #[derive(Serialize)]
@@ -37,32 +49,50 @@ struct DialogueBridgeReply {
 }
 
 fn send_notice(
-    send_reply: Option<DialogueSendReply>,
+    result: Result<DialogueSendReply, DialogueSendFailure>,
     state: Option<&DialogueState>,
 ) -> Option<&'static str> {
-    match send_reply {
-        Some(DialogueSendReply::Busy) => Some("这一句没发出。上一句还在处理。"),
-        Some(DialogueSendReply::EmptyInput) => Some("请先输入要说的话。"),
-        Some(DialogueSendReply::InputTooLong) => Some("这条消息太长了，请精简后再发送。"),
-        Some(DialogueSendReply::Denied) => {
-            Some("隐私检查拦下了这条消息，消息和记录都没发出。请删去敏感内容后再试。")
+    use DialogueSendFailure as Failure;
+    use DialogueSendReply as Reply;
+
+    Some(match result {
+        Ok(Reply::Accepted { .. }) => return None,
+        Ok(Reply::Busy) => "这一句没发出。上一句还在处理。",
+        Ok(Reply::EmptyInput) => "请先输入要说的话。",
+        Ok(Reply::InputTooLong) => "这条消息太长了，请精简后再发送。",
+        Ok(Reply::Denied) => "隐私检查拦下了这条消息，消息和记录都没发出。请删去敏感内容后再试。",
+        Ok(Reply::NotConfigured)
+            if state.is_some_and(|state| {
+                state.active_backend.is_none() && state.status_notice.is_some()
+            }) =>
+        {
+            return None;
         }
-        Some(DialogueSendReply::NotConfigured) => state
-            .is_none_or(|state| state.status_notice.is_none())
-            .then_some("这一句和附带的记录都没发出。所选对话服务还没配置。"),
-        Some(DialogueSendReply::Unavailable) => {
-            Some("这一句和附带的记录都没发出。请确认桌面已解锁、记录正在运行，再试一次。")
+        Ok(Reply::NotConfigured) => "这一句没发出。所选对话服务还没准备好。",
+        Ok(Reply::Unavailable) => "后台没能把这句话交给对话服务，请稍后再试。",
+        Ok(Reply::ServiceChanged) => "当前对话服务已变更。要重试，请先选回原来的服务。",
+        Ok(Reply::DesktopUnavailable) => "后台读不到桌面状态，这一句没发出。",
+        Ok(Reply::SessionBlocked) => {
+            "本机状态暂时不允许发送。请确认桌面已解锁、记录正在运行，再试一次。"
         }
-        None => Some("暂时无法确认这一句有没有发出。请先看对话记录，再决定要不要重发。"),
-        Some(DialogueSendReply::Accepted { .. }) => None,
-    }
+        Err(Failure::CannotConnect) => "连不上 CyberSpine 后台，消息还没交给它。",
+        Err(Failure::Disconnected) => {
+            "和 CyberSpine 后台的连接断开了，没收到接单确认。重试前请先看对话记录。"
+        }
+        Err(Failure::TimedOut) => "等 CyberSpine 后台接单确认超时了。重试前请先看对话记录。",
+        Err(Failure::InvalidReply) => "读不懂 CyberSpine 后台的接单回复。重试前请先看对话记录。",
+        Err(Failure::Unavailable) => "CyberSpine 后台的对话功能暂时不可用。",
+    })
 }
 
 fn dialogue_reply(
     action: Option<DialogueAction>,
     read_state: impl FnOnce() -> Option<DialogueState>,
     read_details: impl FnOnce(Option<u64>) -> Option<DialogueDetails>,
-    send_query: impl FnOnce(String) -> Option<DialogueSendReply>,
+    send_query: impl FnOnce(
+        String,
+        Option<DialogueBackendPreference>,
+    ) -> Result<DialogueSendReply, DialogueSendFailure>,
     reset_state: impl FnOnce() -> Option<DialogueState>,
     set_backend: impl FnOnce(DialogueBackendPreference) -> Option<DialogueState>,
 ) -> DialogueBridgeReply {
@@ -92,10 +122,11 @@ fn dialogue_reply(
                 usage_share: None,
             }
         }
-        Some(DialogueAction::Send { query }) => {
-            let send_reply = send_query(query);
+        Some(DialogueAction::Send { query, backend }) => {
+            let result = send_query(query, backend);
             let state = read_state();
-            let notice = send_notice(send_reply, state.as_ref());
+            let notice = send_notice(result, state.as_ref());
+            let send_reply = result.ok();
             DialogueBridgeReply {
                 version: 1,
                 connected: send_reply.is_some() || state.is_some(),
@@ -161,7 +192,7 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
                     // SAFETY: the caller supplies the input buffer with the declared length.
                     let bytes = std::slice::from_raw_parts(input, length as usize);
                     let parsed: DialogueAction = serde_json::from_slice(bytes).map_err(|_| -1)?;
-                    if let DialogueAction::Send { query } = &parsed
+                    if let DialogueAction::Send { query, .. } = &parsed
                         && let Some(reply) = DialogueSendReply::invalid_query(query)
                     {
                         return Ok(DialogueBridgeReply {
@@ -171,7 +202,7 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
                             state: None,
                             details: None,
                             usage_share: None,
-                            notice: send_notice(Some(reply), None),
+                            notice: send_notice(Ok(reply), None),
                         });
                     }
                     Some(parsed)
@@ -199,7 +230,12 @@ pub unsafe extern "C" fn cyberspine_dialogue_v1(
                 action,
                 || client.as_ref()?.dialogue_state(),
                 |message_id| client.as_ref()?.dialogue_details(message_id),
-                |query| client.as_ref()?.dialogue_send(&query),
+                |query, backend| {
+                    client
+                        .as_ref()
+                        .ok_or(DialogueSendFailure::CannotConnect)?
+                        .dialogue_send_for(&query, backend)
+                },
                 || client.as_ref()?.dialogue_reset(),
                 |backend| client.as_ref()?.dialogue_set_backend(backend),
             ))
@@ -248,7 +284,7 @@ mod tests {
                 Some(command),
                 || None,
                 |_| None,
-                |_| None,
+                |_, _| Err(DialogueSendFailure::Unavailable),
                 || None,
                 |requested| {
                     assert_eq!(requested, preference);
@@ -277,7 +313,14 @@ mod tests {
             "messages": []
         }))
         .expect("an older resident can omit both Codex fields");
-        let reply = dialogue_reply(None, || Some(state), |_| None, |_| None, || None, |_| None);
+        let reply = dialogue_reply(
+            None,
+            || Some(state),
+            |_| None,
+            |_, _| Err(DialogueSendFailure::Unavailable),
+            || None,
+            |_| None,
+        );
         let json = serde_json::to_value(reply).unwrap();
         assert_eq!(json["version"], 1);
         assert_eq!(json["connected"], true);
@@ -309,7 +352,14 @@ mod tests {
         });
         let state: DialogueState = serde_json::from_value(wire_state.clone()).unwrap();
         assert!(state.bounded());
-        let reply = dialogue_reply(None, || Some(state), |_| None, |_| None, || None, |_| None);
+        let reply = dialogue_reply(
+            None,
+            || Some(state),
+            |_| None,
+            |_, _| Err(DialogueSendFailure::Unavailable),
+            || None,
+            |_| None,
+        );
         let json = serde_json::to_value(reply).unwrap();
         assert_eq!(json["version"], 1);
         assert_eq!(json["connected"], true);
@@ -321,23 +371,25 @@ mod tests {
         let disconnected = dialogue_reply(
             Some(DialogueAction::Send {
                 query: "你好".into(),
+                backend: None,
             }),
             || None,
             |_| None,
-            |_| None,
+            |_, _| Err(DialogueSendFailure::Disconnected),
             || None,
             |_| None,
         );
         assert!(!disconnected.connected);
-        assert!(disconnected.notice.unwrap().contains("再决定要不要重发"));
+        assert!(disconnected.notice.unwrap().contains("没收到接单确认"));
 
         let not_configured = dialogue_reply(
             Some(DialogueAction::Send {
                 query: "你好".into(),
+                backend: None,
             }),
             || Some(DialogueState::default()),
             |_| None,
-            |_| Some(DialogueSendReply::NotConfigured),
+            |_, _| Ok(DialogueSendReply::NotConfigured),
             || None,
             |_| None,
         );
@@ -346,12 +398,13 @@ mod tests {
             not_configured
                 .notice
                 .unwrap()
-                .contains("所选对话服务还没配置")
+                .contains("所选对话服务还没准备好")
         );
 
         let unsafe_config = dialogue_reply(
             Some(DialogueAction::Send {
                 query: "你好".into(),
+                backend: None,
             }),
             || {
                 Some(DialogueState {
@@ -360,12 +413,37 @@ mod tests {
                 })
             },
             |_| None,
-            |_| Some(DialogueSendReply::NotConfigured),
+            |_, _| Ok(DialogueSendReply::NotConfigured),
             || None,
             |_| None,
         );
         assert!(unsafe_config.notice.is_none());
         assert!(unsafe_config.state.unwrap().status_notice.is_some());
+    }
+
+    #[test]
+    fn dialogue_send_notices_distinguish_failures_before_and_after_handoff() {
+        use DialogueSendFailure as Failure;
+        use DialogueSendReply as Reply;
+        for (result, reason) in [
+            (Err(Failure::CannotConnect), "消息还没交给它"),
+            (Err(Failure::Disconnected), "没收到接单确认"),
+            (Err(Failure::TimedOut), "接单确认超时"),
+            (Err(Failure::InvalidReply), "读不懂"),
+            (Err(Failure::Unavailable), "对话功能暂时不可用"),
+            (Ok(Reply::ServiceChanged), "选回原来的服务"),
+            (Ok(Reply::Busy), "上一句还在处理"),
+            (Ok(Reply::Denied), "隐私检查拦下"),
+            (Ok(Reply::DesktopUnavailable), "读不到桌面状态"),
+            (Ok(Reply::SessionBlocked), "请确认桌面已解锁"),
+            (Ok(Reply::Unavailable), "没能把这句话交给对话服务"),
+        ] {
+            assert!(send_notice(result, None).unwrap().contains(reason));
+        }
+        assert_eq!(
+            send_notice(Ok(Reply::Accepted { message_id: 1 }), None),
+            None
+        );
     }
 
     #[test]

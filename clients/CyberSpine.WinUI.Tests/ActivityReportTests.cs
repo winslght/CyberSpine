@@ -12,6 +12,7 @@ internal static class ActivityReportTests
         Run(nameof(OtherAppsCanOpenMembersAndCorrespondingRecords), OtherAppsCanOpenMembersAndCorrespondingRecords);
         Run(nameof(GapsHaveSeparateRowsAndPlainLanguage), GapsHaveSeparateRowsAndPlainLanguage);
         Run(nameof(RecentWindowStaysInsideTheSelectedDay), RecentWindowStaysInsideTheSelectedDay);
+        DialogueSendFeedbackTests.Run();
         ResidentConnectionTests.Run().GetAwaiter().GetResult();
         StartupTimingTests.Run().GetAwaiter().GetResult();
     }

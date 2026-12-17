@@ -766,7 +766,10 @@ impl<L: Listener> ReadServer<L> {
                 let command = frame
                     .into_command()
                     .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-                if let DialogueCommand::Send { query, request_id } = &command {
+                if let DialogueCommand::Send {
+                    query, request_id, ..
+                } = &command
+                {
                     if query.trim().is_empty() || query.len() > MAX_DIALOGUE_QUERY_BYTES {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
@@ -1210,9 +1213,9 @@ impl<L: Listener> ReadServer<L> {
                         .details(message_id)
                         .filter(dialogue::DialogueDetails::bounded)
                         .map_or(View::Unavailable, View::DialogueDetails),
-                    DialogueCommand::Send { query, .. } => {
-                        View::DialogueSendReply(handler.send(query))
-                    }
+                    DialogueCommand::Send {
+                        query, expected, ..
+                    } => View::DialogueSendReply(handler.send_for(query, expected)),
                     DialogueCommand::ShareUsage(request) => handler
                         .share_usage(request)
                         .map_or(View::Unavailable, View::DialogueUsageShare),
@@ -1356,6 +1359,7 @@ pub struct ReadClient<C> {
 }
 
 enum ClientFailure {
+    CannotConnect,
     Unavailable,
     TimedOut,
     Malformed,
@@ -1532,7 +1536,10 @@ impl<C: Connector> ReadClient<C> {
         timeout: Duration,
         response_limit: usize,
     ) -> Result<View, ClientFailure> {
-        let mut stream = self.endpoint.connect().map_err(ClientFailure::transport)?;
+        let mut stream = self
+            .endpoint
+            .connect()
+            .map_err(|_| ClientFailure::CannotConnect)?;
         write_frame(&mut stream, &req, MAX_REQUEST).map_err(ClientFailure::transport)?;
         let bytes = match read_frame(&mut stream, response_limit, timeout, Instant::now) {
             Ok(bytes) => bytes,

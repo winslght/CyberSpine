@@ -67,12 +67,15 @@ internal sealed record DialogueMessage(ulong Id, long AtMs, string Role, string 
 internal sealed record CodexQuotaWindow(int RemainingPercent, long? DurationMinutes, long? ResetsAtUnixSeconds);
 internal sealed record CodexQuota(CodexQuotaWindow? Primary, CodexQuotaWindow? Secondary);
 
+internal sealed record DialogueTurnOutcome(ulong MessageId, string? Failure);
+
 internal sealed record DialogueState(string Preference, string? ActiveBackend, bool DeepseekReady,
     bool CodexReady, bool Busy, string? StatusNotice, DialogueMessage[] Messages,
     string? DeepseekKeyStatus = null, string? CodexSource = null, string? CodexVersion = null,
     string? CodexStatus = null, CodexQuota? CodexQuota = null, bool CodexBundledNeedsLogin = false,
     string? CodexInstalledNotice = null, string? CodexBundledNotice = null, bool CodexChecking = false,
-    string? InitialSelectionNotice = null, string? CodexInstalledProbe = null, string? CodexBundledProbe = null)
+    string? InitialSelectionNotice = null, string? CodexInstalledProbe = null, string? CodexBundledProbe = null,
+    DialogueTurnOutcome? TurnOutcome = null)
 {
     internal const string UnknownCodexSource = "Codex 来源未知";
 
@@ -291,13 +294,13 @@ internal static partial class ResidentClient
 
     internal static DialogueReadResult ReadDialogue() => CallDialogue(null);
 
-    internal static DialogueReadResult SendDialogue(string query)
+    internal static DialogueReadResult SendDialogue(string query, string? backend)
     {
         if (string.IsNullOrWhiteSpace(query))
             return new(null, "请先输入要说的话。");
         if (Encoding.UTF8.GetByteCount(query) > MaxDialogueQueryBytes)
             return new(null, "这条消息太长了，请精简后再发送。");
-        return CallDialogue(new DialogueCommand("send", Query: query));
+        return CallDialogue(new DialogueCommand("send", Query: query, Backend: backend));
     }
 
     internal static DialogueReadResult ReadDialogueDetails(ulong? messageId) =>
@@ -331,14 +334,24 @@ internal static partial class ResidentClient
             }
 
             if (length == -2)
-                return new(null, "缺少后台路径。请用启动脚本指定正在运行的后台。");
+                return new(null, command?.Action == "send"
+                    ? "找不到配套后台，消息还没交给它。请完整解压 CyberSpine 后重开。"
+                    : "缺少后台路径。请用启动脚本指定正在运行的后台。");
             if (length <= 0 || length > payload.Length)
-                return new(null, "暂时无法读取对话状态。");
+                return new(null, command?.Action == "send"
+                    ? "客户端没读到后台的接单回复。重试前请先看对话记录。"
+                    : "暂时无法读取对话状态。");
 
             var reply = JsonSerializer.Deserialize<DialogueReply>(payload[..length], JsonOptions);
             return reply is { Version: 1 }
                 ? new(reply, null)
-                : new(null, "对话数据格式不兼容。");
+                : new(null, command?.Action == "send"
+                    ? "后台的接单回复与客户端版本不兼容。重试前请先看对话记录。"
+                    : "对话数据格式不兼容。");
+        }
+        catch (JsonException) when (command?.Action == "send")
+        {
+            return new(null, "客户端读不懂后台的接单回复。重试前请先看对话记录。");
         }
         catch (Exception error) when (BridgeError(error))
         {
