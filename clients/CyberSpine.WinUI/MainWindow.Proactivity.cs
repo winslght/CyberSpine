@@ -53,6 +53,9 @@ public sealed partial class MainWindow
 
     private async void ViewPreparedSuggestionClicked(object sender, RoutedEventArgs args)
     {
+        if (refreshing)
+            return;
+
         if (WorkspacePromptActions.DataContext is ReviewRow row)
             viewedPreparedSuggestion = row.Review.ProposalId;
         WorkspacePrompt.IsOpen = false;

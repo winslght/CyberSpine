@@ -172,7 +172,8 @@ public sealed partial class MainWindow : Window
 
     private Task SubmitAsync(object sender, ReviewDecision decision)
     {
-        if (sender is not FrameworkElement { DataContext: ReviewRow row } ||
+        if (refreshing ||
+            sender is not FrameworkElement { DataContext: ReviewRow row } ||
             !row.CanDecide ||
             (decision == ReviewDecision.Approve && !row.CanApprove) ||
             (decision == ReviewDecision.Prepare && !row.IsHint) ||
@@ -197,7 +198,7 @@ public sealed partial class MainWindow : Window
         timer.Stop();
         refreshing = true;
         RefreshButton.IsEnabled = StartTrialButton.IsEnabled = false;
-        ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePromptActions.IsEnabled = false;
+        ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePrompt.IsEnabled = false;
         try
         {
             if (startTrial)
@@ -246,7 +247,7 @@ public sealed partial class MainWindow : Window
             {
                 RefreshButton.IsEnabled = true;
                 StartTrialButton.IsEnabled = connection.Connected;
-                ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePromptActions.IsEnabled = true;
+                ReviewCards.IsEnabled = QuietWorkspaceSuggestions.IsEnabled = WorkspacePrompt.IsEnabled = true;
                 timer.Interval = TimeSpan.FromSeconds(failures switch { 0 => 5, 1 => 8, 2 => 16, _ => 30 });
                 timer.Start();
             }
