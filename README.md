@@ -1,19 +1,11 @@
 <p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/assets/cyberspine.svg" width="100%" alt="CyberSpine · A local-first AI nervous system for Windows">
-</p>
-
-<h3 align="center">Giving AI agents a spinal cord</h3>
-
-<p align="center">
-  Exploring embodied intelligence on a PC through a bionic nervous-system architecture — an AI that lives on your computer, watches how you work, and helps proactively
+  <img src="docs/assets/cyberspine.svg" width="100%" alt="CyberSpine">
 </p>
 
 <p align="center">
   <a href="#why-cyberspine">Origins</a> ·
-  <a href="#from-perception-to-action">Architecture</a> ·
-  <a href="#everything-can-be-a-plugin">Plugins</a> ·
   <a href="#development-status">Status</a> ·
   <a href="#try-it-on-windows">Windows ZIP</a> ·
   <a href="#contributing">Contributing</a>
@@ -21,79 +13,65 @@
 
 ## Why CyberSpine?
 
-Working with many AI agents still feels like using a terminal. You enter a command. The agent thinks, calls tools, returns a result, and waits for your next input.
+CyberSpine is a Windows desktop assistant in early development. The project takes its name from the spinal cord. The idea is to let an assistant notice changes on your PC and offer help before you ask. In the current candidate, a Rust background process records and handles local activity. A C# / WinUI 3 window shows the records, the chat, and requests waiting for approval.
 
-Between prompts, the world on your computer keeps changing. A build finishes, an application stops responding, or you return to your desk. **When you haven't asked for anything, what notices these changes? What decides whether to wake the agent?**
-
-CyberSpine proposes a system that stays active between the computer and the primary agent, much like a spinal cord. Plugins act as nerve endings, sensing changes in the environment. A central gateway picks out meaningful events from that stream. It keeps working while the primary agent sleeps, waking it with relevant context when a situation calls for deeper reasoning.
-
-That's where *Spine* comes from. A change in the environment can start a new round of reasoning, just as a user prompt can.
-
-> **Early research and development** · We're starting on Windows, exploring how a computer can give an AI agent a body through which to sense and act. The architecture below describes the long-term design. See [development status](#development-status) for what works today.
-
-## From perception to action
-
-In this design, the computer is the agent's body. Plugins sense changes in applications, devices, and external services. Tools let the agent act on its environment. Feedback from that environment tells the agent whether its actions worked.
-
-```mermaid
-flowchart TD
-    E["Computer and environment"] --> P["Sensor plugins · Monitor events"]
-    P --> S["Central gateway · Filter signals and decide when to wake the agent"]
-    S -->|Keep observing| P
-    S -->|Wake with context| A["Primary agent · Reason and plan"]
-    A -->|Propose a plan| H["Harness · Coordinate tools and specialist agents"]
-    H -->|Local policy checks and user approval| X["Action plugins · Execute within scope"]
-    X -->|Change the environment| E
-    X -->|Report results| S
-    style S fill:#10395a,stroke:#65e5cb,color:#ffffff,stroke-width:2px
-```
-
-**Imagine a long-running build.** You've switched back to your editor while the build keeps writing logs in the background. How would CyberSpine handle it?
-
-1. **Sense the outcome.** A build plugin reports which job finished, whether it succeeded, and any error summary it has permission to read.
-2. **Filter the signals.** The gateway uses rules or a lightweight AI model to group repeated events. It can wait for an automatic retry to resolve a transient error, then wake the primary agent if repeated failures block the next task.
-3. **Decide whether to intervene.** The primary agent considers the failure in the context of your work. It might explain the cause, suggest a fix, or decide that an interruption would be unhelpful.
-4. **Act and observe.** The harness turns a plan into tool calls and tracks execution. If the fix requires code changes, the system checks permissions and asks for approval before assigning the task to a coding agent. The next build result feeds back into the same loop.
-
-The gateway decides **what deserves attention**. Local policy and user approval determine **what may run**. Waking the primary agent grants it no additional permissions.
-
-## Everything can be a plugin
-
-We want developers to be able to contribute one capability at a time. A plugin could report build results, connect a new device to the sensory network, or make a specialist tool available to the harness.
-
-Our long-term goal is an **online community plugin store** where developers publish and maintain plugins and users choose what their agents can sense and do. Each plugin should declare what it reads, what it sends to the gateway, and what actions it can perform. The central framework manages permissions, and users can disable any sensor at any time.
-
-WinUI 3 already has a local **Plugin Store**. Search cards by name or description and filter by installation or enabled status. The **App and Window Perception** card (`应用及窗口感知`) manages app usage recording. It records foreground app names and usage spans when enabled. Window titles require a separate opt-in. The store shows installed versions and can install, upgrade, or uninstall compatible local packages. Enable the card again after installing or upgrading. The store works with local packages. Online discovery and downloads through the community store are planned. See the [local plugin specification](docs/plugin-spec.md).
+For example, if workspace suggestions are enabled, CyberSpine can suggest reopening a work folder you registered when you unlock Windows. Tracking build results through plugins, using a small on-device model to help make decisions, assigning work to specialist agents, and offering an online community plugin store are future goals.
 
 ## Development status
 
-- **Activity, judgments, and logs** · The Rust resident records Windows foreground activity. In the [WinUI 3 client](docs/winui3-client.md), open a recent judgment from the overview to see its source and reasoning, jump to a Beijing-time instant in today's or yesterday's activity, and read recent raw resident log lines in the Logs page.
-- **First help scenario** · With workspace resume enabled, the resident can suggest reopening a registered folder after you unlock Windows. Use WinUI 3's [Pending Approval page](docs/winui3-client.md#手动试用工作区批准) to review the suggestion, approve the opening, and view the recorded result. The [Windows acceptance checklist](docs/winui3-client.md#windows-验收) also covers ignoring, rejecting, and letting suggestions expire.
-- **Dialogue** · Choose **Installed Codex**, **Bundled Codex**, or **DeepSeek** below the message box. Replies identify the service that answered. CyberSpine answers application usage questions from local records and shows the query evidence in the turn details. See [dialogue setup and data details](docs/winui3-client.md#对话与插件商店).
-- **Model-assisted judgment** · An optional [DeepSeek trial](tools/gate2-acceptance/README.md#云端判断验收) exercises explicitly authorized cloud judgment. A small on-device model and live specialist-agent delegation are later goals.
+The following features are present in the source for the `0.0.1` candidate. Testing on a Windows PC is pending.
 
-The current package launches **C# / WinUI 3**. The tray opens the same client when window opening is enabled. Closing its window exits the frontend process while the Rust resident continues running. The [Windows acceptance checklist](docs/winui3-client.md#windows-验收) covers the package, activity, approvals, and receipts.
+### Chat and local app usage
+
+- **Choose a chat service.** The choices below the message box are **Installed Codex** (已安装 Codex), **Bundled Codex** (集成 Codex), and **DeepSeek**. Switching services starts a new chat. On first use, CyberSpine selects DeepSeek if `DEEPSEEK_API_KEY` is set. Otherwise, it tries Installed Codex first, then Bundled Codex, then DeepSeek with a configured key. Each Codex option reports its own check result, such as a missing executable, launch failure, timeout, old version, missing required feature, or sign-in required. Use **Recheck Codex** (重新检查 Codex) after addressing the problem. If a service is unavailable, CyberSpine keeps your selection and lets you switch manually. The bundled copy comes with the Windows package. Expand **How to sign in to Bundled Codex** (集成 Codex 怎么登录) to copy the sign-in command. Enter a DeepSeek API key in **Settings** (设置).
+- **Look up time spent in an app.** Ask how long you used Chrome today, for example. CyberSpine calculates the answer from records on your PC and displays it in the chat. Expand **View local query details** (查看本机查询详情) below that answer to see the query status, app, Beijing-time range, duration, and record coverage. The answer distinguishes having no activity records, having records for only part of the requested time, and finding no use of the app during the time covered by the records.
+- **Send one set of usage statistics to DeepSeek.** Select DeepSeek manually, then click **Send these statistics** (发送这条统计). Before confirming, you can review the recipient, key identifier, original question, app, Beijing date, duration, record coverage, and whether the record is complete. If you choose to remember the permission, it applies to the same service, key, and app for statistics covering a single calendar day in Beijing time. You still have to click Send each time. View or revoke the permission under **Statistics sharing permissions** (统计发送授权). For ordinary chat, you can preview what may be sent and check what was shared in the reply details. See [chat and data sharing](docs/winui3-client.md#对话与插件商店).
+
+### Usage recording and activity
+
+- **Turn on usage recording.** The first time you open Chat with recording off and the invitation unanswered, the **Turn on usage recording?** (开启使用记录？) card lets you enable it or choose **Not now** (暂时不用). You can enable it later from the recording status in Chat or from the empty-state prompt for today in **Today's Overview** (今日概览) or **Activity** (活动记录). Recording saves foreground apps and usage periods on your PC. Window titles are off by default and have a separate switch under **Manage recording** (管理记录). Turning off usage recording also turns off title recording.
+- **Review activity.** In **Activity**, choose today, yesterday, or the last three hours within today. The page shows a timeline, each app's share of the selected time, and gaps. Select a section of the chart or a list item to inspect the matching periods. You can also jump to a time in Beijing time and page through the records. **Today's Overview** and **Activity** use available records to explain gaps, such as a locked screen, idle time, paused or disabled recording, an app in the foreground too briefly to record, or a record still waiting to be saved, or a save failure. If the available records give no reason, the app says the reason is unknown.
+- **Review decisions and the daily summary.** Open a recent decision or local rule change from **Today's Overview** to see its source and reasoning on the **Decisions** (判断) page. **Daily Summary** (本日小结) shows recorded foreground time and lock-screen time for the day. Expand the summary to see the records behind it.
+- **Manage local plugins.** In **Plugin Store** (插件商店), search by name or description and filter by installation or enabled status. The **App and Window Perception** (应用及窗口感知) card shows the version and lets you install, upgrade, or uninstall a compatible local package. Enable the card again after installing or upgrading. See the [local plugin specification](docs/plugin-spec.md).
+
+### Workspace suggestions and one-time approval
+
+Enable workspace suggestions and register a folder for an app. CyberSpine can then suggest opening the folder when you unlock Windows or return to the registered app. **Settings** offers three choices under **Proactivity** (主动程度).
+
+- **Quiet** (安静) is the default and leaves a suggestion in **Today's Overview**. Click **Prepare to open** (准备打开) to create a request for approval.
+- **Active** (主动) shows the workspace and the reason in the open CyberSpine window. Click **Prepare to open** to create a request for approval.
+- **Prepare for me** (代办) creates the request for approval ahead of time and shows a prompt if the window is open.
+
+In **Pending Approval** (待确认), check the folder, reason, and expiration time. You can **Approve once** (批准这一次), ignore, or reject the request. All three settings require approval before CyberSpine tries to open the folder. Approval applies only to that request. Check **Recent opening results** (最近打开回执) for the result. See [how to try workspace approval](docs/winui3-client.md#手动试用工作区批准).
+
+If you ignore a suggestion or let it expire, CyberSpine pauses new suggestions to open the same folder for 5 minutes. If you reject it, the pause is 30 minutes. Apps registered to the same folder share the pause. The remaining time carries over when you change the proactivity setting or restart the background process. Other folders have their own timers. The background log shows the reason and seconds remaining when a suggestion is held back. See the [Windows PC checklist for the pause after a suggestion](docs/windows-pc-acceptance.md#主动建议冷却仍未真机验收).
+
+### Startup, logs, and reopening the window
+
+- **Startup progress.** The window shows progress as it connects to the background process and checks the chat services. You can draft a message while it connects and send it when the selected service is ready. Under **Logs** (日志), choose **Startup timing** (启动耗时) to look up the last 100 starts on this PC by Beijing time. The log records the first window frame, when the message box became editable, when the authenticated connection to the background process was ready, and when the chat service check finished. Timing starts at process entry.
+- **Background logs.** **Logs** also shows recent messages from the background process. You can filter by all messages, errors, decisions, actions, or observations.
+- **Close and reopen the window.** Closing the WinUI window exits the window process. The tray and Rust background process keep running, along with activity recording if you enabled it. If you allow the tray to open the window, reopening from the tray loads the saved chat service and proactivity setting and shows any approval requests that are still valid. If the connection drops, the window shows the problem and offers **Retry connection** (重试连接).
 
 ## Try it on Windows
 
-1. On a Windows x64 PC, follow the [local packaging steps](docs/winui3-client.md#打包与双击启动) to build `CyberSpine-yyyyMMdd-HHmm.zip`.
-2. Extract the whole ZIP into a local folder on Windows x64. The single ZIP contains `CyberSpine.exe`, `VERSION.txt`, `这个包的说明.txt`, and `runtime/` at its root.
-3. Double-click the extracted root `CyberSpine.exe`. Keep `runtime/` beside it. `VERSION.txt` records the commit, Beijing build time, and product version.
+Build and package locally on a Windows x64 PC. The two GitHub workflows `.github/workflows/ci.yml` and `.github/workflows/windows-package.yml` have been stopped. See the [local packaging steps](docs/winui3-client.md#打包与双击启动) for prerequisites, how to check out the candidate, and how to verify the resulting package.
 
-Windows product versions follow `0.0.1.x`. This baseline maps Cargo `0.0.1` to Windows `0.0.1.0`. See [packaging and versioning](docs/winui3-client.md#打包与双击启动).
+1. From the repository root, run `./tools/Package-CyberSpine.ps1` in PowerShell 7. The script writes `CyberSpine-yyyyMMdd-HHmm.zip` to `Builds/CyberSpinePackages` beside the repository. The name uses Beijing time.
+2. Extract the entire ZIP to a new local folder. The extracted root contains `CyberSpine.exe`, `VERSION.txt`, `这个包的说明.txt`, and `runtime/`.
+3. Exit any older CyberSpine tray instance from the Windows notification area. Then double-click `CyberSpine.exe` at the root of the extracted folder and keep the full `runtime/` folder beside it.
 
-**Windows PC validation is pending for this baseline.** The local packaging script checks the ZIP and the bundled Codex handshake. Clean extraction and double-click startup, all three dialogue services, plugin management and collection, and the workspace approval and receipt flow still need interactive [Windows acceptance](docs/winui3-client.md#windows-验收).
+The project version is `0.0.1` in the root [Cargo.toml](Cargo.toml). It maps to Windows product version `0.0.1.0`. `VERSION.txt` records the Windows product version, commit, and build time in Beijing time.
+
+**Windows PC validation is pending.** The candidate still needs a native Windows build, a real ZIP, and a double-click launch from the extracted folder. Startup timing, all three chat services and their data sharing, activity recording, plugin management, workspace approval and its result, the pause after a suggestion, and closing and reopening the window also need PC testing. See the [Windows PC acceptance checklist](docs/windows-pc-acceptance.md).
 
 ## Contributing
 
 The [Git workflow](docs/git-workflow.md) defines `dev` for development and integration, `beta` for prerelease testing and acceptance, and `main` for stable releases. Create topic branches from `dev`.
 
-If you're new to the codebase, pick a question and follow the relevant code path.
-
 | Question | Where to start |
 | :--- | :--- |
-| How do Windows signals become context? | [Windows sensors](crates/cyberspine-sensing-win) → [Context filtering](crates/cyberspine-context) → [MCP interface](crates/cyberspine-mcp) |
-| What triggers a request for model reasoning? | [Desktop resident](crates/cyberspine-app/src/desktop_resident.rs) → [Decision logic](crates/cyberspine-app/src/desktop_resident/judgement.rs) |
+| How does CyberSpine collect and process Windows activity? | [Windows sensors](crates/cyberspine-sensing-win) → [Context filtering](crates/cyberspine-context) → [MCP interface](crates/cyberspine-mcp) |
+| What triggers a request for model reasoning? | [Background process](crates/cyberspine-app/src/desktop_resident.rs) → [Decision logic](crates/cyberspine-app/src/desktop_resident/judgement.rs) |
 | How can I check what was approved against what ran? | [Workspace review](crates/cyberspine-app/src/desktop_resident/workspace_review.rs) → [Execution receipts](crates/cyberspine-app/src/desktop_resident/workspace_review/receipt_audit.rs) |
 
 Run these commands from the repository root with Rust installed. On Windows, use the x64 MSVC toolchain and Visual Studio C++ Build Tools.
@@ -111,8 +89,10 @@ cargo test --workspace
 
 Changes to desktop interactions also need validation on a Windows PC. When submitting a change, describe what triggered the behavior, what you observed, and what still needs testing.
 
-[Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Early design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md) · [Approval and receipt checks](tools/gate2-acceptance/README.md) · [AGPL-3.0](LICENSE)
+There is a separate DeepSeek command-line trial for model-assisted decisions. It requires explicit permission. [DeepSeek trial](tools/gate2-acceptance/README.md#云端判断验收)
+
+[Product](docs/product.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Early design research](docs/research-2026-12-12.md) · [Development guide](AGENTS.md) · [Windows validation](tools/windows-validation/README.md)
 
 ## License
 
-CyberSpine is available under either the GNU Affero General Public License version 3 only ([AGPL-3.0-only](LICENSE)) or a separate commercial license. Contact the author about commercial licensing for closed-source use.
+CyberSpine is available under two license options. Choose the GNU Affero General Public License version 3 only (AGPL-3.0-only) or a separate commercial license. Contact the author about commercial licensing. [AGPL-3.0 license text](LICENSE)
