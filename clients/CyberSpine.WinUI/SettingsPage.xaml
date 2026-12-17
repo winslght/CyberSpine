@@ -63,9 +63,9 @@
                 <ComboBox x:Name="ProactivityPicker" AutomationProperties.Name="主动程度"
                           MinWidth="120" PlaceholderText="选择档位" IsEnabled="False"
                           SelectionChanged="ProactivityChanged">
-                    <ComboBoxItem x:Name="QuietProactivity" Content="安静" />
-                    <ComboBoxItem x:Name="ActiveProactivity" Content="主动" />
-                    <ComboBoxItem x:Name="DelegateProactivity" Content="代办" />
+                    <ComboBoxItem x:Name="QuietProactivity" Content="安静" Tag="quiet" />
+                    <ComboBoxItem x:Name="ActiveProactivity" Content="主动" Tag="active" />
+                    <ComboBoxItem x:Name="DelegateProactivity" Content="代办" Tag="delegate" />
                 </ComboBox>
                 <TextBlock Style="{StaticResource SettingsStatus}"
                            Text="安静（默认）只在概览静默记录建议。主动会在已打开的客户端提示工作区和原因。这两档均在你点「准备打开」后才生成待确认事项。代办会提前备好待确认事项，并在已打开的客户端提示。所有事项都要在「待确认」批准后才会打开工作区。" />

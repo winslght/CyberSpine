@@ -14,11 +14,14 @@ public sealed partial class SettingsPage
         if (!active || readingProactivity || renderingProactivity)
             return;
 
-        var selected = ProactivityPicker.SelectedItem;
-        ProactivityLevel? level = selected == QuietProactivity ? ProactivityLevel.Quiet
-            : selected == ActiveProactivity ? ProactivityLevel.Active
-            : selected == DelegateProactivity ? ProactivityLevel.Delegate
-            : null;
+        var tag = (ProactivityPicker.SelectedItem as ComboBoxItem)?.Tag as string;
+        ProactivityLevel? level = tag switch
+        {
+            "quiet" => ProactivityLevel.Quiet,
+            "active" => ProactivityLevel.Active,
+            "delegate" => ProactivityLevel.Delegate,
+            _ => null,
+        };
 
         // Finish the bounded local write before the UI can process a window close.
         if (level is { } choice)
