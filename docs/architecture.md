@@ -10,9 +10,9 @@ separate entry point. The WinUI process exits when its window closes.
 | Entry point | Purpose |
 | --- | --- |
 | `CyberSpineResident.exe --launch` | Launches the Windows resident (`--agent --serve`) with local persistence and IPC. |
-| `cyberspine-tray.exe` | Current tray launcher and lifecycle controls, with access to the GPUI status window. |
-| `CyberSpine.exe` | Reads the resident through the Rust bridge and authenticated local pipe. See the [WinUI build](winui3-client.md). |
-| `cyberspine-ui-preview.exe` | GPUI comparison client and current approval and receipt surface. |
+| `cyberspine-tray.exe` | Tray launcher and lifecycle controls. Opens WinUI when the tray window control is enabled. |
+| `CyberSpine.exe` | WinUI client for viewing activity and handling approvals and receipts through the Rust bridge and authenticated local pipe. See the [WinUI build](winui3-client.md). |
+| `cyberspine-ui-preview.exe` | Retained GPUI comparison client with approval and receipt views. |
 | `CyberSpineResident --diagnose` | Redacted local diagnostics. |
 
 See [local IPC](local-ipc.md) for Unix resident reads and
@@ -22,7 +22,7 @@ The first Windows help path uses recorded foreground and lock state to suggest
 a registered workspace. The resident binds approval to that proposal,
 dispatches the bounded Explorer request and records its result. Model-assisted
 trials use the optional DeepSeek API. They share the resident's approval
-boundary. [Try the current flow](../HANDOFF.md).
+boundary. [Try the current flow](winui3-client.md#手动试用工作区批准).
 
 The longer-term design routes authorized context through these stages.
 

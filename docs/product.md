@@ -26,10 +26,10 @@ opens the folder once and that the receipt survives restart. Ignore a second
 suggestion and verify that no folder opens. An unlock with no matching
 recorded activity should stay quiet.
 
-The first WinUI 3 client shows activity and judgments read-only. Use GPUI for
-the approval portion of the Windows trial while the same resident serves
-both. See the [current handoff](../HANDOFF.md) for the commands and
-[acceptance checks](../tools/gate2-acceptance/README.md) for receipt evidence.
+WinUI 3 shows activity and judgments and has a page for approvals and receipts.
+Use the [WinUI 3 trial steps](winui3-client.md#手动试用工作区批准) to
+exercise the resident's approval flow. The retained GPUI client serves the
+[historical Gate 2 trial](../tools/gate2-acceptance/README.md) with the same resident.
 
 ## Current scope and later work
 

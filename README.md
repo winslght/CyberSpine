@@ -15,6 +15,7 @@
   <a href="#from-perception-to-action">Architecture</a> ·
   <a href="#everything-can-be-a-plugin">Plugins</a> ·
   <a href="#development-status">Status</a> ·
+  <a href="#try-it-on-windows">Windows ZIP</a> ·
   <a href="#contributing">Contributing</a>
 </p>
 
@@ -60,21 +61,34 @@ The gateway decides **what deserves attention**. Local policy and user approval 
 
 We want developers to be able to contribute one capability at a time. A plugin could report build results, connect a new device to the sensory network, or make a specialist tool available to the harness.
 
-Our long-term goal is a **community-run plugin store** where developers publish and maintain plugins and users choose what their agents can sense and do. Each plugin should declare what it reads, what it sends to the gateway, and what actions it can perform. The central framework manages permissions, and users can disable any sensor at any time.
+Our long-term goal is an **online community plugin store** where developers publish and maintain plugins and users choose what their agents can sense and do. Each plugin should declare what it reads, what it sends to the gateway, and what actions it can perform. The central framework manages permissions, and users can disable any sensor at any time.
 
-We're testing these boundaries in the core framework first. The third-party plugin runtime and store are planned for later.
+WinUI 3 already has a local **Plugin Store**. Search cards by name or description and filter by installation or enabled status. The **App and Window Perception** card (`应用及窗口感知`) manages foreground-app and window-summary collection together. The store shows installed versions and can install, upgrade, or uninstall compatible local packages. Enable the card again after installing or upgrading. The store works with local packages. Online discovery and downloads through the community store are planned. See the [local plugin specification](docs/plugin-spec.md).
 
 ## Development status
 
-- **Activity and reasons** · The Rust resident records Windows foreground activity. The read-only [WinUI 3 client](docs/winui3-client.md) shows today's overview, recent activity, and the reasons the resident reports for a judgment.
-- **First help scenario** · Enable workspace resume to get a suggestion after unlocking Windows. Review it in the GPUI client, approve opening the registered folder, and look for the receipt after a restart. The [Windows walkthrough](HANDOFF.md) covers quiet and ignored cases too.
+- **Activity, judgments, and logs** · The Rust resident records Windows foreground activity. In the [WinUI 3 client](docs/winui3-client.md), open a recent judgment from the overview to see its source and reasoning, jump to a Beijing-time instant in today's or yesterday's activity, and read recent raw resident log lines in the Logs page.
+- **First help scenario** · With workspace resume enabled, the resident can suggest reopening a registered folder after you unlock Windows. Use WinUI 3's [Pending Approval page](docs/winui3-client.md#手动试用工作区批准) to review the suggestion, approve the opening, and view the recorded result.
+- **Dialogue** · Choose **Installed Codex**, **Bundled Codex**, or **DeepSeek** in WinUI 3. **Auto** prefers ready services in that order. Installed Codex can reuse a compatible local sign-in. Bundled Codex ships in the ZIP and has its own sign-in. DeepSeek needs an API key. Both Codex choices can query permitted local records. DeepSeek can receive permitted activity context with an explicitly selected DeepSeek turn. Auto fallback to DeepSeek sends conversation content only. See the [dialogue settings and data details](docs/winui3-client.md#对话与插件商店).
 - **Model-assisted judgment** · An optional [DeepSeek trial](tools/gate2-acceptance/README.md#云端判断验收) exercises explicitly authorized cloud judgment. A small on-device model and live specialist-agent delegation are later goals.
 
-New UI work targets **C# and WinUI 3**. Its process exits when you close the window while the Rust resident keeps recording. The existing tray and trial package still use GPUI for approvals and receipts. The [roadmap](docs/roadmap.md) tracks the Windows checks that determine when WinUI becomes the default.
+The current package launches **C# / WinUI 3**. The tray opens the same client when window opening is enabled. Closing its window exits the frontend process while the Rust resident continues running. GPUI is still kept for maintenance, comparison, and historical approval trials. The [roadmap](docs/roadmap.md) tracks the checks needed before GPUI retirement.
+
+## Try it on Windows
+
+1. Download the `CyberSpine-yyyyMMdd-HHmm.zip` artifact from a successful [Windows package workflow](.github/workflows/windows-package.yml) run.
+2. Extract the whole ZIP into a local folder on Windows x64. The single ZIP contains `CyberSpine.exe`, `VERSION.txt`, and `runtime/` at its root.
+3. Double-click the extracted root `CyberSpine.exe`. Keep `runtime/` beside it. `VERSION.txt` records the commit, Beijing build time, and product version.
+
+Windows product versions follow `0.0.1.x`. This baseline maps Cargo `0.0.1` to Windows `0.0.1.0`. See [packaging and versioning](docs/winui3-client.md#打包与双击启动).
+
+**Windows PC validation is pending for this baseline.** The workflow is configured to check the downloadable ZIP and the bundled Codex handshake on a hosted runner. Clean extraction and double-click startup, all three dialogue services, plugin management and collection, and the workspace approval and receipt flow still need interactive [Windows acceptance](docs/winui3-client.md#windows-验收).
 
 ## Contributing
 
-Create a feature branch from `dev`. If you're new to the codebase, pick a question and follow the relevant code path.
+The [Git workflow](docs/git-workflow.md) defines `dev` for development and integration, `beta` for prerelease testing and acceptance, and `main` for stable releases. Create topic branches from `dev`.
+
+If you're new to the codebase, pick a question and follow the relevant code path.
 
 | Question | Where to start |
 | :--- | :--- |
@@ -101,4 +115,4 @@ Changes to desktop interactions also need validation on a Windows PC. When submi
 
 ## License
 
-CyberSpine is dual-licensed: AGPL-3.0 for community and personal use, and a commercial license for closed-source commercial use. Contact the author for commercial licensing.
+CyberSpine is available under either the GNU Affero General Public License version 3 only ([AGPL-3.0-only](LICENSE)) or a separate commercial license. Contact the author about commercial licensing for closed-source use.
