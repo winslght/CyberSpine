@@ -49,6 +49,12 @@ $missing = if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
 }
 if ($missing) { Write-Warning "${missing} ($sourcePath)" }
 
+$summary = if (-not $missing) { $source['改动'] }
+if ($summary -is [string] -and -not [string]::IsNullOrWhiteSpace($summary)) {
+    $summary = $summary.Trim() -replace '\s+', ' '
+    $changes = "$summary 上一包比较：$changes"
+}
+
 $lines = @("改动：$changes")
 foreach ($label in '建议验证', '尚未验证', '已知问题') {
     $value = $missing
